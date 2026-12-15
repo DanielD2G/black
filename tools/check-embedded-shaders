@@ -1,0 +1,92 @@
+#!/bin/sh
+set -eu
+draw=0
+api=
+lab=-UBLACK_LAB
+build=1
+if [ "${1:-}" = --no-build ]; then build=0; shift; fi
+define=-UBLACK_PASSES
+experimental=0
+case "${1:-}" in
+    --experimental12) api=shader12; experimental=1; shift ;;
+    --pair12) api=pair12; shift ;;
+    --shader11) api=shader11; shift ;;
+    --shader12) api=shader12; shift ;;
+    --blit) draw=11; shift ;;
+    --blit-switch11) draw=11; define=-DBLACK_SWITCH; shift ;;
+    --blit12) draw=12; shift ;;
+    --passes12) draw=12; define=-DBLACK_PASSES; shift ;;
+    --filter12) draw=12; define=-DBLACK_FILTER; shift ;;
+    --lab11) draw=11; api=lab11; shift ;;
+    --lab-switch11) draw=11; api=lab-switch11; define=-DBLACK_SWITCH; shift ;;
+    --lab12) draw=12; api=lab12; shift ;;
+    --lab-passes12) draw=12; api=lab-passes12; define=-DBLACK_PASSES; shift ;;
+    --lab-filter12) draw=12; api=lab-filter12; define=-DBLACK_FILTER; shift ;;
+esac
+if [ "${1:-}" = --no-build ]; then build=0; shift; fi
+root=$(CDPATH="" cd -- "$(dirname "$0")/.." && pwd)
+if [ "$api" = shader11 ] && [ "$#" -eq 0 ]; then
+    set -- "$root"/.local/shaders11/*.dxbc
+    if [ ! -f "$1" ]; then echo "No local D3D11 shaders" >&2; exit 2; fi
+elif [ "$api" = shader12 ] && [ "$#" -eq 0 ]; then
+    set -- "$root"/.local/diagnostics12/*.dxil
+    if [ ! -f "$1" ]; then echo "No local D3D12 shaders" >&2; exit 2; fi
+elif [ "$api" = pair12 ] && [ "$#" -eq 0 ]; then
+    set -- "$root"/.local/shader-pairs/*.pair
+    if [ ! -f "$1" ]; then echo "No local D3D12 shader pairs" >&2; exit 2; fi
+fi
+if [ "$#" -eq 0 ]; then
+    echo "usage: tools/check-embedded-shaders [--shader11|--shader12|--experimental12|--pair12|--blit|--blit-switch11|--blit12|--passes12|--filter12|--lab11|--lab-switch11|--lab12|--lab-passes12|--lab-filter12] [--no-build] <exe or dll> ..." >&2
+    exit 2
+fi
+ndk=${ANDROID_NDK_HOME:-"${ANDROID_HOME:?Set ANDROID_HOME or ANDROID_NDK_HOME}/ndk/27.3.13750724"}
+case $(uname) in
+    Darwin) host=darwin-x86_64 ;;
+    Linux) host=linux-x86_64 ;;
+    *) echo 'Unsupported NDK host' >&2; exit 1 ;;
+esac
+mkdir -p "$root/target"
+checker="$root/target/check-embedded"
+if [ "$api" = pair12 ] || [ "$api" = shader11 ] || [ "$api" = shader12 ]; then
+    work=$(mktemp -d "$root/target/$api.XXXXXXXX")
+    trap 'rm -f "$work/check"; rmdir "$work"' EXIT
+    build_checker() {
+        rustc --edition=2024 -C overflow-checks=yes -C debug-assertions=no -D warnings "$@" "$root/probes/embedded_shaders.rs" -o "$work/check"
+    }
+    if [ "$experimental" = 1 ]; then
+        build_checker --cfg 'feature="guarded-dxil"' --cfg 'feature="wave-dxil"' \
+                      --cfg 'feature="typed-dxil"' --cfg 'feature="ssbo-dxil"'
+    else
+        build_checker
+    fi
+    "$work/check" "$ndk/shader-tools/$host/spirv-val" "" "$api" "$@"
+    exit 0
+elif [ -n "$api" ]; then
+    lab=-DBLACK_LAB
+    checker="$checker-$api"
+else
+    api=$draw
+fi
+rustc --edition=2024 -O -C overflow-checks=yes -D warnings "$root/probes/embedded_shaders.rs" -o "$checker"
+if [ "$draw" != 0 ]; then
+    if [ "$build" = 1 ]; then
+        if [ "$lab" = -DBLACK_LAB ]; then "$root/tools/mac-build" --lab; else "$root/tools/mac-build"; fi
+    fi
+    mkdir -p "$root/.local"
+    job=$(mktemp -d "$root/.local/blit.XXXXXXXX")
+    trap 'rm -f "$job/draw.exe" "$job/draw.bin" "$job/shaders.h" "$job/shaders12.h" "$job/frame-1.rgba"; rmdir "$job"' EXIT
+    program=embedded_draw
+    if [ "$draw" = 12 ]; then program=sample12; fi
+    if [ "$define" != -UBLACK_PASSES ]; then
+        if [ "$draw" = 12 ]; then
+            python3 -I "$root/probes/shaders.py" --d3d12 "$job/shaders12.h"
+        else
+            python3 -I "$root/probes/shaders.py" "$job/shaders.h"
+        fi
+    fi
+    x86_64-w64-mingw32-gcc -O2 -DBLACK_EMBEDDED "$lab" "$define" -I"$job" -fno-tree-vectorize -nostdlib -Wall -Wextra -Werror \
+        -Wl,--entry,entry,--no-insert-timestamp -o "$job/draw.exe" "$root/probes/$program.c" "-ld3d$draw" -lkernel32 -ldxgi -luser32
+    "$checker" "$ndk/shader-tools/$host/spirv-val" "$job" "$api" "$@"
+    exit 0
+fi
+exec "$checker" "$ndk/shader-tools/$host/spirv-val" "" "$api" "$@"

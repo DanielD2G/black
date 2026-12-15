@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Build and validate a 64-thread ballot partition and check D3D12 append lists."""
+import argparse
+import os
+from pathlib import Path
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def validate(tmp):
+    code = (ROOT / "probes/dxil/partition.hlsl").read_text()
+    modules = []
+    for i, (old, new) in enumerate([
+        ("", ""), ("bits |=", "bits ^="), ("lane/width", "lane/16"),
+        ("i < count", "i <= count"), ("tile.y << 16", "tile.y << 15"),
+        ("base + 20", "base + 12"), ("0.5)", "0.25)"),
+        ("GroupMemoryBarrierWithGroupSync", "GroupMemoryBarrier"),
+    ]):
+        assert old in code
+        path = tmp / f"test{i}.hlsl"
+        path.write_text(code.replace(old, new))
+        modules.append(path.with_suffix(".dxil"))
+        sp.run([os.environ.get("DXC", "dxc"), path, "-Fo", modules[-1], "-E", "main",
+                "-T", "cs_6_6", "-HV", "2021", "-O3", "-Qstrip_debug", "-Qstrip_reflect"], check=True)
+    sp.run(["rustc", "--edition=2024", "--cfg", 'feature="ssbo-dxil"',
+            "--cfg", 'feature="wave-dxil"', "--cfg", 'feature="guarded-dxil"',
+            ROOT / "probes/partition.rs", "-o", tmp / "validate"], check=True)
+    module = tmp / "test.spv"
+    sp.run([tmp / "validate", modules[0], module, *modules[1:]], check=True)
+    sp.run([os.environ.get("SPIRV_VAL", "spirv-val"), "--target-env", "vulkan1.0", module], check=True)
+    print("Validated ballot partition and rejected seven variants")
+    return modules[0].read_bytes()
+
+
+def probe(tmp, shader, args):
+    count = 10
+    data = [0] * 256 + [0x12345678] * 2048
+    data[1280] = 0
+    data[15], data[17] = 1, 2
+    expected = []
+    for y in range(count):
+        for x in range(count):
+            hit = any((16*x + 2*i - 63)**2 + (16*y + 2*j - 63)**2 <= 64**2
+                      for i in range(8) for j in range(8))
+            expected.append(int(not hit))
+    assert expected.count(0) == 60
+    header = f"enum {{ GX={count}, GY={count}, GZ=1, OUT_BYTES=8192 }};\n"
+    for ty, name, values in [("BYTE", "shader", shader), ("UINT", "inputs", data),
+                             ("BYTE", "expected", expected)]:
+        header += f"static const {ty} {name}[] = {{" + ",".join(map(str, values)) + "};\n"
+    (tmp / "partition_data.h").write_text(header)
+    exe = tmp / "partition.exe"
+    sp.run(["x86_64-w64-mingw32-gcc", "-std=c11", "-O2", "-fno-tree-vectorize", "-Wall",
+            "-Wextra", "-Werror", "-nostdlib", "-I", tmp, "-Wl,--entry,entry,--no-insert-timestamp",
+            ROOT / "probes/partition12.c", "-ld3d12", "-o", exe], check=True)
+    if args.pe_out:
+        with args.pe_out.open("xb") as out:
+            out.write(exe.read_bytes())
+    if args.black:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+        env.update(BLACK_OFFSCREEN="1", BLACK_LOG="1")
+        p = sp.run([args.black.resolve(), exe], env=env, timeout=30,
+                   text=True, stdout=sp.PIPE, stderr=sp.STDOUT)
+        if p.returncode or "returned 0xc7000064" not in p.stdout.splitlines():
+            raise SystemExit(p.stdout[-1000:])
+        print("Verified partition 60 + 40, counters and untouched words")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--black", type=Path)
+    parser.add_argument("--pe-out", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory).resolve()
+        shader = validate(tmp)
+        if args.black or args.pe_out:
+            probe(tmp, shader, args)

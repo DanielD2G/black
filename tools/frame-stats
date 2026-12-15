@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Summarize complete D3D11 or D3D12 measurement windows between controller presses."""
+
+import argparse
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+import re
+
+
+def numbers(data):
+    return {key: int(value) for key, value in re.findall(r"\b(\w+)=(-?\d+)(?=\s|$)", data)}
+
+
+@dataclass
+class Period:
+    press: int
+    button: str
+    api: int = 12
+    totals: Counter = field(default_factory=Counter)
+    samples: Counter = field(default_factory=Counter)
+    threads: Counter = field(default_factory=Counter)
+    slices: Counter = field(default_factory=Counter)
+    exit_windows: int = 0
+    exit_end: int = 0
+    exit_left: Counter = field(default_factory=Counter)
+    exit_counts: Counter = field(default_factory=Counter)
+    exit_sites: Counter = field(default_factory=Counter)
+    link_windows: int = 0
+    link_end: int = 0
+    link_left: tuple = ()
+    link_sites: Counter = field(default_factory=Counter)
+    cpu_windows: int = 0
+    cpu_end: int = 0
+    cpu_us: int = 0
+    reported: set = field(default_factory=set)
+    traffic: Counter = field(default_factory=Counter)
+    transfer: Counter = field(default_factory=Counter)
+    transfer_cpu: bool = True
+    timings: list = field(default_factory=list)
+    pacing_count: int = 0
+    expected: tuple = ()
+    start: int = 0
+    end: int = 0
+    windows: int = 0
+    jit_metrics: bool = True
+    cpu: bool = True
+    sampled: bool = False
+
+    def window(self, data, geometry, transfer=None):
+        if not self.windows:
+            self.start = data["count"] - data["n"] + 1
+        self.end = data["count"]
+        self.cpu_us = data.get("cpu_us", -1)
+        self.expected = data["n"], data["wall_us"]
+        self.windows += 1
+        self.totals.update(data)
+        if self.api == 12 and geometry is not None and all(geometry.get(k) == data[k] for k in ("count", "n")):
+            fields = ("view_bytes", "selected_bytes", "sent_bytes", "packets", "texture_bytes")
+            if any(geometry.get(k, -1) < 0 for k in fields):
+                raise ValueError("incomplete geometry metrics")
+            self.traffic.update(geometry)
+            if transfer is not None and all(transfer.get(k) == data[k] for k in ("count", "n")):
+                fields = ("first_bytes", "changed_bytes", "repeated_bytes")
+                cpu = ("batch_cpu_us", "geometry_cpu_us", "texture_cpu_us")
+                if (any(transfer.get(k, -1) < 0 for k in (*fields, "batch_bytes", "texture_packets"))
+                        or any(transfer.get(k, -2) < -1 for k in cpu)
+                        or sum(transfer[k] for k in fields) != geometry["texture_bytes"]):
+                    raise ValueError("inconsistent transfer metrics")
+                self.transfer_cpu &= all(transfer[k] >= 0 for k in cpu)
+                self.transfer.update(transfer)
+        self.cpu &= data.get("cpu_us", -1) >= 0 and data.get(self.operation + "_cpu_us", -1) >= 0
+        self.jit_metrics &= all(data.get(k, -1) >= 0 for k in ("host", "imports", "compiled", "jit_us"))
+        self.reported.clear()
+        self.sampled = False
+
+    def pacing(self, line):
+        if not self.windows or self.end != numbers(line).get("count"):
+            return
+        match = re.fullmatch(r"compat pacing1[12] count=[0-9]+ us=\[([0-9]+(?:, [0-9]+)*)\]", line.strip())
+        if not match or self.pacing_count == self.end:
+            raise ValueError("malformed or duplicate frame intervals")
+        values = [int(us) for us in match.group(1).split(", ")]
+        if (len(values), sum(values)) != self.expected:
+            raise ValueError("frame intervals do not match window")
+        self.timings.extend(values)
+        self.pacing_count = self.end
+
+    def exits(self, line, site=False):
+        data = numbers(line)
+        if not self.windows or self.end != data.pop("count", None):
+            return
+        if not site:
+            total, dropped = data.pop("total", -1), data.pop("dropped", -1)
+            if (self.exit_end == self.end or not 0 <= dropped <= total or sum(data.values()) != total
+                    or any(not key[0].isupper() or value <= 0 for key, value in data.items())):
+                raise ValueError("inconsistent native exit window")
+            self.exit_windows += 1
+            self.exit_end = self.end
+            self.exit_counts.update(data)
+            self.exit_left = Counter(data, available=total - dropped)
+            self.totals["exit_sites_dropped"] += dropped
+            return
+        info = re.search(r"\breason=([A-Z][a-z]+) pc=([a-zA-Z0-9_+.-]+) ", line)
+        n = data.get("n", 0)
+        if (not info or self.exit_end != self.end or data.get("tid", 0) <= 0
+                or not 0 < n <= min(self.exit_left["available"], self.exit_left[info[1]])):
+            raise ValueError("inconsistent native exit site")
+        self.exit_left[info[1]] -= n
+        self.exit_left["available"] -= n
+        self.exit_sites[(data["tid"], info[1], info[2])] += n
+
+    def links(self, line, site=False):
+        data = numbers(line)
+        if not self.windows or self.end != data.get("count"):
+            return
+        full = data.get("full", -1)
+        if not site:
+            total, dropped = data.get("total", -1), data.get("dropped", -1)
+            if self.link_end == self.end or not (0 <= full <= total and 0 <= dropped <= total):
+                raise ValueError("inconsistent link flush window")
+            self.link_windows += 1
+            self.link_end = self.end
+            self.link_left = total, full, dropped
+            self.totals.update(flush=total, full_flush=full, lost_sites=dropped)
+            return
+        info = re.search(r"\breason=([a-z_]+) caller=([a-zA-Z0-9_+.-]+) ", line)
+        if not info or self.link_end != self.end or data.get("tid", 0) <= 0:
+            raise ValueError("invalid link flush site")
+        total, remaining, dropped = self.link_left
+        n = data.get("n", 0)
+        if not (0 < n <= total - dropped and 0 <= full <= min(remaining, n)
+                and n - full <= total - remaining):
+            raise ValueError("inconsistent link flush site counts")
+        self.link_left = total - n, remaining - full, dropped
+        self.link_sites[(data["tid"], info[1], info[2])] += full
+
+    def charge(self, line):
+        data = numbers(line)
+        if not self.windows or self.end != data.get("count"):
+            return
+        total = data.get("ns", -1)
+        if self.end == self.cpu_end or total < 0 or total // 1000 != self.cpu_us:
+            raise ValueError("inconsistent thread CPU window")
+        values = {int(k[1:]): v for k, v in data.items() if k.startswith("t") and k[1:].isdigit()}
+        if any(tid < 1 or ns < 0 for tid, ns in values.items()) or sum(values.values()) > total:
+            raise ValueError("invalid thread CPU distribution")
+        self.slices.update(values)
+        self.slices["other"] += total - sum(values.values())
+        self.cpu_end = self.end
+        self.cpu_windows += 1
+
+    def profile(self, line):
+        info = numbers(line)
+        if not self.windows or self.end != info.get("count"):
+            return
+        if not self.sampled:
+            self.totals["samples"] += info.get("total", 0)
+            self.totals["dropped"] += info.get("dropped", 0)
+            self.sampled = True
+        if "tid" in info and "n" in info:
+            if info["tid"] in self.reported:
+                raise ValueError("duplicate thread in sample window")
+            self.reported.add(info["tid"])
+            self.threads[info["tid"]] += info["n"]
+        for fn, hits in re.findall(r"\bfn=([a-zA-Z0-9_.-]+\+0x[0-9a-f]+) hits=(\d+)", line):
+            self.samples[fn] += int(hits)
+
+    @property
+    def operation(self):
+        return "publish" if self.api == 11 else "execute"
+
+    def summary(self, *, threads=False, pacing=False, jit=False):
+        t = self.totals
+        n = t["n"]
+        cpu = f'{t["cpu_us"]/n/1000:.2f}' if self.cpu else "n/a"
+        elapsed = f'{t[self.operation + "_cpu_us"]/n/1000:.2f}' if self.cpu else "n/a"
+        top = " ".join(f"{fn}={hits}" for fn, hits in self.samples.most_common(3))
+        distribution = ""
+        if threads and t["samples"]:
+            residual = t["samples"] - sum(self.threads.values())
+            if residual < 0:
+                raise ValueError("more thread samples than total")
+            hits = [*self.threads.most_common(), ("other", residual)]
+            distribution = " block_samples=" + ",".join(
+                f"{tid}={100 * n_hits / t['samples']:.2f}%" for tid, n_hits in hits
+            )
+        if threads and self.cpu_windows == self.windows and sum(self.slices.values()):
+            total_ns = sum(self.slices.values())
+            distribution += " cpu_share=" + ",".join(
+                f"{tid}={100 * ns / total_ns:.2f}%" for tid, ns in self.slices.most_common()
+            )
+        if threads and self.link_windows == self.windows:
+            distribution += (f' flush/frame={t["flush"]/n:.2f} full_flush/frame={t["full_flush"]/n:.2f}'
+                             f' lost_sites={t["lost_sites"]}')
+            for (tid, reason, caller), full in self.link_sites.most_common(3):
+                if full:
+                    distribution += f" full_t{tid}_{reason}@{caller}={full}"
+        if jit:
+            if not self.jit_metrics:
+                raise ValueError("incomplete JIT metrics")
+            distribution += (f' host/frame={t["host"]/n:.2f} imports/frame={t["imports"]/n:.2f}'
+                             f' compiled/frame={t["compiled"]/n:.2f} jit_ms/frame={t["jit_us"]/n/1000:.3f}')
+            if self.exit_windows == self.windows and self.exit_counts:
+                hit_count = self.exit_counts.total()
+                distribution += f' exit_samples={hit_count} lost_exit_sites={t["exit_sites_dropped"]}'
+                distribution += " exits=" + ",".join(
+                    f"{why}={100 * hits / hit_count:.2f}%" for why, hits in self.exit_counts.most_common()
+                )
+                for (tid, reason, pc), hits in self.exit_sites.most_common(3):
+                    distribution += f" exit_t{tid}_{reason}@{pc}={hits}"
+        if pacing:
+            if len(self.timings) != n:
+                raise ValueError("missing frame intervals, use BLACK_LOAD_STATS=1 with a pacing-enabled build")
+            times = sorted(self.timings)
+            for p in (50, 95, 99):
+                distribution += f" p{p}_ms={times[(n*p - 1)//100]/1000:.2f}"
+            distribution += (f" max_ms={times[-1]/1000:.2f}"
+                             f" over_30fps_budget={sum(us * 30 > 1000000 for us in times)}"
+                             f" over_100ms={sum(us > 100000 for us in times)}")
+        traffic = ""
+        g = self.traffic
+        if g["n"]:
+            traffic = (f' geometry_frames={g["n"]} views_B/frame={g["view_bytes"]/g["n"]:.0f}'
+                       f' selected_B/frame={g["selected_bytes"]/g["n"]:.0f}'
+                       f' sent_B/frame={g["sent_bytes"]/g["n"]:.0f}'
+                       f' packets/frame={g["packets"]/g["n"]:.1f}'
+                       f' texture_B/frame={g["texture_bytes"]/g["n"]:.0f}')
+        tx = self.transfer
+        if tx["n"]:
+            traffic += f' transfer_frames={tx["n"]}'
+            for label in ("batch", "first", "changed", "repeated"):
+                traffic += f' {label}_B/frame={tx[label + "_bytes"]/tx["n"]:.0f}'
+            traffic += f' texture_packets/frame={tx["texture_packets"]/tx["n"]:.1f}'
+            if self.transfer_cpu:
+                for label in ("batch", "geometry", "texture"):
+                    traffic += f' {label}_cpu_ms/frame={tx[label + "_cpu_us"]/tx["n"]/1000:.3f}'
+        return (f"press={self.press} buttons={self.button} frames={self.start}-{self.end} n={n} "
+                f'fps={1e6*n/t["wall_us"]:.2f} cpu_ms/frame={cpu} {self.operation}_cpu_ms/frame={elapsed} '
+                f'blocks/frame={t["blocks"]/n:.0f} samples={t["samples"]} dropped={t["dropped"]}{distribution}{traffic} {top}').rstrip()
+
+
+def frame_range(value):
+    match = re.fullmatch(r"([0-9]+):([0-9]+)", value)
+    if match:
+        start, end = map(int, match.groups())
+        if 0 < start <= end:
+            return start, end
+    raise argparse.ArgumentTypeError("expected inclusive FIRST:LAST with 1 <= FIRST <= LAST")
+
+
+def periods(lines, *, windows=False, frames=None):
+    current = Period(0, "none")
+    mixed = False
+    last = None
+    api = None
+    held = {}
+    geometry = transfer = None
+    for line in lines:
+        if line.startswith("compat XInput read "):
+            pad = re.search(r"\bindex=(\d+) result=(\d+) packet=\d+ buttons=(0x[0-9a-fA-F]+)\b", line)
+            if not pad:
+                continue
+            index = int(pad[1])
+            buttons = int(pad[3], 16) if pad[2] == "0" else 0
+            previous = held.get(index, 0)
+            held[index] = buttons
+            if buttons & ~previous:
+                if current.windows:
+                    yield current
+                current = Period(current.press + 1, hex(buttons))
+                mixed = True
+        elif line.startswith("compat geometry12 "):
+            geometry = numbers(line)
+        elif line.startswith("compat transfer12 "):
+            transfer = numbers(line)
+        elif line.startswith(("compat frame11 ", "compat frame12 ")):
+            data = numbers(line)
+            version = 11 if line.startswith("compat frame11 ") else 12
+            if version == 11 and "elapsed_us" in data and "n" not in data:
+                continue
+            if api is not None and api != version:
+                raise ValueError("mixed graphics APIs, supply a single run")
+            current.api = api = version
+            if not all(data.get(k, 0) > 0 for k in ("n", "count", "wall_us")) or data["n"] > data["count"]:
+                raise ValueError("missing frame data")
+            if last is not None and data["count"] - last != data["n"]:
+                raise ValueError("non-contiguous frame windows, supply a single complete run")
+            last = data["count"]
+            within = frames is None or (frames[0] <= last - data["n"] + 1 and last <= frames[1])
+            if not mixed and within:
+                if windows and current.windows:
+                    yield current
+                    current = Period(current.press, current.button, version)
+                current.window(data, geometry, transfer)
+            geometry = transfer = None
+            mixed = False
+        elif api is not None and line.startswith(f"compat pacing{api} "):
+            current.pacing(line)
+        elif api is not None and line.startswith(f"compat exits{api} "):
+            current.exits(line)
+        elif api is not None and line.startswith(f"compat exitsite{api} "):
+            current.exits(line, site=True)
+        elif api is not None and line.startswith(f"compat links{api} "):
+            current.links(line)
+        elif api is not None and line.startswith(f"compat linksite{api} "):
+            current.links(line, site=True)
+        elif api is not None and line.startswith(f"compat cpu{api} "):
+            current.charge(line)
+        elif api is not None and line.startswith(f"compat pc{api} "):
+            current.profile(line)
+    if current.windows:
+        yield current
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--windows", action="store_true", help="report individual windows within a press interval")
+    parser.add_argument("--frames", type=frame_range, metavar="FIRST:LAST",
+                        help="only complete windows within this inclusive frame range")
+    parser.add_argument("--pacing", action="store_true",
+                        help="guest Present intervals, percentiles and counts exceeding 1/30 second or 100 ms")
+    parser.add_argument("--jit", action="store_true",
+                        help="host dispatches, imports, compiled blocks and compilation time per frame")
+    parser.add_argument("--threads", action="store_true",
+                        help="guest block samples and measured CPU share per thread, with unreported costs as other")
+    parser.add_argument("logs", type=Path, nargs="+")
+    args = parser.parse_args()
+    for log in args.logs:
+        try:
+            with log.open(errors="replace") as lines:
+                groups = list(periods(lines, windows=args.windows, frames=args.frames))
+                summaries = [group.summary(threads=args.threads, pacing=args.pacing, jit=args.jit) for group in groups]
+            if not groups:
+                raise ValueError("no complete D3D11 or D3D12 windows")
+        except (OSError, ValueError) as error:
+            parser.error(f"{log}: {error}")
+        print(log)
+        for line in summaries:
+            print(line)
+
+
+if __name__ == "__main__":
+    main()

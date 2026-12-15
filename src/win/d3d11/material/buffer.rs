@@ -1,0 +1,532 @@
+use super::*;
+
+// Read-only views own their GPU ranges. Writable buffers share one allocation across views.
+pub(super) const ID: u32 = u32::MAX - 1;
+const RAW: u32 = 0x20;
+const INDIRECT: u32 = 0x10;
+pub(super) const STRUCTURED: u32 = 0x40;
+const OUT_OF_MEMORY: u64 = 0x8007000e;
+const MAX_OBJECTS: u32 = 4096;
+
+fn valid([size, usage, bind, cpu, misc, stride]: [u32; 6]) -> bool {
+    size != 0
+        && size.is_multiple_of(4)
+        && matches!(
+            (usage, bind, cpu),
+            (0, 8 | 0x80 | 0x88, 0) | (1, 8, 0) | (2, 8, 0x10000)
+        )
+        && match misc {
+            RAW | INDIRECT => stride <= 2048 && stride.is_multiple_of(4),
+            STRUCTURED => {
+                (4..=2048).contains(&stride)
+                    && stride.is_multiple_of(4)
+                    && size.is_multiple_of(stride)
+            }
+            _ => false,
+        }
+}
+
+impl System {
+    pub(in crate::win::d3d11) fn create_shader_buffer11(
+        &mut self,
+        img: &mut Image,
+        desc: [u32; 6],
+        initial: u64,
+        out: u64,
+    ) -> Result<u64> {
+        if out != 0 {
+            img.put64(out, 0)?;
+        }
+        let [size, usage, ..] = desc;
+        if !valid(desc) || (usage == 1 && initial == 0) {
+            return Ok(dxgi::INVALID_ARG);
+        }
+        if size > 64 << 20
+            || self.gpu.material.buffer_bytes + size > 256 << 20
+            || self.gpu.material.buffer_objects >= MAX_OBJECTS
+        {
+            return Ok(OUT_OF_MEMORY);
+        }
+        let src = if initial == 0 {
+            None
+        } else {
+            let p = img.read64(initial)?;
+            if p == 0 {
+                return Ok(dxgi::INVALID_ARG);
+            }
+            Some(img.offset(p, size as usize)?)
+        };
+        if out == 0 {
+            return Ok(1);
+        }
+        let mut obj = Object::new(ShaderBuffer(desc), ID, usage);
+        obj.mapping = self.alloc(img, size.into())?;
+        if let Some(src) = src {
+            let dst = img.writable(obj.mapping, size as usize)?;
+            img.mem.copy_within(src..src + size as usize, dst);
+        }
+        self.add_material11(img, obj, out)?;
+        self.gpu.material.buffer_bytes += size;
+        self.gpu.material.buffer_objects += 1;
+        Ok(0)
+    }
+
+    pub(super) fn shader_buffer_view11(
+        &mut self,
+        img: &mut Image,
+        ptr: u64,
+        desc: u64,
+        out: u64,
+        unordered: bool,
+    ) -> Result<u64> {
+        if out != 0 {
+            img.put64(out, 0)?;
+        }
+        let m = &mut self.gpu.material;
+        let ShaderBuffer([size, _, bind, _, misc, stride]) = m.objects[&ptr].kind else {
+            return Ok(dxgi::INVALID_ARG);
+        };
+        let elements = size / if misc == STRUCTURED { stride } else { 4 };
+        if bind & (if unordered { 0x80 } else { 8 }) == 0 {
+            return Ok(dxgi::INVALID_ARG);
+        }
+        let fields = if desc == 0 {
+            if misc != STRUCTURED {
+                return Ok(dxgi::INVALID_ARG);
+            }
+            [0, 1, 0, elements, 0]
+        } else if unordered || misc == RAW {
+            words::<5>(img, desc)?
+        } else {
+            let [fmt, dim, first, count] = words(img, desc)?;
+            [fmt, dim, first, count, 0]
+        };
+        let [format, dimension, base, count, flags] = fields;
+        if !matches!(
+            (misc, unordered, format, dimension, flags),
+            (RAW, true, 39, 1, 1)
+                | (RAW, false, 39, 11, 1)
+                | (STRUCTURED, _, 0, 1, 0)
+                | (INDIRECT, _, 42, 1, 0)
+        ) || count == 0
+            || base >= elements
+            || count > elements - base
+        {
+            return Ok(dxgi::INVALID_ARG);
+        }
+        if out == 0 {
+            return Ok(1);
+        }
+        if m.buffer_objects >= MAX_OBJECTS {
+            return Ok(OUT_OF_MEMORY);
+        }
+        // The buffer flags occupy the first-layer word in the D3D11 view union.
+        let kind = View {
+            texture: ptr,
+            unordered,
+            dimension,
+            format,
+            base,
+            count,
+            first_layer: flags,
+            layer_count: 1,
+        };
+        m.retain(ptr)?;
+        self.add_material11(img, Object::new(kind, ID, 0), out)?;
+        self.gpu.material.buffer_objects += 1;
+        Ok(0)
+    }
+}
+
+impl Material {
+    pub(super) fn structured_id(&self, ptr: u64) -> Option<&(u32, u64)> {
+        let View { texture, .. } = self.objects.get(&ptr)?.kind else {
+            return None;
+        };
+        self.structured
+            .get(&texture)
+            .or_else(|| self.structured.get(&ptr))
+    }
+
+    pub(in crate::win::d3d11) fn prepare_buffers(
+        &mut self,
+        raw: *mut c_void,
+        img: &Image,
+        bindings: &[Binding],
+        #[cfg(feature = "lab")] mut remote: Option<&mut lab::Client>,
+    ) -> Result<()> {
+        if self.buffer_objects == 0 {
+            return Ok(());
+        }
+        for b in bindings.iter().filter(|b| b.layers == Binding::RAW) {
+            let slot = b.number as usize;
+            let output = slot >= CS_OFFSET;
+            let ptr = if (CS_OFFSET + 1..CS_OFFSET + 8).contains(&slot) {
+                self.bound[OM_OFFSET + slot - CS_OFFSET]
+            } else if !output && b.number % STAGE_SLOTS < SAMPLER_BASE {
+                self.bound[slot]
+            } else {
+                return Err("invalid D3D11 structured slot".into());
+            };
+            let Some(Object {
+                kind:
+                    View {
+                        texture,
+                        dimension: 1,
+                        format: 0,
+                        unordered,
+                        base,
+                        count,
+                        ..
+                    },
+                id: ID,
+                ..
+            }) = self.objects.get(&ptr).copied()
+            else {
+                return Err("expected D3D11 structured view".into());
+            };
+            let Object {
+                kind: ShaderBuffer([total, _, bind, _, STRUCTURED, stride]),
+                mapping,
+                mapped: false,
+                version,
+                ..
+            } = self.objects[&texture]
+            else {
+                return Err("invalid or mapped D3D11 structured buffer".into());
+            };
+            if unordered != output
+                || bind & (if output { 0x80 } else { 8 }) == 0
+                || b.vectors != stride / 4
+                || base >= total / stride
+                || count == 0
+                || count > total / stride - base
+            {
+                return Err("D3D11 structured view stride or range".into());
+            }
+            let size = count * stride;
+            let shared = output || self.structured.contains_key(&texture);
+            if shared && size != total {
+                return Err("partial view of GPU-written structured buffer".into());
+            }
+            // After the first UAV bind the GPU owns the current contents across all aliases.
+            let ptr = if shared { texture } else { ptr };
+            if self
+                .structured
+                .get(&ptr)
+                .is_some_and(|&(_, prior)| prior == version)
+            {
+                continue;
+            }
+            let offset = img.offset(mapping + u64::from(base * stride), size as usize)?;
+            let bytes = &img.mem[offset..offset + size as usize];
+            let id = match self.structured.get(&ptr) {
+                Some(&(id, _)) => id,
+                None => {
+                    let id = self.free_ids.last().copied().unwrap_or(self.next);
+                    let kind = if shared {
+                        ShaderBuffer([size, 0, bind, 0, STRUCTURED, stride])
+                    } else {
+                        ShaderBuffer([size, 1, 8, 0, STRUCTURED, stride])
+                    };
+                    check(
+                        kind.create(
+                            raw,
+                            id,
+                            0,
+                            #[cfg(feature = "lab")]
+                            remote.as_deref_mut(),
+                        )?,
+                        "D3D11 structured view",
+                    )?;
+                    self.commit_id();
+                    self.dirty = true;
+                    id
+                }
+            };
+            #[cfg(feature = "lab")]
+            if let Some(client) = remote.as_deref_mut() {
+                client.record(display::CONSTANTS, &[id], bytes)?;
+                self.structured.insert(ptr, (id, version));
+                continue;
+            }
+            check(
+                unsafe { black_gpu_constants(raw, id, bytes.as_ptr(), bytes.len()) },
+                "D3D11 structured upload",
+            )?;
+            self.structured.insert(ptr, (id, version));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn map(obj: &mut Object, method: &str, img: &mut Image, cpu: &Cpu) -> Result<u64> {
+    let ShaderBuffer([size, 2, ..]) = obj.kind else {
+        return Ok(dxgi::INVALID_ARG);
+    };
+    if cpu.gpr[8] as u32 != 0 {
+        return Ok(dxgi::INVALID_ARG);
+    }
+    if method == "Unmap" {
+        if !obj.mapped {
+            return Err("D3D11 shader buffer not mapped".into());
+        }
+        obj.mapped = false;
+        obj.version += 1;
+        return Ok(0);
+    }
+    let out = img.read64(cpu.gpr[4] + 48)?;
+    if obj.mapped
+        || !matches!(cpu.gpr[9] as u32, 2 | 4)
+        || img.read64(cpu.gpr[4] + 40)? as u32 != 0
+        || out == 0
+    {
+        return Ok(dxgi::INVALID_ARG);
+    }
+    img.writable(out, 16)?;
+    img.put64(out, obj.mapping)?;
+    img.put64(out + 8, size as u64 * 0x100000001)?;
+    obj.mapped = true;
+    Ok(0)
+}
+
+pub(super) fn update(
+    img: &mut Image,
+    dst: u64,
+    size: u32,
+    level: u32,
+    region: u64,
+    data: u64,
+) -> Result<u64> {
+    let [left, 0, 0, right, 1, 1] = (if region == 0 {
+        [0, 0, 0, size, 1, 1]
+    } else {
+        words(img, region)?
+    }) else {
+        return Err("invalid D3D11 shader buffer update box".into());
+    };
+    if level != 0 || data == 0 || left >= right || right > size {
+        return Err("invalid D3D11 shader buffer update range".into());
+    }
+    let len = (right - left) as usize;
+    let src = img.offset(data, len)?;
+    let off = img.writable(dst + left as u64, len)?;
+    img.mem.copy_within(src..src + len, off);
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shader_buffer_limits_and_byte_updates() -> Result<()> {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let p = img.stack - 128;
+        for desc in [
+            [0, 0, 8, 0, RAW, 4],
+            [6, 0, 8, 0, RAW, 4],
+            [16, 0, 8, 0, RAW | STRUCTURED, 4],
+            [16, 0, 8, 0, STRUCTURED, 12],
+            [16, 0, 8, 0, STRUCTURED, 0],
+            [16, 1, 8, 0, RAW, 0],
+            [16, 2, 0x88, 0x10000, STRUCTURED, 8],
+        ] {
+            assert_eq!(
+                sys.create_shader_buffer11(&mut img, desc, 0, p)?,
+                dxgi::INVALID_ARG
+            );
+            assert_eq!(img.read64(p)?, 0);
+        }
+        assert_eq!(
+            sys.create_shader_buffer11(&mut img, [(64 << 20) + 4, 0, 8, 0, RAW, 0], 0, p)?,
+            OUT_OF_MEMORY
+        );
+        img.put64(p, p + 16)?;
+        objects::describe(&mut img, p + 16, &[1, 2, 3, 4])?;
+        assert_eq!(
+            sys.create_shader_buffer11(&mut img, [16, 0, 0x88, 0, RAW, 4], p, p + 8)?,
+            0
+        );
+        let ptr = img.read64(p + 8)?;
+        let address = sys.gpu.material.objects[&ptr].mapping;
+        assert_eq!(words::<4>(&img, address)?, [1, 2, 3, 4]);
+        objects::describe(&mut img, p + 32, &[4, 0, 0, 12, 1, 1])?;
+        update(&mut img, address, 16, 0, p + 32, p + 24)?;
+        assert_eq!(words::<4>(&img, address)?, [1, 3, 4, 4]);
+        objects::describe(&mut img, p + 32, &[4, 0, 0, 17, 1, 1])?;
+        assert!(update(&mut img, address, 16, 0, p + 32, p + 24).is_err());
+        assert_eq!(words::<4>(&img, address)?, [1, 3, 4, 4]);
+        assert_eq!(sys.release_material11(ptr)?, 0);
+        assert_eq!(sys.gpu.material.buffer_bytes, 0);
+        assert_eq!(sys.gpu.material.buffer_objects, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn structured_outputs_share_the_buffer_and_refuse_partial_views() -> Result<()> {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let p = img.stack - 128;
+        sys.create_shader_buffer11(&mut img, [64, 0, 0x88, 0, STRUCTURED, 16], 0, p)?;
+        let source = img.read64(p)?;
+        objects::describe(&mut img, p + 32, &[0, 1, 1, 3, 0])?;
+        sys.shader_buffer_view11(&mut img, source, p + 32, p + 8, true)?;
+        sys.set_pixel_uavs11(&img, 1, 1, 1, p + 8)?;
+        let b = Binding {
+            number: 2 * STAGE_SLOTS + 1,
+            vectors: 4,
+            layers: Binding::RAW,
+        };
+        assert!(
+            sys.gpu
+                .material
+                .prepare_buffers(
+                    std::ptr::null_mut(),
+                    &img,
+                    &[b],
+                    #[cfg(feature = "lab")]
+                    None
+                )
+                .is_err()
+        );
+        sys.shader_buffer_view11(&mut img, source, 0, p + 8, true)?;
+        sys.set_pixel_uavs11(&img, 1, 1, 1, p + 8)?;
+        sys.shader_buffer_view11(&mut img, source, 0, p + 16, false)?;
+        let srv = img.read64(p + 16)?;
+        sys.gpu.material.structured.insert(srv, (10, 0));
+        sys.gpu.material.structured.insert(source, (11, 0));
+        let mut ids = [0; 64];
+        sys.gpu.material.display_bindings(&[b], &mut ids)?;
+        assert_eq!(ids[0], 11);
+        sys.set_pixel_uavs11(&img, 1, 1, 0, 0)?;
+        sys.set_material11(&img, "PSSetShaderResources", 0, 1, p + 16)?;
+        let read = Binding {
+            number: STAGE_SLOTS,
+            ..b
+        };
+        sys.gpu.material.display_bindings(&[read], &mut ids)?;
+        assert_eq!(ids[0], 11);
+        sys.shader_buffer_view11(&mut img, source, p + 32, p + 16, false)?;
+        sys.set_material11(&img, "PSSetShaderResources", 0, 1, p + 16)?;
+        assert!(
+            sys.gpu
+                .material
+                .prepare_buffers(
+                    std::ptr::null_mut(),
+                    &img,
+                    &[read],
+                    #[cfg(feature = "lab")]
+                    None
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn structured_ranges_reject_mapped_and_wrong_stride_before_allocation() -> Result<()> {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let p = img.stack - 128;
+        sys.create_shader_buffer11(&mut img, [80, 0, 8, 0, STRUCTURED, 20], 0, p)?;
+        let source = img.read64(p)?;
+        sys.shader_buffer_view11(&mut img, source, 0, p + 8, false)?;
+        sys.set_material11(&img, "VSSetShaderResources", 0, 1, p + 8)?;
+        let m = &mut sys.gpu.material;
+        let bad = Binding {
+            number: 0,
+            vectors: 4,
+            layers: Binding::RAW,
+        };
+        assert!(
+            m.prepare_buffers(
+                std::ptr::null_mut(),
+                &img,
+                &[bad],
+                #[cfg(feature = "lab")]
+                None
+            )
+            .is_err()
+        );
+        m.objects.get_mut(&source).unwrap().mapped = true;
+        let good = Binding { vectors: 5, ..bad };
+        assert!(
+            m.prepare_buffers(
+                std::ptr::null_mut(),
+                &img,
+                &[good],
+                #[cfg(feature = "lab")]
+                None
+            )
+            .is_err()
+        );
+        assert!(m.structured.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn shader_buffer_ranges_and_unsupported_gpu_use() -> Result<()> {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let p = img.stack - 128;
+        assert_eq!(
+            sys.create_shader_buffer11(&mut img, [32, 0, 0x88, 0, RAW, 4], 0, p)?,
+            0
+        );
+        let buf = img.read64(p)?;
+        for (i, base) in [0, 2, 4].into_iter().enumerate() {
+            objects::describe(&mut img, p + 32, &[39, 1, base, 4, 1])?;
+            assert_eq!(
+                sys.shader_buffer_view11(&mut img, buf, p + 32, p + i as u64 * 8, true)?,
+                0
+            );
+        }
+        assert!(
+            sys.set_material11(&img, "CSSetUnorderedAccessViews", 0, 2, p)
+                .is_err()
+        );
+        let first = img.read64(p)?;
+        assert_eq!(sys.release_material11(img.read64(p + 8)?)?, 0);
+        img.put64(p + 8, first)?;
+        sys.set_material11(&img, "CSSetUnorderedAccessViews", 0, 2, p + 8)?;
+        let mut ids = [0; 64];
+        let mut binding = Binding {
+            number: STAGE_SLOTS,
+            vectors: 0,
+            layers: 1,
+        };
+        assert!(
+            sys.gpu
+                .material
+                .compute_ids(&[binding], &mut ids)
+                .unwrap_err()
+                .contains("buffer compute access")
+        );
+        sys.clear_material11()?;
+        objects::describe(&mut img, p + 32, &[39, 11, 0, 8, 1])?;
+        assert_eq!(
+            sys.shader_buffer_view11(&mut img, buf, p + 32, p + 24, false)?,
+            0
+        );
+        sys.set_material11(&img, "VSSetShaderResources", 0, 1, p + 24)?;
+        binding.number = 0;
+        assert!(
+            sys.gpu
+                .material
+                .display_bindings(&[binding], &mut ids)
+                .unwrap_err()
+                .contains("buffer shader access")
+        );
+        sys.clear_material11()?;
+        assert_eq!(sys.release_material11(buf)?, 3);
+        for i in 1..=3 {
+            assert_eq!(sys.release_material11(img.read64(p + i * 8)?)?, 0);
+        }
+        assert_eq!(sys.gpu.material.buffer_bytes, 0);
+        assert_eq!(sys.gpu.material.buffer_objects, 0);
+        assert!(!sys.gpu.material.live());
+        Ok(())
+    }
+}

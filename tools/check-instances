@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Measure 4096 quads and one synchronized readback with different instance counts."""
+from pathlib import Path
+from statistics import median
+import subprocess
+
+root = Path(__file__).resolve().parents[1]
+subprocess.run(["tools/mac-build"], cwd=root, check=True)
+out = root / "target" / "instances"
+out.mkdir(exist_ok=True)
+subprocess.run(["python3", "-I", "probes/shaders.py", out / "shaders.h"], cwd=root, check=True)
+samples = {1: [], 64: [], 4096: []}
+for batch in samples:
+    subprocess.run([
+        "x86_64-w64-mingw32-gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-tree-vectorize",
+        "-nostdlib", "-Wl,--entry,entry,--no-insert-timestamp", "-I", out, f"-DBLACK_GRID={batch}",
+        "-o", out / f"grid-{batch}.exe", "probes/instance11.c", "-ld3d11", "-lkernel32",
+    ], cwd=root, check=True)
+for trial in range(13):
+    order = list(samples)
+    shift = trial % len(order)
+    for batch in order[shift:] + order[:shift]:
+        result = subprocess.run(
+            ["target/mac/release/black", out / f"grid-{batch}.exe"],
+            cwd=root, capture_output=True, text=True, timeout=30,
+        )
+        values = [int(line.split()[1], 16) for line in result.stdout.splitlines()
+                  if line.startswith("returned ")]
+        if result.returncode or len(values) != 1 or values[0] >> 48 != 0xd11a:
+            raise SystemExit(result.stderr + result.stdout)
+        if trial:
+            samples[batch].append((values[0] & ((1 << 48) - 1)) / 1e6)
+for batch, times in samples.items():
+    print(f"draws={4096 // batch} instances_per_draw={batch} median {median(times):.3f} ms, "
+          f"min {min(times):.3f} ms, max {max(times):.3f} ms")

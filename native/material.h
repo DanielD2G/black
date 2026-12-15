@@ -1,0 +1,1845 @@
+#pragma once
+
+enum { MAX_RESOURCES = 4096, MAX_BINDINGS = 64, SETS_PER_POOL = 16, RECYCLED_PER_KIND = 16 };
+enum { SAMPLED_TEXTURE, CONSTANT_BUFFER, STAGING_BUFFER, DEPTH_STENCIL, SAMPLER_STATE, MIP_ALIAS, RAW_ALIAS };
+#define COMPARISON11 (UINT32_MAX - 4)
+#define CUBE_COMPARISON11 (UINT32_MAX - 5)
+#define SCATTER12 (UINT32_MAX - 7)
+#define FLOAT_BUFFER12 (UINT32_MAX - 6)
+#define MSAA_BASE11 (UINT32_MAX - 16)
+
+typedef struct {
+    uint32_t kind, width, height, levels, format, layers, cube, storage, depth, attachment;
+    uint32_t filter, address, anisotropy, samples;
+    float bias, min, max;
+} ResourceKey;
+
+typedef struct {
+    uint32_t mask, first, layers, binding;
+} ViewRange;
+
+typedef struct MipView {
+    struct MipView *next;
+    ViewRange range;
+    VkImageView handle;
+} MipView;
+
+typedef struct {
+    uint32_t number, vectors, layers;
+} Binding;
+
+typedef struct {
+    ResourceKey key;
+    MipView *views;
+    Target *attachment;
+    uint64_t serial;
+    size_t bytes;
+    VkImage image;
+    VkDeviceMemory memory;
+    VkImageView view;
+    VkSampler sampler;
+    HostBuffer uniform;
+    uint32_t width, height, levels, block_bytes;
+    VkFormat format;
+    uint32_t source, next12, heap11;
+    union {
+        ViewRange range;
+        struct { uint32_t offset, bytes; } raw;
+    };
+    uint64_t referenced;
+    uint32_t initialized;
+    VkImageLayout depth_layout;
+    uint16_t uploaded[6], *arrays;
+} Resource;
+
+typedef struct Upload {
+    HostBuffer staging;
+    size_t cursor;
+    uint64_t batch;
+    struct Upload *next;
+} Upload;
+
+typedef struct Descriptors {
+    struct Descriptors *next;
+    uint64_t serial, batch, sampled_depth11;
+    VkDescriptorSet set;
+    uint32_t ids[MAX_BINDINGS];
+} Descriptors;
+
+typedef struct Pool {
+    VkDescriptorPool handle;
+    uint32_t used;
+    Descriptors entries[SETS_PER_POOL];
+    struct Pool *next;
+    VkDescriptorBufferInfo buffers12[];
+} Pool;
+
+typedef struct {
+    Resource objects[RECYCLED_PER_KIND];
+    uint32_t count, replace;
+} ResourceCache;
+
+typedef enum { DRAW11, DISPATCH11, DRAW12, DISPATCH12, DISPATCH_BUFFERS12, DISPATCH_LINEAR12 } LayoutKind;
+
+typedef struct DescriptorLayout {
+    struct DescriptorLayout *next;
+    VkDescriptorSetLayout layout;
+    VkPipelineLayout pipeline;
+    LayoutKind kind;
+    uint32_t slots, dynamic_count, pixel_store, fragment_resources, pixel_buffers;
+    uint8_t dynamic_index[MAX_BINDINGS];
+    VkDescriptorSetLayoutBinding bindings[MAX_BINDINGS];
+    uint32_t vectors[MAX_BINDINGS], layers[MAX_BINDINGS];
+    Pool *pools;
+    Descriptors *buckets[256];
+} DescriptorLayout;
+
+struct Material {
+    Resource *objects, *retired;
+    ResourceCache cache[MIP_ALIAS];
+    uint64_t serial;
+    uint32_t count, capacity, retired_count, retired_capacity;
+    size_t bytes, limit;
+    size_t request11;
+    VkDeviceSize required11;
+    int budget_denied11;
+    int oom_heap11;
+    size_t reclaimed11;
+    DescriptorLayout *layouts, *active;
+    Descriptors *bound;
+    Upload *uploads;
+    VkBufferMemoryBarrier zero_blocks;
+    uint64_t zero_batch;
+    int dirty;
+    struct Uniforms12 *uniforms12;
+    struct Raw12 *raw12;
+    uint32_t offsets12[MAX_BINDINGS];
+    uint32_t free12, samplers12[128], sampler_count12;
+};
+
+static void destroy_resource(Gpu *g, Resource *r) {
+    if (r->key.kind >= MIP_ALIAS)
+        return;
+    g->material->bytes -= r->bytes;
+    free(r->arrays);
+    if (g->depth_pairs && r->view && (r->attachment || r->key.kind == DEPTH_STENCIL))
+        discard_depth_pairs(g, r->view, r->attachment ? r->attachment->srgb_view : VK_NULL_HANDLE);
+    if (r->attachment) {
+        vkDestroyFramebuffer(g->device, r->attachment->fb, NULL);
+        vkDestroyFramebuffer(g->device, r->attachment->srgb_fb, NULL);
+        vkDestroyImageView(g->device, r->attachment->srgb_view, NULL);
+        free(r->attachment);
+    }
+    while (r->views) {
+        MipView *v = r->views;
+        r->views = v->next;
+        if (r->key.kind == DEPTH_STENCIL)
+            discard_depth_pairs(g, v->handle, VK_NULL_HANDLE);
+        vkDestroyImageView(g->device, v->handle, NULL);
+        free(v);
+    }
+    if (r->sampler)
+        vkDestroySampler(g->device, r->sampler, NULL);
+    if (r->view)
+        vkDestroyImageView(g->device, r->view, NULL);
+    if (r->image)
+        vkDestroyImage(g->device, r->image, NULL);
+    if (r->memory)
+        vkFreeMemory(g->device, r->memory, NULL);
+    if (r->uniform.buffer)
+        free_host_buffer(g->device, &r->uniform);
+}
+
+static void recycle_resource(Gpu *g, const Resource *r) {
+    ResourceCache *pool = &g->material->cache[r->key.kind];
+    if (pool->count < RECYCLED_PER_KIND) {
+        pool->objects[pool->count++] = *r;
+    } else {
+        uint32_t slot = pool->replace++ % RECYCLED_PER_KIND;
+        destroy_resource(g, &pool->objects[slot]);
+        pool->objects[slot] = *r;
+    }
+}
+
+static void collect_material(Gpu *g) {
+    struct Material *m = g->material;
+    for (uint32_t i = 0; i < m->retired_count; ++i)
+        recycle_resource(g, &m->retired[i]);
+    m->retired_count = 0;
+}
+
+static int retire_resource(struct Material *m, const Resource *r) {
+    if (m->retired_count == m->retired_capacity) {
+        uint32_t cap = m->retired_capacity ? 2 * m->retired_capacity : 16;
+        Resource *next = realloc(m->retired, cap * sizeof(*next));
+        if (!next)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        m->retired = next;
+        m->retired_capacity = cap;
+    }
+    m->retired[m->retired_count++] = *r;
+    return VK_SUCCESS;
+}
+
+int black_gpu_material_release(Gpu *g, uint32_t id) {
+    struct Material *m = g->material;
+    if (!m || id >= m->count || !m->objects[id].serial)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Resource *r = &m->objects[id];
+    if (id == g->depth_id11) {
+        end_draw(g);
+        g->depth_id11 = UINT32_MAX;
+    }
+    int bound = id == g->target_id11;
+    for (unsigned i = 1; i < g->colors11.count; ++i)
+        bound |= g->colors11.ids[i] == id;
+    if (bound) {
+        g->colors11.count = 0;
+        end_draw(g);
+        g->target_id11 = UINT32_MAX;
+        g->format11 = VK_FORMAT_UNDEFINED;
+    }
+    // A subrange view is owned by its source image or buffer, including during GPU retirement.
+    if (r->key.kind < MIP_ALIAS) {
+        if ((g->recording || g->pending) && r->referenced == g->batch) {
+            CHECK(retire_resource(m, r));
+        } else {
+            recycle_resource(g, r);
+        }
+    }
+    *r = (Resource){0};
+    return VK_SUCCESS;
+}
+
+static int reserve_bytes(Gpu *g, size_t bytes) {
+    struct Material *m = g->material;
+    if (bytes > (256u << 20))
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    const size_t limit = m->limit - bytes;
+    // Uploads from older batches are reusable only after their fence has completed.
+    for (Upload **link = &m->uploads; *link && m->bytes > limit;) {
+        Upload *u = *link;
+        if ((g->recording || g->pending) && u->batch == g->batch && u->cursor) {
+            link = &u->next;
+            continue;
+        }
+        *link = u->next;
+        m->bytes -= u->staging.size;
+        free_host_buffer(g->device, &u->staging);
+        free(u);
+    }
+    for (unsigned i = 0; i < SAMPLER_STATE && m->bytes > limit; i++) {
+        ResourceCache *pool = &m->cache[i];
+        while (pool->count && m->bytes > limit)
+            destroy_resource(g, &pool->objects[--pool->count]);
+    }
+    if (m->bytes > limit) {
+        fprintf(stderr, "compat material budget used=%zu request=%zu limit=%zu retired=%u\n",
+                m->bytes, bytes, m->limit, m->retired_count);
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    m->bytes += bytes;
+    return VK_SUCCESS;
+}
+
+int black_gpu_material_pressure11(const Gpu *g, char *out, size_t capacity) {
+    const struct Material *m = g->material;
+    if (!m)
+        return 0;
+    size_t retired = 0, uploads = 0, cached = 0;
+    uint32_t live = 0;
+    for (uint32_t i = 0; i < m->count; ++i)
+        live += m->objects[i].serial != 0;
+    for (uint32_t i = 0; i < m->retired_count; ++i)
+        retired += m->retired[i].bytes;
+    for (const Upload *u = m->uploads; u; u = u->next)
+        uploads += u->staging.size;
+    for (unsigned i = 0; i < SAMPLER_STATE; ++i)
+        for (uint32_t j = 0; j < m->cache[i].count; ++j)
+            cached += m->cache[i].objects[j].bytes;
+    int oversize = m->request11 > (256u << 20);
+    const char *reason = !m->budget_denied11 ? "driver" : oversize ? "object-limit" : "budget";
+    snprintf(out, capacity,
+             "cause=%s used=%zu request=%zu limit=%zu required=%" PRIu64
+             " live=%u retired=%u retired_bytes=%zu uploads=%zu cached=%zu recording=%d pending=%d"
+             " image_oom_heap=%d reclaimed=%zu",
+             reason, m->bytes, m->request11, m->limit, m->required11, live, m->retired_count,
+             retired, uploads, cached, g->recording, g->pending, m->oom_heap11, m->reclaimed11);
+    // After a budget denial only the current batch can still own upload pages.
+    return m->budget_denied11 && !oversize && g->recording && !g->pending &&
+           g->current && g->current->layout != VK_IMAGE_LAYOUT_GENERAL &&
+           m->request11 <= m->limit && m->bytes > m->limit - m->request11 &&
+           retired + uploads >= m->bytes - (m->limit - m->request11);
+}
+
+static void free_material(Gpu *g) {
+    struct Material *m = g->material;
+    if (!m)
+        return;
+    while (m->layouts) {
+        DescriptorLayout *set = m->layouts;
+        m->layouts = set->next;
+        while (set->pools) {
+            Pool *p = set->pools;
+            set->pools = p->next;
+            vkDestroyDescriptorPool(g->device, p->handle, NULL);
+            free(p);
+        }
+        vkDestroyPipelineLayout(g->device, set->pipeline, NULL);
+        vkDestroyDescriptorSetLayout(g->device, set->layout, NULL);
+        free(set);
+    }
+    while (m->uploads) {
+        Upload *u = m->uploads;
+        m->uploads = u->next;
+        free_host_buffer(g->device, &u->staging);
+        free(u);
+    }
+    for (uint32_t i = 0; i < m->count; ++i)
+        destroy_resource(g, &m->objects[i]);
+    for (uint32_t i = 0; i < m->retired_count; ++i)
+        destroy_resource(g, &m->retired[i]);
+    for (unsigned i = 0; i < MIP_ALIAS; ++i)
+        for (uint32_t j = 0; j < m->cache[i].count; ++j)
+            destroy_resource(g, &m->cache[i].objects[j]);
+    free(m->uniforms12);
+    free(m->raw12);
+    free(m->objects);
+    free(m->retired);
+    free(m);
+}
+
+static uint64_t material_budget11(const AdapterInfo *info) {
+    return info->dedicated ? info->dedicated / 4 : info->shared / 8;
+}
+
+int black_gpu_grow_material11(Gpu *g, uint64_t total, uint64_t available) {
+    struct Material *m = g->material;
+    const size_t step = 128u << 20;
+    if (!m || !m->budget_denied11 || !m->request11 || m->request11 > (256u << 20) ||
+        m->bytes > m->limit || m->request11 <= m->limit - m->bytes)
+        return 0;
+    uint64_t cap = material_budget11(&g->adapter->info);
+    if (cap > total / 6)
+        cap = total / 6;
+    if (cap > (2ull << 30))
+        cap = 2ull << 30;
+    uint64_t needed = m->bytes + m->request11;
+    uint64_t next = (needed + step - 1) / step * step;
+    if (next > cap)
+        next = cap;
+    if (next < needed || available < next - m->bytes + (1ull << 30))
+        return 0;
+    fprintf(stderr, "compat D3D11 material growth used=%zu limit=%zu next=%" PRIu64
+                    " available=%" PRIu64 "\n", m->bytes, m->limit, next, available);
+    m->limit = (size_t)next;
+    return 1;
+}
+
+static int material(Gpu *g) {
+    if (g->material)
+        return VK_SUCCESS;
+    g->material = calloc(1, sizeof(struct Material));
+    if (!g->material)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    uint64_t budget = material_budget11(&g->adapter->info);
+    if (budget < (256u << 20))
+        budget = 256u << 20;
+    if (budget > (1u << 30))
+        budget = 1u << 30;
+    g->material->limit = (size_t)budget;
+    return VK_SUCCESS;
+}
+
+static int resource(Gpu *g, uint32_t id, ResourceKey key, size_t bytes, Resource **out) {
+    CHECK(material(g));
+    struct Material *m = g->material;
+    if (id > m->count || id >= MAX_RESOURCES || (id < m->count && m->objects[id].serial))
+        return VK_ERROR_TOO_MANY_OBJECTS;
+    if (id == m->capacity) {
+        uint32_t capacity = m->capacity ? m->capacity * 2 : 32;
+        Resource *objects = realloc(m->objects, capacity * sizeof(*objects));
+        if (!objects)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        m->objects = objects;
+        m->capacity = capacity;
+    }
+    if (id == m->count)
+        ++m->count;
+    Resource *r = *out = &m->objects[id];
+    *r = (Resource){0};
+    if (key.kind < MIP_ALIAS) {
+        ResourceCache *pool = &m->cache[key.kind];
+        for (uint32_t i = pool->count; i-- > 0;) {
+            if (memcmp(&pool->objects[i].key, &key, sizeof(key)))
+                continue;
+            *r = pool->objects[i];
+            pool->objects[i] = pool->objects[--pool->count];
+            r->initialized = 0;
+            r->depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (r->arrays)
+                memset(r->arrays, 0, (key.layers + key.levels) * sizeof(*r->arrays));
+            else
+                memset(r->uploaded, 0, sizeof(r->uploaded));
+            r->referenced = 0;
+            r->source = id;
+            r->serial = ++m->serial;
+            return VK_SUCCESS;
+        }
+    }
+    m->request11 = bytes;
+    m->required11 = 0;
+    m->oom_heap11 = -1;
+    m->reclaimed11 = 0;
+    int rc = reserve_bytes(g, bytes);
+    m->budget_denied11 = rc == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (rc != VK_SUCCESS)
+        return rc;
+    r->key = key;
+    r->bytes = bytes;
+    r->serial = ++m->serial;
+    return VK_SUCCESS;
+}
+
+typedef struct {
+    uint32_t bytes, dim;
+} TexelBlock;
+
+typedef struct {
+    VkFormat vk;
+    TexelBlock block;
+} SampleFormat;
+
+static const SampleFormat sample_formats[] = {
+    [2] = {VK_FORMAT_R32G32B32A32_SFLOAT, {16, 1}},
+    [3] = {VK_FORMAT_R32G32B32A32_UINT, {16, 1}},
+    [4] = {VK_FORMAT_R32G32B32A32_SINT, {16, 1}},
+    [10] = {VK_FORMAT_R16G16B16A16_SFLOAT, {8, 1}},
+    [11] = {VK_FORMAT_R16G16B16A16_UNORM, {8, 1}},
+    [13] = {VK_FORMAT_R16G16B16A16_SNORM, {8, 1}},
+    [16] = {VK_FORMAT_R32G32_SFLOAT, {8, 1}},
+    [24] = {VK_FORMAT_A2B10G10R10_UNORM_PACK32, {4, 1}},
+    [26] = {VK_FORMAT_B10G11R11_UFLOAT_PACK32, {4, 1}},
+    [28] = {VK_FORMAT_R8G8B8A8_UNORM, {4, 1}},
+    [29] = {VK_FORMAT_R8G8B8A8_SRGB, {4, 1}},
+    [31] = {VK_FORMAT_R8G8B8A8_SNORM, {4, 1}},
+    [34] = {VK_FORMAT_R16G16_SFLOAT, {4, 1}},
+    [35] = {VK_FORMAT_R16G16_UNORM, {4, 1}},
+    [37] = {VK_FORMAT_R16G16_SNORM, {4, 1}},
+    [41] = {VK_FORMAT_R32_SFLOAT, {4, 1}},
+    [49] = {VK_FORMAT_R8G8_UNORM, {2, 1}},
+    [51] = {VK_FORMAT_R8G8_SNORM, {2, 1}},
+    [54] = {VK_FORMAT_R16_SFLOAT, {2, 1}},
+    [56] = {VK_FORMAT_R16_UNORM, {2, 1}},
+    [58] = {VK_FORMAT_R16_SNORM, {2, 1}},
+    [61] = {VK_FORMAT_R8_UNORM, {1, 1}},
+    [62] = {VK_FORMAT_R8_UINT, {1, 1}},
+    [63] = {VK_FORMAT_R8_SNORM, {1, 1}},
+    [71] = {VK_FORMAT_BC1_RGBA_UNORM_BLOCK, {8, 4}},
+    [72] = {VK_FORMAT_BC1_RGBA_SRGB_BLOCK, {8, 4}},
+    [74] = {VK_FORMAT_BC2_UNORM_BLOCK, {16, 4}},
+    [75] = {VK_FORMAT_BC2_SRGB_BLOCK, {16, 4}},
+    [77] = {VK_FORMAT_BC3_UNORM_BLOCK, {16, 4}},
+    [78] = {VK_FORMAT_BC3_SRGB_BLOCK, {16, 4}},
+    [80] = {VK_FORMAT_BC4_UNORM_BLOCK, {8, 4}},
+    [81] = {VK_FORMAT_BC4_SNORM_BLOCK, {8, 4}},
+    [83] = {VK_FORMAT_BC5_UNORM_BLOCK, {16, 4}},
+    [84] = {VK_FORMAT_BC5_SNORM_BLOCK, {16, 4}},
+    [87] = {VK_FORMAT_B8G8R8A8_UNORM, {4, 1}},
+    [91] = {VK_FORMAT_B8G8R8A8_SRGB, {4, 1}},
+    [95] = {VK_FORMAT_BC6H_UFLOAT_BLOCK, {16, 4}},
+    [96] = {VK_FORMAT_BC6H_SFLOAT_BLOCK, {16, 4}},
+    [98] = {VK_FORMAT_BC7_UNORM_BLOCK, {16, 4}},
+    [99] = {VK_FORMAT_BC7_SRGB_BLOCK, {16, 4}},
+};
+
+_Static_assert(sizeof(sample_formats) / sizeof(*sample_formats) <= sizeof(((Gpu *)0)->sample_support),
+               "D3D11 format cache capacity");
+
+TexelBlock black_gpu_sample_layout(Gpu *g, uint32_t format) {
+    // Integer formats supply D3D12 storage views and copy footprints only.
+    if (format == 3 || format == 4 || format == 62 || format >= sizeof(sample_formats) / sizeof(*sample_formats))
+        return (TexelBlock){0};
+    const SampleFormat *sample = &sample_formats[format];
+    if (!sample->block.bytes || (sample->block.dim > 1 && !g->adapter->bc))
+        return (TexelBlock){0};
+    if (!g->sample_support[format]) {
+        VkFormatProperties props;
+        vkGetPhysicalDeviceFormatProperties(g->physical, sample->vk, &props);
+        VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                      VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        g->sample_support[format] = (props.optimalTilingFeatures & needed) == needed ? 1 : 2;
+    }
+    return g->sample_support[format] == 1 ? sample->block : (TexelBlock){0};
+}
+
+static uint32_t mip_size(uint32_t n, uint32_t mip) { return n >> mip ? n >> mip : 1; }
+static uint32_t blocks(uint32_t n, uint32_t dim) { return dim == 1 ? n : (n + 3) / 4; }
+
+enum { VIEW_DEPTH_FACE = 3, VIEW_2D = 4, VIEW_ARRAY = 5, VIEW_3D = 8, VIEW_CUBE = 9, VIEW_CUBE_ARRAY = 10 };
+
+uint32_t black_gpu_cube_array11(const Gpu *g) {
+    return g && g->adapter->cube_array;
+}
+
+static uint32_t uploaded_mask(const Resource *r, uint32_t layer) {
+    return r->arrays ? r->arrays[layer] : r->uploaded[layer];
+}
+
+static int texture_view_ready(const struct Material *m, const Resource *r, uint32_t expected) {
+    uint32_t samples = expected - MSAA_BASE11;
+    if (samples == 2 || samples == 4 || samples == 8)
+        expected = 1;
+    else
+        samples = 1;
+    if (expected == COMPARISON11 || expected == CUBE_COMPARISON11) {
+        if (r->format != VK_FORMAT_D32_SFLOAT_S8_UINT || r->key.kind != MIP_ALIAS)
+            return 0;
+        expected = expected == CUBE_COMPARISON11 ? 6 : 1;
+    }
+    if (!r->view || r->range.binding != expected)
+        return 0;
+    const Resource *image = &m->objects[r->source];
+    if (image->key.kind == DEPTH_STENCIL)
+        return samples == image->key.samples && r->key.kind == MIP_ALIAS && r->format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
+               image->key.attachment == 0x48 && image->serial <= r->serial;
+    if (samples != 1)
+        return 0;
+    uint32_t mask = r->range.mask;
+    if ((image->initialized & mask) == mask)
+        return 1;
+    if (r->range.layers == image->key.layers)
+        return 0;
+    for (uint32_t i = r->range.first; i < r->range.first + r->range.layers; ++i)
+        if ((uploaded_mask(image, i) & mask) != mask)
+            return 0;
+    return 1;
+}
+
+static int storage_view(const struct Material *m, const Resource *r, uint32_t expected) {
+    uint32_t mask = r->range.mask;
+    return r->view && r->range.binding == expected && mask && !(mask & (mask - 1)) &&
+           m->objects[r->source].key.storage && m->objects[r->source].serial <= r->serial;
+}
+
+static int texture_view(Gpu *g, Resource *r, uint32_t src, uint32_t base, uint32_t count,
+                        uint32_t first, uint32_t layers, uint32_t dimension) {
+    Resource *texture = &g->material->objects[src];
+    VkImageViewType type;
+    uint32_t binding;
+    switch (dimension) {
+    case VIEW_DEPTH_FACE:
+        type = VK_IMAGE_VIEW_TYPE_2D;
+        binding = 0;
+        break;
+    case VIEW_3D:
+        type = VK_IMAGE_VIEW_TYPE_3D;
+        binding = UINT32_MAX - 1;
+        break;
+    case VIEW_CUBE:
+        type = VK_IMAGE_VIEW_TYPE_CUBE;
+        binding = 6;
+        break;
+    case VIEW_CUBE_ARRAY:
+        type = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+        binding = UINT32_MAX - 2;
+        break;
+    case VIEW_ARRAY:
+        type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        binding = UINT32_MAX;
+        break;
+    default:
+        type = VK_IMAGE_VIEW_TYPE_2D;
+        binding = 1;
+        break;
+    }
+    r->source = src;
+    r->range = (ViewRange){((1u << count) - 1) << base, first, layers, binding};
+    VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                  .image = texture->image,
+                                  .viewType = type,
+                                  .format = texture->format,
+                                  .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, base, count, first, layers}};
+    if (texture->key.kind == DEPTH_STENCIL) {
+        view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        if (dimension == VIEW_DEPTH_FACE)
+            view.subresourceRange.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        r->format = texture->format;
+    }
+    if (texture == r)
+        return vkCreateImageView(g->device, &view, NULL, &r->view);
+    for (MipView *v = texture->views; v; v = v->next) {
+        if (!memcmp(&v->range, &r->range, sizeof(r->range))) {
+            r->view = v->handle;
+            return VK_SUCCESS;
+        }
+    }
+    MipView *v = calloc(1, sizeof(*v));
+    if (!v)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkResult status = vkCreateImageView(g->device, &view, NULL, &v->handle);
+    if (status != VK_SUCCESS) {
+        free(v);
+        return status;
+    }
+    *v = (MipView){texture->views, r->range, v->handle};
+    texture->views = v;
+    r->view = v->handle;
+    return VK_SUCCESS;
+}
+
+int black_gpu_mip_view(Gpu *g, uint32_t id, uint32_t src, uint32_t base, uint32_t count,
+                       uint32_t first, uint32_t layers, uint32_t dimension) {
+    if (!g->material || src >= g->material->count || !count || !layers)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const Resource *texture = &g->material->objects[src];
+    if (!texture->image || base >= texture->levels || count > texture->levels - base ||
+        first >= texture->key.layers || layers > texture->key.layers - first ||
+        (texture->key.depth ? dimension != VIEW_3D :
+         !(dimension == VIEW_ARRAY || (dimension == VIEW_2D && texture->key.layers == 1) ||
+          (dimension == VIEW_CUBE && texture->key.cube && !first && layers == 6) ||
+          (dimension == VIEW_CUBE_ARRAY && texture->key.cube && !(first % 6) && !(layers % 6)))))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (dimension == VIEW_CUBE_ARRAY && !black_gpu_cube_array11(g))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    Resource *r;
+    ResourceKey key = {.kind = MIP_ALIAS};
+    CHECK(resource(g, id, key, 0, &r));
+    return texture_view(g, r, src, base, count, first, layers, dimension);
+}
+
+uint32_t black_gpu_storage11(Gpu *g) {
+    return g && g->adapter->storage_rgba8 && (g->adapter->queue_flags & VK_QUEUE_COMPUTE_BIT) &&
+           black_gpu_sample_layout(g, 28).bytes != 0;
+}
+
+static void trim_images11(Gpu *g, uint32_t heap) {
+    struct Material *m = g->material;
+    size_t before = m->bytes;
+    for (unsigned i = 0; i < SAMPLER_STATE; ++i) {
+        ResourceCache *pool = &m->cache[i];
+        for (uint32_t j = pool->count; j-- > 0;) {
+            Resource *r = &pool->objects[j];
+            if (r->image && r->heap11 == heap) {
+                destroy_resource(g, r);
+                *r = pool->objects[--pool->count];
+            }
+        }
+    }
+    m->reclaimed11 = before - m->bytes;
+}
+
+static int bind_image11(Gpu *g, Resource *r) {
+    struct Material *m = g->material;
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(g->device, r->image, &req);
+    m->required11 = req.size;
+    VkDeviceMemory memory;
+    int rc = allocate_on_heap(g, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory, &r->heap11);
+    if (rc == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+        m->oom_heap11 = (int)r->heap11;
+        trim_images11(g, r->heap11);
+        if (m->reclaimed11)
+            rc = allocate(g, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory);
+    }
+    if (rc != VK_SUCCESS)
+        return rc;
+    r->memory = memory;
+    return vkBindImageMemory(g->device, r->image, memory, 0);
+}
+
+static int create_texture11(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uint32_t depth,
+                            uint32_t format, uint32_t levels, uint32_t layers, uint32_t cube,
+                            uint32_t storage, uint32_t attachment) {
+    if (!layers || layers > 2048 || (cube && (layers % 6 || width != height || depth)) ||
+        !width || !height || width > 4096 || height > 4096 || !levels || levels > 13 ||
+        !((width | height | depth) >> (levels - 1)) || storage > 1)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const VkPhysicalDeviceLimits *limits = &g->adapter->limits;
+    uint32_t dim_limit = depth ? limits->maxImageDimension3D : limits->maxImageDimension2D;
+    if (layers > limits->maxImageArrayLayers || width > dim_limit || height > dim_limit ||
+        (cube && (width > limits->maxImageDimensionCube || (layers > 6 && !black_gpu_cube_array11(g)))) ||
+        depth > dim_limit || (depth && format != 28 && format != 29) ||
+        (storage && (layers != 1 || format != 28 || !black_gpu_storage11(g))))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    TexelBlock layout = black_gpu_sample_layout(g, format);
+    uint32_t block = layout.bytes, dim = layout.dim;
+    if (!block)
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    size_t bytes = 0;
+    for (uint32_t i = 0; i < levels; ++i)
+        bytes += (size_t)blocks(mip_size(width, i), dim) * blocks(mip_size(height, i), dim) *
+                 mip_size(depth, i) * block;
+    Resource *r;
+    ResourceKey key = {.kind = SAMPLED_TEXTURE, .width = width, .height = height,
+                       .levels = levels, .format = format, .layers = layers, .cube = cube,
+                       .storage = storage, .depth = depth, .attachment = attachment};
+    CHECK(resource(g, id, key, bytes * layers, &r));
+    if (r->image)
+        return VK_SUCCESS;
+    if (layers > sizeof(r->uploaded) / sizeof(r->uploaded[0])) {
+        r->arrays = calloc(layers + levels, sizeof(*r->arrays));
+        if (!r->arrays)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    r->width = width;
+    r->height = height;
+    r->levels = levels;
+    r->block_bytes = block;
+    r->format = sample_formats[format].vk;
+    VkImageCreateInfo image = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                               .imageType = depth ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
+                               .format = r->format,
+                               .extent = {width, height, depth ? depth : 1},
+                               .mipLevels = levels,
+                               .flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
+                               .arrayLayers = layers,
+                               .samples = VK_SAMPLE_COUNT_1_BIT,
+                               .tiling = VK_IMAGE_TILING_OPTIMAL,
+                               .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                        VK_IMAGE_USAGE_SAMPLED_BIT |
+                                        (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0)};
+    if (attachment)
+        image.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (attachment == 27)
+        image.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    CHECK(vkCreateImage(g->device, &image, NULL, &r->image));
+    int rc = bind_image11(g, r);
+    if (rc != VK_SUCCESS) {
+        destroy_resource(g, r);
+        *r = (Resource){0};
+        return rc;
+    }
+    uint32_t dimension = depth ? VIEW_3D : cube ? (layers == 6 ? VIEW_CUBE : VIEW_CUBE_ARRAY) :
+                         layers > 1 ? VIEW_ARRAY : VIEW_2D;
+    return texture_view(g, r, id, 0, levels, 0, layers, dimension);
+}
+
+int black_gpu_texture(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uint32_t format,
+                      uint32_t levels, uint32_t layers, uint32_t cube, uint32_t storage) {
+    return create_texture11(g, id, width, height, 0, format, levels, layers, cube, storage, 0);
+}
+
+int black_gpu_volume11(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uint32_t depth,
+                       uint32_t format, uint32_t levels, uint32_t storage) {
+    if (!depth)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    return create_texture11(g, id, width, height, depth, format, levels, 1, 0, storage, 0);
+}
+
+static int make_sampler(Gpu *g, Resource *r, VkBorderColor border) {
+    uint32_t filter = r->key.filter, address = r->key.address;
+    uint32_t compare = address >> 16;
+    float bias = r->key.bias;
+    int aniso = filter == 0x55;
+    float limit = g->adapter->max_lod_bias;
+    VkSamplerCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                                .magFilter = filter & 4 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+                                .minFilter = filter & 16 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+                                .mipmapMode = filter & 1 ? VK_SAMPLER_MIPMAP_MODE_LINEAR
+                                                         : VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                .mipLodBias = bias < -limit ? -limit : bias > limit ? limit : bias,
+                                .compareEnable = compare != 0,
+                                .compareOp = compare ? (VkCompareOp)(compare - 1) : VK_COMPARE_OP_NEVER,
+                                .minLod = r->key.min,
+                                .maxLod = r->key.max,
+                                .anisotropyEnable = aniso,
+                                .maxAnisotropy = r->key.anisotropy,
+                                .borderColor = border,
+                                .addressModeU = (address & 15) - 1,
+                                .addressModeV = ((address >> 4) & 15) - 1,
+                                .addressModeW = ((address >> 8) & 15) - 1};
+    VkSampler sampler;
+    CHECK(vkCreateSampler(g->device, &info, NULL, &sampler));
+    r->sampler = sampler;
+    return VK_SUCCESS;
+}
+
+int black_gpu_sampler(Gpu *g, uint32_t id, uint32_t filter, const uint32_t address[3],
+                      float bias, float min, float max, uint32_t anisotropy, uint32_t compare) {
+    int aniso = filter == 0x55;
+    if ((!aniso && (filter & ~0x95u)) || !address ||
+        ((filter & 0x80) ? (!compare || compare > 8) : compare != 0) ||
+        (aniso && (!anisotropy || anisotropy > g->adapter->max_anisotropy)))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    for (int i = 0; i < 3; ++i)
+        if (!address[i] || address[i] > 3)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+    Resource *r;
+    ResourceKey key = {.kind = SAMPLER_STATE, .filter = filter,
+                       .address = address[0] | (address[1] << 4) | (address[2] << 8) | (compare << 16),
+                       .anisotropy = aniso ? anisotropy : 1, .bias = bias, .min = min, .max = max};
+    CHECK(resource(g, id, key, 0, &r));
+    if (r->sampler)
+        return VK_SUCCESS;
+    return make_sampler(g, r, VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+}
+
+int black_gpu_structured11(Gpu *g, uint32_t id, uint32_t size, uint32_t stride, uint32_t bind) {
+    if (!g || !g->device || (bind != 8 && bind != 0x80 && bind != 0x88) ||
+        !size || size > (64u << 20) || stride < 4 || stride > 2048 ||
+        stride % 4 || size % stride || size > g->adapter->limits.maxStorageBufferRange)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Resource *r;
+    ResourceKey key = {.kind = CONSTANT_BUFFER, .width = size, .storage = bind, .layers = stride};
+    CHECK(resource(g, id, key, size, &r));
+    if (r->uniform.buffer)
+        return VK_SUCCESS;
+    return host_buffer(g, &r->uniform, size,
+                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+}
+
+static int uniform_buffer11(Gpu *g, HostBuffer *b, size_t size) {
+    return host_buffer(g, b, size, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                       VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+}
+
+int black_gpu_uniform(Gpu *g, uint32_t id, uint32_t size) {
+    if (!size || size > 65536 || size % 16)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Resource *r;
+    ResourceKey key = {.kind = CONSTANT_BUFFER, .width = size};
+    CHECK(resource(g, id, key, size, &r));
+    if (r->uniform.buffer)
+        return VK_SUCCESS;
+    return uniform_buffer11(g, &r->uniform, size);
+}
+
+// The shader may declare more vectors than ByteWidth. Only the original prefix is writable.
+static int extend_uniform11(Gpu *g, Resource *r, size_t range) {
+    struct Material *m = g->material;
+    const size_t bytes = r->key.width;
+    if (g->pending || !bytes || bytes > r->uniform.size || range > 65536)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    CHECK(reserve_bytes(g, range));
+    HostBuffer next = {0};
+    int busy = g->recording && r->referenced == g->batch;
+    int rc = uniform_buffer11(g, &next, range);
+    if (rc == VK_SUCCESS && busy)
+        rc = retire_resource(m, r);
+    if (rc != VK_SUCCESS) {
+        free_host_buffer(g->device, &next);
+        m->bytes -= range;
+        return rc;
+    }
+    memset((uint8_t *)next.mapped + bytes, 0, range - bytes);
+    if (busy) {
+        // Earlier draws still use the old buffer and vkCmdUpdateBuffer may have changed its prefix.
+        end_draw(g);
+        VkBufferMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                                         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                                         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                         .buffer = r->uniform.buffer,
+                                         .size = bytes};
+        vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 1, &barrier, 0, NULL);
+        VkBufferCopy copy = {.size = bytes};
+        vkCmdCopyBuffer(g->cmd, r->uniform.buffer, next.buffer, 1, &copy);
+        barrier.buffer = next.buffer;
+        barrier.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             g->adapter->shader_stages | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 1, &barrier, 0, NULL);
+    } else {
+        memcpy(next.mapped, r->uniform.mapped, bytes);
+        free_host_buffer(g->device, &r->uniform);
+        m->bytes -= r->bytes;
+    }
+    r->uniform = next;
+    r->bytes = range;
+    r->serial = ++m->serial;
+    return VK_SUCCESS;
+}
+
+int black_gpu_constants(Gpu *g, uint32_t id, const void *src, size_t size) {
+    if (!g->material || id >= g->material->count || !src || g->pending)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Resource *r = &g->material->objects[id];
+    if (r->key.kind != CONSTANT_BUFFER || !r->uniform.buffer || size != r->key.width ||
+        size > r->uniform.size)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (!g->recording || r->referenced != g->batch) {
+        memcpy(r->uniform.mapped, src, size);
+    } else {
+        // Earlier draws in this batch must retain the previous contents.
+        end_draw(g);
+        VkAccessFlags access = r->key.storage ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_UNIFORM_READ_BIT;
+        if (r->key.storage & 0x80)
+            access |= VK_ACCESS_SHADER_WRITE_BIT;
+        VkBufferMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                                         .srcAccessMask = access,
+                                         .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                         .buffer = r->uniform.buffer,
+                                         .size = size};
+        vkCmdPipelineBarrier(g->cmd, g->adapter->shader_stages, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 1, &barrier, 0, NULL);
+        // vkCmdUpdateBuffer accepts at most 65536 bytes per command.
+        for (size_t offset = 0; offset < size; offset += 65536) {
+            size_t bytes = size - offset;
+            vkCmdUpdateBuffer(g->cmd, r->uniform.buffer, offset, bytes > 65536 ? 65536 : bytes,
+                              (const uint8_t *)src + offset);
+        }
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = access;
+        vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, g->adapter->shader_stages,
+                             0, 0, NULL, 1, &barrier, 0, NULL);
+    }
+    r->initialized = 1;
+    return VK_SUCCESS;
+}
+
+static int upload_space(Gpu *g, size_t size, size_t align, Upload **out) {
+    struct Material *m = g->material;
+    for (Upload *u = m->uploads; u; u = u->next) {
+        if (u->batch != g->batch) {
+            u->batch = g->batch;
+            u->cursor = 0;
+        }
+        size_t offset = (u->cursor + align - 1) & ~(align - 1);
+        if (offset + size <= u->staging.size) {
+            u->cursor = offset;
+            *out = u;
+            return VK_SUCCESS;
+        }
+    }
+    size_t capacity = size < (256u << 10) ? (256u << 10) : size;
+    CHECK(reserve_bytes(g, capacity));
+    Upload *u = calloc(1, sizeof(*u));
+    int rc = u ? host_buffer(g, &u->staging, capacity,
+                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+               : VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (rc != VK_SUCCESS) {
+        m->bytes -= capacity;
+        if (u) {
+            free_host_buffer(g->device, &u->staging);
+            free(u);
+        }
+        return rc;
+    }
+    u->batch = g->batch;
+    u->next = m->uploads;
+    m->uploads = *out = u;
+    return VK_SUCCESS;
+}
+
+typedef struct {
+    const uint8_t *data;
+    size_t size;
+    uint32_t pitch, slice;
+} Pixels;
+
+static void mark_uploaded(Resource *r, uint32_t layer, uint32_t layers, uint32_t mask) {
+    if (!r->arrays) {
+        for (uint32_t i = layer; i < layer + layers; ++i)
+            r->uploaded[i] |= mask;
+        r->initialized = r->uploaded[0];
+        for (uint32_t i = 1; i < r->key.layers; ++i)
+            r->initialized &= r->uploaded[i];
+        return;
+    }
+    // Count newly initialized slices per mip instead of rescanning the array on each upload.
+    uint16_t *counts = r->arrays + r->key.layers;
+    for (uint32_t i = layer; i < layer + layers; ++i) {
+        uint32_t added = mask & ~r->arrays[i];
+        r->arrays[i] |= mask;
+        while (added) {
+            uint32_t level = __builtin_ctz(added);
+            if (++counts[level] == r->key.layers)
+                r->initialized |= 1u << level;
+            added &= added - 1;
+        }
+    }
+}
+
+static void zero_before_copy(Gpu *g, VkImageMemoryBarrier barrier) {
+    VkClearColorValue zero = {0};
+    vkCmdClearColorImage(g->cmd, barrier.image, barrier.newLayout, &zero, 1, &barrier.subresourceRange);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = barrier.newLayout;
+    vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, NULL, 0, NULL, 1, &barrier);
+}
+
+int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
+                     const uint32_t box[4], const Pixels *src) {
+    if (!g->material || id >= g->material->count || !src || !count || (box && count != 1))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Resource *r = &g->material->objects[id];
+    if (!r->image || base >= r->levels * r->key.layers || (box && r->key.depth))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t layer = r->key.layers == 1 ? 0 : base / r->levels;
+    uint32_t first = base - layer * r->levels;
+    if (count > r->levels - first)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t mask = ((1u << count) - 1) << first;
+    uint32_t written_mask = uploaded_mask(r, layer) & mask;
+    if (written_mask && written_mask != mask) {
+        // A single image barrier requires the same old layout for all levels.
+        for (uint32_t i = 0; i < count; ++i)
+            CHECK(black_gpu_pixels(g, id, base + i, 1, NULL, src + i));
+        return VK_SUCCESS;
+    }
+    uint32_t block = r->block_bytes, dim = sample_formats[r->key.format].block.dim;
+    size_t align = block < 4 ? 4 : block;
+    uint32_t x = box ? box[0] : 0, y = box ? box[1] : 0;
+    VkBufferImageCopy copies[13];
+    size_t bytes = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t width = mip_size(r->width, first + i), height = mip_size(r->height, first + i);
+        uint32_t w = box ? box[2] : width, h = box ? box[3] : height;
+        if (!w || !h || w > width || x > width - w || h > height || y > height - h ||
+            (dim > 1 && (x % 4 || y % 4 || (w % 4 && x + w != width) ||
+                           (h % 4 && y + h != height))))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        uint32_t depth = mip_size(r->key.depth, first + i);
+        uint32_t row = blocks(w, dim) * block, plane = blocks(h, dim), rows = plane * depth;
+        size_t span = (size_t)(plane - 1) * src[i].pitch + row;
+        size_t stride = src[i].slice ? src[i].slice : (size_t)plane * src[i].pitch;
+        if (!src[i].data || src[i].pitch < row || stride < span ||
+            src[i].size < (size_t)(depth - 1) * stride + span)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        bytes = (bytes + align - 1) & ~(align - 1);
+        copies[i] = (VkBufferImageCopy){
+            .bufferOffset = bytes,
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, first + i, layer, 1},
+            .imageOffset = {(int32_t)x, (int32_t)y, 0},
+            .imageExtent = {w, h, depth}};
+        bytes += (size_t)row * rows;
+    }
+    // A full 4096² RGBA chain is larger than a single 64 MiB host buffer.
+    if (bytes > (64u << 20) && count > 1) {
+        CHECK(black_gpu_pixels(g, id, base, 1, NULL, src));
+        return black_gpu_pixels(g, id, base + 1, count - 1, NULL, src + 1);
+    }
+    if (bytes > (64u << 20))
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    CHECK(begin(g));
+    end_draw(g);
+    Upload *u;
+    CHECK(upload_space(g, bytes, align, &u));
+    for (uint32_t i = 0; i < count; ++i) {
+        VkBufferImageCopy *copy = &copies[i];
+        copy->bufferOffset += u->cursor;
+        uint8_t *dst = (uint8_t *)u->staging.mapped + copy->bufferOffset;
+        uint32_t row = blocks(copy->imageExtent.width, dim) * block;
+        uint32_t rows = blocks(copy->imageExtent.height, dim) * copy->imageExtent.depth;
+        uint32_t planes = src[i].slice ? copy->imageExtent.depth : 1;
+        uint32_t lines = src[i].slice ? blocks(copy->imageExtent.height, dim) : rows;
+        for (uint32_t z = 0; z < planes; ++z) {
+            const uint8_t *plane = src[i].data + (size_t)z * src[i].slice;
+            if (row == src[i].pitch)
+                memcpy(dst, plane, (size_t)row * lines);
+            else
+                for (uint32_t j = 0; j < lines; ++j)
+                    memcpy(dst + j * row, plane + (size_t)j * src[i].pitch, row);
+            dst += (size_t)row * lines;
+        }
+    }
+    u->cursor += bytes;
+    int written = written_mask != 0;
+    VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                    .srcAccessMask = written ? VK_ACCESS_SHADER_READ_BIT : 0,
+                                    .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    .oldLayout = written ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                         : VK_IMAGE_LAYOUT_UNDEFINED,
+                                    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .image = r->image,
+                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, count, layer, 1}};
+    vkCmdPipelineBarrier(g->cmd, written ? g->adapter->shader_stages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
+    if (!written && box && (r->key.storage || r->attachment) &&
+        (box[2] != mip_size(r->width, first) || box[3] != mip_size(r->height, first)))
+        zero_before_copy(g, barrier);
+    vkCmdCopyBufferToImage(g->cmd, u->staging.buffer, r->image, barrier.newLayout, count, copies);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, g->adapter->shader_stages,
+                         0, 0, NULL, 0, NULL, 1, &barrier);
+    mark_uploaded(r, layer, 1, mask);
+    r->referenced = g->batch;
+    return VK_SUCCESS;
+}
+
+typedef struct {
+    uint32_t src, dst, src_layer, dst_layer, layers, src_mip, dst_mip, levels;
+    uint32_t sx, sy, dx, dy, width, height;
+} TextureCopy;
+
+static int valid_copy_range(const Resource *r, uint32_t layer, uint32_t layers,
+                            uint32_t mip, uint32_t levels) {
+    if (!r)
+        return !layer && !mip && layers == 1 && levels == 1;
+    return r->image && layer < r->key.layers && layers <= r->key.layers - layer &&
+           mip < r->levels && levels <= r->levels - mip;
+}
+
+static VkImageMemoryBarrier copy_transition(const Resource *r, uint32_t layer, uint32_t layers,
+                                           uint32_t mip, uint32_t levels, int write, int discard) {
+    return (VkImageMemoryBarrier){
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = discard ? 0 : VK_ACCESS_SHADER_READ_BIT,
+        .dstAccessMask = write ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT,
+        .oldLayout = discard ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .newLayout = write ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = r->image,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip, levels, layer, layers}};
+}
+
+// Vulkan cannot clear block-compressed images. Reuse one zero mip across layers and copies.
+static int zero_blocks11(Gpu *g, const Resource *src, uint32_t mip) {
+    struct Material *m = g->material;
+    size_t bytes = (size_t)blocks(mip_size(src->width, mip), 4) *
+                   blocks(mip_size(src->height, mip), 4) * src->block_bytes;
+    if (m->zero_batch == g->batch && m->zero_blocks.size >= bytes)
+        return VK_SUCCESS;
+    Upload *u;
+    CHECK(upload_space(g, bytes, 16, &u));
+    m->zero_blocks = (VkBufferMemoryBarrier){.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                                              .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                              .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                                              .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                              .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                              .buffer = u->staging.buffer,
+                                              .offset = u->cursor,
+                                              .size = bytes};
+    vkCmdFillBuffer(g->cmd, u->staging.buffer, u->cursor, bytes, 0);
+    vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, NULL, 1, &m->zero_blocks, 0, NULL);
+    u->cursor += bytes;
+    m->zero_batch = g->batch;
+    return VK_SUCCESS;
+}
+
+static void copy_zero_blocks11(Gpu *g, Resource *src, VkImageSubresourceRange range) {
+    const VkBufferMemoryBarrier *zero = &g->material->zero_blocks;
+    VkBufferImageCopy regions[16];
+    uint32_t n = 0;
+    for (uint32_t i = range.baseArrayLayer; i < range.baseArrayLayer + range.layerCount; ++i) {
+        for (uint32_t j = range.baseMipLevel; j < range.baseMipLevel + range.levelCount; ++j) {
+            regions[n++] = (VkBufferImageCopy){
+                .bufferOffset = zero->offset,
+                .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, j, i, 1},
+                .imageExtent = {mip_size(src->width, j), mip_size(src->height, j), 1}};
+            if (n == sizeof(regions) / sizeof(*regions)) {
+                vkCmdCopyBufferToImage(g->cmd, zero->buffer, src->image,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, regions);
+                n = 0;
+            }
+        }
+    }
+    if (n)
+        vkCmdCopyBufferToImage(g->cmd, zero->buffer, src->image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, regions);
+}
+
+static int prepare_copy_source11(Gpu *g, Resource *src, const TextureCopy *c, uint32_t missing) {
+    int compressed = sample_formats[src->key.format].block.dim > 1;
+    if (compressed)
+        CHECK(zero_blocks11(g, src, __builtin_ctz(missing)));
+    uint32_t end = c->src_layer + c->layers;
+    for (uint32_t layer = c->src_layer, next; layer < end; layer = next) {
+        uint32_t fresh = missing & ~uploaded_mask(src, layer);
+        next = layer + 1;
+        while (next < end && (missing & ~uploaded_mask(src, next)) == fresh)
+            ++next;
+        uint32_t last = c->src_mip + c->levels;
+        for (uint32_t mip = c->src_mip, stop; mip < last; mip = stop) {
+            uint32_t clear = (fresh >> mip) & 1;
+            stop = mip + 1;
+            while (stop < last && ((fresh >> stop) & 1) == clear)
+                ++stop;
+            VkImageMemoryBarrier b = copy_transition(src, layer, next - layer, mip, stop - mip, 0, 0);
+            VkPipelineStageFlags stage = g->adapter->shader_stages;
+            if (clear) {
+                VkImageMemoryBarrier write =
+                    copy_transition(src, layer, next - layer, mip, stop - mip, 1, 1);
+                vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 0, NULL, 0, NULL, 1, &write);
+                if (compressed) {
+                    copy_zero_blocks11(g, src, write.subresourceRange);
+                } else {
+                    VkClearColorValue zero = {0};
+                    vkCmdClearColorImage(g->cmd, src->image, write.newLayout, &zero, 1,
+                                         &write.subresourceRange);
+                }
+                b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                b.oldLayout = write.newLayout;
+                stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+            }
+            vkCmdPipelineBarrier(g->cmd, stage, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, NULL, 0, NULL, 1, &b);
+        }
+        if (fresh)
+            mark_uploaded(src, layer, next - layer, fresh);
+    }
+    return VK_SUCCESS;
+}
+
+int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
+    struct Material *m = g->material;
+    if (!m || !c || !c->width || !c->height || !c->layers || !c->levels || c->levels > 13 ||
+        (c->src != UINT32_MAX && c->src >= m->count) ||
+        (c->dst != UINT32_MAX && c->dst >= m->count))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Resource *src = c->src == UINT32_MAX ? NULL : &m->objects[c->src];
+    Resource *dst = c->dst == UINT32_MAX ? NULL : &m->objects[c->dst];
+    if (!valid_copy_range(src, c->src_layer, c->layers, c->src_mip, c->levels) ||
+        !valid_copy_range(dst, c->dst_layer, c->layers, c->dst_mip, c->levels) ||
+        (src == dst && (c->levels != 1 || c->layers != 1 ||
+                       (c->src_mip == c->dst_mip && c->src_layer == c->dst_layer))) ||
+        ((!src || !dst) && !g->current->image) ||
+        (!src && g->current->layout == VK_IMAGE_LAYOUT_UNDEFINED))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t depth = 1;
+    if ((src && src->key.depth) || (dst && dst->key.depth)) {
+        if (!src || !dst || !src->key.depth || !dst->key.depth || c->sx || c->sy || c->dx || c->dy ||
+            c->width != mip_size(src->width, c->src_mip) ||
+            c->width != mip_size(dst->width, c->dst_mip) ||
+            c->height != mip_size(src->height, c->src_mip) ||
+            c->height != mip_size(dst->height, c->dst_mip))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        depth = mip_size(src->key.depth, c->src_mip);
+        if (depth != mip_size(dst->key.depth, c->dst_mip))
+            return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    uint32_t mask = (1u << c->levels) - 1;
+    VkImageMemoryBarrier barriers[2];
+    uint32_t n = 0, missing = 0;
+    if (src) {
+        uint32_t read = mask << c->src_mip;
+        uint32_t available = c->layers == 1 ? uploaded_mask(src, c->src_layer) : src->initialized;
+        missing = read & ~available;
+        if (missing && !dst)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        barriers[n++] = copy_transition(src, c->src_layer, c->layers, c->src_mip, c->levels, 0, 0);
+    }
+    int zero = 0;
+    if (dst) {
+        // Multiple levels or layers are copied only by a full CopyResource.
+        int discard = c->levels > 1 || c->layers > 1 ||
+                      !(uploaded_mask(dst, c->dst_layer) & (1u << c->dst_mip));
+        zero = discard && (dst->key.storage || dst->attachment) &&
+               (c->width != mip_size(dst->width, c->dst_mip) ||
+                c->height != mip_size(dst->height, c->dst_mip));
+        barriers[n++] = copy_transition(dst, c->dst_layer, c->layers, c->dst_mip, c->levels, 1, discard);
+    }
+    if (!src || !dst) {
+        CHECK(prepare(g, src ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
+    } else {
+        CHECK(begin(g));
+        end_draw(g);
+        if (missing)
+            CHECK(prepare_copy_source11(g, src, c, missing));
+    }
+    VkImageCopy copies[13];
+    for (uint32_t i = 0; i < c->levels; ++i) {
+        copies[i] = (VkImageCopy){
+            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, c->src_mip + i, c->src_layer, c->layers},
+            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, c->dst_mip + i, c->dst_layer, c->layers},
+            .srcOffset = {(int32_t)c->sx, (int32_t)c->sy, 0},
+            .dstOffset = {(int32_t)c->dx, (int32_t)c->dy, 0},
+            .extent = {mip_size(c->width, i), mip_size(c->height, i), mip_size(depth, i)}};
+    }
+    // A mixed source is already in TRANSFER_SRC but still needs its post-copy transition.
+    uint32_t first = missing != 0;
+    vkCmdPipelineBarrier(g->cmd, g->adapter->shader_stages | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, n - first, barriers + first);
+    if (zero)
+        zero_before_copy(g, barriers[n - 1]);
+    vkCmdCopyImage(g->cmd, src ? src->image : g->current->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   dst ? dst->image : g->current->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   c->levels, copies);
+    for (uint32_t i = 0; i < n; ++i) {
+        barriers[i].srcAccessMask = barriers[i].dstAccessMask;
+        barriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        barriers[i].oldLayout = barriers[i].newLayout;
+        barriers[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, g->adapter->shader_stages,
+                         0, 0, NULL, 0, NULL, n, barriers);
+    if (src)
+        src->referenced = g->batch;
+    if (dst) {
+        dst->referenced = g->batch;
+        mark_uploaded(dst, c->dst_layer, c->layers, mask << c->dst_mip);
+    }
+    return VK_SUCCESS;
+}
+
+int black_gpu_stage_buffer(Gpu *g, uint32_t id, uint32_t size) {
+    if (!size || size > (64u << 20))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Resource *r;
+    ResourceKey key = {.kind = STAGING_BUFFER, .width = size};
+    CHECK(resource(g, id, key, size, &r));
+    if (r->uniform.buffer)
+        return VK_SUCCESS;
+    return host_buffer(g, &r->uniform, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+}
+
+typedef struct {
+    uint32_t src, level, x, y, width, height, offset, pitch;
+} StageCopy;
+
+int black_gpu_stage_copy(Gpu *g, uint32_t id, const StageCopy *c, const uint8_t *preserve) {
+    struct Material *m = g->material;
+    if (!m || !c || id >= m->count || m->objects[id].key.kind != STAGING_BUFFER)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Resource *dst = &m->objects[id];
+    HostBuffer *buf = &dst->uniform;
+    Resource *src = NULL;
+    uint32_t layer = 0, level = c->level;
+    uint32_t width = g->extent.width, height = g->extent.height, block = 4;
+    if (c->src != UINT32_MAX) {
+        if (c->src >= m->count)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        src = &m->objects[c->src];
+        if (!src->image || level >= src->levels * src->key.layers)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        if (src->key.layers != 1) {
+            layer = level / src->levels;
+            level %= src->levels;
+        }
+        if (!(uploaded_mask(src, layer) & (1u << level)))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        width = mip_size(src->width, level);
+        height = mip_size(src->height, level);
+        block = src->block_bytes;
+    } else if (c->level || !g->current->image || g->current->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    uint32_t dim = src ? sample_formats[src->key.format].block.dim : 1;
+    uint32_t depth = src ? mip_size(src->key.depth, level) : 1;
+    if ((src && src->key.depth && (c->width != width || c->height != height)) ||
+        !c->width || !c->height || c->width > width || c->height > height ||
+        c->x > width - c->width || c->y > height - c->height || c->x % dim || c->y % dim ||
+        (c->width % dim && c->x + c->width != width) ||
+        (c->height % dim && c->y + c->height != height) ||
+        c->offset % block || c->pitch % block || c->pitch < blocks(c->width, dim) * block ||
+        c->offset + (size_t)(blocks(c->height, dim) * depth - 1) * c->pitch +
+                blocks(c->width, dim) * block > buf->size)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkImageMemoryBarrier image = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                  .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                                  .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                                  .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                  .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                  .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                  .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, layer, 1}};
+    if (src) {
+        CHECK(begin(g));
+        end_draw(g);
+        image.image = src->image;
+        vkCmdPipelineBarrier(g->cmd, g->adapter->shader_stages, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &image);
+        src->referenced = g->batch;
+    } else {
+        CHECK(prepare(g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
+        image.image = g->current->image;
+    }
+    if (preserve)
+        memcpy(buf->mapped, preserve, buf->size);
+    VkBufferImageCopy copy = {.bufferOffset = c->offset,
+                              .bufferRowLength = c->pitch / block * dim,
+                              .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1},
+                              .imageOffset = {(int32_t)c->x, (int32_t)c->y, 0},
+                              .imageExtent = {c->width, c->height, depth}};
+    vkCmdCopyImageToBuffer(g->cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf->buffer, 1, &copy);
+    VkBufferMemoryBarrier ready = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                                   .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                   .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                   .buffer = buf->buffer,
+                                   .size = VK_WHOLE_SIZE};
+    image.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    image.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    image.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    image.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                             g->adapter->shader_stages,
+                         0, 0, NULL, 1, &ready, src ? 1 : 0, src ? &image : NULL);
+    dst->referenced = g->batch;
+    dst->initialized = 1;
+    return VK_SUCCESS;
+}
+
+int black_gpu_submit(Gpu *g);
+int black_gpu_complete(Gpu *g, int wait);
+
+int black_gpu_stage_read(Gpu *g, uint32_t id, uint8_t *dst, size_t size, int wait, int *pending) {
+    struct Material *m = g->material;
+    if (!m || id >= m->count || !dst || !pending)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Resource *r = &m->objects[id];
+    if (!r->initialized || r->key.kind != STAGING_BUFFER || size != r->uniform.size)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (r->referenced == g->batch) {
+        if (g->recording)
+            CHECK(black_gpu_submit(g));
+        *pending = g->pending;
+        CHECK(black_gpu_complete(g, wait));
+    }
+    *pending = g->pending;
+    memcpy(dst, r->uniform.mapped, size);
+    return VK_SUCCESS;
+}
+
+static int material_layout(Gpu *g, const Binding *bindings, uint32_t count, LayoutKind kind,
+                           DescriptorLayout **out) {
+    int buffers = kind == DISPATCH_BUFFERS12;
+    int linear = kind == DISPATCH_LINEAR12;
+    int compute = kind == DISPATCH11 || kind == DISPATCH12 || buffers || linear;
+    *out = NULL;
+    if (!count)
+        return VK_SUCCESS;
+    if (!bindings || count > MAX_BINDINGS)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    CHECK(material(g));
+    struct Material *m = g->material;
+    for (DescriptorLayout *cached = m->layouts; cached; cached = cached->next) {
+        if (cached->slots != count || cached->kind != kind)
+            continue;
+        uint32_t i = 0;
+        while (i < count && cached->bindings[i].binding == bindings[i].number &&
+               cached->vectors[i] == bindings[i].vectors && cached->layers[i] == bindings[i].layers)
+            ++i;
+        if (i == count) {
+            *out = cached;
+            return VK_SUCCESS;
+        }
+    }
+    DescriptorLayout pending = {.kind = kind, .slots = count};
+    DescriptorLayout *set = &pending;
+    const VkPhysicalDeviceLimits *limits = &g->adapter->limits;
+    uint32_t totals[2][5] = {{0}};
+    uint64_t seen[6] = {0};
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t number = bindings[i].number;
+        uint32_t stage = compute ? 0 : number / 160;
+        uint32_t slot = compute ? number : number % 160;
+        if (kind == DRAW11 && number > 320 && number < 328) {
+            int buffer = bindings[i].layers == UINT32_MAX - 3;
+            if (!g->adapter->pixel_store11 ||
+                (set->pixel_store && !(buffer && set->pixel_buffers)) ||
+                (!buffer && (!black_gpu_storage11(g) || bindings[i].vectors || bindings[i].layers != 1)))
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            set->pixel_buffers = buffer;
+            if (!set->pixel_store || number - 320 < set->pixel_store)
+                set->pixel_store = number - 320;
+            stage = 1;
+            slot = number - 160;
+        }
+        if (stage > 1 || (slot >= 158 && !(slot >= 160 && slot < (buffers ? 176 : 168))) ||
+            bindings[i].vectors > limits->maxUniformBufferRange / 16)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        uint64_t bit = UINT64_C(1) << (number % 64);
+        if (seen[number / 64] & bit)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        seen[number / 64] |= bit;
+        uint32_t type = slot < 128 ? 0 : slot < 144 ? 1 : slot < 158 ? 2 : 3;
+        if (bindings[i].layers == CUBE_COMPARISON11 &&
+            (kind != DRAW11 || stage != 1 || slot >= 128 || bindings[i].vectors))
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (bindings[i].layers == COMPARISON11 &&
+            (kind != DRAW11 || stage != 1 || slot >= 144 || bindings[i].vectors))
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (buffers) {
+            if (slot < 128 || slot >= 160) {
+                if (bindings[i].layers != UINT32_MAX - 3 || bindings[i].vectors > 512 ||
+                    (slot >= 168 && bindings[i].vectors))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                type = 4;
+            } else if (slot < 144 || bindings[i].layers || !bindings[i].vectors) {
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        } else if (linear && slot == 160 &&
+                   (bindings[i].layers == FLOAT_BUFFER12 || bindings[i].layers == SCATTER12)) {
+            type = 4;
+        } else if (bindings[i].layers == UINT32_MAX - 3) {
+            if ((kind != DRAW12 && kind != DISPATCH12 && !linear &&
+                 !(kind == DRAW11 && bindings[i].vectors)) ||
+                (slot >= 128 && !(kind == DRAW11 && number > 320)) ||
+                bindings[i].vectors > 512)
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            type = 4;
+        } else if (compute && (slot < 128 || slot >= 160) && bindings[i].layers != 1 &&
+                   (bindings[i].layers != UINT32_MAX - 1 || (kind != DISPATCH11 && slot >= 160))) {
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        static const VkDescriptorType types[] = {
+            VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
+            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+        ++totals[stage][type];
+        set->bindings[i] = (VkDescriptorSetLayoutBinding){
+            .binding = number,
+            .descriptorType = types[type],
+            .descriptorCount = 1,
+            .stageFlags = compute ? VK_SHADER_STAGE_COMPUTE_BIT :
+                          stage ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT};
+        set->vectors[i] = bindings[i].vectors;
+        set->layers[i] = bindings[i].layers;
+    }
+    for (unsigned stage = 0; stage < 2; ++stage)
+        if (totals[stage][0] > limits->maxPerStageDescriptorSampledImages ||
+            totals[stage][1] > limits->maxPerStageDescriptorSamplers ||
+            totals[stage][2] > limits->maxPerStageDescriptorUniformBuffers ||
+            totals[stage][3] > limits->maxPerStageDescriptorStorageImages ||
+            totals[stage][4] > limits->maxPerStageDescriptorStorageBuffers ||
+            totals[stage][0] + totals[stage][2] + totals[stage][3] + totals[stage][4] >
+                limits->maxPerStageResources)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (totals[0][0] + totals[1][0] > limits->maxDescriptorSetSampledImages ||
+        totals[0][1] + totals[1][1] > limits->maxDescriptorSetSamplers ||
+        totals[0][2] + totals[1][2] > limits->maxDescriptorSetUniformBuffers ||
+        totals[0][3] + totals[1][3] > limits->maxDescriptorSetStorageImages ||
+        totals[0][4] + totals[1][4] > limits->maxDescriptorSetStorageBuffers)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (kind == DRAW11)
+        set->fragment_resources = totals[1][3] + totals[1][4];
+    if ((kind == DISPATCH12 && !totals[0][3]) || (buffers && !totals[0][4]))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (kind == DRAW12 || kind == DISPATCH12 || buffers || linear) {
+        set->dynamic_count = totals[0][2] + totals[1][2];
+        if (set->dynamic_count > limits->maxDescriptorSetUniformBuffersDynamic)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        // Vulkan consumes dynamic offsets in binding-number order, regardless of declaration order.
+        for (uint32_t i = 0; i < count; ++i) {
+            if (set->bindings[i].descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                continue;
+            set->bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+            for (uint32_t j = 0; j < count; ++j)
+                if (bindings[j].number < bindings[i].number && bindings[j].number % 160 >= 144)
+                    ++set->dynamic_index[i];
+        }
+    }
+    VkDescriptorSetLayoutCreateInfo info = {.sType =
+                                                VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                            .bindingCount = count,
+                                            .pBindings = set->bindings};
+    DescriptorLayout *saved = malloc(sizeof(*saved));
+    if (!saved)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkResult rc = vkCreateDescriptorSetLayout(g->device, &info, NULL, &set->layout);
+    if (rc != VK_SUCCESS) {
+        free(saved);
+        return rc;
+    }
+    *saved = *set;
+    saved->next = m->layouts;
+    *out = m->layouts = saved;
+    return VK_SUCCESS;
+}
+
+static int descriptor_pool(Gpu *g, DescriptorLayout *set) {
+    VkDescriptorPoolSize sizes[5] = {0};
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < set->slots; ++i) {
+        uint32_t k = 0;
+        while (k < used && sizes[k].type != set->bindings[i].descriptorType)
+            ++k;
+        if (k == used)
+            sizes[used++].type = set->bindings[i].descriptorType;
+        sizes[k].descriptorCount += SETS_PER_POOL;
+    }
+    size_t views = set->kind == DISPATCH_BUFFERS12 ? set->slots * SETS_PER_POOL : 0;
+    Pool *p = calloc(1, sizeof(*p) + views * sizeof(*p->buffers12));
+    if (!p)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkDescriptorPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                       .maxSets = SETS_PER_POOL,
+                                       .poolSizeCount = used,
+                                       .pPoolSizes = sizes};
+    VkResult rc = vkCreateDescriptorPool(g->device, &info, NULL, &p->handle);
+    if (rc != VK_SUCCESS) {
+        free(p);
+        return rc;
+    }
+    p->next = set->pools;
+    set->pools = p;
+    return VK_SUCCESS;
+}
+
+static int allocate_descriptor(Gpu *g, DescriptorLayout *set, unsigned pools, Descriptors **out) {
+    if (!set->pools || set->pools->used == SETS_PER_POOL) {
+        if (pools == 64)
+            return VK_ERROR_TOO_MANY_OBJECTS;
+        CHECK(descriptor_pool(g, set));
+    }
+    Pool *pool = set->pools;
+    Descriptors *entry = &pool->entries[pool->used];
+    VkDescriptorSetAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                        .descriptorPool = pool->handle,
+                                        .descriptorSetCount = 1,
+                                        .pSetLayouts = &set->layout};
+    CHECK(vkAllocateDescriptorSets(g->device, &info, &entry->set));
+    ++pool->used;
+    *out = entry;
+    return VK_SUCCESS;
+}
+
+static int raw_view_ready(const struct Material *m, const Resource *r) {
+    if (r->key.kind != RAW_ALIAS || r->source >= m->count)
+        return 0;
+    const Resource *page = &m->objects[r->source];
+    return page->key.kind == CONSTANT_BUFFER && page->key.storage && page->initialized &&
+           page->uniform.buffer && r->raw.bytes && !(r->raw.bytes % 4) &&
+           (size_t)r->raw.offset + r->raw.bytes <= page->uniform.size;
+}
+
+static uint32_t descriptor_bucket(const uint32_t *ids, uint32_t count) {
+    uint32_t hash = 0;
+    for (uint32_t i = 0; i < count; ++i)
+        hash = (hash ^ ids[i]) * 0x9e3779b9u;
+    return hash >> 24;
+}
+
+static int write_set(Gpu *g, DescriptorLayout *set, const uint32_t *ids, uint32_t count,
+                     const VkDescriptorBufferInfo *linear, Descriptors **out) {
+    struct Material *m = g->material;
+    if (!set || !set->layout || !ids || count != set->slots)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if ((linear != NULL) != (set->kind == DISPATCH_LINEAR12))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    size_t bytes = count * sizeof(*ids);
+    uint64_t newest = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (linear && set->bindings[i].binding == 160)
+            continue;
+        if (ids[i] >= m->count || !m->objects[ids[i]].serial)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        if (m->objects[ids[i]].serial > newest)
+            newest = m->objects[ids[i]].serial;
+    }
+    if (!linear && set == m->active && m->bound && m->bound->serial >= newest &&
+        !memcmp(m->bound->ids, ids, bytes)) {
+        *out = m->bound;
+        return VK_SUCCESS;
+    }
+    uint32_t bucket = linear ? 0 : descriptor_bucket(ids, count);
+    for (Descriptors *cached = linear ? NULL : set->buckets[bucket]; cached; cached = cached->next) {
+        // An ID may now name a newer object than the one written into this set.
+        if (cached->serial >= newest && !memcmp(cached->ids, ids, bytes)) {
+            *out = cached;
+            return VK_SUCCESS;
+        }
+    }
+    unsigned pools = 0;
+    Descriptors *entry = NULL;
+    for (Pool *p = set->pools; p; p = p->next) {
+        ++pools;
+        for (uint32_t i = 0; i < p->used; ++i) {
+            Descriptors *cached = &p->entries[i];
+            if ((!g->recording && !g->pending) || cached->batch != g->batch) {
+                if (!entry || cached->batch < entry->batch)
+                    entry = cached;
+            }
+        }
+    }
+    if (set->kind == DISPATCH11 || set->kind == DISPATCH12 || set->pixel_store) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (set->pixel_buffers && set->bindings[i].binding > 320) {
+                for (uint32_t j = 0; j < count; ++j)
+                    if (j != i && ids[i] == ids[j])
+                        return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (set->bindings[i].descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                continue;
+            const Resource *r = &m->objects[ids[i]];
+            for (uint32_t j = 0; j < count; ++j) {
+                const Resource *other = &m->objects[ids[j]];
+                // One surface can expose both UNORM and sRGB through distinct D3D12 view IDs.
+                int alias = set->kind == DISPATCH12 ? r->image == other->image
+                                                    : r->source == other->source;
+                if (i != j && alias && (r->range.mask & other->range.mask))
+                    return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
+    }
+    if (!entry || (pools == 1 && set->pools->used < SETS_PER_POOL)) {
+        CHECK(allocate_descriptor(g, set, pools, &entry));
+    }
+    VkWriteDescriptorSet writes[MAX_BINDINGS];
+    VkDescriptorImageInfo images[MAX_BINDINGS];
+    VkDescriptorBufferInfo buffers[MAX_BINDINGS];
+    uint64_t sampled_depth11 = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        VkDescriptorType ty = set->bindings[i].descriptorType;
+        writes[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                           .dstSet = entry->set,
+                                           .dstBinding = set->bindings[i].binding,
+                                           .descriptorCount = 1,
+                                           .descriptorType = ty};
+        if (linear && set->bindings[i].binding == 160) {
+            writes[i].pBufferInfo = linear;
+            continue;
+        }
+        Resource *r = &m->objects[ids[i]];
+        if (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+            size_t range = set->vectors[i] * 16;
+            if (r->key.kind != CONSTANT_BUFFER || !r->uniform.buffer || !range)
+                return VK_ERROR_INITIALIZATION_FAILED;
+            if (set->kind == DRAW11) {
+                if (r->key.storage)
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                if (!r->initialized) {
+                    memset(r->uniform.mapped, 0, r->key.width);
+                    r->initialized = 1;
+                }
+                if (range > r->uniform.size) {
+                    CHECK(extend_uniform11(g, r, range));
+                    for (uint32_t j = 0; j < i; ++j)
+                        if (ids[j] == ids[i])
+                            buffers[j].buffer = r->uniform.buffer;
+                }
+            } else if (!r->initialized || range > r->uniform.size) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            buffers[i] = (VkDescriptorBufferInfo){r->uniform.buffer, 0, range};
+            writes[i].pBufferInfo = &buffers[i];
+        } else if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && set->kind == DRAW11) {
+            uint32_t bind = set->bindings[i].binding > 320 ? 0x80 : 8;
+            if (r->key.kind != CONSTANT_BUFFER || !(r->key.storage & bind) ||
+                !r->initialized || !r->uniform.buffer || r->key.layers != set->vectors[i] * 4 || !r->uniform.size)
+                return VK_ERROR_INITIALIZATION_FAILED;
+            buffers[i] = (VkDescriptorBufferInfo){r->uniform.buffer, 0, r->uniform.size};
+            writes[i].pBufferInfo = &buffers[i];
+        } else if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+            if (!raw_view_ready(m, r))
+                return VK_ERROR_INITIALIZATION_FAILED;
+            const HostBuffer *page = &m->objects[r->source].uniform;
+            buffers[i] = (VkDescriptorBufferInfo){page->buffer, r->raw.offset, r->raw.bytes};
+            writes[i].pBufferInfo = &buffers[i];
+        } else {
+            if ((ty == VK_DESCRIPTOR_TYPE_SAMPLER && (!r->sampler ||
+                 ((r->key.filter & 0x80) != 0) != (set->layers[i] == COMPARISON11))) ||
+                (ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !storage_view(m, r, set->layers[i])) ||
+                (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && !texture_view_ready(m, r, set->layers[i])))
+                return VK_ERROR_INITIALIZATION_FAILED;
+            VkImageLayout layout = ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                (r->format == VK_FORMAT_D32_SFLOAT || r->format == VK_FORMAT_D32_SFLOAT_S8_UINT)) {
+                layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+                int depth11 = r->format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+                if (depth11)
+                    sampled_depth11 |= UINT64_C(1) << i;
+                // Vulkan's linear filter feature check applies only to non-comparison samplers.
+                if (set->layers[i] != COMPARISON11 && set->layers[i] != CUBE_COMPARISON11 &&
+                    !(depth11 ? g->adapter->depth_linear11 : g->adapter->depth_linear12)) {
+                    for (uint32_t j = 0; j < count; ++j)
+                        if (set->bindings[j].descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER &&
+                            (set->bindings[i].stageFlags & set->bindings[j].stageFlags) &&
+                            m->objects[ids[j]].key.filter &&
+                            !(m->objects[ids[j]].key.filter & 0x80))
+                            return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            }
+            images[i] = (VkDescriptorImageInfo){r->sampler, r->view, layout};
+            writes[i].pImageInfo = &images[i];
+        }
+    }
+    vkUpdateDescriptorSets(g->device, count, writes, 0, NULL);
+    // Heap12 views have no material ID or generation. Do not cache their descriptors.
+    if (linear) {
+        *out = entry;
+        return VK_SUCCESS;
+    }
+    if (entry->serial) {
+        Descriptors **old = &set->buckets[descriptor_bucket(entry->ids, count)];
+        while (*old != entry)
+            old = &(*old)->next;
+        *old = entry->next;
+    }
+    entry->next = set->buckets[bucket];
+    set->buckets[bucket] = entry;
+    memcpy(entry->ids, ids, bytes);
+    entry->sampled_depth11 = sampled_depth11;
+    entry->serial = m->serial;
+    *out = entry;
+    return VK_SUCCESS;
+}
+
+static int descriptor_set(Gpu *g, DescriptorLayout *set, const uint32_t *ids, uint32_t count,
+                          Descriptors **out) {
+    return write_set(g, set, ids, count, NULL, out);
+}
+
+int black_gpu_bind(Gpu *g, const uint32_t *ids, uint32_t count) {
+    struct Material *m = g->material;
+    if (!m)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    CHECK(descriptor_set(g, m->active, ids, count, &m->bound));
+    m->dirty = 1;
+    return VK_SUCCESS;
+}
+
+static uint32_t prepare_storage11(Gpu *g, const DescriptorLayout *layout, const uint32_t *ids,
+                                  VkPipelineStageFlags stage, VkImageMemoryBarrier write[8]) {
+    VkImageMemoryBarrier clear[8];
+    uint32_t writes = 0, clears = 0;
+    for (uint32_t i = 0; i < layout->slots; ++i) {
+        Resource *view = &g->material->objects[ids[i]];
+        view->referenced = g->batch;
+        if (view->key.kind == MIP_ALIAS)
+            g->material->objects[view->source].referenced = g->batch;
+        if (layout->bindings[i].descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+            continue;
+        Resource *image = &g->material->objects[view->source];
+        uint32_t mask = view->range.mask;
+        int fresh = !(image->initialized & mask);
+        VkImageMemoryBarrier barrier = copy_transition(image, 0, 1, __builtin_ctz(mask), 1, 1, fresh);
+        if (fresh) {
+            // A shader need not cover every texel of a newly allocated or recycled mip.
+            clear[clears++] = barrier;
+            barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mark_uploaded(image, 0, 1, mask);
+        } else {
+            barrier.srcAccessMask |= VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        }
+        barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        write[writes++] = barrier;
+    }
+    VkPipelineStageFlags stages = g->adapter->shader_stages | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if (clears) {
+        VkClearColorValue zero = {0};
+        vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 0, NULL, clears, clear);
+        for (uint32_t i = 0; i < clears; ++i)
+            vkCmdClearColorImage(g->cmd, clear[i].image, clear[i].newLayout, &zero,
+                                 1, &clear[i].subresourceRange);
+    }
+    if (writes)
+        vkCmdPipelineBarrier(g->cmd, stages, stage,
+                             0, 0, NULL, 0, NULL, writes, write);
+    return writes;
+}
+
+static void finish_storage11(Gpu *g, VkPipelineStageFlags stage, VkImageMemoryBarrier write[8],
+                             uint32_t writes) {
+    VkPipelineStageFlags stages = g->adapter->shader_stages | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    for (uint32_t i = 0; i < writes; ++i) {
+        write[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        write[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        write[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        write[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    if (writes)
+        vkCmdPipelineBarrier(g->cmd, stage, stages,
+                             0, 0, NULL, 0, NULL, writes, write);
+}

@@ -1,0 +1,20 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.danielg.droiddeck.black" android:versionCode="1" android:versionName="0.1">
+    <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="36"/>
+    <queries>
+        <package android:name="com.danielg.droiddeck"/>
+        <package android:name="com.droiddeck.launcher"/>
+    </queries>
+    <application android:label="DroidDeck Black" android:allowBackup="false"
+        android:extractNativeLibs="false" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <service android:name=".PatternService" android:process=":pattern" android:exported="false"/>
+        <activity android:name=".BlackActivity" android:exported="true"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize"
+            android:screenOrientation="sensorLandscape" android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

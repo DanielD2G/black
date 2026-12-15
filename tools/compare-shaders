@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Alternate validated shader benchmarks on two Black checkouts."""
+
+import argparse
+import os
+from pathlib import Path
+from statistics import median
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+INPUTS = ("vs12.dxbc", "ps12.dxbc", "float_ps.dxbc", "mask_ps.dxbc", "dxil/vertex.dxil", "dxil/scaled.dxil")
+
+
+def sample(folder):
+    process = subprocess.run(
+        [folder / "check"], cwd=folder, check=True, text=True, stdout=subprocess.PIPE,
+        env=dict(os.environ, BLACK_BENCHMARK_SHADERS="1"),
+    )
+    samples = {}
+    for line in process.stdout.splitlines():
+        label, sep, ns = line.partition(" VS+PS translate and link median_ns=")
+        if sep:
+            if label in samples or int(ns) <= 0:
+                raise ValueError("invalid shader benchmark")
+            samples[label] = int(ns)
+    if not samples:
+        raise ValueError("no shader benchmarks in this checkout")
+    return samples
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--samples", type=int, default=9)
+    parser.add_argument("--no-build", action="store_true", help="reuse validated tools/check-shaders binaries")
+    args = parser.parse_args()
+    baseline = args.baseline.resolve()
+    if baseline == ROOT or args.samples < 1:
+        parser.error("expected a separate baseline and a positive sample count")
+    roots = (baseline, ROOT)
+    if not args.no_build:
+        for root in roots:
+            subprocess.run([root / "tools/check-shaders"], cwd=root, check=True, stdout=subprocess.DEVNULL)
+    folders = [r / "target/shader-probe" for r in roots]
+    for name in INPUTS:
+        if (folders[0] / name).read_bytes() != (folders[1] / name).read_bytes():
+            raise ValueError(f"different inputs for {name}")
+    runs = [[], []]
+    for i in range(args.samples):
+        for index in ((1, 0) if i % 2 else (0, 1)):
+            row = sample(folders[index])
+            if runs[0] and runs[0][0].keys() != row.keys():
+                raise ValueError("the benchmark sets differ")
+            runs[index].append(row)
+    for name in runs[0][0]:
+        before, after = (median(row[name] for row in rows) for rows in runs)
+        print(f"{name} samples={args.samples} baseline_ns={before} current_ns={after} change={100*(after/before-1):+.2f}%")
+
+
+if __name__ == "__main__":
+    main()

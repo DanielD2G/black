@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Compare D3D11 transfers on the local Mac, including the final synchronized readback."""
+from pathlib import Path
+from statistics import median
+import subprocess
+
+root = Path(__file__).resolve().parents[1]
+subprocess.run(["tools/mac-build"], cwd=root, check=True)
+samples = {"direct": [], "staged": []}
+for mode in samples:
+    flags = ["-DBLACK_STAGED"] if mode == "staged" else []
+    subprocess.run(["x86_64-w64-mingw32-gcc", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-fno-tree-vectorize", "-nostdlib", "-Wl,--entry,entry,--no-insert-timestamp",
+                    *flags, "-o", f"target/blit-{mode}.exe", "probes/blit11.c", "-ld3d11", "-lkernel32"],
+                   cwd=root, check=True)
+for trial in range(11):
+    for mode in (reversed(samples) if trial % 2 else samples):
+        result = subprocess.run(["target/mac/release/black", f"target/blit-{mode}.exe"],
+                                cwd=root, capture_output=True, text=True, timeout=30)
+        values = [int(line.split()[1], 16) for line in result.stdout.splitlines()
+                  if line.startswith("returned ")]
+        if result.returncode or len(values) != 1 or values[0] >> 48 != 0xb117:
+            raise SystemExit(result.stderr + result.stdout)
+        if trial:
+            samples[mode].append((values[0] & ((1 << 48) - 1)) / 1e6)
+for mode, durations in samples.items():
+    print(f"{mode} 64 copies + readback, median {median(durations):.3f} ms, "
+          f"min {min(durations):.3f} ms, max {max(durations):.3f} ms")

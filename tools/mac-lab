@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Run a trusted Windows PE and the offscreen Black display receiver in separate Mac processes."""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BUILD = ROOT / "target/mac-lab"
+BLACK = BUILD / "release/black"
+
+
+def session(exe, folder, pad, root, unity=False):
+    output = folder / "guest.log"
+    receiver_env = {}
+    if pad:
+        receiver_env["BLACK_LAB_PAD"] = "1"
+    if "BLACK_LAB_CAPTURE" in os.environ:
+        receiver_env["BLACK_LAB_CAPTURE"] = str(Path(os.environ["BLACK_LAB_CAPTURE"]).resolve())
+    guest_env = {"BLACK_LAB_DIR": str(folder)}
+    if os.environ.get("BLACK_GUEST_DEBUG") == "1":
+        guest_env["BLACK_GUEST_DEBUG"] = "1"
+    if os.environ.get("BLACK_LAB_SINGLE_DISPATCH") == "1":
+        guest_env["BLACK_LAB_SINGLE_DISPATCH"] = "1"
+    if os.environ.get("BLACK_LAB_BUFFERED11") == "1":
+        guest_env["BLACK_LAB_BUFFERED11"] = "1"
+    if os.environ.get("BLACK_LAB_COOPERATIVE12") == "1":
+        guest_env["BLACK_LAB_COOPERATIVE12"] = "1"
+    if os.environ.get("BLACK_LAB_SINGLE_QUERY") == "1":
+        guest_env["BLACK_LAB_SINGLE_QUERY"] = "1"
+    if root:
+        guest_env.update(BLACK_GAME_ROOT=str(root), BLACK_GAME_EXE=str(exe.relative_to(root)))
+    if unity:
+        guest_env.update(
+            BLACK_LOG="recent", BLACK_MAX_BLOCKS="2000000000", BLACK_EXPERIMENTAL_AVX="1",
+            BLACK_GAME_ARGS=(
+                "-force-d3d11 -screen-fullscreen 0 -screen-width 640 -screen-height 360 "
+                r"-logFile C:\Users\Player\AppData\Local\Temp\Black.log"
+            ),
+        )
+    with output.open("wb") as stream:
+        guest = subprocess.Popen([BLACK, exe], cwd=exe.parent, env=guest_env, stdout=stream)
+        receiver = None
+        try:
+            end = time.monotonic() + 60
+            while not (folder / "offer").is_file():
+                if guest.poll() is not None:
+                    raise SystemExit("Guest exited before opening the display")
+                if time.monotonic() >= end:
+                    raise SystemExit("Guest did not open the display")
+                time.sleep(0.005)
+            receiver = subprocess.Popen([BLACK, "--lab-receiver", folder], cwd=folder, env=receiver_env)
+            if guest.wait(timeout=120):
+                raise SystemExit("Black guest failed")
+            if receiver.wait(timeout=10):
+                raise SystemExit("Black display failed")
+        except subprocess.TimeoutExpired as exc:
+            raise SystemExit("Mac lab timed out") from exc
+        finally:
+            for process in (guest, receiver):
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.wait()
+            result = output.read_text()
+            print(result, end="", flush=True)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("exe", type=Path, nargs="?", help="Windows PE (default target/present12.exe)")
+    parser.add_argument("--no-build", action="store_true", help="reuse existing binaries")
+    parser.add_argument("--queries-only", action="store_true", help="expect completed GPU queries without presentation or texture reads")
+    parser.add_argument("--single-query", action="store_true", help="request each query result separately from presentation")
+    parser.add_argument("--readback-only", action="store_true", help="expect staging reads and no presented frames")
+    parser.add_argument("--pad", action="store_true", help="simulate XInput A and left stick in receiver")
+    parser.add_argument("--expect", type=lambda s: int(s, 0), help="expected guest return value")
+    parser.add_argument("--unity-probe", action="store_true", help="run the Unity player from tools/build-unity-probe")
+    parser.add_argument("--game-root", type=Path, help="mount an explicit containing directory for guest data")
+    args = parser.parse_args()
+    if args.readback_only and args.queries_only:
+        parser.error("incompatible display modes")
+    if args.single_query:
+        os.environ["BLACK_LAB_SINGLE_QUERY"] = "1"
+    exe = args.exe.resolve() if args.exe else ROOT / "target/present12.exe"
+    root = args.game_root.resolve() if args.game_root else None
+    if args.unity_probe:
+        if args.queries_only or args.readback_only or args.expect is not None or root:
+            parser.error("Unity probe sets its own game root and expected output")
+        exe = args.exe.resolve() if args.exe else ROOT / "target/unity-probe/Project/Output/BlackProbe.exe"
+        root = exe.parent
+        args.expect = 42 if args.pad else 41
+    if root and not exe.is_relative_to(root):
+        parser.error("guest executable must be within --game-root")
+    if not args.no_build:
+        subprocess.run(["tools/mac-build", "--lab"], cwd=ROOT, check=True)
+        if args.exe is None and not args.unity_probe:
+            subprocess.run(["tools/build-probe", "present12"], cwd=ROOT, check=True)
+    if not BLACK.is_file() or not exe.is_file():
+        parser.error("missing Black or PE executable")
+    with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
+        result = session(exe, Path(tmp), args.pad, root, args.unity_probe)
+    returned = re.findall(r"^returned (0x[0-9a-f]+)$", result, re.M)
+    frame = re.search(r"^display frames=([1-9][0-9]*) ", result, re.M)
+    if args.queries_only:
+        frame = re.search(r"^display frames=(0) fps=0.00 first_us=0 readbacks=0 readback_bytes=0$", result, re.M)
+        if not re.search(r"^query11 objects=\d+ polls=\d+ ready=[1-9]\d* ", result, re.M):
+            raise SystemExit("No completed GPU queries")
+    if args.readback_only:
+        frame = re.search(r"^display frames=(0) fps=0.00 first_us=0 readbacks=[1-9][0-9]* readback_bytes=[1-9][0-9]*$", result, re.M)
+    if not frame or len(returned) != 1:
+        raise SystemExit("Missing guest return or presentation report")
+    expected = args.expect
+    if args.unity_probe and int(frame[1]) < 119:
+        raise SystemExit("Unity stopped before the final update")
+    if args.exe is None and not args.unity_probe:
+        if int(frame[1]) != 1800:
+            raise SystemExit("Unexpected frame count")
+        if expected is None:
+            expected = 0xd1270708 if args.pad else 0xd1200708
+    if expected is not None and int(returned[0], 16) != expected:
+        raise SystemExit(f"Expected {expected:#x}, got {returned[0]}")
+
+
+if __name__ == "__main__":
+    main()

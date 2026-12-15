@@ -1,0 +1,1147 @@
+"""Assemble small DXBC programs for the Windows D3D11 and D3D12 probes."""
+
+from math import sin
+from pathlib import Path
+from struct import pack, unpack
+import sys
+
+only12 = sys.argv[1:2] == ["--d3d12"]
+if only12:
+    del sys.argv[1]
+    if len(sys.argv) != 2:
+        raise SystemExit("expected one D3D12 header path")
+
+
+def words(*values):
+    return pack(f"<{len(values)}I", *values)
+
+
+def checksum(data):
+    # DXBC uses MD5 compression with a length word before the final partial block.
+    mask = (1 << 32) - 1
+    size = len(data)
+    prefix = size & ~63
+    tail = data[prefix:] + b"\x80"
+    padded = data[:prefix]
+    if len(tail) > 56:
+        padded += tail.ljust(64, b"\0")
+        tail = b""
+    padded += words(size * 8) + tail.ljust(56, b"\0") + words(size * 2 + 1)
+    state = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476]
+    shifts = [(7, 12, 17, 22), (5, 9, 14, 20), (4, 11, 16, 23), (6, 10, 15, 21)]
+    for offset in range(0, len(padded), 64):
+        block = unpack("<16I", padded[offset : offset + 64])
+        a, b, c, d = state
+        for i in range(64):
+            phase = i // 16
+            f, k = (
+                ((b & c) | (~b & d), i),
+                ((d & b) | (~d & c), i * 5 + 1),
+                (b ^ c ^ d, i * 3 + 5),
+                (c ^ (b | ~d), i * 7),
+            )[phase]
+            s = shifts[phase][i % 4]
+            value = (a + f + int(abs(sin(i + 1)) * (1 << 32)) + block[k % 16]) & mask
+            rotated = ((value << s) | (value >> (32 - s))) & mask
+            a, b, c, d = d, (b + rotated) & mask, b, c
+        state = [(x + y) & mask for x, y in zip(state, (a, b, c, d))]
+    return words(*state)
+
+
+def signature(elements, inputs):
+    start = 8 + 24 * len(elements)
+    entries = words(len(elements), 8)
+    names = bytearray()
+    for register, (name, system, *lanes) in enumerate(elements):
+        mask = lanes[0] if lanes else 15
+        used = lanes[1] if len(lanes) > 1 and lanes[1] is not None else (mask if inputs else 15 ^ mask)
+        component = lanes[2] if len(lanes) > 2 else (1 if system in (4, 6, 8) else 3)
+        if len(lanes) > 3:
+            register = lanes[3]
+        entries += words(
+            start + len(names), register if name == "SV_Target" else 0, system, component, register, mask | (used << 8)
+        )
+        names += name.encode("ascii") + b"\0"
+    return entries + names + b"\0" * (-len(names) % 4)
+
+
+def instruction(op, *args):
+    return words(op | ((len(args) + 1) << 24), *args)
+
+
+def program(stage, inputs, outputs, code, model=0x40):
+    parts = [
+        (b"ISGN", signature(inputs, True)),
+        (b"OSGN", signature(outputs, False)),
+        (b"SHEX" if model >= 0x50 else b"SHDR", words(stage << 16 | model, 2 + len(code) // 4) + code),
+    ]
+    return container(parts)
+
+
+def container(parts):
+    offsets = []
+    chunks = bytearray()
+    for kind, data in parts:
+        offsets.append(32 + 4 * len(parts) + len(chunks))
+        chunks += kind + words(len(data)) + data
+    length = 32 + 4 * len(parts) + len(chunks)
+    body = words(1, length, len(parts), *offsets) + chunks
+    return b"DXBC" + checksum(body) + body
+
+
+def dst(file, index, mask=15):
+    return (0x100002 | (file << 12) | (mask << 4), index)
+
+
+def src(file, index, swizzle=0xE4):
+    return (0x100006 | (file << 12) | (swizzle << 4), index)
+
+
+def literal(*floats):
+    return (0x4002, *unpack("<4I", pack("<4f", *floats)))
+
+
+TEMP, INPUT, OUTPUT = 0, 1, 2
+MOV, MUL, ADD, RET = 54, 56, 0, 62
+position, color = ("POSITION", 0), ("COLOR", 0)
+color_vs = (
+    1,
+    [position, color],
+    [("SV_Position", 1), color],
+    instruction(95, *dst(INPUT, 0))
+    + instruction(95, *dst(INPUT, 1))
+    + instruction(103, *dst(OUTPUT, 0), 1)
+    + instruction(101, *dst(OUTPUT, 1))
+    + instruction(MOV, *dst(OUTPUT, 0), *src(INPUT, 0))
+    + instruction(MOV, *dst(OUTPUT, 1), *src(INPUT, 1))
+    + instruction(RET),
+)
+color_ps = (
+    0,
+    [color],
+    [("SV_Target", 0)],
+    instruction(98 | (2 << 11), *dst(INPUT, 0))
+    + instruction(101, *dst(OUTPUT, 0))
+    + instruction(104, 1)
+    + instruction(MUL, *dst(TEMP, 0), *src(INPUT, 0), *literal(0.75, 0.5, 1.0, 1.0))
+    + instruction(ADD, *dst(OUTPUT, 0), *src(TEMP, 0), *literal(0.125, 0.25, 0.0, 0.0))
+    + instruction(RET),
+)
+
+texcoord = ("TEXCOORD", 0, 3)
+cb1 = (0x208E46, 1)
+
+
+def packed_pair(split=False):
+    fields = [("RG", 3, 0), ("BLUE", 4, int(split)), ("ALPHA", 8, 0)]
+    inputs = [(name, 0, mask, None, 3, reg) for name, mask, reg in fields]
+    outputs = [(name, 0, mask, None, 3, reg + 1) for name, mask, reg in fields]
+    half_pi = 1.57079632679
+    vs = program(
+        1, [position, color], [("SV_Position", 1), *outputs],
+        instruction(95, *dst(INPUT, 0))
+        + instruction(95, *dst(INPUT, 1))
+        + instruction(103, *dst(OUTPUT, 0), 1)
+        + b"".join(instruction(101, *dst(OUTPUT, reg + 1, mask)) for _, mask, reg in fields)
+        + instruction(104, 2)
+        + instruction(MOV, *dst(OUTPUT, 0), *src(INPUT, 0))
+        + instruction(77, *dst(TEMP, 0, 6), 0xd000, *literal(0, half_pi, half_pi, 0))
+        + instruction(77, 0xd000, *dst(TEMP, 0, 1), *literal(0, 0, 0, 0))
+        + instruction(77, *dst(TEMP, 0, 8), *dst(TEMP, 1, 8), *literal(0, 0, 0, half_pi))
+        + instruction(ADD, *dst(TEMP, 0, 8), *src(TEMP, 0), *src(TEMP, 1))
+        + b"".join(instruction(MUL, *dst(OUTPUT, reg + 1, mask), *src(TEMP, 0), *src(INPUT, 1))
+                   for _, mask, reg in fields)
+        + instruction(RET),
+    )
+    ps = program(
+        0, inputs, [("SV_Target", 0)],
+        b"".join(instruction(98 | (2 << 11), *dst(INPUT, reg, mask)) for _, mask, reg in fields)
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(104, 1)
+        + b"".join(instruction(MOV, *dst(TEMP, 0, mask), *src(INPUT, reg)) for _, mask, reg in fields)
+        + instruction(MUL, *dst(TEMP, 0), *src(TEMP, 0), *literal(.75, .5, 1, 1))
+        + instruction(ADD, *dst(OUTPUT, 0), *src(TEMP, 0), *literal(.125, .25, 0, 0))
+        + instruction(RET),
+    )
+    return vs, ps
+
+
+material_vs = program(
+    1,
+    [position, texcoord],
+    [("SV_Position", 1), texcoord],
+    instruction(89, *cb1, 1)
+    + instruction(95, *dst(INPUT, 0))
+    + instruction(95, *dst(INPUT, 1, 3))
+    + instruction(103, *dst(OUTPUT, 0), 1)
+    + instruction(101, *dst(OUTPUT, 1, 3))
+    + instruction(MUL, *dst(OUTPUT, 0), *src(INPUT, 0), *cb1, 0)
+    + instruction(MOV, *dst(OUTPUT, 1, 3), *src(INPUT, 1, 0x04))
+    + instruction(RET),
+)
+
+
+def array_sample(explicit):
+    sample = (*dst(OUTPUT, 0), *src(TEMP, 0), *src(7, 3), 0x106000, 2)
+    operation = (
+        instruction(72, *sample, 0x208FF6, 1, 0)
+        if explicit else
+        instruction(69 | (1 << 31), (8 << 6) | 2, *sample)
+    )
+    return program(
+        0,
+        [texcoord],
+        [("SV_Target", 0)],
+        instruction(89, *cb1, 2)
+        + instruction(90, 0x106000, 2)
+        + instruction(88 | (8 << 11), 0x107000, 3, 0x5555)
+        + instruction(98 | (2 << 11), *dst(INPUT, 0, 3))
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(104, 1)
+        + instruction(MOV, *dst(TEMP, 0, 3), *src(INPUT, 0))
+        + instruction(MOV, *dst(TEMP, 0, 4), *cb1, 0)
+        + operation
+        + instruction(RET),
+        model=0x50,
+    )
+
+
+def textured(explicit=False, cube=False):
+    coordinate = (*cb1, 0) if cube else src(INPUT, 0, 0x04)
+    sample = (*dst(TEMP, 0), *coordinate, *src(7, 3), 0x106000, 2)
+    return program(
+        0,
+        [texcoord],
+        [("SV_Target", 0)],
+        instruction(89, *cb1, 2)
+        + instruction(90, 0x106000, 2)
+        + instruction(88 | ((6 if cube else 3) << 11), 0x107000, 3, 0x5555)
+        + instruction(98 | (2 << 11), *dst(INPUT, 0, 3))
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(104, 1)
+        + (instruction(72, *sample, 0x4001, 0) if explicit else instruction(69, *sample))
+        + (instruction(MOV, *dst(OUTPUT, 0), *src(TEMP, 0)) if cube else
+           instruction(50, *dst(OUTPUT, 0), *src(TEMP, 0), *cb1, 1, *cb1, 0))
+        + instruction(RET),
+    )
+
+
+def sample_mode(gradient, dimension=3):
+    sample = (*dst(OUTPUT, 0), *src(TEMP, 0), *src(7, 3), 0x106000, 2)
+    if gradient:
+        coordinate = (instruction(MOV, *dst(TEMP, 0, 3), *src(INPUT, 0)) if dimension == 3 else
+                      instruction(MOV, *dst(TEMP, 0), *cb1, 0))
+        operation = instruction(73 | (1 << 31), (dimension << 6) | 2, *sample, *cb1, 0, *cb1, 1)
+    else:
+        coordinate = instruction(MUL, *dst(TEMP, 0, 3), *src(INPUT, 0), *cb1, 1)
+        operation = instruction(74, *sample, 0x20800A, 1, 0)
+    return program(
+        0,
+        [texcoord],
+        [("SV_Target", 0)],
+        instruction(89, *cb1, 2)
+        + instruction(90, 0x106000, 2)
+        + instruction(88 | (dimension << 11), 0x107000, 3, 0x5555)
+        + instruction(98 | (2 << 11), *dst(INPUT, 0, 3))
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(104, 1)
+        + coordinate
+        + operation
+        + instruction(RET),
+        model=0x50 if gradient else 0x40,
+    )
+
+
+def line_sample(opcode):
+    args = (*dst(OUTPUT, 0), *src(INPUT, 0), *src(7, 0), 0x106000, 0)
+    if opcode == 73:
+        args += (*literal(0, 64, 0, 0), *literal(1 / 32, 64, 0, 0))
+    elif opcode in (72, 74):
+        args += (0x4001, 0x3f800000)
+    return program(
+        0, [texcoord], [("SV_Target", 0)],
+        instruction(90, 0x106000, 0)
+        + instruction(88 | (2 << 11), 0x107000, 0, 0x5555)
+        + instruction(98 | (2 << 11), *dst(INPUT, 0, 1))
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(opcode | (1 << 31), (2 << 6) | 2, *args)
+        + instruction(RET),
+        model=0x50,
+    )
+
+
+def modified(modifier, operand):
+    return (operand[0] | 1 << 31, 1 | modifier << 6, *operand[1:])
+
+
+def math_pixel(*operations):
+    return program(
+        0,
+        [color],
+        [("SV_Target", 0)],
+        instruction(98 | (2 << 11), *dst(INPUT, 0))
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(104, 4)
+        + b"".join(operations)
+        + instruction(RET),
+        model=0x50,
+    )
+
+
+def uint_vertex():
+    return program(
+        1, [position, ("RG", 0, 3, None, 1), ("BLUE", 0, 1, None, 1), ("KEY", 0, 1, None, 1)],
+        [("SV_Position", 1), color, ("TAG", 0, 1, None, 1)],
+        instruction(95, *dst(INPUT, 0))
+        + instruction(95, *dst(INPUT, 1, 3))
+        + instruction(95, *dst(INPUT, 2, 1))
+        + instruction(95, *dst(INPUT, 3, 1))
+        + instruction(103, *dst(OUTPUT, 0), 1)
+        + instruction(101, *dst(OUTPUT, 1))
+        + instruction(101, *dst(OUTPUT, 2, 1))
+        + instruction(104, 1)
+        + instruction(MOV, *dst(OUTPUT, 0), *src(INPUT, 0))
+        + instruction(85, *dst(TEMP, 0, 3), *src(INPUT, 1), 0x4001, 23)
+        + instruction(85, *dst(TEMP, 0, 4), 0x10100a, 2, 0x4001, 23)
+        + instruction(85, *dst(TEMP, 0, 8), 0x10100a, 3, 0x4001, 23)
+        + instruction(86, *dst(TEMP, 0), *src(TEMP, 0))
+        + instruction(MUL, *dst(OUTPUT, 1), *src(TEMP, 0), *literal(*([1 / 127] * 4)))
+        + instruction(MOV, *dst(OUTPUT, 2, 1), 0x10100a, 3)
+        + instruction(RET),
+    )
+
+
+def switch_pixel(key):
+    def arm(value):
+        label = instruction(10) if value is None else instruction(6, 0x4001, value)
+        source = src(TEMP, 0) if key == value else literal(1, 0, 1, 1)
+        return label + instruction(MOV, *dst(OUTPUT, 0), *source) + instruction(RET)
+
+    return program(
+        0, [color, ("TAG", 0, 1, None, 1)], [("SV_Target", 0)],
+        instruction(98 | (2 << 11), *dst(INPUT, 0))
+        + instruction(98 | (1 << 11), *dst(INPUT, 1, 1))
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(104, 2)
+        + instruction(MUL, *dst(TEMP, 0), *src(INPUT, 0), *literal(0.75, 0.5, 1, 1))
+        + instruction(ADD, *dst(TEMP, 0), *src(TEMP, 0), *literal(0.125, 0.25, 0, 0))
+        + instruction(87, *dst(TEMP, 1, 1), 0x10100a, 1, 0x4001, 0x3f800000 ^ (key or 7))
+        + instruction(76, 0x10000a, 1)
+        + arm(0x80000000) + arm(0xffffffff) + arm(None)
+        + instruction(23) + instruction(RET),
+    )
+
+
+def scan_pixel(packed, bits, expected):
+    def store(i):
+        return dst(TEMP, i // 4, 1 << (i % 4))
+
+    def read(i):
+        return 0x10000a + 16 * (i % 4), i // 4
+
+    # Scan word zero with an unaligned start, then consume one set bit per outer pass.
+    return math_pixel(
+        instruction(MOV, *store(0), 0x4001, packed),
+        instruction(MOV, *store(1), 0x4001, 0),
+        instruction(MOV, *store(3), 0x4001, 0),
+        instruction(42, *store(11), 0x4001, 0x80000000, 0x4001, 63),
+        instruction(48),
+        instruction(85, *store(2), *read(0), 0x4001, 16),
+        instruction(MOV, *store(4), *read(1)),
+        instruction(MOV, *store(5), *read(0)),
+        instruction(48),
+        instruction(32, *store(6), *read(4), 0x4001, 0),
+        instruction(1, *store(7), *read(5), 0x4001, 65535),
+        instruction(80, *store(7), *read(2), *read(7)),
+        instruction(1, *store(6), *read(6), *read(7)),
+        instruction(3, *read(6)),
+        instruction(85, *store(8), *read(5), 0x4001, 5),
+        instruction(1, *store(8), *read(8), 0x4001, 2047),
+        instruction(30, *store(8), *read(8), 0x4001, 0xffffffff),
+        instruction(42, *store(8), *read(8), 0x4001, 31),
+        instruction(41, *store(9), 0x4001, 0xffffffff, *read(5)),
+        instruction(1, *store(9), *read(9), *read(8)),
+        instruction(1, *store(4), *read(9), 0x4001, bits),
+        instruction(30, *store(8), *read(5), 0x4001, 32),
+        instruction(1, *store(5), *read(8), 0x4001, 0xffffffe0),
+        instruction(22),
+        instruction(MOV, *store(0), *read(5)),
+        instruction(3, *read(4)),
+        instruction(40, *store(8), *read(4)),
+        instruction(1, *store(8), *read(8), *read(4)),
+        instruction(86, *store(8), *read(8)),
+        instruction(85, *store(8), *read(8), 0x4001, 23),
+        instruction(30, *store(8), *read(8), 0x4001, 0xffffff81),
+        instruction(41, *store(8), 0x4001, 1, *read(8)),
+        instruction(87, *store(1), *read(4), *read(8)),
+        instruction(30, *store(3), *read(3), 0x8010003a, 0x41, 2),
+        instruction(22),
+        instruction(32, *store(3), *read(3), 0x4001, expected),
+        instruction(MUL, *dst(TEMP, 1), *src(INPUT, 0), *literal(0.75, 0.5, 1, 1)),
+        instruction(ADD, *dst(TEMP, 1), *src(TEMP, 1), *literal(0.125, 0.25, 0, 0)),
+        instruction(55, *dst(OUTPUT, 0), *read(3), *src(TEMP, 1), *literal(1, 0, 1, 1)),
+    )
+
+
+def counted_pixel(dynamic):
+    limit = (0x208006, 1, 0) if dynamic else (0x4001, 2)
+    return program(
+        0, [color], [("SV_Target", 0)],
+        (instruction(89, *cb1, 1) if dynamic else b"")
+        + instruction(98 | (2 << 11), *dst(INPUT, 0))
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(104, 2)
+        + instruction(MOV, *dst(TEMP, 0, 4), 0x4001, 0xfffffffe)
+        + instruction(MOV, *dst(TEMP, 1), 0x4001, 0)
+        + instruction(48)
+        + instruction(33, *dst(TEMP, 0, 8), *src(TEMP, 0, 0xaa), *limit)
+        + instruction(3 | (1 << 18), 0x10003a, 0)
+        + instruction(ADD, *dst(TEMP, 1), *src(TEMP, 1), *src(INPUT, 0))
+        + instruction(30, *dst(TEMP, 0, 4), *src(TEMP, 0, 0xaa), 0x4001, 1)
+        + instruction(22)
+        + instruction(MUL, *dst(TEMP, 1), *src(TEMP, 1), *literal(.1875, .125, .25, .25))
+        + instruction(ADD, *dst(OUTPUT, 0), *src(TEMP, 1), *literal(.125, .25, 0, 0))
+        + instruction(RET),
+    )
+
+
+def arithmetic_fixtures():
+    # These programs produce the reference triangle's interpolated color.
+    v = src(INPUT, 0)
+    w = src(INPUT, 0, 0xff)
+    out = dst(OUTPUT, 0)
+    zero = (0x4001, 0)
+    a, b = literal(0.75, 0.5, 1, 1), literal(0.125, 0.25, 0, 0)
+    sat = 1 << 13
+    nan = float("nan")
+    return {
+        "indexed_ps": math_pixel(
+            instruction(105, 3, 2, 1),
+            instruction(MOV, 0x203012, 3, 0, 0x4001, 0),
+            instruction(MOV, 0x203012, 3, 1, 0x4001, 0x3F400000),
+            instruction(28, *dst(TEMP, 0, 1), *w),
+            instruction(41, *dst(TEMP, 0, 1), *src(TEMP, 0, 0), 0x4001, 33),
+            instruction(27, *dst(TEMP, 1, 1), *literal(-1.75, 0, 0, 0)),
+            instruction(30, *dst(TEMP, 0, 1), *src(TEMP, 0, 0), *src(TEMP, 1, 0)),
+            instruction(13, 0x10000A, 0),
+            instruction(MOV, *dst(TEMP, 2), *a),
+            instruction(MOV, *dst(TEMP, 2, 1), 0x420300A, 3, 0x10000A, 0),
+            instruction(50, *out, *v, *src(TEMP, 2), *b),
+        ),
+        "dot_ps": math_pixel(
+            instruction(MOV, *dst(TEMP, 0, 3), *v),
+            instruction(MOV, *dst(TEMP, 0, 12), *v),
+            instruction(15, *dst(OUTPUT, 0, 1), *src(TEMP, 0, 0x6c), *literal(.75, .125, 2, 2)),
+            instruction(16, *dst(OUTPUT, 0, 2), *src(TEMP, 0, 0x34), *literal(0, .5, .25, 2)),
+            instruction(17, *dst(TEMP, 1, 4), *src(TEMP, 0), *literal(0, 0, 1, 0)),
+            instruction(MUL, *dst(TEMP, 2, 8), *w, *literal(0, 0, 0, 4)),
+            instruction(68, *dst(TEMP, 2, 4), *src(TEMP, 2, 0xff)),
+            instruction(75, *dst(TEMP, 2, 8), *src(TEMP, 2)),
+            instruction(14, *dst(TEMP, 1, 4), *src(TEMP, 1), *src(TEMP, 2)),
+            instruction(50 | sat, *dst(OUTPUT, 0, 4), *src(TEMP, 1), *src(TEMP, 2), *zero),
+            instruction(129, *dst(TEMP, 2, 8), *src(TEMP, 2)),
+            instruction(ADD, *dst(OUTPUT, 0, 8), *src(TEMP, 2), *src(TEMP, 2, 0xaa)),
+        ),
+        "float_ps": math_pixel(
+            instruction(MOV, *dst(TEMP, 0), *modified(3, v)),
+            instruction(50, *dst(TEMP, 0), *modified(2, src(TEMP, 0)), *a, *b),
+            instruction(47, *dst(TEMP, 1), *src(TEMP, 0)),
+            instruction(25, *dst(TEMP, 0), *src(TEMP, 1)),
+            instruction(26, *dst(TEMP, 1, 1), *literal(-1.5, 0, 0, 0)),
+            instruction(64, *dst(TEMP, 1, 2), *literal(0, 2.5, 0, 0)),
+            instruction(65, *dst(TEMP, 1, 4), *literal(0, 0, -1.5, 0)),
+            instruction(66, *dst(TEMP, 1, 8), *literal(0, 0, 0, .5)),
+            instruction(67, *dst(TEMP, 2), *literal(-1.9, 2.9, -2.9, 1.9)),
+            instruction(MOV, *dst(TEMP, 2, 1), *literal(.5, 0, 0, 0)),
+            instruction(ADD, *dst(TEMP, 1), *src(TEMP, 1), *modified(1, src(TEMP, 2))),
+            instruction(51, *dst(TEMP, 0), *src(TEMP, 0), *literal(1, nan, 1, 1)),
+            instruction(52, *dst(TEMP, 0), *literal(0, 0, nan, 0), *src(TEMP, 0)),
+            instruction(MOV | sat, *dst(TEMP, 2), *literal(nan, -1, 0, 2)),
+            instruction(ADD, *dst(TEMP, 1), *src(TEMP, 1), *src(TEMP, 2)),
+            instruction(ADD | sat, *out, *src(TEMP, 0), *src(TEMP, 1)),
+        ),
+        "mask_ps": math_pixel(
+            instruction(50, *dst(TEMP, 0), *v, *a, *b),
+            instruction(24, *dst(TEMP, 1), *w, *literal(1, nan, 1, 2)),
+            instruction(57, *dst(TEMP, 2), *w, *literal(1, nan, 1, 2)),
+            instruction(1, *dst(TEMP, 1), *src(TEMP, 1), *src(TEMP, 0)),
+            instruction(1, *dst(TEMP, 2), *src(TEMP, 2), *src(TEMP, 0)),
+            instruction(60, *dst(TEMP, 0), *src(TEMP, 1), *src(TEMP, 2)),
+            instruction(29, *dst(TEMP, 1), *w, *literal(1, nan, 1, 2)),
+            instruction(49, *dst(TEMP, 2), *w, *literal(1, 2, nan, 2)),
+            instruction(87, *dst(TEMP, 3), *src(TEMP, 1), *src(TEMP, 2)),
+            instruction(59, *dst(TEMP, 3), *src(TEMP, 3)),
+            instruction(55, *dst(TEMP, 0), *src(TEMP, 3), *zero, *src(TEMP, 0)),
+            instruction(55, *dst(TEMP, 2), 0x4002, 0x80000000, 0, 1, 0, *src(TEMP, 0), *zero),
+            instruction(55, *out, *src(TEMP, 1), *src(TEMP, 2), *src(TEMP, 0)),
+        ),
+    }
+
+
+def blit_vertex(swap):
+    pos, uv = (1, 0) if swap else (0, 1)
+    return program(
+        1,
+        [texcoord, position] if swap else [position, texcoord],
+        [texcoord, ("SV_Position", 1)] if swap else [("SV_Position", 1), texcoord],
+        instruction(95, *dst(INPUT, pos))
+        + instruction(95, *dst(INPUT, uv, 3))
+        + instruction(103, *dst(OUTPUT, pos), 1)
+        + instruction(101, *dst(OUTPUT, uv, 3))
+        + instruction(MOV, *dst(OUTPUT, pos), *src(INPUT, pos))
+        + instruction(MOV, *dst(OUTPUT, uv, 3), *src(INPUT, uv))
+        + instruction(RET),
+    )
+
+
+def compute(volume):
+    # Read the adjacent lane's red value after all 64 threads have written.
+    code = (
+        instruction(156 | ((5 if volume else 3) << 11), 0x11E000, 0, 0x5555)
+        + instruction(95, 0x20072)
+        + instruction(95, 0x24000)
+        + instruction(104, 2)
+        + instruction(160, 0x11F000, 0, 4, 64)
+        + instruction(155, *((4, 4, 4) if volume else (8, 8, 1)))
+        + instruction(31 | (128 << 11), 0x4001, 0)
+        + instruction(RET)
+        + instruction(21)
+        + instruction(1, *dst(TEMP, 1, 1), 0x2400A, 0x4001, 3)
+        + instruction(76, 0x10000A, 1)
+    )
+    for i in range(4):
+        code += (
+            instruction(6, 0x4001, i)
+            + instruction(MOV, *dst(TEMP, 0), *literal(i & 1, i >> 1, 0, 1))
+            + instruction(2)
+        )
+    code += (
+        instruction(10)
+        + instruction(MOV, *dst(TEMP, 0), *literal(0, 0, 0, 0))
+        + instruction(2)
+        + instruction(23)
+        + instruction(168, *dst(31, 0, 1), 0x2400A, 0x4001, 0, 0x10000A, 0)
+        + instruction(190 | (3 << 11))
+        + instruction(87, *dst(TEMP, 1, 1), 0x2400A, 0x4001, 1)
+        + instruction(167, *dst(TEMP, 0, 1), 0x10000A, 1, 0x4001, 0, 0x11F006, 0)
+        + instruction(1, *dst(TEMP, 1, 1), 0x2002A if volume else 0x2001A, 0x4001, 1)
+        + instruction(31 | (128 << 11), 0x10000A, 1)
+        + instruction(MOV, *dst(TEMP, 0, 4), 0x4001, 0x3F800000)
+        + instruction(21)
+        + instruction(164, *dst(30, 0), 0x20A46, *src(TEMP, 0))
+        + instruction(RET)
+    )
+    return program(5, [], [], code, model=0x50)
+
+
+def depth_samples(samples):
+    def fetch(reg, index, coord=src(TEMP, 0)):
+        return instruction(46, *dst(TEMP, reg), *coord, *src(7, 0), 0x4001, index)
+    code = (
+        instruction(88 | ((4 | (samples << 5)) << 11), 0x107000, 0, 0x5555)
+        + instruction(100 | (4 << 11), *dst(INPUT, 0, 3), 1)
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(104, 4)
+        + instruction(27, *dst(TEMP, 0, 3), *src(INPUT, 0))
+        + fetch(1, 0)
+        + instruction(MOV, *dst(OUTPUT, 0, 1), 0x10000a, 1)
+    )
+    for i in range(1, samples):
+        code += fetch(2, i) + instruction(ADD, *dst(TEMP, 1, 1), 0x10000a, 1, 0x10000a, 2)
+    code += (
+        instruction(MUL, *dst(OUTPUT, 0, 2), 0x10000a, 1, *literal(*([1 / samples] * 4)))
+        + instruction(MOV, *dst(OUTPUT, 0, 4), 0x10000a, 2)
+        + fetch(2, samples)
+        + fetch(3, 0, (0x4002, 0xffffffff, 0, 0, 0))
+        + instruction(ADD, *dst(TEMP, 1, 1), 0x10000a, 2, 0x10000a, 3)
+        + instruction(24, *dst(TEMP, 1, 1), 0x10000a, 1, 0x4001, 0)
+        + instruction(55, *dst(OUTPUT, 0, 8), 0x10000a, 1, 0x4001, 0x3f800000, 0x4001, 0)
+        + instruction(RET)
+    )
+    return program(0, [("SV_Position", 1, 15, 3)], [("SV_Target", 0)], code)
+
+
+def cube_shadow(directions, gather=False):
+    return program(
+        0, [], [("SV_Target", 0)],
+        instruction(90 | (1 << 11), 0x106000, 0)
+        + instruction(88 | (6 << 11), 0x107000, 0, 0x5555)
+        + instruction(101, *dst(OUTPUT, 0))
+        + b"".join(instruction(126 if gather else 71, *dst(OUTPUT, 0, 1 << i),
+                               *literal(*direction, 0), 0x107006, 0,
+                               0x10600a if gather else 0x106000, 0, 0x4001, 0x3f000000)
+                   for i, direction in enumerate(directions))
+        + instruction(RET),
+        model=0x50 if gather else 0x40,
+    )
+
+
+def mrt(model):
+    return program(
+        0, [], [("SV_Target", 0)] * 4,
+        b"".join(instruction(101, *dst(OUTPUT, i)) for i in range(4))
+        + b"".join(instruction(MOV, *dst(OUTPUT, i), *literal(*value))
+                   for i, value in enumerate([(1, 0, 0, 1), (0, 1, 0, 1), (0, 0, 1, 1), (1, 1, 0, 1)]))
+        + instruction(RET),
+        model=model,
+    )
+
+
+programs = {
+    "gather_cube_xy": cube_shadow([(1,0,0), (-1,0,0), (0,1,0), (0,-1,0)], True),
+    "gather_cube_zx": cube_shadow([(0,0,1), (0,0,-1), (1,0,0), (-1,0,0)], True),
+    "gather_ps": program(
+        0, [], [("SV_Target", 0)],
+        instruction(90, 0x106000, 2)
+        + instruction(88 | (3 << 11), 0x107000, 3, 0x5555)
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(109 | (1 << 31), (1 << 31) | (3 << 6) | 2, (0x5555 << 6) | 3,
+                      *dst(OUTPUT, 0), *literal(.5, .5, 0, 0), *src(7, 3, 0x1b), 0x10602a, 2)
+        + instruction(RET),
+        model=0x50,
+    ),
+    "cube_shadow_xy": cube_shadow([(1,0,0), (-1,0,0), (0,1,0), (0,-1,0)]),
+    "cube_shadow_zx": cube_shadow([(0,0,1), (0,0,-1), (1,0,0), (-1,0,0)]),
+    "tile_cs": compute(False),
+    "filter_cs": program(
+        5, [], [],
+        instruction(89, 0x208E46, 0, 1)
+        + instruction(90, 0x106000, 0)
+        + instruction(88 | (3 << 11), 0x107000, 0, 0x5555)
+        + instruction(156 | (3 << 11), 0x11E000, 0, 0x5555)
+        + instruction(95, 0x20072)
+        + instruction(104, 1)
+        + instruction(155, 8, 8, 1)
+        + instruction(86, *dst(TEMP, 0, 3), 0x20046)
+        + instruction(50, *dst(TEMP, 0, 3), *src(TEMP, 0), 0x208E46, 0, 0, 0x208EE6, 0, 0)
+        + instruction(72, *dst(TEMP, 0), *src(TEMP, 0), *src(7, 0), 0x106000, 0, 0x4001, 0)
+        + instruction(164, *dst(30, 0), 0x20A46, *src(TEMP, 0, 0xC6))
+        + instruction(RET),
+        model=0x50,
+    ),
+    "volume_cs": compute(True),
+    "structured_vs": program(
+        1, [("SV_VertexID", 6, 1)], [("SV_Position", 1), color],
+        instruction(106 | (1 << 11))
+        + instruction(162, 0x107000, 0, 20)
+        + instruction(162, 0x107000, 1, 4)
+        + instruction(96, *dst(INPUT, 0, 1), 6)
+        + instruction(103, *dst(OUTPUT, 0), 1)
+        + instruction(101, *dst(OUTPUT, 1))
+        + instruction(104, 2)
+        + instruction(78, *dst(TEMP, 0, 1), *dst(TEMP, 1, 1), 0x10100a, 0, 0x4001, 3)
+        + instruction(0x800000a7, 0x8000a302, 0x199983, *dst(OUTPUT, 0), 0x10000a, 1, 0x4001, 0, *src(7, 0))
+        + instruction(167, *dst(OUTPUT, 1, 1), 0x10000a, 0, 0x4001, 0, *src(7, 1, 0))
+        + instruction(167, *dst(OUTPUT, 1, 2), 0x10000a, 1, 0x4001, 16, *src(7, 0, 0))
+        + instruction(167, *dst(OUTPUT, 1, 4), 0x4001, 1, 0x4001, 0, *src(7, 1, 0))
+        + instruction(78, *dst(TEMP, 0, 1), 0xd000, 0x10100a, 0, 0x4001, 0)
+        + instruction(167, *dst(OUTPUT, 1, 8), 0x10000a, 0, 0x4001, 0, *src(7, 1, 0))
+        + instruction(RET),
+        model=0x50,
+    ),
+    "structured_ps": program(
+        0, [color], [("SV_Target", 0)],
+        instruction(98 | (2 << 11), *dst(INPUT, 0))
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(MOV, *dst(OUTPUT, 0), *src(INPUT, 0))
+        + instruction(RET),
+    ),
+    "vertexid_vs": program(
+        1, [("SV_VertexID", 6, 1)], [("SV_Position", 1), color],
+        instruction(96, *dst(INPUT, 0, 1), 6)
+        + instruction(103, *dst(OUTPUT, 0), 1)
+        + instruction(101, *dst(OUTPUT, 1))
+        + instruction(104, 1)
+        # Bits 0 and 1 position a full-screen triangle. Bit 2 selects green instead of red.
+        + instruction(1, *dst(TEMP, 0, 7), *src(INPUT, 0, 0), 0x4002, 1, 2, 4, 0)
+        + instruction(86, *dst(TEMP, 0, 7), *src(TEMP, 0))
+        + instruction(50, *dst(OUTPUT, 0, 3), *src(TEMP, 0), *literal(4, -2, 0, 0), *literal(-1, 1, 0, 0))
+        + instruction(MOV, *dst(OUTPUT, 0, 12), *literal(0, 0, 0, 1))
+        + instruction(50, *dst(OUTPUT, 1), *src(TEMP, 0, 0xaa), *literal(-0.25, 0.25, 0, 0), *literal(1, 0, 0, 1))
+        + instruction(RET),
+        model=0x50,
+    ),
+    "instance_vs": program(
+        1, [position, color, ("SV_InstanceID", 8, 1)], [("SV_Position", 1), color],
+        instruction(95, *dst(INPUT, 0))
+        + instruction(95, *dst(INPUT, 1))
+        + instruction(96, *dst(INPUT, 2, 1), 8)
+        + instruction(103, *dst(OUTPUT, 0), 1)
+        + instruction(101, *dst(OUTPUT, 1))
+        + instruction(MOV, *dst(OUTPUT, 0, 14), *src(INPUT, 0))
+        + instruction(ADD, *dst(OUTPUT, 0, 1), *src(INPUT, 0), *src(INPUT, 1, 0xaa))
+        + instruction(MOV, *dst(OUTPUT, 1, 11), *src(INPUT, 1))
+        + instruction(86, *dst(OUTPUT, 1, 4), *src(INPUT, 2, 0))
+        + instruction(RET),
+        model=0x50,
+    ),
+    "atomic_ps": program(
+        0, [], [("SV_Target", 0)],
+        instruction(158, 0x11e000, 1, 16)
+        + instruction(158, 0x11e000, 2, 4)
+        + instruction(158, 0x11e000, 4, 16)
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(104, 2)
+        + instruction(167, *dst(TEMP, 1), 0x4001, 0, 0x4001, 0, *src(30, 4))
+        + instruction(180, *dst(TEMP, 0, 1), 0x11e000, 2, 0x4002, 0, 0, 0, 0, 0x4001, 1)
+        + instruction(168, *dst(30, 1), 0x10000a, 0, 0x4001, 0, *src(TEMP, 1))
+        + instruction(173, 0x11e000, 2, 0x4002, 1, 0, 0, 0, 0x4001, 1)
+        + instruction(173, 0x11e000, 2, 0x4002, 64, 0, 0, 0, 0x4001, 1)
+        + instruction(168, *dst(30, 1), 0x4001, 0x40000000, 0x4001, 0, *literal(0, 0, 0, 0))
+        + instruction(MOV, *dst(OUTPUT, 0), *src(TEMP, 1))
+        + instruction(RET),
+        model=0x50,
+    ),
+    "buffer_read_ps": program(
+        0, [("SV_Position", 1, 15, 3)], [("SV_Target", 0)],
+        instruction(162, 0x107000, 0, 4)
+        + instruction(162, 0x107000, 1, 16)
+        + instruction(100 | (4 << 11), *dst(INPUT, 0, 3), 1)
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(104, 2)
+        + instruction(27, *dst(TEMP, 0, 1), *src(INPUT, 0))
+        + instruction(167, *dst(OUTPUT, 0, 7), 0x10000a, 0, 0x4001, 0, *src(7, 1))
+        + instruction(167, *dst(TEMP, 1, 8), 0x10000a, 0, 0x4001, 0, *src(7, 0, 0))
+        + instruction(86, *dst(TEMP, 1, 8), *src(TEMP, 1))
+        + instruction(MUL, *dst(OUTPUT, 0, 8), *src(TEMP, 1), *literal(0, 0, 0, 1/255))
+        + instruction(RET),
+        model=0x50,
+    ),
+    "pixelstore_ps": program(
+        0, [("SV_Position", 1, 15, 3)], [("SV_Target", 0)],
+        instruction(156 | (3 << 11), 0x11e000, 1, 0x5555)
+        + instruction(100 | (4 << 11), *dst(INPUT, 0, 3), 1)
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(104, 2)
+        + instruction(50, *dst(TEMP, 0, 3), *src(INPUT, 0), *literal(2, 1, 0, 0), *literal(-1, 0, 0, 0))
+        + instruction(27, *dst(TEMP, 0, 3), *src(TEMP, 0))
+        + instruction(50, *dst(TEMP, 1), *src(INPUT, 0, 0x55), *literal(-1, 1, 0, 0), *literal(32.5, -31.5, 0, 1))
+        + instruction(164, *dst(30, 1), *src(TEMP, 0), *src(TEMP, 1))
+        + instruction(MOV, *dst(OUTPUT, 0), *literal(0, 0, 1, 1))
+        + instruction(RET),
+        model=0x50,
+    ),
+    "position_ps": program(
+        0, [("SV_Position", 1, 15, 3), ("COLOR", 0, 15, 12)], [("SV_Target", 0)],
+        instruction(100 | (4 << 11), *dst(INPUT, 0, 3), 1)
+        + instruction(98 | (2 << 11), *dst(INPUT, 1, 12))
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(MUL, *dst(OUTPUT, 0, 3), *src(INPUT, 0), *literal(1/128, 1/96, 0, 0))
+        + instruction(MOV, *dst(OUTPUT, 0, 12), *src(INPUT, 1))
+        + instruction(RET),
+        model=0x50,
+    ),
+    "unused_vs": program(
+        1, [position, color, ("TEXCOORD", 0, 15, 0)], [("SV_Position", 1), color],
+        instruction(95, *dst(INPUT, 0))
+        + instruction(95, *dst(INPUT, 1))
+        + instruction(103, *dst(OUTPUT, 0), 1)
+        + instruction(101, *dst(OUTPUT, 1))
+        + instruction(MUL, *dst(OUTPUT, 0), *src(INPUT, 0), *literal(1, 1, 1, 1))
+        + instruction(MOV, *dst(OUTPUT, 1), *src(INPUT, 1))
+        + instruction(RET),
+        model=0x50,
+    ),
+    "grid_vs": program(
+        1, [position, color], [("SV_Position", 1), color],
+        instruction(95, *dst(INPUT, 0))
+        + instruction(95, *dst(INPUT, 1))
+        + instruction(103, *dst(OUTPUT, 0), 1)
+        + instruction(101, *dst(OUTPUT, 1))
+        + instruction(ADD, *dst(OUTPUT, 0, 3), *src(INPUT, 0), *src(INPUT, 1))
+        + instruction(MOV, *dst(OUTPUT, 0, 12), *src(INPUT, 0))
+        + instruction(MOV, *dst(OUTPUT, 1, 3), *src(INPUT, 1, 0xee))
+        + instruction(MOV, *dst(OUTPUT, 1, 12), *literal(0, 0, 0, 1))
+        + instruction(RET),
+    ),
+    "instance_ps": program(
+        0, [color], [("SV_Target", 0)],
+        instruction(98 | (2 << 11), *dst(INPUT, 0))
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(MOV, *dst(OUTPUT, 0), *src(INPUT, 0))
+        + instruction(RET),
+    ),
+    "blit_vs": blit_vertex(False),
+    "swap_vs": blit_vertex(True),
+    "blit_ps": program(
+        0, [texcoord], [("SV_Target", 0)],
+        instruction(90, 0x106000, 0)
+        + instruction(88 | (3 << 11), 0x107000, 0, 0x5555)
+        + instruction(98 | (2 << 11), *dst(INPUT, 0, 3))
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(69, *dst(OUTPUT, 0), *src(INPUT, 0), *src(7, 0), 0x106000, 0)
+        + instruction(RET),
+    ),
+    "line_ps": line_sample(69),
+    "line_gradient_ps": line_sample(73),
+    "volume_ps": program(
+        0, [texcoord], [("SV_Target", 0)],
+        instruction(90, 0x106000, 0)
+        + instruction(88 | (5 << 11), 0x107000, 0, 0x5555)
+        + instruction(98 | (2 << 11), *dst(INPUT, 0, 3))
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(69 | (1 << 31), (5 << 6) | 2, *dst(OUTPUT, 0),
+                      *src(INPUT, 0, 0x04), *src(7, 0), 0x106000, 0)
+        + instruction(RET),
+        model=0x50,
+    ),
+    "mrt11_ps": mrt(0x40),
+    "mrt12_ps": mrt(0x50),
+    "red11_ps": program(
+        0, [], [("SV_Target", 0, 1)],
+        instruction(101, *dst(OUTPUT, 0, 1))
+        + instruction(MOV, *dst(OUTPUT, 0, 1), *literal(1, 0, 0, 0))
+        + instruction(RET),
+    ),
+    "solid_ps": program(
+        0, [], [("SV_Target", 0)],
+        instruction(101, *dst(OUTPUT, 0))
+        + instruction(MOV, *dst(OUTPUT, 0), *literal(1, 1, 0, 1))
+        + instruction(RET),
+    ),
+    "sample12_ps": program(
+        0, [texcoord], [("SV_Target", 0)],
+        instruction(89, 0x208E46, 0, 1)
+        + instruction(90, 0x106000, 0)
+        + instruction(88 | (3 << 11), 0x107000, 0, 0x5555)
+        + instruction(98 | (2 << 11), *dst(INPUT, 0, 3))
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(104, 1)
+        + instruction(69, *dst(TEMP, 0), *src(INPUT, 0), *src(7, 0), 0x106000, 0)
+        + instruction(MUL, *dst(TEMP, 0), *src(TEMP, 0), *src(TEMP, 0))
+        + instruction(MUL, *dst(OUTPUT, 0, 7), *src(TEMP, 0), 0x208006, 0, 0)
+        + instruction(MOV, *dst(OUTPUT, 0, 8), *literal(1, 1, 1, 1))
+        + instruction(RET),
+        model=0x50,
+    ),
+    "constant12_ps": program(
+        0, [], [("SV_Target", 0)],
+        instruction(89, 0x208E46, 0, 1)
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(MOV, *dst(OUTPUT, 0), 0x208E46, 0, 0)
+        + instruction(RET),
+        model=0x50,
+    ),
+    "uniform_ps": program(
+        0, [], [("SV_Target", 0)],
+        instruction(89, *cb1, 1)
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(MOV, *dst(OUTPUT, 0), *cb1, 0)
+        + instruction(RET),
+    ),
+    "vs": program(*color_vs),
+    "ps": program(*color_ps),
+    "material_vs": material_vs,
+    "material_ps": textured(),
+    "bias_ps": sample_mode(False),
+    "gradient_ps": sample_mode(True),
+    "cube_ps": textured(cube=True),
+    "array_ps": array_sample(False),
+    "array_lod": array_sample(True),
+    "vs12": program(*color_vs, model=0x50),
+    "ps12": program(*color_ps, model=0x50),
+    "linear12": program(
+        0,
+        [color],
+        [("SV_Target", 0)],
+        instruction(98 | (2 << 11), *dst(INPUT, 0))
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(MOV, *dst(OUTPUT, 0), *src(INPUT, 0))
+        + instruction(RET),
+        model=0x50,
+    ),
+}
+for vector in (0, 1):
+    programs[f"extent11_{vector}_ps"] = program(
+        0, [], [("SV_Target", 0)],
+        instruction(89, *cb1, 2)
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(MOV, *dst(OUTPUT, 0), *cb1, vector)
+        + instruction(RET),
+    )
+for samples in (2, 4, 8):
+    programs[f"depth{samples}x_ps"] = depth_samples(samples)
+programs["uint11_vs"] = uint_vertex()
+programs["switch11_first"] = switch_pixel(0x80000000)
+programs["switch11_last"] = switch_pixel(0xffffffff)
+programs["switch11_default"] = switch_pixel(None)
+programs.update(arithmetic_fixtures())
+programs["packed_vs"], programs["packed_ps"] = packed_pair()
+row_index = ("ROW", 0, 1, None, 1)
+row_delta = ("DELTA", 0, 1, None, 2)
+programs["varying_vs"] = program(
+    1, [position, texcoord, ("SV_InstanceID", 8, 1)],
+    [("SV_Position", 1), texcoord, row_index, row_delta],
+    instruction(89 | (1 << 11), *cb1, 1)
+    + instruction(95, *dst(INPUT, 0))
+    + instruction(95, *dst(INPUT, 1, 3))
+    + instruction(96, *dst(INPUT, 2, 1), 8)
+    + instruction(103, *dst(OUTPUT, 0), 1)
+    + instruction(101, *dst(OUTPUT, 1, 3))
+    + instruction(101, *dst(OUTPUT, 2, 1))
+    + instruction(101, *dst(OUTPUT, 3, 1))
+    + instruction(MUL, *dst(OUTPUT, 0), *src(INPUT, 0), 0x4208E46, 1, 0x10100A, 2)
+    + instruction(MOV, *dst(OUTPUT, 1, 3), *src(INPUT, 1))
+    + instruction(30, *dst(OUTPUT, 2, 1), 0x10100A, 2, 0x4001, 1)
+    + instruction(MOV, *dst(OUTPUT, 3, 1), 0x4001, 0xFFFFFFFF)
+    + instruction(RET),
+)
+programs["varying_ps"] = program(
+    0, [row_index, row_delta, texcoord], [("SV_Target", 0)],
+    instruction(89 | (1 << 11), *cb1, 2)
+    + instruction(90, 0x106000, 2)
+    + instruction(88 | (3 << 11), 0x107000, 3, 0x5555)
+    + instruction(98 | (1 << 11), *dst(INPUT, 0, 1))
+    + instruction(98 | (1 << 11), *dst(INPUT, 1, 1))
+    + instruction(98 | (2 << 11), *dst(INPUT, 2, 3))
+    + instruction(101, *dst(OUTPUT, 0))
+    + instruction(104, 2)
+    + instruction(69, *dst(TEMP, 0), *src(INPUT, 2), *src(7, 3), 0x106000, 2)
+    + instruction(30, *dst(TEMP, 1, 1), 0x10100A, 0, 0x10100A, 1)
+    + instruction(50, *dst(TEMP, 0), *src(TEMP, 0),
+                  0x6208E46, 1, 1, 0x10000A, 1, 0x4208E46, 1, 0x10000A, 1)
+    # Both cb1[2] and cb1[-1] must contribute zero even when cb1[0] is nonzero.
+    + instruction(ADD, *dst(TEMP, 0), *src(TEMP, 0), 0x6208E46, 1, 1, 0x10100A, 0)
+    + instruction(ADD, *dst(OUTPUT, 0), *src(TEMP, 0), 0x4208E46, 1, 0x10100A, 1)
+    + instruction(RET),
+)
+programs["front_face_ps"] = program(
+    0, [texcoord, ("SV_IsFrontFace", 9, 1, 1, 1, 6)], [("SV_Target", 0)],
+    instruction(98 | (2 << 11), *dst(INPUT, 0, 3))
+    + instruction(99 | (1 << 11), *dst(INPUT, 6, 1), 9)
+    + instruction(101, *dst(OUTPUT, 0))
+    + instruction(104, 1)
+    + instruction(32, *dst(TEMP, 0, 1), 0x10100A, 6, 0x4001, 0xFFFFFFFF)
+    + instruction(32, *dst(TEMP, 0, 2), 0x10100A, 6, 0x4001, 0)
+    + instruction(1, *dst(OUTPUT, 0, 3), *src(TEMP, 0), 0x4001, 0x3F800000)
+    + instruction(MOV, *dst(OUTPUT, 0, 4), 0x10100A, 0)
+    + instruction(MOV, *dst(OUTPUT, 0, 8), 0x4001, 0x3F800000)
+    + instruction(RET),
+)
+def edge_walk(axis, forward, channel):
+    end = (0x10100a + (1 - axis) * 16, 0)
+    coord = (0x10000a + axis * 16, 0)
+    bound = (*coord, *end) if forward else (*end, *coord)
+    delta = [0, 0, 0, 0]
+    delta[axis] = 2 if forward else -2
+    return (
+        instruction(MOV, *dst(TEMP, 0, 3), *src(INPUT, 0, 4))
+        + instruction(MOV, *dst(TEMP, 0, 4), 0x4001, 0x3f800000)
+        + instruction(MOV, *dst(TEMP, 1, 1), 0x4001, 0)
+        + instruction(48)
+        + instruction(49, *dst(TEMP, 2, 1), *bound)
+        + instruction(49, *dst(TEMP, 2, 2), 0x4001, 0x3f000000, 0x10002a, 0)
+        + instruction(1, *dst(TEMP, 2, 1), 0x10001a, 2, 0x10000a, 2)
+        + instruction(24, *dst(TEMP, 2, 2), 0x10000a, 1, 0x4001, 0)
+        + instruction(1, *dst(TEMP, 2, 1), 0x10001a, 2, 0x10000a, 2)
+        + instruction(3, 0x10000a, 2)
+        + instruction(72, *dst(TEMP, 1), *src(TEMP, 0, 4),
+                      *src(7, 3, 0xe1 if axis else 0xe4), 0x106000, 2, 0x4001, 0)
+        + instruction(50, *dst(TEMP, 0, 3), 0x208046, 1, 0, *literal(*delta), *src(TEMP, 0, 4))
+        + instruction(MOV, *dst(TEMP, 0, 4), 0x10001a, 1)
+        + instruction(22)
+        + instruction(MOV, *dst(TEMP, 3, 1 << channel), *coord)
+    )
+
+
+programs["edge_walk_ps"] = program(
+    0, [texcoord], [("SV_Target", 0)],
+    instruction(89, *cb1, 1)
+    + instruction(90, 0x106000, 2)
+    + instruction(88 | (3 << 11), 0x107000, 3, 0x5555)
+    + instruction(98 | (2 << 11), *dst(INPUT, 0, 3))
+    + instruction(101, *dst(OUTPUT, 0))
+    + instruction(104, 4)
+    + b"".join(edge_walk(n // 2, n % 2, n) for n in range(4))
+    + instruction(MOV, *dst(OUTPUT, 0), *src(TEMP, 3))
+    + instruction(RET),
+)
+programs["search_ps"] = program(
+    0, [texcoord], [("SV_Target", 0)],
+    instruction(90, 0x106000, 2)
+    + instruction(88 | (3 << 11), 0x107000, 3, 0x5555)
+    + instruction(98 | (2 << 11), *dst(INPUT, 0, 3))
+    + instruction(101, *dst(OUTPUT, 0))
+    + instruction(104, 4)
+    + instruction(MOV, *dst(TEMP, 3), *literal(0, 0, 0, 1))
+    + instruction(MOV, *dst(TEMP, 0, 11), *src(INPUT, 0, 0x44))
+    + instruction(MOV, *dst(TEMP, 0, 4), 0x4001, 0xbf800000)
+    + instruction(MOV, *dst(TEMP, 1, 7), *literal(-0.125, 0, 1, 0))
+    + instruction(48)
+    + instruction(49, *dst(TEMP, 2, 1), 0x10002a, 0, 0x4001, 0x40e00000)
+    + instruction(49, *dst(TEMP, 2, 2), 0x4001, 0x3e800000, 0x10003a, 0)
+    + instruction(1, *dst(TEMP, 2, 1), 0x10001a, 2, 0x10000a, 2)
+    + instruction(3, 0x10000a, 2)
+    + instruction(ADD, *dst(TEMP, 0, 7), *src(TEMP, 1, 0x24), *src(TEMP, 0, 0x24))
+    + instruction(72, *dst(TEMP, 3), *src(TEMP, 0, 4), *src(7, 3), 0x106000, 2, 0x4001, 0)
+    + instruction(15, *dst(TEMP, 0, 8), *src(TEMP, 3), *literal(0.5, 0.5, 0, 0))
+    + instruction(22)
+    + instruction(50, *dst(TEMP, 3, 4), 0x10002a, 0, 0x4001, 0x3e000000, 0x4001, 0x3e000000)
+    + instruction(MOV, *dst(OUTPUT, 0), *src(TEMP, 3))
+    + instruction(RET),
+)
+programs["uniform_loop_ps"] = program(
+    0, [texcoord], [("SV_Target", 0)],
+    instruction(89, *cb1, 2)
+    + instruction(90, 0x106000, 2)
+    + instruction(88 | (3 << 11), 0x107000, 3, 0x5555)
+    + instruction(98 | (2 << 11), *dst(INPUT, 0, 3))
+    + instruction(101, *dst(OUTPUT, 0))
+    + instruction(104, 3)
+    + instruction(MOV, *dst(TEMP, 0), *literal(0, 0, 0, 0))
+    + instruction(27, *dst(TEMP, 1, 1), 0x20803a, 1, 1)
+    + instruction(MOV, *dst(TEMP, 1, 2), 0x4001, 0)
+    + instruction(48)
+    + instruction(33, *dst(TEMP, 1, 4), 0x10001a, 1, 0x10000a, 1)
+    + instruction(3 | (1 << 18), 0x10002a, 1)
+    + instruction(69, *dst(TEMP, 2), *src(INPUT, 0, 0x04), *src(7, 3), 0x106000, 2)
+    + instruction(ADD, *dst(TEMP, 0), *src(TEMP, 2), *src(TEMP, 0))
+    + instruction(30, *dst(TEMP, 1, 2), 0x10001a, 1, 0x4001, 1)
+    + instruction(22)
+    + instruction(36, *dst(TEMP, 1, 2), 0x10001a, 1, 0x4001, 0xffffffff)
+    + instruction(37, *dst(TEMP, 1, 2), 0x10001a, 1, 0x4001, 1)
+    + instruction(83, *dst(TEMP, 1, 2), 0x10001a, 1, 0x4001, 0xffffffff)
+    + instruction(32, *dst(TEMP, 1, 2), 0x10001a, 1, 0x4001, 0xffffffff)
+    + instruction(50, *dst(TEMP, 0), *src(TEMP, 0), *cb1, 1, *cb1, 0)
+    + instruction(55, *dst(OUTPUT, 0), 0x10001a, 1, *src(TEMP, 0), *literal(1, 0, 1, 1))
+    + instruction(RET),
+)
+programs["derivative_ps"] = program(
+    0, [texcoord], [("SV_Target", 0)],
+    instruction(98 | (2 << 11), *dst(INPUT, 0, 3))
+    + instruction(101, *dst(OUTPUT, 0))
+    + instruction(104, 1)
+    + instruction(MOV, *dst(TEMP, 0), *literal(0, 0, 0, 1))
+    + instruction(11, *dst(TEMP, 0, 5), *src(INPUT, 0, 0x10))
+    + instruction(12, *dst(TEMP, 0, 2), *src(INPUT, 0, 0x55))
+    + instruction(MUL, *dst(OUTPUT, 0), *src(TEMP, 0), *literal(16, 8, 16, 1))
+    + instruction(RET),
+)
+programs["resinfo_ps"] = program(
+    0, [texcoord], [("SV_Target", 0)],
+    instruction(89, *cb1, 2)
+    + instruction(88 | (3 << 11), 0x107000, 3, 0x5555)
+    + instruction(98 | (2 << 11), *dst(INPUT, 0, 3))
+    + instruction(101, *dst(OUTPUT, 0))
+    + instruction(104, 1)
+    + instruction(61 | (2 << 11), *dst(TEMP, 0), 0x20800A, 1, 0, *src(7, 3, 0xB4))
+    + instruction(86, *dst(TEMP, 0), *src(TEMP, 0))
+    + instruction(61, *dst(TEMP, 0, 8), 0x4001, 0, *src(7, 3, 0))
+    + instruction(MUL, *dst(OUTPUT, 0), *src(TEMP, 0), *literal(*([1/255] * 4)))
+    + instruction(RET),
+)
+programs["fetch_ps"] = program(
+    0, [texcoord], [("SV_Target", 0)],
+    instruction(89, *cb1, 2)
+    + instruction(88 | (3 << 11), 0x107000, 3, 0x5555)
+    + instruction(98 | (2 << 11), *dst(INPUT, 0, 3))
+    + instruction(101, *dst(OUTPUT, 0))
+    + instruction(104, 1)
+    + instruction(MUL, *dst(TEMP, 0, 3), *src(INPUT, 0), *literal(8, 8, 0, 0))
+    + instruction(27, *dst(TEMP, 0, 3), *src(TEMP, 0))
+    + instruction(MOV, *dst(TEMP, 0, 8), 0x4001, 0)
+    + instruction(45, *dst(TEMP, 0), *src(TEMP, 0), *src(7, 3))
+    + instruction(50, *dst(OUTPUT, 0), *src(TEMP, 0), *cb1, 1, *cb1, 0)
+    + instruction(RET),
+)
+depth = ("SV_Depth", 0, 1, None, 3, 0xffffffff)
+programs["depth_color11"] = program(
+    0, [color], [("SV_Target", 0), depth],
+    instruction(98 | (2 << 11), *dst(INPUT, 0))
+    + instruction(101, *dst(OUTPUT, 0))
+    + instruction(101, 0xc001)
+    + instruction(MOV, *dst(OUTPUT, 0), *src(INPUT, 0))
+    + instruction(31, 0x10100a, 0)
+    + instruction(MOV, 0xc001, 0x4001, 0x3e800000)
+    + instruction(18)
+    + instruction(MOV, 0xc001, 0x4001, 0x3f400000)
+    + instruction(21)
+    + instruction(RET),
+    model=0x50,
+)
+if len(sys.argv) > 2:
+    programs["layer_vs"] = program(
+        1, [position, texcoord, ("SV_InstanceID", 8, 1)],
+        [("SV_Position", 1), ("TEXCOORD", 0, 7), ("SV_RenderTargetArrayIndex", 4, 1)],
+        instruction(95, *dst(INPUT, 0))
+        + instruction(95, *dst(INPUT, 1, 3))
+        + instruction(96, *dst(INPUT, 2, 1), 8)
+        + instruction(103, *dst(OUTPUT, 0), 1)
+        + instruction(101, *dst(OUTPUT, 1, 7))
+        + instruction(103, *dst(OUTPUT, 2, 1), 4)
+        + instruction(MOV, *dst(OUTPUT, 0), *src(INPUT, 0))
+        + instruction(MOV, *dst(OUTPUT, 1, 3), *src(INPUT, 1))
+        + instruction(86, *dst(OUTPUT, 1, 4), *src(INPUT, 2, 0))
+        + instruction(MOV, *dst(OUTPUT, 2, 1), *src(INPUT, 2, 0))
+        + instruction(RET),
+        model=0x50,
+    )
+    programs["extended_ps"] = program(
+        0,
+        [("SV_Position", 1, 15, 0), texcoord],
+        [("SV_Target", 0)],
+        instruction(106 | (0x11 << 11))
+        + instruction(88 | (3 << 11), 0x107000, 7, 0x5555)
+        + instruction(90, 0x106000, 4)
+        + instruction(98 | (2 << 11), *dst(INPUT, 1, 3))
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(69 | (1 << 31), (1 << 31) | (3 << 6) | 2, (0x5555 << 6) | 3,
+                      *dst(OUTPUT, 0), *src(INPUT, 1), *src(7, 7), 0x106000, 4)
+        + instruction(RET),
+        model=0x50,
+    )
+    programs["depth_only11"] = program(
+        0, [("SV_Position", 1, 15, 0), texcoord], [depth],
+        instruction(88 | (3 << 11), 0x107000, 0, 0x5555)
+        + instruction(90, 0x106000, 0)
+        + instruction(98 | (2 << 11), *dst(INPUT, 1, 3))
+        + instruction(101, 0xc001)
+        + instruction(104, 1)
+        + instruction(74, *dst(TEMP, 0), *src(INPUT, 1), *src(7, 0), 0x106000, 0, 0x4001, 0)
+        + instruction(MOV, 0xc001, 0x10001a, 0)
+        + instruction(RET),
+    )
+    programs["lod_ps"] = textured(True)
+    programs["layout_only"] = container([(b"ISGN", signature(color_vs[1], True))])
+    programs["scan_bits"] = scan_pixel(0x003f0001, 0xffffffff, 31)
+    programs["scan_empty"] = scan_pixel(0x00010002, 0xffffffff, 0)
+    programs["scan_wrap"] = scan_pixel(0xffff0001, 1, 1)
+    programs["scan_cycle"] = scan_pixel(0xffff0001, 0, 0)
+    programs["loop_ps"] = counted_pixel(True)
+    programs["loop_immediate"] = counted_pixel(False)
+    programs["split_vs"], programs["split_ps"] = packed_pair(True)
+    programs["cube_gradient"] = sample_mode(True, 6)
+    programs["volume_gradient"] = sample_mode(True, 5)
+    programs["line_bias_ps"] = line_sample(74)
+    programs["line_lod_ps"] = line_sample(72)
+    programs["volume_sample_cs"] = program(
+        5, [], [],
+        instruction(90, 0x106000, 0)
+        + instruction(88 | (5 << 11), 0x107000, 0, 0x5555)
+        + instruction(156 | (3 << 11), 0x11E000, 0, 0x5555)
+        + instruction(95, 0x20072)
+        + instruction(104, 1)
+        + instruction(155, 8, 8, 1)
+        + instruction(72, *dst(TEMP, 0), *literal(0.5, 0.5, 0.75, 0), *src(7, 0), 0x106000, 0, 0x4001, 0)
+        + instruction(164, *dst(30, 0), 0x20A46, *src(TEMP, 0))
+        + instruction(RET),
+        model=0x50,
+    )
+    programs["array_gradient"] = sample_mode(True, 8)
+    programs["cube_lod"] = textured(True, True)
+if only12:
+    shared = {
+        "blit_ps", "blit_vs", "constant12_ps", "instance_ps", "instance_vs", "line_ps",
+        "linear12", "mrt12_ps", "ps12", "sample12_ps", "solid_ps", "tile_cs", "vs12",
+        "filter_cs", "volume_ps", "line_gradient_ps",
+    }
+    if shared - programs.keys():
+        raise SystemExit("unknown D3D12 shader")
+    programs = {k: v for k, v in programs.items() if k in shared}
+
+with Path(sys.argv[1]).open("w") as out:
+    for name, program_bytes in programs.items():
+        values = ", ".join(hex(b) for b in program_bytes)
+        print(f"static const unsigned char {name}[] = {{{values}}};", file=out)
+        if len(sys.argv) > 2:
+            Path(sys.argv[2], name + ".dxbc").write_bytes(program_bytes)

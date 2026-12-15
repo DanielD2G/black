@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+if [ "$#" -ne 1 ]; then echo 'usage: tools/lab-test SERIAL' >&2; exit 2; fi
+export BLACK_TEST_DISPLAY=1
+exec tools/steam-test --lab-probe "$1"

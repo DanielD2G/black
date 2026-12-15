@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+if [ "$#" = 1 ]; then
+    export BLACK_TEST_SERIAL=$1
+    export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUNNER="$PWD/tools/android-unit --run"
+    exec tools/android-build --tests
+fi
+[ "$1" = --run ] && [ -n "${BLACK_TEST_SERIAL:-}" ] || exit 2
+binary=$2
+device() { adb -s "$BLACK_TEST_SERIAL" "$@"; }
+dir=$(device shell 'umask 077 && mktemp -d /data/local/tmp/black.XXXXXXXX' | tr -d '\r')
+case "$dir" in /data/local/tmp/black.????????) ;; *) exit 2 ;; esac
+case "${dir##*/}" in *[!A-Za-z0-9.]* ) exit 2 ;; esac
+trap 'device shell "rm -rf $dir"' EXIT
+device push "$binary" "$dir/black-tests"
+device shell "cd $dir && chmod 700 black-tests && ./black-tests"

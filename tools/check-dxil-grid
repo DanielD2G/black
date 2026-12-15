@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Validate bounded compute loops and optionally exercise them in D3D12 PEs."""
+
+import argparse
+import os
+from pathlib import Path
+import runpy
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def validate(tmp):
+    groups = {
+        "grid": ("GRID", "step", "extent", "dynamic", "alias"),
+        "reduce": ("BAD", "axis", "mask", "dest"),
+        "linear": ("BAD", "bound", "width", "pitch", "depth", "second"),
+        "window": ("BAD", "limit", "stride", "coords"),
+    }
+    for source, (prefix, *bad) in groups.items():
+        for name in [source, *bad]:
+            sp.run([
+                os.environ.get("DXC", "dxc"), ROOT / f"probes/dxil/{source}.hlsl",
+                "-Fo", tmp / f"cs_{name}.dxil", "-E", f"cs_{source}", "-T", "cs_6_6",
+                *([] if name == source else [f"-D{prefix}_{name.upper()}=1"]),
+                "-O3", "-HV", "2021", "-Qstrip_debug", "-Qstrip_reflect",
+            ], check=True)
+    sp.run([
+        "rustc", "--edition=2024", "--cfg", 'feature="guarded-dxil"',
+        "--cfg", 'feature="ssbo-dxil"', "--cfg", 'feature="wave-dxil"',
+        ROOT / "probes/grid_dxil.rs", "-o", tmp / "probe",
+    ], check=True)
+    sp.run([tmp / "probe", tmp], check=True)
+    for name in groups:
+        sp.run([
+            os.environ.get("SPIRV_VAL", "spirv-val"), "--target-env", "vulkan1.0", tmp / f"{name}.spv"
+        ], check=True)
+    print("SPIR-V validated for two gather grids, one maximum filter and a float buffer, 15 inputs rejected")
+
+
+def windows(tmp, black, output):
+    pe = runpy.run_path(str(ROOT / "tools/build-fixed-compute"))["pe"]
+    for name in ("grid", "reduce", "window", "linear"):
+        shader = (tmp / f"cs_{name}.dxil").read_bytes()
+        (tmp / f"cs_{name}.h").write_text(
+            f"static const unsigned char cs_{name}66[] = {{" + ",".join(map(str, shader)) + "};\n"
+        )
+        pe(tmp, name, name.upper())
+    if output:
+        output.mkdir()
+        (output / "grid.exe").write_bytes((tmp / "grid.exe").read_bytes())
+        (output / "reduce.exe").write_bytes((tmp / "reduce.exe").read_bytes())
+        (output / "linear.exe").write_bytes((tmp / "linear.exe").read_bytes())
+        (output / "window.exe").write_bytes((tmp / "window.exe").read_bytes())
+        return
+    pe(tmp, "index", "GRID", "BAD_TEXTURE")
+    pe(tmp, "overrun", "LINEAR", "OVERRUN")
+    pe(tmp, "view", "LINEAR", "WRONG_VIEW")
+    pe(tmp, "limit", "WINDOW", "WINDOW_BAD")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+    env.update(BLACK_OFFSCREEN="1", BLACK_LOG="1")
+    for case, expected in [
+        ("grid", "returned 0xc5662800"),
+        ("reduce", "returned 0xc5661000"),
+        ("linear", "returned 0xc5412800"),
+        ("overrun", "stopped: D3D12 linear UAV extent exceeds float buffer"),
+        ("view", "stopped: D3D12 float buffer UAV mismatch"),
+        ("window", "returned 0xc5412800"),
+        ("index", "stopped: D3D12 direct descriptor index out of range"),
+        ("limit", "stopped: unsupported D3D12 window extent or step"),
+    ]:
+        run = sp.run(
+            [black.resolve(), tmp / f"{case}.exe"], env=env, stdout=sp.PIPE,
+            stderr=sp.STDOUT, text=True, timeout=30,
+        )
+        if run.returncode != int(expected.startswith("stopped:")) or expected not in run.stdout.splitlines():
+            raise SystemExit(f"{case} expected {expected}\n{run.stdout[-1000:]}")
+        print(case, expected)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--black", type=Path, help="test Black with guarded-dxil,wave-dxil,ssbo-dxil")
+    mode.add_argument("--pe-out", type=Path, help="new folder for the positive probe")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder).resolve()
+        validate(tmp)
+        if args.pe_out or args.black:
+            windows(tmp, args.black, args.pe_out)

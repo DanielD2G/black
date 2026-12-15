@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+build=1
+if [ "${1:-}" = --no-build ]; then build=0; shift; fi
+if [ "$#" != 1 ] || [ ! -f "$1" ]; then
+    echo 'usage: tools/check-sdl2 [--no-build] /path/to/SDL2.dll' >&2
+    exit 2
+fi
+dll=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+cd "$(dirname "$0")/.."
+if [ "$build" = 1 ]; then tools/mac-build --lab; fi
+mkdir -p target
+dir=$(mktemp -d "$PWD/target/sdl2.XXXXXXXX")
+trap 'rm -f "$dir/SDL2.dll" "$dir/input.exe"; rmdir "$dir"' EXIT
+cp "$dll" "$dir/SDL2.dll"
+compile() {
+    x86_64-w64-mingw32-gcc -nostdlib -O2 -fno-tree-vectorize -Wall -Wextra -Werror \
+        -Wl,--entry,entry,--no-insert-timestamp "$@" -o "$dir/input.exe" \
+        probes/sdl2.c "$dir/SDL2.dll" -ld3d12 -ldxgi -luser32 -lkernel32
+}
+run_probe() {
+    tools/mac-lab --no-build --game-root "$dir" "$@" "$dir/input.exe"
+}
+compile
+run_probe --expect 0x5d120000
+run_probe --pad --expect 0x5d120002
+compile -DBLACK_SDL_INITIAL
+run_probe --pad --expect 0x5d120001

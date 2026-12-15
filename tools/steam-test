@@ -1,0 +1,1058 @@
+#!/usr/bin/env python3
+"""Start an installed Steam game. BLACK_TEST_LOOP=1 accepts Enter to rebuild, q to exit.
+Opt in to incremental loop builds with BLACK_TEST_INCREMENTAL=1.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import secrets
+import select
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+
+ROOT = Path(__file__).resolve().parents[1]
+CTL = os.environ.get("DROIDDECKCTL", str(ROOT.parent / "DroidDeck/tools/droiddeckctl"))
+STEAM = "/root/.local/share/Steam"
+DETAILS = """new Promise(done=>{
+    let h=null, answer;
+    const finish=d=>{clearTimeout(timer);h?.unregister();done(d)};
+    const timer=setTimeout(()=>finish(null),4000);
+    h=SteamClient.Apps.RegisterForAppDetails(id,d=>{answer=d;if(h)finish(d)});
+    if(answer!==undefined)finish(answer);
+})"""
+
+
+CRT = os.environ.get("BLACK_TEST_CRT")
+PROGRAM_DATA = os.environ.get("BLACK_TEST_PROGRAM_DATA")
+RUNTIME_DLLS = (
+    "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
+    "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll",
+    "vcruntime140.dll", "vcruntime140_1.dll", "concrt140.dll",
+)
+MAX_BLOCKS = os.environ.get("BLACK_MAX_BLOCKS", "500000000")
+if not re.fullmatch(r"[1-9][0-9]{0,18}", MAX_BLOCKS):
+    sys.exit("invalid BLACK_MAX_BLOCKS")
+SECONDS = os.environ.get("BLACK_TEST_SECONDS", "40")
+if not re.fullmatch(r"[1-9][0-9]{0,3}", SECONDS) or int(SECONDS) > 1800:
+    sys.exit("invalid BLACK_TEST_SECONDS")
+SECONDS = int(SECONDS)
+PROCESSORS = os.environ.get("BLACK_PROCESSORS")
+if PROCESSORS is not None and (not re.fullmatch(r"[1-9][0-9]?", PROCESSORS) or int(PROCESSORS) > 64):
+    sys.exit("invalid BLACK_PROCESSORS")
+DISPLAY_MODE = os.environ.get("BLACK_DISPLAY_MODE")
+if DISPLAY_MODE is not None:
+    mode = re.fullmatch(r"([1-9][0-9]{2,3})x([1-9][0-9]{2,3})@([1-9][0-9]{1,2})", DISPLAY_MODE)
+    if not mode or not (320 <= int(mode[1]) <= 4096 and 200 <= int(mode[2]) <= 4096
+                        and 24 <= int(mode[3]) <= 360):
+        sys.exit("invalid BLACK_DISPLAY_MODE")
+GUEST_DEBUG = os.environ.get("BLACK_GUEST_DEBUG") == "1"
+DISPLAY = os.environ.get("BLACK_TEST_DISPLAY") == "1"
+ITERATE = (
+    os.environ.get("BLACK_TEST_LOOP") == "1"
+    and os.environ.get("BLACK_TEST_INCREMENTAL") == "1"
+    and os.environ.get("BLACK_PROFILE") != "1"
+)
+if DISPLAY:
+    import lab
+
+
+class CdpUnavailable(RuntimeError):
+    pass
+
+
+def ctl(*args, timeout=65):
+    try:
+        proc = subprocess.run(
+            [CTL, "--serial", serial, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        error = CdpUnavailable if args[0] == "cdp" else RuntimeError
+        raise error(f"droiddeckctl {args[0]} timed out") from None
+    if proc.returncode:
+        error = CdpUnavailable if args[0] == "cdp" and proc.returncode == 2 else RuntimeError
+        raise error(f"droiddeckctl {args[0]} failed ({proc.returncode})")
+    try:
+        result = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        raise RuntimeError(f"droiddeckctl {args[0]} invalid response") from None
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        raise RuntimeError(f"droiddeckctl {args[0]} failed")
+    return result
+
+
+def native(code, timeout=50):
+    reply = ctl(
+        "native",
+        "--timeout",
+        str(timeout),
+        "--",
+        "/usr/bin/python3",
+        "-c",
+        code,
+        timeout=timeout + 15,
+    )
+    if reply.get("exitCode") != 0:
+        raise RuntimeError(reply["stderr"]["text"][-450:])
+    return reply["stdout"]["text"].strip()
+
+
+def client(script, timeout=8):
+    js = f"""(async()=>{{const id={appid};const d=await {DETAILS};
+        if(typeof d?.strLaunchOptions!=='string')return null;{script}}})()"""
+    result = ctl("cdp", "eval", js, timeout=timeout)
+    if "value" not in result:
+        raise RuntimeError("invalid Steam client response")
+    if result["value"] is None:
+        raise CdpUnavailable("Steam app details are not ready")
+    return result["value"]
+
+
+def check_session(session, current, idle):
+    if (current.get("id") != session.get("id") or current.get("mode") != "steam"
+            or current.get("phase") != "READY" or current.get("running") is False
+            or current.get("suspended")):
+        raise RuntimeError("Steam session changed or is not ready")
+    if idle and any(app not in (769, 413091) for app in
+                    (current.get("focus") or {}).get("focusableApps", [])):
+        raise RuntimeError("Another application is active in Steam")
+
+
+def read_client(session, opt=None, *, idle=False, expect=None):
+    if opt is None:
+        query = """const o=appStore.GetAppOverviewByAppID(id);
+            return [o?.BIsOwned?.(), o?.installed, await SteamClient.Apps.GetIsSubscribedApp(id),
+                    d.strLaunchOptions==='', d.strInstallFolder, o?.running===true]"""
+    else:
+        query = f"return d.strLaunchOptions===''?'empty':d.strLaunchOptions==={json.dumps(opt)}?'test':'other'"
+    deadline = time.monotonic() + 20
+    metadata_deadline = deadline - 12
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise RuntimeError("Steam did not confirm launch options" if expect else "Steam client unavailable")
+        return min(8, left)
+
+    while True:
+        try:
+            value = client(query, timeout=remaining())
+        except CdpUnavailable:
+            pass
+        else:
+            if opt is not None and value not in ("empty", "test"):
+                raise RuntimeError("unexpected launch options, left untouched")
+            # Steam can answer the app-details request before its library overview is populated.
+            pending = (opt is None and isinstance(value, list) and len(value) == 6
+                       and value[3] is True and value[5] is False
+                       and (not all(v is True for v in value[:3]) or not value[4])
+                       and time.monotonic() < metadata_deadline)
+            if not pending and (expect is None or value == expect):
+                return value
+        time.sleep(min(0.25, remaining()))
+        check_session(session, ctl("state", timeout=remaining())["session"], idle)
+
+
+def launch_option(before, after, session):
+    change = f"""if(d?.strLaunchOptions!=={json.dumps(before)})return false;
+        SteamClient.Apps.SetAppLaunchOptions(id,{json.dumps(after)});return true"""
+    try:
+        if client(change) is not True:
+            raise RuntimeError("launch options changed outside this test")
+    except CdpUnavailable:
+        # A lost reply can follow a committed write. Only read back the exact option.
+        check_session(session, ctl("state", timeout=8)["session"], bool(after))
+    read_client(session, before or after, idle=bool(after), expect="test" if after else "empty")
+
+
+def option_record():
+    key = hashlib.sha256(serial.encode()).hexdigest()
+    return ROOT / ".local" / f"steam-test-{key}-{appid}.option"
+
+
+def remember_option(opt):
+    record = option_record()
+    record.parent.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=record.parent, delete=False) as tmp:
+        tmp.write(opt)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, record)
+
+
+def restore_option(session):
+    record = option_record()
+    if not record.exists():
+        return False
+    opt = record.read_text()
+    if not re.fullmatch(
+        r"/bin/bash /root/\.cache/black-[a-z0-9_]+/start %command%", opt
+    ):
+        raise RuntimeError("invalid saved Black launch option")
+    current = read_client(session, opt)
+    if current == "test":
+        launch_option(opt, "", session)
+        print("Steam launch options restored", flush=True)
+    record.unlink()
+    return True
+
+
+def build_command():
+    return [ROOT / "tools/android-build"] + (["--iterate"] if ITERATE else [])
+
+
+def binary(probe=False):
+    target = ROOT / ("target/lab" if DISPLAY else "target")
+    profile = "iterate" if ITERATE and not probe else "release"
+    return target / "aarch64-linux-android" / profile / "black"
+
+
+@contextmanager
+def transfer():
+    adb = ["adb", "-s", serial, "reverse"]
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.settimeout(20)
+        server.listen(1)
+        port = subprocess.check_output(
+            adb + ["tcp:0", f"tcp:{server.getsockname()[1]}"], text=True
+        ).strip()
+        if not port.isdigit():
+            raise RuntimeError("adb reverse did not return a port")
+        try:
+            key = secrets.token_hex(32)
+            yield server, int(port), key
+        finally:
+            subprocess.run(adb + ["--remove", f"tcp:{port}"], check=True)
+
+
+@contextmanager
+def peer(server, key, script, timeout=50):
+    with ThreadPoolExecutor(1) as pool:
+        task = pool.submit(native, script, timeout)
+        conn, _ = server.accept()
+        with conn:
+            conn.settimeout(20)
+            with conn.makefile("rb") as stream:
+                if not secrets.compare_digest(stream.read(64), key.encode()):
+                    raise RuntimeError("unexpected peer")
+                yield conn, stream
+        task.result()
+
+
+def program_libraries(root):
+    root = Path(root)
+    if not root.is_absolute() or root.is_symlink() or not root.is_dir():
+        raise ValueError("expected absolute private ProgramData directory")
+    seen = set()
+    total = 0
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError("unexpected ProgramData link")
+        if path.is_dir() or path.suffix.lower() != ".dll":
+            continue
+        relative = path.relative_to(root)
+        name = relative.as_posix()
+        if (not path.is_file() or path.stat().st_nlink != 1 or len(name) > 240 or
+                any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.() -]*", part)
+                    or part.endswith((" ", ".")) for part in relative.parts) or
+                name.lower() in seen):
+            raise ValueError("invalid or ambiguous ProgramData library")
+        size = path.stat().st_size
+        total += size
+        if not size or total > 128 << 20 or len(seen) >= 256:
+            raise ValueError("ProgramData library limit")
+        seen.add(name.lower())
+        yield "ProgramData/" + name, path.read_bytes()
+    if not seen:
+        raise ValueError("no DLLs in BLACK_TEST_PROGRAM_DATA")
+
+
+def upload(folder, rerun=False, probe=None, startup=None):
+    with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
+        ndk = os.environ.get("ANDROID_NDK_HOME") or os.path.join(
+            os.environ["ANDROID_HOME"], "ndk", "27.3.13750724"
+        )
+        host = "darwin-x86_64" if sys.platform == "darwin" else "linux-x86_64"
+        strip = Path(ndk) / "toolchains/llvm/prebuilt" / host / "bin/llvm-strip"
+        exe = Path(tmp) / "black"
+        subprocess.run(
+            [
+                strip,
+                "-o",
+                exe,
+                binary(probe=probe is not None),
+            ],
+            check=True,
+        )
+        data = exe.read_bytes()
+    with transfer() as (server, port, key):
+        launcher = lab.bootstrap(folder, probe) if probe is not None else ""
+        cleanup = (
+            """    for f in ('offer','peer','offer.tmp','peer.tmp'):
+        try: os.unlink(f)
+        except FileNotFoundError: pass
+"""
+            if DISPLAY and rerun
+            else ""
+        )
+        runtime = []
+        payload = bytearray()
+        if CRT and not rerun and probe is None:
+            for name in RUNTIME_DLLS:
+                path = Path(CRT) / name
+                if not path.is_file() or path.is_symlink():
+                    continue
+                if not 0 < path.stat().st_size <= 8 << 20:
+                    raise ValueError("runtime DLL size")
+                library = path.read_bytes()
+                runtime.append((name, len(library), hashlib.sha256(library).hexdigest()))
+                payload.extend(library)
+            if not runtime:
+                raise ValueError("no x64 runtime libraries in BLACK_TEST_CRT")
+        if PROGRAM_DATA and not rerun and probe is None:
+            for name, library in program_libraries(PROGRAM_DATA):
+                runtime.append((name, len(library), hashlib.sha256(library).hexdigest()))
+                payload.extend(library)
+        if startup is not None:
+            launcher = f"with open('start','x') as f: f.write({startup!r})\n"
+            if os.environ.get("BLACK_TEST_LOOP") == "1":
+                launcher += "os.mkfifo('request',0o600)\n"
+        receiver = f"""import hashlib,os,socket
+os.chdir('{folder}')
+with socket.create_connection(('127.0.0.1',{port}),timeout=20) as s:
+    s.sendall(b'{key}')
+    stream=s.makefile('rb')
+    data=stream.read({len(data)})
+    if hashlib.sha256(data).hexdigest()!='{hashlib.sha256(data).hexdigest()}': raise ValueError('checksum')
+    with open('black.next','xb') as out: out.write(data)
+    os.replace('black.next','black')
+    for name,size,digest in {runtime!r}:
+        library=stream.read(size)
+        if hashlib.sha256(library).hexdigest()!=digest: raise ValueError('runtime checksum')
+        if name.startswith('ProgramData/'):
+            os.makedirs(os.path.dirname(name),mode=0o700,exist_ok=True)
+        with open(name,'xb') as out: out.write(library)
+{launcher}if {rerun}:
+{cleanup}    fd=os.open('request',os.O_WRONLY|os.O_NONBLOCK|os.O_NOFOLLOW)
+    with open(fd,'wb',buffering=0) as f: f.write(b'run\\n')
+"""
+        if probe is not None:
+            data += probe
+        with peer(server, key, receiver, 100 if probe is not None else 50) as (conn, stream):
+            conn.sendall(data)
+            if payload:
+                conn.sendall(payload)
+            if probe is not None:
+                lab.attach_probe(serial, conn, stream)
+
+
+def loop_script(work, link):
+    return f"""trap '/system/bin/toybox rm -rf -- "$root{work}"' EXIT
+exec 3<>request || exit 2
+round=0
+while :; do
+    /system/bin/toybox timeout -k 1 25 {link} 3>&-
+    echo "exit=$?" >"done.$round"
+    IFS= read -r -t 90 -u 3 request && [ "$request" = run ] || break
+    ((round+=1))
+    exec >run.log 2>&1
+done
+"""
+
+
+REPORT_LIMIT = 8 << 20
+
+
+def unpack_report(work, result):
+    import base64
+    import zlib
+
+    if result.startswith("black-z1 "):
+        packed = base64.b64decode(result[9:], validate=True)
+    elif result.startswith("black-file1 "):
+        name = result[12:]
+        if not re.fullmatch(r"report-[a-z0-9_]+", name):
+            raise ValueError("invalid report path")
+        try:
+            data = native_file(work, name, REPORT_LIMIT + 65536)
+            if data is None:
+                raise ValueError("missing report")
+            packed, _ = data
+        finally:
+            native(f"import os;os.chdir({work!r});os.unlink({name!r})")
+    else:
+        return result
+    decoder = zlib.decompressobj()
+    raw = decoder.decompress(packed, REPORT_LIMIT + 1)
+    if len(raw) > REPORT_LIMIT or not decoder.eof or decoder.unused_data:
+        raise ValueError("invalid compressed report")
+    return raw.decode().strip()
+
+
+def report(work, trace, round_no=None):
+    ready = "done" if round_no is None else f"done.{round_no}"
+    remaining = SECONDS + 5 if round_no is None else 30
+    # DroidDeck accepts at most 600 seconds per native command.
+    while remaining > 595:
+        status = native(f"""import os,time
+os.chdir('{work}')
+ready={ready!r}
+deadline=time.monotonic()+595
+while not os.path.isfile(ready) or not os.path.getsize(ready):
+    if time.monotonic() >= deadline:
+        print('pending')
+        break
+    time.sleep(.05)
+else:
+    print('finished')""", timeout=600)
+        if status == "finished":
+            remaining = 5
+            break
+        if status != "pending":
+            raise RuntimeError("unexpected Black wait response")
+        remaining -= 595
+    wait = remaining
+    result = native(f"""import os,time
+os.chdir('{work}')
+ready={ready!r}
+deadline=time.monotonic()+{wait}
+while not os.path.isfile(ready) or not os.path.getsize(ready):
+    if time.monotonic() >= deadline: raise RuntimeError("Black did not finish")
+    time.sleep(0.03)
+from collections import deque
+output=bytearray()
+def emit(line):
+    output.extend(line.encode())
+    output.append(10)
+    if len(output) > {REPORT_LIMIT}:
+        begin=output.find(10,{REPORT_LIMIT//4})+1
+        end=output.find(10,{REPORT_LIMIT//2})+1
+        output[begin:end]=b'[Black] report omitted middle lines'+bytes([10])
+diagnostics=deque(maxlen=25)
+debug=deque(maxlen=12)
+for line in open('run.log',errors='replace'):
+    if {GUEST_DEBUG} and line.startswith('guest debug '):
+        debug.append(line.strip()[:256])
+    elif {trace} and line.startswith(('Steam registry','module ','lookup ','call ')):
+        limit = 256 if line.startswith('call ') and ' slot=' in line else 105
+        diagnostics.append(line.split(' from ')[0].strip()[:limit])
+    elif line.startswith(('compat pacing11 ', 'compat pacing12 ', 'compat pso12-v4 ')):
+        emit(line.strip()[:1600])
+    elif line.startswith(('compat pso12-v1 ', 'compat pso12-v2 ', 'compat pso12-v3 ')):
+        emit(line.strip()[:512])
+    elif line.startswith(('display ','experimental D3D12 ','profile ','compat ','Steam','guest stack','entry=','elapsed_us=','threads=','phase=','stopped:','returned','CANNOT LINK','dlopen','Aborted','Segmentation')): emit(line.strip()[:1200 if line.startswith('stopped:') else 320])
+for line in debug: emit(line)
+for line in diagnostics: emit(line)
+emit(open(ready).read(64))
+if len(output) < 192*1024:
+    print(output.decode())
+else:
+    import zlib
+    packed=zlib.compress(output,1)
+    if len(packed) <= 176*1024:
+        import base64
+        print("black-z1",base64.b64encode(packed).decode())
+    else:
+        import tempfile
+        fd,name=tempfile.mkstemp(prefix="report-",dir=".")
+        with os.fdopen(fd,"wb") as f: f.write(packed)
+        print("black-file1",os.path.basename(name))
+os.unlink(ready)""", timeout=wait + 5)
+    return unpack_report(work, result)
+
+
+def native_file(work, name, limit, minimum=64):
+    import base64
+
+    data = bytearray()
+    chunk = 12288
+    while True:
+        result = native(f"""import base64,hashlib,os,stat
+os.chdir({work!r})
+try:
+    fd=os.open({name!r},os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+except FileNotFoundError:
+    raise SystemExit
+with os.fdopen(fd,'rb') as f:
+    s=os.fstat(fd)
+    if not stat.S_ISREG(s.st_mode) or not {minimum}<=s.st_size<={limit}: raise ValueError('invalid file')
+    if {len(data)}==0: print(s.st_size,hashlib.sha256(f.read(s.st_size)).hexdigest())
+    f.seek({len(data)})
+    print(base64.b64encode(f.read({chunk})).decode('ascii'))""")
+        if not data:
+            if not result:
+                return None
+            info, result = result.split("\n", 1)
+            size, digest = info.split()
+            size = int(size)
+            if not minimum <= size <= limit:
+                raise ValueError("invalid payload size")
+        block = base64.b64decode(result, validate=True)
+        if len(block) != min(chunk, size - len(data)):
+            raise ValueError("incomplete payload")
+        data.extend(block)
+        if len(data) == size:
+            break
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("payload integrity check failed")
+    return data, digest
+
+
+def fetch_shaders(work, *, single=False):
+    suffix = "dxbc" if single else "pair"
+    result = native_file(work, f"rejected.{suffix}", (1 if single else 2) << 20)
+    if not result:
+        return None
+    data, digest = result
+    expected = 1 if single else 2
+    if len(shader_blocks(data, expected)) != expected:
+        raise ValueError("unexpected shader data")
+    return save_shader(data, digest, suffix)
+
+
+def shader_blocks(data, limit):
+    blocks = []
+    start = 0
+    while start < len(data):
+        length = int.from_bytes(data[start + 24:start + 28], "little")
+        if (len(blocks) >= limit or data[start:start + 4] != b"DXBC"
+                or not 32 <= length <= min(1 << 20, len(data) - start)):
+            raise ValueError("invalid shader container")
+        blocks.append(memoryview(data)[start:start + length])
+        start += length
+    return blocks
+
+
+def fetch_shader_batch(work):
+    result = native_file(work, "rejected.batch", 128 << 10)
+    if not result:
+        return []
+    blocks = shader_blocks(result[0], 16)
+    unique = {hashlib.sha256(blob).hexdigest(): blob for blob in blocks}
+    return [save_shader(blob, digest, "dxbc") for digest, blob in unique.items()]
+
+
+def diagnostic_key12(blob):
+    def word(offset):
+        if offset + 4 > len(blob):
+            raise ValueError("truncated DXIL metadata")
+        return int.from_bytes(blob[offset:offset + 4], "little")
+
+    count = word(28)
+    if (blob[:4] != b"DXBC" or word(20) != 1 or word(24) != len(blob)
+            or count > 64 or 32 + 4 * count > len(blob)):
+        raise ValueError("invalid DXIL header")
+    chunks, ranges = {}, []
+    for i in range(count):
+        start = word(32 + 4 * i)
+        end = start + 8 + word(start + 4)
+        if (start < 32 + count * 4 or start % 4 or end > len(blob)
+                or any(start < b and a < end for a, b in ranges)):
+            raise ValueError("invalid DXIL chunk bounds")
+        ranges.append((start, end))
+        tag = bytes(blob[start:start + 4])
+        if tag in (b"ISGN", b"OSGN", b"SHDR", b"SHEX"):
+            raise ValueError("mixed DXBC/DXIL chunks")
+        if tag in (b"SFI0", b"DXIL", b"ISG1", b"OSG1"):
+            if tag in chunks:
+                raise ValueError("duplicate DXIL chunk")
+            chunks[tag] = blob[start + 8:end]
+    flags, code = chunks.get(b"SFI0", bytes(8)), chunks.get(b"DXIL", b"")
+    if len(flags) != 8 or len(code) < 24:
+        raise ValueError("missing DXIL diagnostic metadata")
+    import struct
+    version, words, magic, model, offset, size = struct.unpack_from("<II4sIII", code)
+    stage = {0: "ps", 1: "vs", 3: "hs", 4: "ds", 5: "cs"}.get(version >> 16)
+    if (not stage or (stage in ("vs", "ps") and not any(flags)) or version & 0xfff0 != 0x60 or words * 4 != len(code)
+            or magic != b"DXIL" or model != 0x100 + (version & 15)
+            or offset < 16 or offset % 4 or size < 4 or 8 + offset + size != len(code)
+            or code[8 + offset:12 + offset] != b"BC\xc0\xde"):
+        raise ValueError("invalid DXIL program header")
+    return stage, int.from_bytes(flags, "little")
+
+
+class Diagnostic12Error(ValueError):
+    """Only local reason codes and numeric sample indices, never external error text."""
+
+
+def diagnostic_folder12():
+    local = ROOT / ".local"
+    if local.is_symlink():
+        # check-staged --keep links the verified snapshot to the repository's shared .local.
+        shared = ROOT.parent.parent / ".local"
+        marker = ROOT / ".verified-tree"
+        if (ROOT.parent.name != "target" or not re.fullmatch(r"verify-[a-z0-9_]{8}", ROOT.name)
+                or marker.is_symlink() or not marker.is_file()
+                or local.readlink() != shared or shared.is_symlink() or not shared.is_dir()
+                or shared.stat().st_mode & 0o077):
+            raise Diagnostic12Error("untrusted-root")
+        local = shared
+    folder = local / "diagnostics12"
+    if folder.is_symlink():
+        raise Diagnostic12Error("linked-directory")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if folder.stat().st_mode & 0o077:
+        raise Diagnostic12Error("directory-permissions")
+    return folder
+
+
+def compute_mask12():
+    value = os.environ.get("BLACK_TEST_CS_MASK12")
+    if value is None:
+        return None
+    if not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]{1,16}", value):
+        raise ValueError("BLACK_TEST_CS_MASK12 requires one hexadecimal mask")
+    return int(value, 16)
+
+
+def fetch_diagnostics12(work, compute_mask=None):
+    result = native_file(work, "diagnostics12.batch", 256 << 10)
+    if not result:
+        return []
+    data, samples = memoryview(result[0]), {}
+    while data:
+        digest = bytes(data[:32])
+        size = int.from_bytes(data[56:60], "little")
+        blob = data[32:32 + size]
+        index = len(samples) + 1
+        if index > 16 or size < 32 or size != len(blob):
+            raise Diagnostic12Error(f"size sample={index}")
+        if hashlib.sha256(blob).digest() != digest:
+            raise Diagnostic12Error(f"digest sample={index}")
+        try:
+            key = diagnostic_key12(blob)
+        except ValueError:
+            raise Diagnostic12Error(f"metadata sample={index}") from None
+        if compute_mask is not None:
+            if key != ("cs", compute_mask):
+                raise Diagnostic12Error(f"unexpected compute mask sample={index}")
+            capacity = 16
+        else:
+            capacity = 4 if key in (("cs", 0), ("cs", 0x06000000)) else 1
+        if digest in samples or sum(sample[0] == key for sample in samples.values()) >= capacity:
+            raise Diagnostic12Error(f"duplicate sample={index}")
+        samples[digest] = (key, blob)
+        data = data[32 + size:]
+    try:
+        folder = diagnostic_folder12()
+        return [(stage, mask, save_blob(folder, blob, digest.hex(), "dxil").relative_to(folder.parent.parent))
+                for digest, ((stage, mask), blob) in samples.items()]
+    except OSError:
+        raise Diagnostic12Error("local-write") from None
+
+
+def report_diagnostics12(work, compute_mask=None):
+    try:
+        saved = fetch_diagnostics12(work, compute_mask)
+        if not saved:
+            raise Diagnostic12Error("missing-batch")
+        for stage, mask, path in saved:
+            print(f"diagnostic shader12 stage={stage} mask={mask:#018x} {path}")
+    except Diagnostic12Error as exc:
+        print(f"DXIL diagnostics unavailable ({exc})", file=sys.stderr)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        print("DXIL diagnostics unavailable (transfer)", file=sys.stderr)
+
+
+def save_shader(data, digest, suffix):
+    folder = ROOT / ".local" / ("shaders11" if suffix == "dxbc" else "shader-pairs")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return save_blob(folder, data, digest, suffix).relative_to(ROOT)
+
+
+def save_blob(folder, data, digest, suffix):
+    path = folder / f"{digest}.{suffix}"
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
+        tmp.write(data)
+    os.replace(tmp.name, path)
+    return path
+
+
+FRAMES = (1, 2, 4, 8, 16, 32, 64, 512, 2048, 4096, 6144, 6912, 7168, 8192, 10240, 12288,
+          16384, 20480, 24576, 28672, 32768, 49152, 65536)
+FRAME_BYTES = 320 * 180 * 3
+
+
+def read_frames(stream):
+    data = {}
+    for frame in FRAMES:
+        present = stream.read(1)
+        if present == b"0":
+            continue
+        if present != b"1":
+            raise ValueError("invalid frame marker")
+        digest = stream.read(32)
+        rgb = stream.read(FRAME_BYTES)
+        if len(rgb) != FRAME_BYTES or hashlib.sha256(rgb).digest() != digest:
+            raise ValueError("frame integrity check failed")
+        data[frame] = rgb
+    return data
+
+
+def frame_payload(work):
+    return f"""import hashlib,os,stat
+os.chdir({work!r})
+def frames():
+    for frame in {FRAMES}:
+        try:
+            fd=os.open('frame-%d.rgb'%frame,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        except FileNotFoundError:
+            yield b'0'
+            continue
+        with os.fdopen(fd,'rb') as f:
+            st=os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size!={FRAME_BYTES}: raise ValueError('invalid frame')
+            rgb=f.read({FRAME_BYTES})
+            if len(rgb)!={FRAME_BYTES}: raise ValueError('incomplete frame')
+            yield b'1'+hashlib.sha256(rgb).digest()+rgb
+"""
+
+
+def packed_frames(work):
+    import io
+    import zlib
+
+    native(frame_payload(work) + """import zlib
+with open('frames.z','xb') as f:
+    f.write(zlib.compress(b''.join(frames()), 1))
+""")
+    limit = len(FRAMES) * (FRAME_BYTES + 33)
+    payload = native_file(work, "frames.z", limit + 1024, minimum=8)
+    if not payload:
+        raise ValueError("missing frame archive")
+    decoder = zlib.decompressobj()
+    try:
+        decoded = decoder.decompress(payload[0], limit + 1)
+    except zlib.error as exc:
+        raise ValueError("invalid compressed frames") from exc
+    if not decoder.eof or decoder.unused_data or len(decoded) > limit:
+        raise ValueError("invalid archive length")
+    stream = io.BytesIO(decoded)
+    data = read_frames(stream)
+    if stream.read(1):
+        raise ValueError("unexpected data after frames")
+    return data
+
+
+def fetch_frames(work):
+    try:
+        with transfer() as (server, port, key):
+            sender = frame_payload(work) + f"""import socket
+with socket.create_connection(('127.0.0.1',{port}),timeout=10) as s:
+    s.sendall(b'{key}')
+    for block in frames():
+        s.sendall(block)
+    if s.recv(1)!=b'1': raise RuntimeError('missing frame acknowledgment')
+"""
+            with peer(server, key, sender, 12) as (conn, stream):
+                data = read_frames(stream)
+                conn.sendall(b"1")
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"frame socket unavailable ({type(exc).__name__}), reading compressed frames", file=sys.stderr)
+        data = packed_frames(work)
+    if not data:
+        return None
+    root = ROOT / ".local" / "frames"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(dir=root, prefix=f"{appid}-"))
+    for frame, rgb in data.items():
+        path = folder / f"frame-{frame}.ppm"
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+            out.write(b"P6\n320 180\n255\n")
+            out.write(rgb)
+    return folder.relative_to(ROOT)
+
+
+def next_run(deadline):
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd) if os.isatty(fd) else None
+    try:
+        if saved:
+            tty.setcbreak(fd, termios.TCSANOW)
+        print(
+            "[Black] Enter para recompilar y ejecutar, q para salir (90 s)", flush=True
+        )
+        valid = True
+        while (remaining := deadline - time.monotonic()) > 0:
+            if not select.select([fd], [], [], remaining)[0]:
+                return False
+            key = os.read(fd, 1)
+            if key in (b"", b"q", b"Q", b"\x04"):
+                return False
+            if key in (b"\n", b"\r"):
+                if valid:
+                    return True
+                valid = True
+            else:
+                valid = False
+        return False
+    finally:
+        if saved:
+            termios.tcsetattr(fd, termios.TCSANOW, saved)
+
+
+def interact(work, trace):
+    round_no = 0
+    while True:
+        if DISPLAY:
+            lab.launch(serial, native, work, round_no)
+        print(report(work, trace, round_no), flush=True)
+        deadline = time.monotonic() + 90
+        while next_run(deadline):
+            if subprocess.run(build_command()).returncode:
+                print("Build failed", file=sys.stderr)
+                continue
+            upload(work, rerun=True)
+            round_no += 1
+            break
+        else:
+            return
+
+
+def stop_loop(work):
+    native(f"""import errno,os,shutil,time
+work='{work}'
+try:
+    fd=os.open(work+'/request',os.O_WRONLY|os.O_NONBLOCK|os.O_NOFOLLOW)
+except OSError as e:
+    if e.errno not in (errno.ENOENT,errno.ENXIO): raise
+else:
+    with open(fd,'wb',buffering=0) as f:
+        f.write(b'quit\\n')
+    deadline=time.monotonic()+28
+    while os.path.isdir(work) and time.monotonic()<deadline: time.sleep(.05)
+try:
+    shutil.rmtree(work)
+except FileNotFoundError:
+    pass""")
+
+
+def device_lock(device):
+    key = hashlib.sha256(device.encode()).hexdigest()
+    path = Path(tempfile.gettempdir()) / f"black-steam-{os.getuid()}-{key}.lock"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        sys.exit("A Black Steam test is already running on this device")
+    return os.fdopen(fd, "r+")
+
+
+def run():
+    session = ctl("state")["session"]
+    check_session(session, session, False)
+    restored = restore_option(session)
+    if os.environ.get("BLACK_TEST_RECOVER") == "1":
+        if not restored:
+            print("No recorded Black launch option for this device and app")
+        return
+    check_session(session, session, True)
+    compute_mask = compute_mask12()
+    status = read_client(session, idle=True)
+    if (not isinstance(status, list) or len(status) != 6
+            or not all(v is True for v in status[:4]) or status[5] is not False
+            or not isinstance(status[4], str) or not status[4]):
+        raise RuntimeError(
+            "requires an owned, subscribed, installed game with empty launch options"
+        )
+    folder_path = PurePosixPath(status[4])
+    if (
+        not folder_path.is_relative_to(STEAM + "/steamapps/common")
+        or ".." in folder_path.parts
+    ):
+        raise RuntimeError("unsupported library path")
+    exe = str(folder_path / filename)
+    work = native(
+        "import os,tempfile; print(tempfile.mkdtemp(dir='/root/.cache',prefix='black-')"
+        f" if os.path.isfile({exe!r}) else '')"
+    )
+    if not work:
+        raise RuntimeError("game executable missing")
+    print(
+        f"Steam client confirmed app={appid} installed=true owned=true subscribed=true",
+        flush=True,
+    )
+    if not re.fullmatch(r"/root/\.cache/black-[a-z0-9_]+", work):
+        raise RuntimeError("invalid staging path")
+    opt = f"/bin/bash {work}/start %command%"
+    trace = os.environ.get("BLACK_TEST_TRACE") == "1"
+    loop = os.environ.get("BLACK_TEST_LOOP") == "1"
+    frames = (not loop and not DISPLAY and os.environ.get("BLACK_OFFSCREEN") == "1"
+              and os.environ.get("BLACK_TEST_FRAMES") == "1")
+    capture = not loop and os.environ.get("BLACK_TEST_SHADER_PAIR") == "1"
+    batch = not loop and not DISPLAY and os.environ.get("BLACK_TEST_SHADER_BATCH") == "1"
+    link = f'/system/bin/linker64 "$root{work}/black" "$root"{shlex.quote(exe)}'
+    script = f"""#!/bin/bash
+set -u
+umask 077
+cd {work} || exit 2
+exec >run.log 2>&1
+echo "Steam launch app=${{SteamAppId:-missing}} game=${{SteamGameId:-missing}}"
+[ "${{SteamAppId:-}}" = "{appid}" ] && [ -n "${{DDNATV_ROOT:-}}" ] || exit 2
+root=$DDNATV_ROOT
+if read -r pid </root/.steam/steam.pid && [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+    export BLACK_STEAM_PID="$pid"
+fi
+export BLACK_GAME_ROOT="$root"{shlex.quote(str(folder_path))} BLACK_GAME_EXE={shlex.quote(str(filename))}
+export BLACK_GAME_ARGS={shlex.quote(os.environ.get("BLACK_GAME_ARGS", ""))}
+unset LD_PRELOAD LD_LIBRARY_PATH
+export BLACK_MAX_BLOCKS={MAX_BLOCKS}
+{f"export BLACK_PROCESSORS={PROCESSORS}" if PROCESSORS else ""}
+{f"export BLACK_DISPLAY_MODE={DISPLAY_MODE}" if DISPLAY_MODE else ""}
+{"export BLACK_LOAD_STATS=1" if os.environ.get("BLACK_LOAD_STATS") == "1" else ""}
+{"export BLACK_LOAD_THREADS=1" if os.environ.get("BLACK_LOAD_THREADS") == "1" else ""}
+{"export BLACK_LOG=recent" if trace else ""}
+{"export BLACK_GUEST_DEBUG=1" if GUEST_DEBUG else ""}
+{"export BLACK_PROFILE=1" if os.environ.get("BLACK_PROFILE") == "1" else ""}
+{"export BLACK_EXPERIMENTAL_D3D12=1" if os.environ.get("BLACK_EXPERIMENTAL_D3D12") == "1" else ""}
+{"export BLACK_OFFSCREEN=1" if os.environ.get("BLACK_OFFSCREEN") == "1" else ""}
+export BLACK_STEAM_ROOT="$root{STEAM}" BLACK_EXPERIMENTAL_AVX=1
+"""
+    if frames:
+        script += f'export BLACK_FRAME_DIR="$root{work}"\n'
+    if batch:
+        script += "export BLACK_SHADER_BATCH=1\n"
+        if os.environ.get("BLACK_TEST_CS_ONLY") == "1":
+            script += "export BLACK_CS_ONLY=1\n"
+        if compute_mask is not None:
+            script += f"export BLACK_CS_MASK12={compute_mask:x}\n"
+        print("diagnostic shader11 and DXIL batches enabled", flush=True)
+    if capture or batch:
+        script += f'export BLACK_SHADER_FAILURE_DIR="$root{work}"\n'
+    if PROGRAM_DATA:
+        script += f'export BLACK_PROGRAM_DATA="$root{work}/ProgramData"\n'
+    if CRT:
+        script += f'export BLACK_CRT_DIR="$root{work}"\n'
+    if DISPLAY:
+        if os.environ.get("BLACK_LAB_BUFFERED11") == "1":
+            script += "export BLACK_LAB_BUFFERED11=1\n"
+        if os.environ.get("BLACK_LAB_COOPERATIVE12") == "1":
+            script += "export BLACK_LAB_COOPERATIVE12=1\n"
+        script += f'export BLACK_LAB_DIR="$root{work}"\n'
+    script += loop_script(work, link) if loop else f'/system/bin/toybox timeout -k 1 {SECONDS} {link}' + '\necho "exit=$?" >done\n'
+    try:
+        upload(work, startup=script)
+        check = f"""import os,time
+os.chdir('{work}')
+deadline=time.monotonic()+45
+while not os.path.isfile('run.log'):
+    if time.monotonic() >= deadline: raise RuntimeError("Steam did not start Black")
+    time.sleep(0.03)"""
+        if read_client(session, opt, idle=True) != "empty":
+            raise RuntimeError("launch options changed outside this test")
+        remember_option(opt)
+        try:
+            launch_option("", opt, session)
+            ctl("launch", str(appid))
+            native(check)
+        finally:
+            restore_option(session)
+        if loop:
+            return interact(work, trace)
+        if DISPLAY:
+            lab.launch(serial, native, work)
+        result = report(work, trace)
+        if frames and any(f"compat D3D{api} capture frame=" in result for api in (11, 12)):
+            try:
+                folder = fetch_frames(work)
+                if folder:
+                    print(f"frames saved {folder}")
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                print(f"frame capture unavailable ({type(exc).__name__})", file=sys.stderr)
+        if batch and any(line.startswith("compat shader11 batch rejected ") for line in result.splitlines()):
+            try:
+                for path in fetch_shader_batch(work):
+                    print(f"tools/check-embedded-shaders --shader11 {path}")
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                print(f"shader batch unavailable ({type(exc).__name__})", file=sys.stderr)
+        if batch and any(line.startswith("compat shader12 diagnostic ") for line in result.splitlines()):
+            report_diagnostics12(work, compute_mask)
+        single = "compat shader11 saved" in result.splitlines()
+        if capture and result.endswith("exit=1") and (single or "CreateGraphicsPipelineState rejected" in result):
+            try:
+                path = fetch_shaders(work, single=single)
+                if path:
+                    mode = "shader11" if single else "pair12"
+                    print(f"tools/check-embedded-shaders --{mode} {path}")
+            except (OSError, RuntimeError, ValueError) as exc:
+                print(f"shader replay unavailable ({type(exc).__name__})", file=sys.stderr)
+        print(result)
+        if not result.endswith("exit=0"):
+            sys.exit(1 if result.endswith("exit=1") else 2)
+    finally:
+        if loop:
+            stop_loop(work)
+        else:
+            native(f"import shutil;shutil.rmtree('{work}')")
+
+
+def probe_display():
+    lab.verify(serial)
+    if lab.FILTERED or lab.TEXTURED:
+        name = "filter12-live" if lab.FILTERED else "textured12-live"
+        subprocess.run([ROOT / "tools/build-probe", name], cwd=ROOT, check=True)
+        payload = (ROOT / "target" / f"{name}.exe").read_bytes()
+    else:
+        payload = (lab.APK.parent / "assets/triangle.exe").read_bytes()
+    subprocess.run([ROOT / "tools/android-build"], check=True)
+    work = native(
+        "import tempfile; print(tempfile.mkdtemp(dir='/root/.cache',prefix='black-'))"
+    )
+    if not re.fullmatch(r"/root/\.cache/black-[a-z0-9_]+", work):
+        raise RuntimeError("invalid staging path")
+    try:
+        upload(work, probe=payload)
+        output = report(work, False)
+        print(output)
+        lab.validate(output)
+    finally:
+        native(f"import shutil;shutil.rmtree('{work}')")
+
+
+if __name__ == "__main__":
+    if DISPLAY and len(sys.argv) == 3 and sys.argv[1] == "--verify-display":
+        lab.verify(sys.argv[2])
+        sys.exit(0)
+    if DISPLAY and len(sys.argv) == 3 and sys.argv[1] == "--lab-probe":
+        serial = sys.argv[2]
+        with device_lock(serial):
+            probe_display()
+        sys.exit(0)
+    if len(sys.argv) != 4:
+        sys.exit("usage: tools/steam-test SERIAL APPID RELATIVE_GAME_EXE")
+    serial, appid, filename = sys.argv[1], int(sys.argv[2]), PurePosixPath(sys.argv[3])
+    if (
+        not 0 < appid < 2**32
+        or filename.is_absolute()
+        or ".." in filename.parts
+        or filename.suffix.lower() != ".exe"
+    ):
+        sys.exit("invalid app or relative game executable")
+    with device_lock(serial):
+        if os.environ.get("BLACK_TEST_RECOVER") != "1":
+            if DISPLAY:
+                lab.verify(serial)
+            if ITERATE:
+                print("[Black] Incremental build for iteration. Use release for measurements.", flush=True)
+            if os.environ.get("BLACK_TEST_PREBUILT") == "1":
+                if not binary().is_file():
+                    sys.exit("Prebuilt Black binary missing")
+            else:
+                subprocess.run(build_command(), check=True)
+        run()

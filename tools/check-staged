@@ -1,0 +1,957 @@
+#!/usr/bin/env python3
+"""Verify the staged Black tree in isolation on the Mac, without using a device."""
+
+import argparse
+import ctypes
+import hashlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import os
+import re
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+DEPS = ("iced-x86", "lazy_static", "spin")
+
+
+def native_probes():
+    names = (ROOT / "probes/native.txt").read_text().splitlines()
+    if not names or len(names) != len(set(names)):
+        raise ValueError("empty or duplicate native probe list")
+    for name in names:
+        if not re.fullmatch(r"[a-z0-9_-]+", name):
+            raise ValueError(f"invalid native probe name {name!r}")
+        yield f"c++ -std=c++20 -Wall -Wextra -Werror -O2 probes/{name}.cpp -o target/test-{name}"
+        yield f"target/test-{name}"
+
+
+SUITES = {
+    "mac": ("tools/mac-build --lint", "tools/mac-build --test"),
+    "pe": ("tools/build-probe --parallel",),
+    "lab": ("tools/mac-build --lab-lint", "tools/mac-build --lab-test", "tools/mac-build --lab"),
+    "android": ("tools/android-build --lint", "tools/android-build", "tools/android-build --tests --no-run"),
+    "tools": ("python3 -m unittest discover -s tools/tests", "tools/check-shaders",
+              "rustc --edition=2024 --test tools/pipeline12.rs -o target/test-pipeline12",
+              "target/test-pipeline12", *native_probes()),
+}
+
+
+def git(*args, **kwargs):
+    return subprocess.check_output(["git", *args], cwd=ROOT, **kwargs).decode().strip()
+
+
+def dependency_files(target):
+    # Rebuilding a missing transitive dependency invalidates Cargo's decoder fingerprint.
+    for platform in ("mac", "mac-lab", "aarch64-linux-android", "lab/aarch64-linux-android"):
+        for profile in ("debug", "release"):
+            base = Path(platform) / profile
+            for package in DEPS:
+                crate = package.replace("-", "_")
+                for folder in sorted((target / base / ".fingerprint").glob(package + "-*")):
+                    if not re.fullmatch(package + "-[0-9a-f]{16}", folder.name):
+                        raise ValueError("invalid Cargo fingerprint")
+                    for name in ("dep-lib-" + crate, "lib-" + crate, "lib-" + crate + ".json", "invoked.timestamp"):
+                        yield folder.relative_to(target) / name
+                    library = "lib" + crate + folder.name[len(package):]
+                    yield base / "deps" / (library + ".rmeta")
+                    if profile == "release":
+                        yield base / "deps" / (library + ".rlib")
+
+
+def registry_files(target, packages):
+    crates = {name.replace("-", "_") for name in packages}
+    for platform in ("", "mac", "mac-lab", "lab", "aarch64-linux-android", "lab/aarch64-linux-android"):
+        for profile in ("debug", "release"):
+            base = target / platform / profile
+            for section in ("deps", "build", ".fingerprint"):
+                folder = base / section
+                if not folder.exists():
+                    continue
+                if folder.resolve() != folder:
+                    raise ValueError("linked cargo directory")
+                for item in sorted(folder.iterdir()):
+                    if section == "deps":
+                        lib = re.fullmatch(r"lib([a-zA-Z0-9_]+)-[0-9a-f]{16}\.(rlib|rmeta|dylib)", item.name)
+                        if lib and lib[1] in crates:
+                            yield item.relative_to(target)
+                        continue
+                    match = re.fullmatch(r"([a-zA-Z0-9_-]+)-[0-9a-f]{16}", item.name)
+                    if not match or match[1] not in packages:
+                        continue
+                    if item.is_symlink() or not item.is_dir():
+                        raise ValueError("linked cargo package")
+                    for child in sorted(item.rglob("*")):
+                        if child.is_symlink():
+                            raise ValueError("linked cargo output")
+                        if not child.is_dir():
+                            yield child.relative_to(target)
+
+
+def clone_dependencies(source, dest, key, registry=None):
+    clone = ctypes.CDLL(None).clonefile
+    digest = hashlib.sha256(key)
+    files = 0
+    paths = registry_files(source, registry) if registry else dependency_files(source)
+    for path in paths:
+        old, new = source / path, dest / path
+        info = old.lstat()
+        executable = registry and (path.suffix == ".dylib" or (
+            path.parent.parent.name == "build"
+            and re.fullmatch(r"build-script-build|build_script_build-[0-9a-f]{16}", path.name)))
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or (info.st_mode & 0o111 and not executable)):
+            raise ValueError("unexpected link or executable")
+        new.parent.mkdir(parents=True, exist_ok=True)
+        # CLONE_NOFOLLOW_ANY rejects symlinks at any level of the source path.
+        if clone(os.fsencode(old), os.fsencode(new), 0x0008):
+            raise OSError("APFS clone unavailable")
+        digest.update(os.fsencode(path) + b"\0")
+        if registry:
+            digest.update(stat.S_IMODE(new.stat().st_mode).to_bytes(2, "little"))
+        with new.open("rb") as stream:
+            digest.update(hashlib.file_digest(stream, "sha256").digest())
+        files += 1
+    if not files:
+        raise ValueError("no dependencies")
+    return digest.digest()
+
+
+def dependency_manifest(data):
+    import tomllib
+    # Empty DXIL switches only gate Black code, which is never restored from this cache.
+    stripped = re.sub(rb"(?m)^[a-z][a-z0-9-]*-dxil = \[\]\n", b"", data)
+    if stripped == data:
+        return data
+    before = tomllib.loads(data.decode())
+    features = before.get("features", {})
+    for key in list(features):
+        if key.endswith("-dxil") and features[key] == []:
+            del features[key]
+    return stripped if before == tomllib.loads(stripped.decode()) else data
+
+
+def cache_identity(folder):
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("non-private cache")
+    return folder, info.st_dev, info.st_ino, info.st_ctime_ns
+
+
+def cache_dependencies(workspace, local, *, publish=False, registry=False, repair=None):
+    try:
+        import tomllib
+        lock, manifest = workspace / "Cargo.lock", workspace / "Cargo.toml"
+        if any(p.is_symlink() for p in (local, lock, manifest)):
+            raise ValueError("linked cache input")
+        contents = lock.read_bytes()
+        packages = tomllib.loads(contents.decode()).get("package", [])
+        for name in DEPS:
+            dep, = (p for p in packages if p.get("name") == name)
+            if dep.get("source") != "registry+https://github.com/rust-lang/crates.io-index":
+                raise ValueError("not a registry dependency")
+        config = manifest.read_bytes()
+        if registry:
+            config = dependency_manifest(config)
+        key = hashlib.sha256(contents + b"\0" + config).digest()
+        entries = None
+        prefix = "staged-deps-v2-"
+        if registry:
+            # ring embeds an absolute native library search path in its build output.
+            entries = {p["name"] for p in packages if p["name"] not in ("black", "ring")}
+            if any(p.get("source") != "registry+https://github.com/rust-lang/crates.io-index"
+                   for p in packages if p["name"] != "black"):
+                raise ValueError("unexpected local dependency")
+            prefix = "staged-registry-v1-"
+        cache = local / (prefix + key.hex())
+        target = workspace / "target"
+        if cache.is_symlink() or target.is_symlink():
+            raise ValueError("linked target or cache")
+        if publish and cache.exists() and repair is None:
+            return
+        if not publish and (not cache.is_dir() or target.exists()):
+            print("cargo deps cold", flush=True)
+            return
+        if not publish:
+            original = cache_identity(cache)
+        source, dest = (target, cache) if publish else (cache, target)
+        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+            seal = clone_dependencies(source, Path(tmp), key, entries)
+            if publish:
+                (Path(tmp) / "sha256").write_bytes(seal)
+                if repair is not None and cache.exists():
+                    if cache_identity(cache) != repair:
+                        print("cargo deps replaced by another build", flush=True)
+                        return
+                    stale = Path(tempfile.mkdtemp(prefix=".stale-cargo-", dir=local))
+                    os.rename(cache, stale / cache.name)
+                    print(f"cargo deps isolated in {stale.name}", flush=True)
+            else:
+                marker = cache / "sha256"
+                info = marker.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != len(seal):
+                    raise ValueError("invalid cache marker")
+                if marker.read_bytes() != seal:
+                    print("cargo deps hash mismatch, rebuilding from source", flush=True)
+                    return original
+            os.rename(tmp, dest)
+        print("cargo deps saved" if publish else "cargo deps reused", flush=True)
+    except (AttributeError, ImportError, OSError, TypeError, ValueError):
+        print("cargo deps unavailable", flush=True)
+
+
+def pe_inputs(workspace, env, compiler=None):
+    if any(name in env for name in ("CPATH", "C_INCLUDE_PATH", "GCC_EXEC_PREFIX", "LIBRARY_PATH",
+                                    "COMPILER_PATH", "SOURCE_DATE_EPOCH", "DEPENDENCIES_OUTPUT")):
+        raise ValueError("custom compiler environment")
+    programs = [Path(shutil.which("x86_64-w64-mingw32-" + name, path=env["PATH"]) or "").resolve(strict=True)
+                for name in ("gcc", "as", "ld", "dlltool", "windres")]
+    sysroot = programs[0].parents[1]
+    if sysroot.name != "toolchain-x86_64" or any(path.parent != sysroot / "bin" for path in programs):
+        raise ValueError("expected self-contained MinGW toolchain")
+    python = Path(shutil.which("python3", path=env["PATH"]) or "").resolve(strict=True)
+    identity = os.fsencode(sysroot) + b"\0" + os.fsencode(python)
+    key = hashlib.sha256(identity)
+    if compiler is not None:
+        compiler.update(identity)
+    if (workspace / "probes/vkguest.c").exists():
+        sdk = Path(env.get("ANDROID_HOME") or Path.home() / "Library/Android/sdk")
+        ndk = Path(env.get("ANDROID_NDK_HOME") or sdk / "ndk/27.3.13750724")
+        headers = Path(env.get("BLACK_VULKAN_HEADERS") or
+                       ndk / "toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include")
+        for directory in ("vulkan", "vk_video"):
+            for header in sorted((headers / directory).glob("*.h")):
+                key.update(os.fsencode(header.relative_to(headers)) + b"\0")
+                key.update(hashlib.sha256(header.read_bytes()).digest())
+        if not (headers / "vulkan/vulkan_core.h").is_file():
+            raise ValueError("missing Vulkan headers")
+    for base, files in ((workspace, [workspace / "tools/build-probe", *sorted((workspace / "probes").rglob("*"))]),
+                        (sysroot, sorted(sysroot.rglob("*"))), (python.parent, [python])):
+        for path in files:
+            record = os.fsencode(path.relative_to(base)) + b"\0"
+            if path.is_symlink():
+                if base != sysroot or not path.resolve(strict=True).is_relative_to(sysroot):
+                    raise ValueError("linked build input")
+                record += b"L" + os.fsencode(path.readlink()) + b"\0"
+            elif path.is_dir():
+                record += b"D"
+            else:
+                with path.open("rb") as stream:
+                    record += b"F" + hashlib.file_digest(stream, "sha256").digest()
+            key.update(record)
+            if compiler is not None and base != workspace:
+                compiler.update(record)
+    return key.digest()
+
+
+def pe_key(workspace, env, compiler=None):
+    try:
+        return pe_inputs(workspace, env, compiler)
+    except (AttributeError, IndexError, KeyError, OSError, ValueError):
+        print("PE cache unavailable", flush=True)
+        return None
+
+
+def cache_pe(workspace, local, key, *, publish=False, only=None):
+    start = time.monotonic()
+    target = workspace / "target"
+    cache = local / ("staged-pe-v1-" + key.hex())
+    try:
+        if only is not None and not re.fullmatch(r"[A-Za-z0-9_-]+\.exe", only):
+            raise ValueError("invalid PE name")
+        if any(path.is_symlink() for path in (local, cache, target)):
+            raise ValueError("linked cache or target")
+        if not publish and not cache.exists():
+            if not only:
+                print("PE cache cold", flush=True)
+            return False
+        if publish and cache.exists():
+            return False
+        source = target if publish else cache
+        if not publish:
+            info = cache.stat()
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError("non-private cache")
+        digest = hashlib.sha256(key)
+        files = [source / only] if only else sorted(source.glob("*.exe"))
+        if not files:
+            raise ValueError("empty PE suite")
+        with tempfile.TemporaryDirectory(dir=local if publish else workspace) as tmp:
+            for path in files:
+                info = path.lstat()
+                if (not re.fullmatch(r"[A-Za-z0-9_-]+\.exe", path.name)
+                        or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+                    raise ValueError("invalid PE entry")
+                copy = Path(tmp) / path.name
+                shutil.copyfile(path, copy)
+                copy.chmod(0o600)
+                digest.update(os.fsencode(path.name) + b"\0")
+                with copy.open("rb") as stream:
+                    digest.update(hashlib.file_digest(stream, "sha256").digest())
+            if publish:
+                (Path(tmp) / "sha256").write_bytes(digest.digest())
+                os.rename(tmp, cache)
+            else:
+                seal = cache / "sha256"
+                info = seal.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != digest.digest_size
+                        or seal.read_bytes() != digest.digest()):
+                    raise ValueError("PE cache hash mismatch")
+                target.mkdir(exist_ok=True)
+                occupied = os.path.lexists(target / only) if only else any(target.glob("*.exe"))
+                if occupied:
+                    raise ValueError("existing PE output")
+                for path in files:
+                    os.rename(Path(tmp) / path.name, target / path.name)
+        if not only:
+            action = "saved" if publish else "reused"
+            print(f"PE cache {action} {len(files)} files {time.monotonic() - start:.2f}s", flush=True)
+        return True
+    except (AttributeError, OSError, ValueError):
+        print("PE cache unavailable", flush=True)
+        return False
+
+
+class PeUnits:
+    """Reuse only standalone compiler invocations from the staged build plan."""
+
+    source = re.compile(r"probes/[A-Za-z0-9_-]+\.(?:c|S)")
+    flag = re.compile(r"-(?:[DU][A-Za-z0-9_]+(?:=[A-Za-z0-9_]+)?|l[A-Za-z0-9_]+|Itarget(?:/dxil)?|"
+                      r"W(?:all|extra|error|l,--entry,entry(?:,--no-insert-timestamp)?)|"
+                      r"f(?:no-builtin|no-math-errno|no-optimize-sibling-calls|asynchronous-unwind-tables))")
+
+    def __init__(self, workspace, local, compiler):
+        self.workspace = workspace
+        self.local = local
+        self.cache = local / "pe-units-v1"
+        self.compiler = compiler
+        self.pending = {}
+        self.expected = None
+
+    @staticmethod
+    def includes(data):
+        joined = re.sub(rb"\\[ \t]*\r?\n", b"", data)
+        return {os.fsdecode(token).split("/")[-1].lower() for token in
+                re.findall(rb"#\s*include\s*[<\"]([A-Za-z0-9_./-]+\.h)[>\"]", joined)}
+
+    @staticmethod
+    def simple(data):
+        # GCC's dependency file cannot describe negative include tests or assembler reads.
+        data = re.sub(rb"\\[ \t]*\r?\n", b"", data)
+        return not re.search(rb"__has_|##|\?\?|%:|__DATE__|__TIME__|__TIMESTAMP__|"
+                             rb"\b(?:asm|__asm(?:__)?)\b|\.(?:incbin|include)\b|"
+                             rb"#\s*/\*|#\s*(?:import|embed|include_next)\b|"
+                             rb"#\s*include\b(?![ \t]*[<\"](?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.h[>\"])", data)
+
+    def common(self):
+        key = hashlib.sha256(b"pe-units-v1\0" + self.compiler)
+        if (self.workspace / "target/dxil").is_symlink():
+            raise ValueError("linked generated directory")
+        # Only plain, single-line build declarations can change independently of
+        # the driver. The expanded argument vector is sealed per executable.
+        driver = (self.workspace / "tools/build-probe").read_bytes()
+        key.update(hashlib.sha256(re.sub(rb"(?m)^build [A-Za-z0-9_./,= -]+\n", b"", driver)).digest())
+        standalone = key.copy()
+        standalone.update(b"probe-dependencies-v2\0")
+        self.header_graph = {}
+        self.headers = {}
+        files = [*(self.workspace / "probes").rglob("*"),
+                 *(self.workspace / "target").glob("*.h"),
+                 *(self.workspace / "target/dxil").glob("*.h")]
+        for path in sorted(files):
+            rel = path.relative_to(self.workspace).as_posix()
+            if path.is_symlink():
+                raise ValueError("linked PE dependency")
+            if path.is_dir() or self.source.fullmatch(rel):
+                continue
+            data = path.read_bytes()
+            if path.suffix == ".h":
+                if not self.simple(data):
+                    raise ValueError("unsupported shared header")
+                self.headers[rel] = hashlib.sha256(data).digest()
+                self.header_graph.setdefault(path.name.lower(), []).append((rel, self.includes(data)))
+            record = os.fsencode(rel) + b"\0" + hashlib.sha256(data).digest()
+            key.update(record)
+            # windres and dlltool add object or archive inputs, excluded by plan().
+            if (not rel.startswith(("target/", "probes/dxil/"))
+                    and path.suffix not in (".h", ".py", ".rs", ".rc", ".def")):
+                standalone.update(record)
+        return key.digest(), standalone.digest()
+
+    def unit_headers(self, source, generated):
+        # Include every branch and every basename match, even when masked by include order.
+        pending = self.includes(source)
+        seen, allowed = set(), set()
+        while pending:
+            name = pending.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            for rel, dependencies in self.header_graph.get(name, ()):
+                if not generated and rel.startswith("target/"):
+                    continue
+                allowed.add(rel)
+                pending.update(dependencies)
+        key = hashlib.sha256(self.shared[1])
+        for rel, digest in self.headers.items():
+            if rel in allowed:
+                key.update(os.fsencode(rel) + b"\0\1" + digest)
+            elif generated and rel.startswith("target/"):
+                # Only -I paths can shadow indirect system includes.
+                key.update(os.fsencode(rel) + b"\0\0")
+        return key.digest(), allowed
+
+    def plan(self, env):
+        if any(p.is_symlink() for p in (self.local, self.cache, self.workspace / "target")):
+            raise ValueError("linked PE cache or target")
+        self.cache.mkdir(mode=0o700, exist_ok=True)
+        info = self.cache.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("non-private cache")
+        data = subprocess.check_output(["tools/build-probe", "--plan"], cwd=self.workspace, env=env)
+        if not data.endswith(b"\0\0") or any((self.workspace / "target").glob("*.exe")):
+            raise ValueError("invalid PE plan")
+        self.shared = self.common()
+        entries = {}
+        names = set()
+        for record in data[:-2].split(b"\0\0"):
+            args = os.fsdecode(record).split("\0")
+            if len(args) < 12 or args[0] != "x86_64-w64-mingw32-gcc" or args[4] != "-o":
+                raise ValueError("unexpected PE invocation")
+            match = re.fullmatch(r"target/([A-Za-z0-9_-]+)\.exe", args[5])
+            if not match or match[1].lower() in names:
+                raise ValueError("invalid PE name")
+            name = match[1]
+            names.add(name.lower())
+            entries[name] = None
+            inputs = [arg for arg in args[11:] if not self.flag.fullmatch(arg)]
+            if (args[1:4] != ["-O2", "-fno-tree-vectorize", "-nostdlib"]
+                    or args[6:11] != ["-MMD", "-MF", f"target/{name}.d", "-MT", args[5]]
+                    or len(inputs) != 1 or not self.source.fullmatch(inputs[0])):
+                continue
+            source = (self.workspace / inputs[0]).read_bytes()
+            if self.simple(source):
+                generated = any(arg.startswith("-I") for arg in args[11:])
+                common, allowed = self.unit_headers(source, generated)
+                key = hashlib.sha256(common + record + b"\0" + hashlib.sha256(source).digest())
+                entries[name] = (key.digest(), record + b"\0", inputs[0], allowed)
+        return entries
+
+    def commands(self, env):
+        start = time.monotonic()
+        try:
+            entries = self.plan(env)
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            print("PE incremental unavailable", flush=True)
+            return SUITES["pe"]
+        self.expected = {name + ".exe" for name in entries}
+        missing = []
+        for name, entry in entries.items():
+            if entry and cache_pe(self.workspace, self.cache, entry[0], only=name + ".exe"):
+                continue
+            missing.append(name)
+            if entry:
+                self.pending[name] = entry
+        print(f"PE incremental reused={len(entries)-len(missing)} build={len(missing)} "
+              f"elapsed={time.monotonic()-start:.2f}s", flush=True)
+        return (("tools/build-probe", "--parallel", "--dependencies", *missing),) if missing else ()
+
+    def complete(self):
+        target = self.workspace / "target"
+        try:
+            return (self.expected is not None and not target.is_symlink()
+                    and self.expected == {path.name for path in target.glob("*.exe")}
+                    and self.common() == self.shared
+                    and all(self.metadata(name, "argv") == record
+                            for name, (_, record, _, _) in self.pending.items()))
+        except (OSError, ValueError):
+            return False
+
+    def metadata(self, name, extension):
+        path = self.workspace / "target" / f"{name}.{extension}"
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1 << 20:
+            raise ValueError("invalid compiler metadata")
+        return path.read_bytes()
+
+    def publish(self):
+        count = 0
+        try:
+            for name, (key, _, source, allowed) in self.pending.items():
+                deps = self.metadata(name, "d").decode().replace("\\\n", " ").split()
+                if (not deps or deps[0] != f"target/{name}.exe:" or source not in deps[1:]
+                        or set(deps[1:]) - allowed - {source}):
+                    continue
+                count += cache_pe(self.workspace, self.cache, key, only=name + ".exe", publish=True)
+            print(f"PE incremental saved={count}", flush=True)
+        except (OSError, ValueError):
+            print("PE incremental publication skipped", flush=True)
+
+
+def failure_excerpt(lines):
+    # Early probe failures can be buried under hundreds of later successes.
+    start = max(0, len(lines) - 30)
+    earlier = [i for i, line in enumerate(lines[:start])
+               if line.startswith(("FAIL ", "error:", "error[", "FAIL:", "ERROR:", "VS rejected ", "PS rejected "))
+               or re.match(r"^(?:shader|pair) \d+ rejected:", line)]
+    context = {j for i in earlier[:8] for j in range(max(0, i - 3), min(i + 4, start))}
+    return "".join(lines[i] for i in sorted(context)) + "".join(lines[start:])
+
+
+def run_lanes(commands, workspace, env, log):
+    def run(command):
+        return subprocess.run(command, cwd=workspace, env=env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for result in pool.map(run, commands):
+            log.write(result.stdout)
+            if result.returncode:
+                print(f"FAIL lanes {' '.join(result.args)}\n" + failure_excerpt(result.stdout.splitlines(True)),
+                      flush=True)
+                return False
+    return True
+
+
+def run_suite(name, commands, workspace, env):
+    start = time.monotonic()
+    with (workspace / f"{name}.log").open("w+") as log:
+        if name == "lanes":
+            if not run_lanes(commands, workspace, env, log):
+                return False
+            commands = ()
+        for command in commands:
+            argv = command.split() if isinstance(command, str) else command
+            result = subprocess.run(argv, cwd=workspace, env=env,
+                                    stdout=log, stderr=subprocess.STDOUT)
+            if result.returncode:
+                log.seek(0)
+                label = command if isinstance(command, str) else " ".join(argv[:2])
+                print(f"FAIL {name} {label}\n" + failure_excerpt(log.readlines()), flush=True)
+                return False
+        log.seek(0)
+        summary = [line.strip() for line in log if line.startswith(("test result: ok.", "Ran ", "mac ", "Wine paths "))
+                   and " 0 passed;" not in line]
+        if name == "replay":
+            log.seek(0)
+            summary.extend(line.strip() for line in log if " validated=" in line)
+        if name == "lanes":
+            log.seek(0)
+            summary.extend(line.strip() for line in log if line.startswith("total="))
+        if name == "thread-scaling":
+            log.seek(0)
+            summary.extend(line.strip() for line in log if line.startswith(("paired ", "serial_work=")))
+        if name == "dxil":
+            log.seek(0)
+            lines = log.readlines()
+            summary.extend(line.strip() for line in lines if line.startswith(("captures=", "experimental=")))
+            summary.extend([line.strip() for line in lines if line.startswith("reference_valid_rejections=")][:3])
+        print(f"PASS {name} {time.monotonic()-start:.2f}s", *summary, sep="\n", flush=True)
+        return True
+
+
+def captures(folder, extension):
+    if folder.is_symlink():
+        raise ValueError("Unexpected shader directory link")
+    for path in sorted(folder.glob("*" + extension)):
+        if path.is_symlink() or not path.is_file() or not re.fullmatch("[0-9a-f]{64}", path.stem):
+            raise ValueError("Unexpected shader capture")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != path.stem:
+                raise ValueError("Shader capture hash mismatch")
+        yield path
+
+
+CAPTURES = (("shaders11", ".dxbc", "--shader11", "D3D11", "shader"),
+            ("shader-pairs", ".pair", "--pair12", "D3D12", "pair"))
+COMPARISONS = CAPTURES + ((None, ".dxil", "--shader12", "D3D12", "shader"),
+                          (None, ".dxil", "--experimental12", "D3D12", "shader"))
+
+
+def replay_commands(local):
+    commands = []
+    for directory, extension, flag, _, _ in CAPTURES:
+        files = list(map(str, captures(local / directory, extension)))
+        if files:
+            commands.append(("tools/check-embedded-shaders", flag, *files))
+    if not commands:
+        raise ValueError("No private shader captures available")
+    return tuple(commands)
+
+
+def capture_results(result, files, label, unit):
+    names = [p.name for p in files]
+    titles = re.findall(rf"^{unit} (\d+)$", result.stdout, re.M)
+    rejected = re.findall(rf'^{unit} (\d+) rejected: (.+) "([^"]+)"$', result.stdout, re.M)
+    failures = {name: reason for _, reason, name in rejected}
+    count = len(names) - len(failures)
+    summaries = re.findall(rf"^{label} {unit}s validated=.*$", result.stdout, re.M)
+    if (result.returncode != int(bool(failures)) or not names
+            or titles != list(map(str, range(1, len(names) + 1)))
+            or len(failures) != len(rejected)
+            or any(not 1 <= int(i) <= len(names) or names[int(i) - 1] != name for i, _, name in rejected)
+            or summaries != [f"{label} {unit}s validated={count}/{len(names)}"]
+            or "invalid generated SPIR-V" in result.stdout):
+        raise ValueError(f"Invalid {label} capture run\n{result.stdout[-600:]}")
+    return set(names) - failures.keys(), failures
+
+
+def accepted_pso(result, count):
+    lines = result.stdout.splitlines()
+    seen, accepted = set(), set()
+    failures = 0
+    for index, line in enumerate(lines[:-1], 1):
+        row = re.fullmatch(r"lines=\[([0-9, ]+)\] state=(\d+) repeats=(\d+) "
+                           r"(accepted|rejected|incomplete)(?: .*)?", line)
+        if not row or int(row[2]) != index:
+            raise ValueError("Invalid D3D12 state result")
+        ids = [int(n) for n in row[1].split(", ")]
+        if len(ids) != int(row[3]) or len(set(ids)) != len(ids) or seen.intersection(ids):
+            raise ValueError("Invalid D3D12 state identities")
+        seen.update(ids)
+        if row[4] == "accepted":
+            accepted.update(ids)
+        else:
+            failures += 1
+    summary = f"records={count} distinct={len(lines)-1} rejected={failures}"
+    if (not count or not lines or lines[-1] != summary or seen != set(range(1, count+1))
+            or result.returncode != int(bool(failures))):
+        raise ValueError("Incomplete D3D12 state run")
+    return accepted
+
+
+def compare_pso(workspace, base, env, logs):
+    snapshot = base / ".records"
+    count = 0
+    with snapshot.open("xb") as out:
+        for path in logs:
+            start = count
+            with path.open("rb") as source:
+                for line in source:
+                    if line.strip().startswith(b"compat pso12-"):
+                        out.write(line.strip() + b"\n")
+                        count += 1
+            if start == count:
+                raise ValueError(f"No D3D12 states in {path.name}")
+    # Use the same trace reader and numbered records with both validators.
+    for name in ("tools/check-pipeline12", "tools/pipeline12.rs"):
+        shutil.copy(workspace / name, base / name)
+
+    def run(root):
+        result = subprocess.run(["tools/check-pipeline12", snapshot], cwd=root,
+                                env=dict(env, BLACK_PSO_RECORDS="1"), text=True, stdout=subprocess.PIPE)
+        return accepted_pso(result, count)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        before, after = pool.map(run, (base, workspace))
+    lost = before - after
+    print(f"D3D12 states records={count} before={len(before)} after={len(after)} "
+          f"gained={len(after - before)} lost={len(lost)}", flush=True)
+    if lost:
+        print("FAIL D3D12 state records", *sorted(lost)[:12], flush=True)
+    return not lost
+
+
+def compare_captures(workspace, env, folders, logs=()):
+    tree = git("rev-parse", "HEAD^{tree}")
+    print(f"baseline tree={tree}", flush=True)
+    with tempfile.TemporaryDirectory(dir=workspace) as tmp:
+        base = Path(tmp)
+        index = dict(os.environ, GIT_INDEX_FILE=str(base / ".baseline-index"))
+        git("read-tree", tree, env=index)
+        git("checkout-index", "--all", f"--prefix={base}/", env=index)
+        ok = compare_pso(workspace, base, env, logs) if logs else True
+        seen = set()
+        for _, extension, flag, label, unit in COMPARISONS:
+            inputs = {}
+            for folder in folders:
+                for path in captures(folder.absolute(), extension):
+                    inputs[path.name] = path
+                    seen.add(folder)
+            if not inputs:
+                continue
+            before, after = set(), set()
+            previous, current = {}, {}
+            paths = sorted(inputs.values(), key=lambda p: p.name)
+            for offset in range(0, len(paths), 768):
+                files = paths[offset:offset + 768]
+
+                def translate(root):
+                    result = subprocess.run(["tools/check-embedded-shaders", flag, *files], cwd=root, env=env,
+                                            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                    return capture_results(result, files, label, unit)
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    (a, old), (b, new) = pool.map(translate, (base, workspace))
+                before.update(a)
+                after.update(b)
+                previous.update(old)
+                current.update(new)
+            for path in paths:
+                if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != path.stem:
+                    raise ValueError("Shader capture changed during comparison")
+            lost = before - after
+            group = "DXIL" if extension == ".dxil" else label
+            if flag == "--experimental12":
+                group = "DXIL experimental"
+            print(f"{group} captures={len(paths)} before={len(before)} after={len(after)} "
+                  f"gained={len(after - before)} lost={len(lost)}", flush=True)
+            for name in sorted(after - before):
+                print(f"{group} gained {name} previously={previous[name]}", flush=True)
+            for name in sorted(previous.keys() & current.keys()):
+                if previous[name] != current[name]:
+                    print(f"{group} still rejected {name} before={previous[name]} after={current[name]}", flush=True)
+            if lost:
+                print(f"FAIL {group} regressions", *sorted(lost)[:12], flush=True)
+                for name in sorted(lost)[:12]:
+                    print(f"{group} lost {name} reason={current[name]}", flush=True)
+                ok = False
+        if set(folders) - seen:
+            raise ValueError("No private shader captures available in one or more directories")
+        return ok
+
+
+def verify(workspace, env, display=False, replay=False, legion_apk=False, reuse_pe=False, units=None,
+           compare_lanes=None, shared_rust=False, compare_dxil=None, dxil_probes=False, wine_paths=None,
+           thread_scaling=None):
+    suites = dict(SUITES)
+    if compare_dxil:
+        source, build, inputs = (str(path.resolve()) for path in compare_dxil)
+        suites["dxil"] = (("tools/compare-dxil", source, build, "--captures", inputs, "--experimental"),)
+    if compare_lanes or wine_paths or thread_scaling:
+        suites["mac"] += ("tools/mac-build",)
+    if reuse_pe:
+        suites["pe"] = ()
+    if legion_apk:
+        key = ROOT / ".local/black-display.keystore"
+        if not key.is_file() or key.is_symlink():
+            print("FAIL missing local display signing key", flush=True)
+            return False
+        suites["legion-cli"] = (
+            "env BLACK_TEST_DISPLAY=1 tools/android-build",
+            ("env", "CARGO_TARGET_DIR=target/lab", "BLACK_PROBE_D3D12=1",
+             f"BLACK_DISPLAY_KEY={key}", "android/build", "--lab"),
+            ("tools/check-android-runtime", "target/display-lab-d3d12/Black.apk", "--cli",
+             "target/lab/aarch64-linux-android/release/black"),
+        )
+    if replay:
+        try:
+            commands = replay_commands(ROOT / ".local")
+        except (OSError, ValueError) as error:
+            print(f"FAIL replay {error}", flush=True)
+            return False
+        if not run_suite("replay", commands, workspace, env):
+            return False
+    if shared_rust:
+        platforms = ("mac", "lab", "android")
+        with ThreadPoolExecutor(max_workers=len(platforms)) as pool:
+            checks = [pool.submit(run_suite, f"{name}-lint", suites[name][:1], workspace, env)
+                      for name in platforms]
+            if not all(job.result() for job in checks):
+                return False
+        for name in platforms:
+            suites[name] = suites[name][1:]
+    if units is not None:
+        suites["pe"] = units.commands(env)
+    passed = {}
+    with ThreadPoolExecutor(max_workers=len(suites)) as pool:
+        jobs = {pool.submit(run_suite, name, commands, workspace, env): name
+                for name, commands in suites.items()}
+        checks = {}
+        for job in as_completed(jobs):
+            name = jobs[job]
+            passed[name] = job.result()
+            if name in ("mac", "pe") and passed.get("mac") and passed.get("pe"):
+                checks["probes"] = pool.submit(run_suite, "probes", (
+                    "tools/mac-probes --reuse-pe", "tools/check-paths --reuse-mac"), workspace, env)
+            if name == "mac" and passed[name] and compare_lanes:
+                fex, baseline = compare_lanes
+                lanes = ("tools/check-fex-lanes", "--fex", str(fex.resolve()))
+                commands = (lanes + ("--baseline", str(baseline.resolve()), "--strict", "--min-passed", "231"),
+                            lanes + ("--mmx", "--strict", "--min-passed", "96"),
+                            lanes + ("--shifts", "--strict", "--min-passed", "20"),
+                            lanes + ("--avx", "--strict", "--min-passed", "361"),
+                            lanes + ("--legacy", "--strict", "--min-passed", "465"),
+                            lanes + ("--integer", "--strict", "--min-passed", "357"),
+                            lanes + ("--x87", "--strict", "--min-passed", "203"),
+                            lanes + ("--x87-f64", "--strict", "--min-passed", "131"),
+                            lanes + ("--bugs", "--strict", "--min-passed", "69"),
+                            lanes + ("--isa", "--strict", "--min-passed", "91"),
+                            lanes + ("--more", "--strict", "--min-passed", "12"),
+                            lanes + ("--flags", "--strict", "--min-passed", "2"),
+                            lanes + ("--widths", "--strict", "--min-passed", "14"),
+                            lanes + ("--root", "--strict", "--min-passed", "22"),
+                            lanes + ("--smoke", "--strict", "--min-passed", "18"),
+                            lanes + ("--smoke-bugs", "--strict", "--min-passed", "11"),
+                            lanes + ("--precision", "--strict", "--min-passed", "37"),
+                            lanes + ("--permutations", "--strict", "--min-passed", "14"),
+                            lanes + ("--gathers", "--strict", "--min-passed", "96"),
+                            lanes + ("--arithmetic", "--strict", "--min-passed", "15"))
+                checks["lanes"] = pool.submit(run_suite, "lanes", commands, workspace, env)
+            if name == "mac" and passed[name] and wine_paths:
+                probe = ("tools/check-wine-paths", *(str(path.resolve()) for path in wine_paths))
+                checks["wine-paths"] = pool.submit(run_suite, "wine-paths", (probe,), workspace, env)
+            if name == "lab" and passed[name] and dxil_probes:
+                for kind in ("grid", "quad", "scatter", "sums", "partition", "tessellation"):
+                    suite = f"dxil-{kind}"
+                    probe = (f"tools/check-{suite}", "--black", "target/mac-lab/release/black")
+                    if kind == "scatter" and display:
+                        probe += ("--display", "tools/mac-lab")
+                    checks[suite] = pool.submit(run_suite, suite, (probe,), workspace, env)
+                if validator := env.get("SPIRV_VAL_MAXIMAL"):
+                    atomic = ("tools/check-dxil-atomic", "--black", "target/mac-lab/release/black")
+                    checks["dxil-atomic"] = pool.submit(run_suite, "dxil-atomic", (atomic,), workspace,
+                                                        dict(env, SPIRV_VAL=validator))
+            if display and name in ("lab", "pe", "mac") and all(passed.get(dep) for dep in ("lab", "pe", "mac")):
+                for api in (11, 12):
+                    checks[f"display{api}"] = pool.submit(
+                        run_suite, f"display{api}", (f"tools/check-display{api} --no-build",), workspace, env)
+        passed.update((name, job.result()) for name, job in checks.items())
+    if thread_scaling and all(passed.values()):
+        # Time the release binary after all local compilation and graphics jobs finish.
+        command = ("tools/check-thread-scaling", "--require-parallel", "--samples", "21",
+                   "--baseline", str(thread_scaling.resolve()))
+        return run_suite("thread-scaling", (command,), workspace, env)
+    return all(passed.values())
+
+
+def patch_stack(index, tree, paths):
+    touched = {}
+    for number, path in enumerate(paths, 1):
+        data = path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        try:
+            git("apply", "--cached", "--whitespace=error-all", "-", input=data, env=index,
+                stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as exc:
+            reason = exc.stderr.decode(errors="replace").strip()
+            raise SystemExit(f"Patch {number} failed ({path.name}). Original index unchanged.\n{reason}") from None
+        after = git("write-tree", env=index)
+        files = git("diff-tree", "--no-commit-id", "--no-renames", "-r", "-z",
+                    "--name-only", tree, after, env=index).split("\0")[:-1]
+        shared = {prev for f in files if f in touched for prev in touched[f]}
+        for f in files:
+            touched.setdefault(f, []).append(number)
+        print(f"patch={number} sha256={digest} files={len(files)} overlap={sorted(shared)} tree={after}",
+              flush=True)
+        tree = after
+    shared_rust = any(f.endswith(".rs") and len(owners) > 1 for f, owners in touched.items())
+    return tree, shared_rust
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--patch", type=Path, action="append", default=[],
+                        help="apply a reviewed patch to the isolated index only, repeat in dependency order")
+    parser.add_argument("--keep", action="store_true",
+                        help="retain successful builds in a private directory under target for device tests")
+    parser.add_argument("--display", action="store_true",
+                        help="verify D3D11 and D3D12 presentation and input across two local processes")
+    parser.add_argument("--replay", action="store_true",
+                        help="also translate and validate private captures from .local with the staged code")
+    parser.add_argument("--compare-captures", type=Path, action="append", default=[], metavar="DIR",
+                        help="reject per-file losses against HEAD on mixed .dxbc, .dxil and .pair corpora")
+    parser.add_argument("--compare-pso", type=Path, action="append", default=[], metavar="LOG",
+                        help="reject per-record losses against HEAD on D3D12 state traces")
+    parser.add_argument("--compare-lanes", type=Path, nargs=2, metavar=("FEX", "BASELINE"),
+                        help="check FEX lane vectors against a trusted previous Black executable")
+    parser.add_argument("--thread-scaling", type=Path, metavar="BASELINE",
+                        help="verify multi-core execution and time paired runs last on a Mac with 4+ CPUs")
+    parser.add_argument("--wine-paths", type=Path, nargs=2, metavar=("PATH_C", "ENVIRON_C"),
+                        help="check pinned Wine path and environment cases against the Mac build")
+    parser.add_argument("--compare-dxil", type=Path, nargs=3, metavar=("SOURCE", "BUILD", "CAPTURES"),
+                        help="validate optional DXIL features offline against a trusted local dxil-spirv build")
+    parser.add_argument("--dxil-probes", action="store_true",
+                        help="verify HLSL and lab PEs for compute, reductions, patches and optionally atomics")
+    parser.add_argument("--captures-only", action="store_true",
+                        help="stop after comparison without publishing any builds or caches")
+    deps = parser.add_mutually_exclusive_group()
+    deps.add_argument("--cache-registry", action="store_true",
+                      help="clone verified registry builds, including build scripts and proc macros, on APFS")
+    deps.add_argument("--cache-deps", action="store_true",
+                        help="reuse the verified decoder and its dependencies via private APFS clones")
+    parser.add_argument("--cache-pe", action="store_true",
+                        help="reuse verified PE inputs while executing every probe with the new translator")
+    parser.add_argument("--cache-pe-incremental", action="store_true",
+                        help="also reuse verified standalone PE recipes when the full PE set changes")
+    parser.add_argument("--legion-apk", action="store_true",
+                        help="build and sign the independent D3D12 lab app and CLI without using a device")
+    args = parser.parse_args(argv)
+    compare = args.compare_captures or args.compare_pso
+    if args.captures_only and (not compare or args.keep or args.replay or args.display or args.legion_apk
+                               or args.compare_lanes or args.compare_dxil or args.dxil_probes or args.wine_paths
+                               or args.thread_scaling):
+        parser.error("--captures-only requires a comparison and excludes full build options")
+    start = time.monotonic()
+    base = git("write-tree")
+    print(f"staged tree={base}", flush=True)
+    local = ROOT / ".local"
+    local.mkdir(mode=0o700, exist_ok=True)
+    parent = ROOT / "target" if args.keep else local
+    parent.mkdir(mode=0o700, exist_ok=True)
+    workspace = Path(tempfile.mkdtemp(prefix="verify-", dir=parent))
+    kept = False
+    try:
+        index = dict(os.environ, GIT_INDEX_FILE=str(workspace / ".snapshot-index"))
+        git("read-tree", base, env=index)
+        tree, shared_rust = patch_stack(index, base, args.patch)
+        if args.patch:
+            print(f"candidate tree={tree}", flush=True)
+        git("checkout-index", "--all", f"--prefix={workspace}/", env=index)
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("BLACK_") and k not in ("CARGO_TARGET_DIR", "GIT_INDEX_FILE")}
+        env.setdefault("CARGO_BUILD_JOBS", str(max(1, (os.cpu_count() or 4) // 3)))
+        reuse = {"registry": True} if args.cache_registry else {}
+        if (args.cache_deps or args.cache_registry) and not args.captures_only:
+            stale = cache_dependencies(workspace, local, **reuse)
+            if stale is not None:
+                reuse["repair"] = stale
+        if compare:
+            try:
+                if not compare_captures(workspace, env, args.compare_captures, args.compare_pso):
+                    return 1
+            except (OSError, ValueError) as error:
+                print(f"FAIL comparison {error}", flush=True)
+                return 1
+            if args.captures_only:
+                print(f"comparison only elapsed_s={time.monotonic()-start:.2f}")
+                return 0
+        if args.legion_apk and env.get("JAVA_HOME"):
+            env["PATH"] = os.path.join(env["JAVA_HOME"], "bin") + os.pathsep + env.get("PATH", "")
+        compiler = hashlib.sha256() if args.cache_pe_incremental else None
+        key = pe_key(workspace, env, compiler) if args.cache_pe or compiler is not None else None
+        suite_key = (hashlib.sha256(b"incremental-v1\0" + key).digest()
+                     if key is not None and compiler is not None else key)
+        reuse_pe = key is not None and cache_pe(workspace, local, suite_key)
+        units = (PeUnits(workspace, local, compiler.digest())
+                 if compiler is not None and key is not None and not reuse_pe else None)
+        passed = verify(workspace, env, args.display, args.replay, args.legion_apk, reuse_pe, units,
+                        args.compare_lanes, shared_rust, args.compare_dxil, args.dxil_probes, args.wine_paths,
+                        args.thread_scaling)
+        if git("write-tree") != base:
+            raise SystemExit("Index changed during verification. Results apply only to the printed tree.")
+        if (args.cache_deps or args.cache_registry) and passed:
+            cache_dependencies(workspace, local, publish=True, **reuse)
+        if (key is not None and not reuse_pe and passed and key == pe_key(workspace, env)
+                and (units is None or units.complete())):
+            cache_pe(workspace, local, suite_key, publish=True)
+            if units is not None:
+                units.publish()
+        if args.keep and passed:
+            # Recovery of Steam launch options must use the same path from either checkout.
+            (workspace / ".local").symlink_to(local, target_is_directory=True)
+            (workspace / ".verified-tree").write_text(tree + "\n", encoding="ascii")
+            kept = True
+            print(f"verified_workspace={workspace}", flush=True)
+        print(f"elapsed_s={time.monotonic()-start:.2f}")
+        return int(not passed)
+    finally:
+        if not kept:
+            shutil.rmtree(workspace)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

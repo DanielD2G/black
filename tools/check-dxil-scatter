@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Validate indirect structured-buffer writes and optionally run a D3D12 reference comparison."""
+
+import argparse
+import os
+from pathlib import Path
+import struct
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+COUNT, PREFIX, STRIDE = 127, 64, 32
+PASSES = [(5, 117), (30, 61), (3, 0), (0, COUNT)]
+
+
+def bits(n):
+    return struct.unpack("<I", struct.pack("<f", n))[0]
+
+
+def fixture(defect):
+    words = STRIDE // 4
+    rows = [bits((n % 37 + 1) / 8) for n in range((PREFIX + COUNT + 8) * words)]
+    for i in range(COUNT):
+        rows[(PREFIX + i) * words + 3] = 100 + i
+    data = [123] * 1024 + rows
+    for x in range(64):
+        data[512 + x] = 0xff000000 | sum(255 << (8 * c) for c in range(3) if x & (1 << c))
+    jobs = []
+    for i in range(COUNT):
+        dst = (29 * i + 7) % COUNT if i % 9 else 0xffffffff
+        x = (i * 9 + 3) % 64
+        data[256 + i * 2:258 + i * 2] = [bits((x + 0.5) / 64), dst]
+        jobs.append((dst, x))
+    expected = []
+    for n, (first, active) in enumerate(PASSES):
+        start = 4 + 32 * n
+        data[start:start + 6] = [0, 1, 2, active, first, 0]
+        for dst, x in jobs[first:first + active]:
+            if dst == 0xffffffff:
+                continue
+            idx = (PREFIX + dst) * words
+            for c in range(3):
+                if not x & (1 << c):
+                    rows[idx + c] = 0
+            rows[idx + 3] += 3
+        expected.extend(rows)
+    if defect == "repeat":
+        data[269] = data[267]
+    elif defect == "outside":
+        data[267] = COUNT
+    elif defect == "short":
+        data[8] = 12
+    elif defect == "oracle":
+        expected[0] ^= 1
+    return data, expected
+
+
+def pe(tmp, shader, defect, display=False):
+    data, expected = fixture(defect)
+    header = (f"enum {{ COUNT={COUNT}, PREFIX={PREFIX}, STRIDE={STRIDE}, PASSES={len(PASSES)}, "
+              f"BYTES={4 * len(expected) // len(PASSES)}, GROUPS=4, DEPTH={1 + (defect == 'depth')} }};\n")
+    for ty, name, values in [("unsigned char", "shader", shader), ("UINT", "inputs", data),
+                             ("UINT", "expected", expected)]:
+        header += f"static const {ty} {name}[] = {{" + ",".join(map(str, values)) + "};\n"
+    (tmp / "scatter_data.h").write_text(header)
+    exe = tmp / (defect + ("-display.exe" if display else ".exe"))
+    sp.run([
+        "x86_64-w64-mingw32-gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-fno-tree-vectorize",
+        "-nostdlib", "-I", tmp, "-Wl,--entry,entry,--no-insert-timestamp",
+        ROOT / "probes/scatter12.c", "-ld3d12", "-o", exe,
+        *(["-DBLACK_REMOTE_BLIT", "-ldxgi", "-luser32"] if display else []),
+    ], check=True)
+    return exe
+
+
+def run(tmp, shader, black):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+    env.update(BLACK_OFFSCREEN="1", BLACK_LOG="1")
+    size = len(fixture("ok")[1])
+    for case, expected in [
+        ("ok", f"returned {0xc5000000 | size:#x}"),
+        ("oracle", "returned 0xee000000"),
+        ("repeat", "stopped: duplicate D3D12 scatter destination"),
+        ("outside", "stopped: D3D12 scatter destination outside UAV"),
+        ("short", "stopped: D3D12 scatter input outside SRV"),
+        ("depth", "stopped: invalid D3D12 linear or scatter dispatch"),
+    ]:
+        result = sp.run([black.resolve(), pe(tmp, shader, case)], env=env, text=True,
+                        stdout=sp.PIPE, stderr=sp.STDOUT, timeout=30)
+        if result.returncode != int(expected.startswith("stopped:")) or expected not in result.stdout.splitlines():
+            raise SystemExit(f"{case} expected {expected}\n{result.stdout[-2000:]}")
+        print(case, expected, flush=True)
+
+
+def display(tmp, shader, lab):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+    env["BLACK_LAB_CAPTURE"] = str(tmp)
+    expected = hex(0xc5000000 | len(fixture("ok")[1]))
+    exe = pe(tmp, shader, "ok", True)
+    proc = sp.run([lab.resolve(), "--no-build", "--expect", expected, exe], env=env, text=True,
+                  stdout=sp.PIPE, stderr=sp.STDOUT, timeout=90)
+    if (proc.returncode or "readback12 images=" in proc.stdout or
+            not any(s.startswith("display frames=1 ") and s.endswith(" texture_uploads=0 texture_bytes=0")
+                    for s in proc.stdout.splitlines()) or
+            (tmp / "frame-1.rgba").read_bytes() != bytes((0, 64, 128, 255)) * 4096):
+        raise SystemExit(proc.stdout[-2000:] + "unexpected scatter display result")
+    print("scatter display", expected, "verified_pixels=4096 texture_uploads=0")
+
+
+def validate(tmp):
+    for name in ("scatter", "depth", "bound", "skip", "index"):
+        sp.run([
+            os.environ.get("DXC", "dxc"), ROOT / "probes/dxil/scatter.hlsl",
+            "-Fo", tmp / (name + ".dxil"), "-T", "cs_6_6", "-E", "cs_scatter",
+            *([] if name == "scatter" else ["-DBAD_" + name.upper() + "=1"]),
+            "-HV", "2021", "-O3", "-Qstrip_debug", "-Qstrip_reflect",
+        ], check=True)
+    sp.run([
+        "rustc", "--edition=2024", "--cfg", 'feature="guarded-dxil"',
+        "--cfg", 'feature="ssbo-dxil"', ROOT / "probes/scatter_dxil.rs", "-o", tmp / "validate",
+    ], check=True)
+    sp.run([tmp / "validate", tmp], check=True)
+    sp.run([
+        os.environ.get("SPIRV_VAL", "spirv-val"), "--target-env", "vulkan1.0", tmp / "scatter.spv"
+    ], check=True)
+    print("Structured SRV/UAV scatter validated, four DXIL variants rejected")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--black", type=Path, help="test local Black with guarded-dxil and ssbo-dxil")
+    parser.add_argument("--display", type=Path, help="also check local compute with a separate mac-lab receiver")
+    mode.add_argument("--pe-out", type=Path, help="write the positive x64 PE to this file")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as path:
+        directory = Path(path).resolve()
+        validate(directory)
+        blob = (directory / "scatter.dxil").read_bytes()
+        if args.display:
+            display(directory, blob, args.display)
+        if args.black:
+            run(directory, blob, args.black)
+        elif args.pe_out:
+            with args.pe_out.open("xb") as out:
+                out.write(pe(directory, blob, "ok").read_bytes())

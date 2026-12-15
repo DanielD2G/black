@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+import argparse
+import os
+import pathlib
+import re
+import subprocess
+import sys
+root = pathlib.Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description="Check Black emission without running the PE")
+parser.add_argument("paths", metavar="PE", nargs="+")
+parser.add_argument("--at", action="append", default=[], metavar="VA",
+                    help="inspect the unwind range of a guest virtual address, repeatable")
+args = parser.parse_args()
+if args.at and (len(args.paths) != 1 or len(args.at) > 32):
+    parser.error("--at requires one PE and at most 32 addresses")
+if any(not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]{1,16}", site) for site in args.at):
+    parser.error("expected a hexadecimal virtual address")
+sites = " ".join(dict.fromkeys(f"{int(site, 16):x}" for site in args.at))
+names = set()
+if not sites:
+    for file in (root / "src").rglob("*.rs"):
+        names.update(re.findall(r'"(?:[\w.]+!)?([\w@?$]+)"', file.read_text().split("#[cfg(test)]\nmod tests")[0]))
+paths = os.pathsep.join(os.path.abspath(p) for p in args.paths)
+out = subprocess.check_output(
+    ["cargo", "test", "--release", "--locked", "--lib", "arm::coverage::measure", "--", "--ignored", "--nocapture", "--quiet"],
+    cwd=root, env={**os.environ, "BLACK_COVERAGE": paths, "BLACK_COVERAGE_AT": sites}, text=True)
+for block in re.split(r"(?m)^file=", out)[1:]:
+    print(block.splitlines()[0])
+    if sites:
+        for line in block.splitlines()[1:]:
+            if line.startswith(("range=", "site=", "gap=", "invalid_ip=", "unmatched=", "import_at=")):
+                print(" ", line)
+        continue
+    imports = set(re.findall(r"(?m)^import (.+)$", block))
+    found = sum(item.split("!", 1)[-1] in names for item in imports)
+    print(f"  literal import names={found}/{len(imports)}")
+if sites and (not re.search(r"(?m)^site=", out) or re.search(r"(?m)^unmatched=", out)):
+    sys.exit("Some addresses did not start a measured instruction in an executable unwind range")

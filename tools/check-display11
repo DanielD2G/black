@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Verify D3D11 commands on the Mac receiver and time presentation with readback disabled."""
+import argparse
+import os
+from pathlib import Path
+import re
+import runpy
+from statistics import median
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+PROBES = runpy.run_path(str(ROOT / "tools/probe-suite.py"))["PROBES"]
+READS = {
+    "vertexid11": (1, 16384),
+    "search11": (1, 16384),
+    "edge-walk11": (3, 49152),
+    "volume11": (15, 234132), "volume11-srgb": (15, 234132), "compute11": (4, 78848), "clear": (2, 66040), "bgra": (2, 66040), "instance11": (1, 16384),
+    "array11": (12, 196608), "array11implicit": (12, 196608),
+    "churn11": (9, 147456), "switch11": (1, 16384), "blend11": (1, 16384),
+    "rasterdraw11": (2, 98304), "scissor11": (2, 98304),
+    "constant11": (2, 98304),
+    "uniform-extent11": (55, 901120),
+    "triangle": (2, 98304), "dot_ps": (2, 98304), "float_ps": (2, 98304), "mask_ps": (2, 98304),
+    "material": (3, 49152), "mips11": (12, 12288), "stage11": (10, 55636),
+    "blankmips11": (6, 1428), "blankmips11-bc1": (6, 2856),
+    "formats11": (68, 9040), "copy11": (2, 66040), "copy11-bgra": (2, 66040),
+    "copycube": (48, 1056), "cube11": (48, 1056), "samplecube": (6, 98304),
+    "geometry11": (4, 32768), "structured11": (1, 16384),
+    "recycle11": (72, 18432), "indexed": (3, 73728),
+    "depth11": (2, 32768), "depth11-state": (3, 49152),
+    "depth11-sample": (6, 98304), "depth11-cube": (1, 16384),
+    "stencil11": (9, 147456),
+    "attachment11": (8, 131072), "attachment11-reuse": (16, 262144),
+    "hdr11": (3, 28672), "mrt11": (4, 65536),
+    "pixelstore11": (2, 32768),
+    "bufferread11": (1, 16384), "atomic11": (1, 16384),
+}
+INVALID = ("volume11-short", "instance11-oob", "instance11-overflow", "copy11-oob", "indexed-oob")
+
+
+def run(root, name, *args, capture=None, buffered=False):
+    env = os.environ.copy()
+    env.pop("BLACK_LAB_CAPTURE", None)
+    env.pop("BLACK_LAB_SINGLE_QUERY", None)
+    env.pop("BLACK_LAB_BUFFERED11", None)
+    if buffered:
+        env["BLACK_LAB_BUFFERED11"] = "1"
+        env["BLACK_GUEST_DEBUG"] = "1"
+    if capture:
+        env["BLACK_LAB_CAPTURE"] = str(capture)
+    command = [root / "tools/mac-lab", "--no-build", *args, ROOT / f"target/{name}.exe"]
+    return subprocess.run(command, cwd=ROOT, env=env, text=True, capture_output=True, timeout=180)
+
+
+def vertex_id_frame():
+    with tempfile.TemporaryDirectory() as folder:
+        result = run(ROOT, "vertexid11-lab", "--expect", PROBES["normal"]["vertexid11"], capture=folder)
+        row = bytes.fromhex("ff0000ff") * 32 + bytes.fromhex("00ff00ff") * 32
+        if result.returncode or (Path(folder) / "frame-1.rgba").read_bytes() != row * 64:
+            raise SystemExit(result.stderr + result.stdout + "Unexpected D3D11 VertexID frame")
+    print("D3D11 verified 4096 pixels without vertex attributes")
+
+
+def depth_frames():
+    green, cyan = bytes.fromhex("00ff00ff"), bytes.fromhex("00ffffff")
+    row = green * 8 + cyan * 16 + green * 40
+    for name in ("depth11-only", "depth11-sv"):
+        with tempfile.TemporaryDirectory() as folder:
+            result = run(ROOT, name, "--expect", PROBES["offscreen"][name], capture=folder)
+            if (result.returncode or "readbacks=4 readback_bytes=65536" not in result.stdout or
+                    (Path(folder) / "frame-1.rgba").read_bytes() != row * 64):
+                raise SystemExit(result.stderr + result.stdout + f"Unexpected {name} depth pass")
+        print(f"{name} verified 4096 pixels after rebinding the swap chain")
+
+
+def buffered_frames():
+    reference = None
+    for buffered in (False, True):
+        with tempfile.TemporaryDirectory() as folder:
+            result = run(ROOT, "wait11", "--pad", "--expect", "0x70008", capture=folder, buffered=buffered)
+            if result.returncode or buffered and "compat display11 buffers=2 slots=3" not in result.stdout + result.stderr:
+                raise SystemExit(result.stderr + result.stdout + "Unexpected display queue")
+            frames = [(Path(folder) / f"frame-{i}.rgba").read_bytes() for i in range(1, 9)]
+            if any(len(frame) != 1920 * 1080 * 4 for frame in frames) or frames[0] == frames[1]:
+                raise SystemExit("Invalid waitable swap chain or missing gamepad change")
+            if reference is not None and frames != reference:
+                raise SystemExit("Display buffering changed the pixels or input")
+            reference = frames
+    print("D3D11 verified 8 frames and controller input with two and three presentation slots")
+
+
+def query_frames():
+    cases = [
+        ("presentshort11", [], None),
+        ("queryburst11", [], "polls=20 ready=20 prefetched=256"),
+        ("queryburst11", ["--single-query"], "polls=276 ready=276 prefetched=0"),
+    ]
+    reference = None
+    for name, args, counters in cases:
+        with tempfile.TemporaryDirectory() as folder:
+            result = run(ROOT, name, "--pad", "--expect", "0x70004", *args, capture=folder)
+            if result.returncode or (counters and f"query11 objects=268 {counters}" not in result.stdout.splitlines()):
+                raise SystemExit(result.stderr + result.stdout + "Unexpected query burst")
+            frames = [(Path(folder) / f"frame-{i}.rgba").read_bytes() for i in range(1, 5)]
+            if any(len(frame) != 960 * 540 * 4 for frame in frames) or frames[0] == frames[1]:
+                raise SystemExit("Invalid query burst capture or missing gamepad change")
+            if reference is not None and frames != reference:
+                raise SystemExit("Query burst changed the displayed pixels")
+            reference = frames
+    print("D3D11 verified query overflow and repeated markers across 4 frames, 8294400 bytes per mode")
+
+
+def verify():
+    result = run(ROOT, "query11", "--queries-only", "--expect", PROBES["normal"]["query11"])
+    if result.returncode or not re.search(r"^query11 objects=5 polls=\d+ ready=8 prefetched=0$", result.stdout, re.M):
+        raise SystemExit(result.stderr + result.stdout + "Unexpected D3D11 query results")
+    print("D3D11 event and timestamp queries verified across flush and device recreation")
+    for name, (count, size) in READS.items():
+        result = run(ROOT, name, "--readback-only", "--expect", PROBES["normal"][name])
+        report = re.findall(r"^display frames=0 .* readbacks=(\d+) readback_bytes=(\d+)$",
+                            result.stdout, re.MULTILINE)
+        if name == "compute11":
+            expected = "compute11 programs=2 dispatches=12 records=4"
+            if expected not in result.stdout.splitlines():
+                raise SystemExit(result.stderr + result.stdout + "Unexpected compute11 dispatch counts")
+        if result.returncode or report != [(str(count), str(size))]:
+            raise SystemExit(result.stderr + result.stdout + f"Unexpected {name} result or readback count")
+    print(f"D3D11 readback programs={len(READS)} reads={sum(n for n, _ in READS.values())} "
+          f"bytes={sum(b for _, b in READS.values())}")
+    for name in INVALID:
+        result = run(ROOT, name, "--readback-only")
+        output = result.stderr + result.stdout
+        if not result.returncode or PROBES["negative"][name] not in output:
+            raise SystemExit(output + f"Expected rejection for {name}")
+    print(f"D3D11 rejected invalid inputs={len(INVALID)}")
+
+
+def present(root, name="present11", pad=True, single=False):
+    args = ["--pad", "--expect", "0x70708"] if pad else ["--expect", "0x708"]
+    if single:
+        args.append("--single-query")
+    result = run(root, name, *args)
+    if name == "presentquery11":
+        counts = "polls=7200 ready=7200 prefetched=0" if single else "polls=0 ready=0 prefetched=7200"
+        if f"query11 objects=4 {counts}" not in result.stdout.splitlines():
+            raise SystemExit(result.stderr + result.stdout + "Unexpected query transport counts")
+    report = re.search(r"^display frames=1800 fps=([\d.]+)(.*)$", result.stdout, re.MULTILINE)
+    if result.returncode or not report or float(report[1]) <= 0:
+        raise SystemExit(result.stderr + result.stdout + f"Unexpected {name} presentation result")
+    start = re.fullmatch(r" first_us=(\d+) readbacks=0 readback_bytes=0", report[2])
+    if root == ROOT and not start:
+        raise SystemExit(f"Expected first presentation time and no guest readback, got {report[0]}")
+    return (float(report[1]), int(start[1]) if start else None)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-build", action="store_true", help="reuse existing PE and Mac binaries")
+    parser.add_argument("--samples", type=int, default=0, help="number of timed 1800-frame runs")
+    parser.add_argument("--query-samples", type=int, default=0, help="compare separate and frame-batched query results")
+    parser.add_argument("--baseline", type=Path, help="Black checkout with a built Mac lab for comparison")
+    args = parser.parse_args()
+    if args.query_samples < 0:
+        parser.error("negative query samples")
+    if args.samples < 0 or (args.baseline and not args.samples):
+        parser.error("a baseline needs a positive sample count")
+    if not args.no_build:
+        subprocess.run(["tools/mac-build"], cwd=ROOT, check=True)
+        subprocess.run(["tools/mac-build", "--lab"], cwd=ROOT, check=True)
+        subprocess.run(["tools/build-probe", "--parallel", *READS, *INVALID, "depth11-only", "depth11-sv", "vertexid11-lab", "query11",
+                        "present11", "present11modern", "wait11", "presentquery11", "presentshort11", "queryburst11"],
+                       cwd=ROOT, check=True)
+    verify()
+    vertex_id_frame()
+    depth_frames()
+    query_frames()
+    buffered_frames()
+    subprocess.run(["tools/check-display-geometry11", "--readback"], cwd=ROOT, check=True)
+    present(ROOT, "present11modern", pad=False)
+    timings = {"single": [], "grouped": []}
+    for i in range(1 + args.query_samples):
+        for mode in (reversed(timings) if i % 2 else timings):
+            sample = present(ROOT, "presentquery11", single=mode == "single")
+            if i:
+                timings[mode].append(sample)
+    print("D3D11 verified 7200 query results and 1800 repeated reads in both modes")
+    for mode, samples in timings.items():
+        if samples:
+            first = median(t for _, t in samples) / 1000
+            per_frame = median(1000 / fps for fps, _ in samples)
+            print(f"queries={mode} samples={len(samples)} frames=1800 first_ms={first:.3f} frame_ms={per_frame:.4f}")
+    roots = {"current": ROOT}
+    if args.baseline:
+        roots["baseline"] = args.baseline.resolve()
+    results = {key: [] for key in roots}
+    for key in roots:
+        present(roots[key])
+    print("D3D11 Present and Present1 verified, simulated pad and disconnected pad")
+    for i in range(args.samples):
+        for key in (reversed(roots) if i % 2 else roots):
+            results[key].append(present(roots[key]))
+    for key, samples in results.items():
+        if not samples:
+            continue
+        fps = median(x for x, _ in samples)
+        times = [t for _, t in samples if t is not None]
+        start = f" first_ms={median(times) / 1000:.3f}" if times else ""
+        print(f"{key} samples={len(samples)} frames=1800{start} median_fps={fps:.2f} frame_ms={1000 / fps:.4f}")
+
+
+if __name__ == "__main__":
+    main()

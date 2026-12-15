@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Validate structured atomics and optional maximal reconvergence, using a recent spirv-val."""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def check(tmp, args):
+    sources = []
+    for name in ("static", "wave"):
+        dxil = tmp / f"{name}.dxil"
+        sources.append(dxil)
+        sp.run([os.environ.get("DXC", "dxc"), ROOT / "probes/dxil/atomic_struct.hlsl",
+                "-Fo", dxil, "-E", "main", "-T", "cs_6_6", "-HV", "2021", "-O3",
+                "-Qstrip_debug", "-Qstrip_reflect", *(["-DWAVE"] if name == "wave" else [])],
+               check=True)
+    sp.run(["rustc", "--edition=2024", "--cfg", 'feature="ssbo-dxil"',
+            "--cfg", 'feature="wave-dxil"', ROOT / "probes/atomic_struct.rs",
+            "-o", tmp / "validate"], check=True)
+    sp.run([tmp / "validate", os.environ.get("SPIRV_VAL", "spirv-val"), *sources, *args.extra],
+           check=True)
+    if not (args.black or args.pe_out):
+        return
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+    env.update(BLACK_LOG="1", BLACK_OFFSCREEN="1")
+    for dxil in sources:
+        (tmp / "ssbo12_dxil.h").write_text(
+            "static const unsigned char cs_ssbo[]={" + ",".join(map(str, dxil.read_bytes())) + "};\n")
+        for bad in (False, True):
+            exe = tmp / (dxil.stem + ("-bad" if bad else "") + ".exe")
+            sp.run(["x86_64-w64-mingw32-gcc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-O2", "-fno-tree-vectorize", "-nostdlib", "-I", tmp,
+                    "-Wl,--entry,entry,--no-insert-timestamp", "-DBLACK_SSBO_STRUCT",
+                    *(["-DBLACK_SSBO_BAD_STRIDE"] if bad else []),
+                    ROOT / "probes/ssbo12.c", "-ld3d12", "-o", exe], check=True)
+            if args.pe_out:
+                args.pe_out.mkdir(exist_ok=True)
+                with (args.pe_out / exe.name).open("xb") as out:
+                    out.write(exe.read_bytes())
+            if args.black:
+                result = sp.run([args.black.resolve(), exe], env=env, text=True,
+                                stdout=sp.PIPE, stderr=sp.STDOUT, timeout=30)
+                expected = ("stopped: D3D12 UAV stride or element mismatch" if bad
+                            else "returned 0xcb1500be")
+                if result.returncode != int(bad) or expected not in result.stdout.splitlines():
+                    raise SystemExit(f"{exe.name} expected {expected}\n{result.stdout[-1300:]}")
+                print(exe.name, expected)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--black", type=Path, help="Black with ssbo-dxil and wave-dxil")
+    parser.add_argument("--pe-out", type=Path, help="write the synthetic x64 probes")
+    parser.add_argument("extra", type=Path, nargs="*", help="offline-only DXIL files to try as maximal SSBO")
+    with tempfile.TemporaryDirectory() as directory:
+        check(Path(directory).resolve(), parser.parse_args())

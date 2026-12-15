@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+unset BLACK_STEAM_ROOT BLACK_STEAM_PID
+root="$PWD/target/path-check"
+mkdir -p "$root/Ship" "$root/Content"
+printf probe > "$root/Content/data.bin"
+cc=x86_64-w64-mingw32-gcc
+x86_64-w64-mingw32-windres -i probes/paths.rc -o "$root/paths.o" -O coff
+"$cc" -O2 -fno-tree-vectorize -nostdlib -shared -Wl,--entry,DllMain -o "$root/Ship/Check.dll" probes/library.c "$root/paths.o" -lkernel32
+"$cc" -O2 -fno-tree-vectorize -nostdlib -Wl,--entry,entry -o "$root/Ship/Sample Game.exe" probes/paths.c "$root/paths.o" -lversion -lshlwapi -lcomdlg32 -lshell32 -lkernel32
+case "${1:-}" in
+    "") cargo build --release --locked; black=target/release/black ;;
+    --reuse-mac) black=target/mac/release/black ;;
+    *) echo "usage: tools/check-paths [--reuse-mac]" >&2; exit 2 ;;
+esac
+out=$(BLACK_GAME_ROOT="$root" BLACK_GAME_EXE="Ship/Sample Game.exe" BLACK_GAME_ARGS='-test "two words"' "$black" "$root/Ship/Sample Game.exe") || { echo "$out"; exit 1; }
+echo "$out"
+echo "$out" | grep -qx 'returned 0x2a'
+"$cc" -O2 -fno-tree-vectorize -fno-builtin -nostdlib -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp -o "$root/Ship/Child app.exe" probes/child.c -lkernel32 -lshell32 -lucrtbase
+out=$(BLACK_GAME_ROOT="$root" BLACK_GAME_EXE="Ship/Child app.exe" BLACK_GAME_ARGS='' "$black" "$root/Ship/Child app.exe") || { echo "$out"; exit 1; }
+echo "$out"
+echo "$out" | grep -qx 'returned 0x50454348'

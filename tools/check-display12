@@ -1,0 +1,534 @@
+#!/usr/bin/env python3
+"""Verify sampled D3D12 frames and XInput through Black's two-process display path on Apple Silicon."""
+import argparse
+import math
+import os
+from pathlib import Path
+import re
+from statistics import median
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def expected(frame):
+    gain = 64 if frame & 2 else 255
+    red = 0
+    if frame & 1:
+        red = gain
+    elif frame >= 4:
+        red = 16 if frame & 2 else 64
+    return b"".join(
+        (bytes([red, 0, blue, 255]) * 130 + bytes([red, gain, blue, 255]) * 130) * 128
+        for blue in (0, gain)
+    )
+
+
+def grid(frame):
+    source = (expected(frame), expected(frame ^ 1))
+    return b"".join(
+        source[(x + y // 8) & 1][offset:offset + 40]
+        for y in range(256)
+        for x in range(26)
+        for offset in [(26 * y + x) * 40]
+    )
+
+
+def passes(frame, name):
+    texels = ((0x2100af00, 0xff179155, 0xaaf0a021, 0x0c10bbef),
+              (0x9178dacf, 0x4511f5a0, 0x00322ea3, 0xffc2ef01))
+    shifts = (16, 8, 0) if name.startswith("filter12-") else (0, 8, 16)
+    image = bytearray()
+    for y in range(64):
+        for x in range(64):
+            if name == "filter12-regions":
+                if 43 <= x < 59 and 5 <= y < 27 and (x >= 48 or frame % 2 == 0):
+                    image.extend((255, 0, 0, 255))
+                    continue
+                if 43 <= x < 59 and 33 <= y < 55 and frame and (x >= 48 or frame % 2 == 1):
+                    image.extend((255, 255, 0, 255))
+                    continue
+                if x >= 48:
+                    image.extend((0, 255, 255, 255))
+                    continue
+            i = (x // 32) ^ (frame & 1)
+            texel = texels[i][(y // 32) * 2 + ((x // 16) & 1)]
+            for shift in shifts:
+                q = (texel >> shift) & 255
+                image.append((q * q * (3 - i) + 510) // 1020)
+            image.append(255)
+    return image
+
+
+PROGRAMS = {
+    "present12": (0xd1200000, 0, 0),
+    "textured12": (0xd1300000, 3, 199680),
+    "passes12": (0xd1400000, 2, 32),
+    "filter12": (0xd1400000, 2, 32),
+}
+
+
+def check(name, count, pad, directory=None, deferred=None):
+    env = os.environ.copy()
+    env.pop("BLACK_LAB_CAPTURE", None)
+    env.pop("BLACK_LAB_COOPERATIVE12", None)
+    if deferred is not None:
+        env["BLACK_LAB_COOPERATIVE12"] = "1"
+    if directory:
+        env["BLACK_LAB_CAPTURE"] = directory
+    code, uploads, size = PROGRAMS[name.partition("-")[0]]
+    value = code | (0x70000 if pad else 0) | count
+    command = ["tools/mac-lab", "--no-build", "--expect", hex(value), f"target/{name}.exe"]
+    if pad:
+        command.append("--pad")
+    run = subprocess.run(command, env=env, cwd=ROOT, text=True, capture_output=True, timeout=180)
+    ack = re.findall(r"^cooperative12 frames=(\d+) deferred=(\d+)$", run.stderr, re.MULTILINE)
+    if ack != ([] if deferred is None else [(str(count), str(deferred))]):
+        raise SystemExit(run.stderr + run.stdout + f"Unexpected {name} cooperative feedback")
+    report = re.search(r"^display frames=(\d+) fps=([\d.]+) texture_uploads=(\d+) texture_bytes=(\d+)$",
+                       run.stdout, re.MULTILINE)
+    if (run.returncode or not report or int(report[1]) != count or "readback12 images=" in run.stdout
+            or (int(report[3]), int(report[4])) != (uploads, size)):
+        raise SystemExit(run.stderr + run.stdout + f"Unexpected {name} display result or upload count")
+    return float(report[2])
+
+
+def verify(name, pad, deferred=None):
+    multipass = name.startswith(("passes12-", "filter12-"))
+    width, height = (64, 64) if multipass else (260, 256)
+    with tempfile.TemporaryDirectory(dir=ROOT / "target/mac-lab") as tmp:
+        check(name, 8, pad, tmp, deferred)
+        for i in range(8):
+            pixels = (Path(tmp) / f"frame-{i + 1}.rgba").read_bytes()
+            if multipass:
+                reference = passes(i, name)
+            else:
+                reference = grid(i) if name.endswith("-grid") else expected(i)
+            if len(pixels) != width * height * 4 or len(reference) != len(pixels):
+                raise SystemExit(f"{name} frame={i + 1} wrong frame size {len(pixels)}")
+            if pixels == reference:
+                continue
+            for offset, (actual, wanted) in enumerate(zip(pixels, reference)):
+                tolerance = 1 if multipass and offset % 4 != 3 else 0
+                if abs(actual - wanted) > tolerance:
+                    y, x = divmod(offset // 4, width)
+                    raise SystemExit(f"{name} frame={i + 1} x={x} y={y} channel={offset % 4} "
+                                     f"expected={wanted} received={actual}")
+    _, uploads, size = PROGRAMS[name.partition("-")[0]]
+    print(f"{name} simulated_pad={pad} deferred={deferred} frames=8 verified_pixels={8 * width * height} "
+          f"texture_uploads={uploads} texture_bytes={size}")
+
+
+FORMATS = {
+    "rg16_12-lab": ("0x16221000", 32 * 32 * 4),
+    "rg16_12-typed-lab": ("0x16211000", 32 * 32 * 4),
+    "bc7_12-lab": ("0xbc701000", 16 * 8),
+    "bc7_12-mip-lab": ("0xbc701000", 64 * 32 + 32 * 16 + 16 * 8),
+    "samplevolume_r8_12-lab": ("0x3d131000", 64 ** 3),
+    "samplevolume12-lab": ("0x3d121000", 16 * 8 * 2 * 4),
+    "sampleline12-lab": ("0x1d131000", 32 * 4),
+    "sampleline12-grad-lab": ("0x1d131000", (64 + 32 + 16) * 4),
+    "r8_12-simultaneous-lab": ("0x8a101000", 16 * 8),
+    "rg8_12-simultaneous-lab": ("0x8a201000", 16 * 8 * 2),
+}
+LINE_MISMATCH = ("sampleline12-shader-lab", "sampleline12-view-lab")
+DRAW_READS = {
+    "hdr12-rg32-uav-lab": ("0xf160fd20", 2, 388800),
+    "hdr12-rgba32-uav-lab": ("0xf160fd20", 2, 648000),
+    "deptharray12-lab": ("0xda128000", 8, 131072),
+    "deptharray12-transfer-lab": ("0xda148000", 8, 131072),
+    "deptharray12-rewrite-lab": ("0xda148000", 8, 131072),
+    "colorarray12-lab": ("0xca124000", 4, 262144),
+    "volume-hdr12-lab": ("0x3d140005", 1, 3060),
+    "samplevolume-hdr12-lab": ("0x3d151000", 1, 16384),
+    "samplemip32_12-lab": ("0x3d161000", 1, 16384),
+    "mip12-rg32-clear-lab": ("0x12167fa6", 7, 5897880),
+    "mip12-r32-clear-lab": ("0x120b3fd3", 7, 2948940),
+    "mip12-typeless-clear-lab": ("0x1202a26f", 9, 690620),
+    "samplemip39_12-lab": ("0x3d271000", 1, 16384),
+    "samplevolume-rg16-12-lab": ("0x3d151000", 1, 16384),
+    "volume-rg16-12-lab": ("0x3d140005", 1, 3060),
+    "volume-r16-12-lab": ("0x3d140005", 1, 1530),
+    "volume-rgba16-12-lab": ("0x3d140005", 1, 6120),
+    "volume-r32-12-lab": ("0x3d140005", 1, 3060),
+    "volume-rg32-12-lab": ("0x3d140005", 1, 6120),
+    "volume-rgba32-12-lab": ("0x3d140005", 1, 12240),
+    "vertex12-10-lab": ("0xd12b1000", 1, 16384),
+    "vertex12-16-lab": ("0xd12a1000", 1, 16384),
+    "mrt12-lab": ("0xd1244000", 4, 65536),
+    "mrt12-cache-lab": ("0xd1244000", 4, 65536),
+    "mrt12-blend-lab": ("0xd1244000", 4, 65536),
+    "mrt12-wide-lab": ("0xd1244000", 4, 114688),
+    "mrt12-mixed-lab": ("0xd1244000", 4, 73728),
+}
+HEAP_RESULTS = {
+    "csheap12-lab": "0xc5662800",
+    "csheap12-scalar-lab": "0xc5412800",
+    "csheap12-sample-lab": "0xc5662800",
+    "csheap12-pair-lab": "0xc5412800",
+    "csheap12-extent-lab": "0xc5662800",
+    "csheap12-static-lab": "0xc5662800",
+    "csheap12-static60-lab": "0xc5662800",
+    "csheap12-space-lab": "0xc5412800",
+    "csheap12-group-lab": "0xc5662800",
+    "csheap12-branch-lab": "0xc5662800",
+    "csheap12-guarded-lab": "0xc5662800",
+    "csheap12-conditional-lab": "0xc5662800",
+    "csheap12-wave-lab": "0xc5662800",
+    "csheap12-wave-heap-lab": "0xc5662800",
+    "csheap12-typed-lab": "0xc5412800",
+    "csheap12-quad-lab": "0xc5662800",
+    "csheap12-masked-lab": "0xc5662800",
+    "csheap12-grid-lab": "0xc5662800",
+    "csheap12-reduce-lab": "0xc5661000",
+    "csheap12-window-lab": "0xc5412800",
+}
+READS = {**dict.fromkeys(HEAP_RESULTS, 5), "depth12-only-lab": 1, "depth12-clamp-lab": 1, "linelist12-lab": 1, "raw12-heap-lab": 1, "raw12-lab": 1, "depth12-msaa4-lab": 1, "depth12-stencil-lab": 1, "readback12": 4, "readback12-back": 5, "readback12-cpu": 3, "readback12-mapped": None,
+         "raw12-lod-lab": 1, "raw12-fold-lab": 1, "raw12-struct-lab": 1, "csheap12-reduce-lab": 2,
+         **dict.fromkeys(FORMATS, 1),
+         **{name: copies for name, (_, copies, _) in DRAW_READS.items()}}
+
+
+def verify_views(name, frame):
+    if len(frame) != 64 * 64 * 4:
+        raise SystemExit(f"{name} wrong capture size {len(frame)}")
+    single_view = name in ("r8_12-simultaneous-lab", "rg8_12-simultaneous-lab", "samplevolume_r8_12-lab")
+    colors = ((255, 1, 1, 255), (1, 255, 1, 193), (1, 1, 255, 129), (255, 129, 33, 255),
+              (129, 65, 193, 255), (33, 193, 225, 255), (225, 65, 129, 193), (129, 129, 129, 129))
+    for y in range(64):
+        v = y // 8
+        for x in range(64):
+            u = (x % 32) // 2
+            if name.startswith("rg16_12-"):
+                typed = name == "rg16_12-typed-lab"
+                values = (0, 52, 56, 60) if typed or x >= 32 else (0, 64, 128, 255)
+                u, v = (x // 2 if typed else x % 32), y // 2
+                rgba = (values[(u + 3 * v) % 4], values[(u // 4 + v) % 4], 0, 255)
+            elif name == "samplevolume_r8_12-lab":
+                rgba = ((24 * x + 41 * y + 13) & 255, 0, 0, 255)
+            elif single_view:
+                u = x // 4
+                g = (29 * v + 7 * u + 3) & 255 if name.startswith("rg8_") else 0
+                rgba = ((17 * u + 41 * v) & 255, g, 0, 255)
+            elif name.startswith("sampleline12-"):
+                u = x % 32
+                r, b = (32, 224) if u & 1 else (224, 32)
+                rgba = (r, 128, b, 64 + 5 * u)
+            elif name == "samplevolume12-lab":
+                r, b = (224, 32) if u < 8 else (32, 224)
+                rgba = (r, 16 + 32 * v, b, 80 + 10 * u)
+            else:
+                block = 4 * (v // 4) + u // 4
+                rgba = colors[(block + 3 * ((u + v) % 2)) % 8]
+            for channel, expected in enumerate(rgba):
+                srgb = not single_view and not name.startswith("rg16_12-") and x >= 32 and channel != 3
+                if srgb:
+                    c = expected / 255
+                    expected = round(255 * (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4))
+                actual = frame[(64 * y + x) * 4 + channel]
+                if abs(actual - expected) > int(srgb):
+                    raise SystemExit(f"{name} x={x} y={y} channel={channel} expected={expected} received={actual}")
+
+
+def verify_lines(frame):
+    if len(frame) != 64 * 64 * 4:
+        raise SystemExit("Unexpected line frame size")
+    blue, yellow, red, green = map(bytes.fromhex, ("0000ffff", "ffff00ff", "ff0000ff", "00ff00ff"))
+    for i in range(64 * 64):
+        y, x = divmod(i, 64)
+        expected = yellow if y >= 60 else blue
+        endpoint = False
+        if y == 16 and 8 <= x <= 55:
+            expected, endpoint = red, x in (8, 55)
+        elif x == 40 and 24 <= y <= 55:
+            expected, endpoint = green, y in (24, 55)
+        actual = frame[i * 4:i * 4 + 4]
+        if actual != expected and not (endpoint and actual == blue):
+            raise SystemExit(f"Line mismatch at {x},{y} expected={expected.hex()} received={actual.hex()}")
+
+
+def verify_readback(name, copies, cooperative=False):
+    raw = name in ("raw12-lab", "raw12-heap-lab", "raw12-fold-lab", "raw12-lod-lab", "raw12-struct-lab")
+    msaa = name == "depth12-msaa4-lab"
+    default = "0xd1201000" if msaa else "0xd1121000" if raw else "0xd1500001"
+    depth_only = name in ("depth12-only-lab", "depth12-clamp-lab")
+    if depth_only:
+        default = "0xd1291000"
+    stencil = name == "depth12-stencil-lab"
+    lines = name == "linelist12-lab"
+    if lines:
+        default = "0xd12c1000"
+    if stencil:
+        default = "0xd1281000"
+    heap_compute = name in HEAP_RESULTS
+    if heap_compute:
+        default = HEAP_RESULTS[name]
+    if name in DRAW_READS:
+        default = DRAW_READS[name][0]
+    expected, transferred = FORMATS.get(name, (default, 0))
+    array = name.startswith(("deptharray12-", "colorarray12-"))
+    capture = bool(transferred or raw or msaa or stencil or lines or depth_only or array)
+    command = ["tools/mac-lab", "--no-build", "--expect", expected, f"target/{name}.exe"]
+    env = os.environ.copy()
+    env.pop("BLACK_LAB_CAPTURE", None)
+    env.pop("BLACK_LAB_COOPERATIVE12", None)
+    if cooperative:
+        env["BLACK_LAB_COOPERATIVE12"] = "1"
+    with tempfile.TemporaryDirectory(dir=ROOT / "target/mac-lab") as tmp:
+        if capture:
+            env["BLACK_LAB_CAPTURE"] = tmp
+        run = subprocess.run(command, env=env, cwd=ROOT, text=True, capture_output=True, timeout=180)
+        if cooperative and "cooperative12 frames=1 deferred=0" not in run.stderr.splitlines():
+            raise SystemExit(run.stderr + run.stdout + f"Unexpected {name} deferred readback")
+        if capture and not run.returncode:
+            frame = (Path(tmp) / "frame-1.rgba").read_bytes()
+            if raw:
+                palette = {
+                    "raw12-lab": ("ff0000ff", "ff00ff00", "ffff0000", "00000000"),
+                    "raw12-heap-lab": ("ff0000ff", "0000ffff", "00ff00ff", "ffff00ff"),
+                    "raw12-fold-lab": ("ff0000ff", "0000ffff", "33ff66ff", "33ffccff"),
+                    "raw12-struct-lab": ("0000ffff", "ff0000ff", "00000000", "00000000"),
+                    "raw12-lod-lab": ("ff0000ff", "ff00ffff", "00ffffff", "ffff00ff"),
+                }[name]
+                row = b"".join(bytes.fromhex(pixel) * 16 for pixel in palette)
+                if frame != row * 64:
+                    raise SystemExit(f"{name} wrong byte-address pixels")
+            elif lines:
+                verify_lines(frame)
+            elif array:
+                if frame != bytes.fromhex("ff00ffff") * (64 * 64):
+                    raise SystemExit(f"{name} wrong color after texture array readbacks")
+            elif depth_only:
+                black, blue, cyan = map(bytes.fromhex, ("000000ff", "0000ffff", "00ffffff"))
+                row = b"".join(pixel * 8 for pixel in (black, blue, black, blue, black, cyan, black, blue))
+                if frame != row * 64:
+                    raise SystemExit(f"{name} wrong depth-only pixels")
+            elif stencil:
+                row = b"".join(bytes.fromhex(pixel) * 8 for pixel in (
+                    "ff0000ff", "ff0000ff", "00ff00ff", "00ff00ff", "0000ffff", "ffff00ff", "00ffffff", "ffffffff"))
+                if frame != row * 64:
+                    raise SystemExit(f"{name} wrong stencil pixels")
+            elif msaa:
+                row = b"".join(bytes.fromhex(pixel) * width for pixel, width in (
+                    ("ff0000ff", 8), ("0000ffff", 8), ("00ff00ff", 32), ("ff0000ff", 8), ("000000ff", 8)))
+                if frame != row * 64:
+                    raise SystemExit(f"{name} wrong multisample resolve pixels")
+            else:
+                verify_views(name, frame)
+    output = run.stderr + run.stdout
+    if copies is None:
+        if not run.returncode or "stopped: D3D12 readback buffer still mapped" not in output:
+            raise SystemExit(output + "Expected mapped READBACK destination rejection")
+        print(f"{name} rejected mapped destination")
+        return
+    pixels = 64 * 64 if capture else 259 * 68
+    uploads = int(bool(transferred))
+    if name in ("raw12-heap-lab", "raw12-fold-lab"):
+        uploads, transferred = 2, 16
+    if name == "raw12-lod-lab":
+        uploads, transferred = 2, 24
+    if heap_compute:
+        pixels, uploads, transferred = 64 * 32, 2, 16384
+    if name == "csheap12-masked-lab":
+        uploads, transferred = 5, 40960
+    if name in ("deptharray12-transfer-lab", "deptharray12-rewrite-lab"):
+        uploads, transferred = 8, 131072
+    if name in ("samplevolume-hdr12-lab", "samplevolume-rg16-12-lab"):
+        uploads, transferred = 1, 1024
+    if name == "samplemip32_12-lab":
+        uploads, transferred = 1, 87040
+    if name == "samplemip39_12-lab":
+        uploads, transferred = 1, 43520
+    if name == "mip12-typeless-clear-lab":
+        uploads, transferred = 2, 722780
+    if name in ("mip12-rg32-clear-lab", "mip12-r32-clear-lab"):
+        uploads, transferred = 2, 6174360 if name == "mip12-rg32-clear-lab" else 3087180
+    texel_bytes = 8 if name in ("csheap12-pair-lab", "csheap12-typed-lab") else 4
+    size = DRAW_READS[name][2] if name in DRAW_READS else copies * pixels * texel_bytes
+    reads = re.findall(r"^readback12 images=(\d+) bytes=(\d+)$", run.stdout, re.MULTILINE)
+    reports = re.findall(r"^display frames=(\d+) .* texture_uploads=(\d+) texture_bytes=(\d+)$", run.stdout, re.MULTILINE)
+    if (run.returncode or reads != [(str(copies), str(size))]
+            or reports != [("1", str(uploads), str(transferred))]):
+        raise SystemExit(output + f"Unexpected {name} readback result")
+    verified = copies * pixels if heap_compute else pixels if capture else 6 * pixels
+    if name in DRAW_READS:
+        verified = copies * (240 * 135 if name in {"hdr12-rg32-uav-lab", "hdr12-rgba32-uav-lab"} else 64 * 64)
+        if name.startswith("volume-"):
+            verified = 17 * 9 * 5
+        if name.startswith("mip12-"):
+            verified = size // (8 if name == "mip12-rg32-clear-lab" else 4)
+    print(f"{name} images={copies} bytes={size} verified_pixels={verified} "
+          f"texture_uploads={uploads} texture_bytes={transferred}")
+
+
+def verify_math(name):
+    env = os.environ.copy()
+    with tempfile.TemporaryDirectory(dir=ROOT / "target/mac-lab") as tmp:
+        env["BLACK_LAB_CAPTURE"] = tmp
+        command = ["tools/mac-lab", "--no-build", "--expect", "0x9000", f"target/{name}-lab.exe"]
+        run = subprocess.run(command, env=env, cwd=ROOT, text=True, capture_output=True, timeout=180)
+        if (run.returncode or not re.search(r"^display frames=3 .* texture_uploads=0 texture_bytes=0$", run.stdout, re.M)
+                or not re.search(r"^readback12 images=3 bytes=147456$", run.stdout, re.M)):
+            raise SystemExit(run.stderr + run.stdout + f"Unexpected {name} frames or readbacks")
+        for frame in range(3):
+            pixels = (Path(tmp) / f"frame-{frame + 1}.rgba").read_bytes()
+            if len(pixels) != 128 * 96 * 4:
+                raise SystemExit(f"{name} frame={frame + 1} wrong size {len(pixels)}")
+            for y in range(96):
+                bottom = (y + 0.5 - 12) / 72
+                for x in range(128):
+                    g = (x + 0.5 - 16) / 96 - bottom / 2
+                    r, b = 1 - g - bottom, bottom
+                    if frame:
+                        r, b = b, r
+                    if min(r, g, b) < 0:
+                        rgb = (0, 0, 0)
+                    elif name == "loops66":
+                        if 51 <= x < 80:
+                            i = next((i for i in range(256) if r + i / 512 > 0.718), None)
+                            rgb = (1 if i is None else abs(g - i / 256), g, b)
+                        else:
+                            rgb = ((r + 63 * g) / 64, (g + 63 * b) / 64, (b + 63 * r) / 64)
+                    elif 51 <= x < 80 and name == "table66":
+                        values = (255, 64, 0, 191, 32, 223, 128, 96)
+                        lane = x % 8
+                        rgb = (values[0 if lane == 4 else lane] / 255,
+                               int(lane in (2, 3, 5, 7)), values[lane] / 255)
+                    elif 51 <= x < 80 and name == "half66":
+                        rgb = (math.hypot(r, g), math.cos(math.atan(b)), b)
+                    elif 51 <= x < 80 and name == "angles66":
+                        a, t, z = (r - b) / 2, g - 0.5, b / 2
+                        rgb = (0.5 + 0.5 * math.tan(a) + 0.25 * math.sinh(a),
+                               0.375 * math.acos(t) + 0.125 * math.tanh(a),
+                               0.375 * math.cosh(z) + 0.5 * math.asin(z))
+                    elif 51 <= x < 80:
+                        rgb = (min(1, max(0, 0.5 + 0.75 * math.sin(-r + 0.5 * g + 1.5 * b))),
+                               (2 * g - 0.25) % 1, min(max(abs(r - b), 0.125), 0.625))
+                    else:
+                        rgb = (0.75 * r + 0.125, 0.5 * g + 0.25, b)
+                    offset = (y * 128 + x) * 4
+                    for channel, value in enumerate((*rgb, 1)):
+                        actual, expected = pixels[offset + channel], round(value * 255)
+                        if abs(actual - expected) > int(channel < 3):
+                            raise SystemExit(f"{name} frame={frame + 1} x={x} y={y} channel={channel} "
+                                             f"expected={expected} received={actual}")
+    print(f"{name} frames=3 verified_pixels=36864 readback_bytes=147456")
+
+
+STORAGE = {
+    "ssbo12-lab": ("0xcb120100", 163840),
+    "ssbo12-group-lab": ("0xcb130100", 163840),
+    "ssbo12-views-lab": ("0xcb140040", 229376),
+    "csheap12-linear-display": ("0xc5412800", 40960),
+    "csheap12-linear-split": ("0xc5412800", 40960),
+}
+BAD_STORAGE = {
+    "ssbo12-counter-lab": "D3D12 buffer UAV binding mismatch",
+    "ssbo12-state-lab": "stale D3D12 buffer UAV or incompatible state",
+    "ssbo12-views-state-lab": "stale D3D12 buffer SRV or incompatible heap or state",
+    "ssbo12-views-stride-lab": "D3D12 buffer SRV binding mismatch",
+    "ssbo12-mixed-lab": "mixed D3D12 buffer dispatch and display commands",
+}
+
+
+def capture_without_transfers(name, expected):
+    env = os.environ.copy()
+    with tempfile.TemporaryDirectory(dir=ROOT / "target/mac-lab") as tmp:
+        env["BLACK_LAB_CAPTURE"] = tmp
+        command = ["tools/mac-lab", "--no-build", "--expect", expected, f"target/{name}.exe"]
+        run = subprocess.run(command, env=env, cwd=ROOT, text=True, capture_output=True, timeout=180)
+        if (run.returncode or "readback12 images=" in run.stdout or
+                not re.search(r"^display frames=1 .* texture_uploads=0 texture_bytes=0$", run.stdout, re.M)):
+            raise SystemExit(run.stderr + run.stdout + f"Unexpected {name} result or transfers")
+        return (Path(tmp) / "frame-1.rgba").read_bytes()
+
+
+def verify_storage():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+    env["BLACK_OFFSCREEN"] = "1"
+    run = subprocess.run(["target/mac-lab/release/black", "target/csheap12-linear-lab.exe"],
+                         env=env, cwd=ROOT, text=True, capture_output=True, timeout=30)
+    if run.returncode or "returned 0xc5412800" not in run.stdout.splitlines():
+        raise SystemExit(run.stderr + run.stdout + "Unexpected linear buffer result")
+    print("csheap12-linear-lab local verified_words=10240")
+    for name, (result, size) in STORAGE.items():
+        frame = capture_without_transfers(name, result)
+        if frame != bytes((0, 64, 128, 255)) * (64 * 64):
+            raise SystemExit(f"{name} unexpected clear after local buffer dispatch")
+        print(f"{name} buffer_bytes={size} verified_pixels=4096 texture_uploads=0 readback_bytes=0")
+    for name, error in BAD_STORAGE.items():
+        run = subprocess.run(["tools/mac-lab", "--no-build", f"target/{name}.exe"], cwd=ROOT,
+                             text=True, capture_output=True, timeout=180)
+        output = run.stderr + run.stdout
+        if not run.returncode or f"stopped: {error}" not in output.splitlines() or "display frames=" in output:
+            raise SystemExit(output + f"Expected rejection before presentation in {name}")
+        print(f"{name} rejected before presentation")
+
+
+def verify_line_target():
+    frame = capture_without_transfers("displayline12", "0x1d140001")
+    blue, yellow = bytes((0, 0, 255, 255)), bytes((255, 255, 0, 255))
+    row = blue * 87 + yellow * (399 - 87) + blue * (512 - 399)
+    if frame != row * 16:
+        raise SystemExit("displayline12 unexpected clear, scissor or sampled pixels")
+    print("displayline12 verified_pixels=8192 texture_uploads=0 readback_bytes=0")
+    for name in LINE_MISMATCH:
+        run = subprocess.run(["tools/mac-lab", "--no-build", f"target/{name}.exe"], cwd=ROOT,
+                             text=True, capture_output=True, timeout=180)
+        output = run.stderr + run.stdout
+        if not run.returncode or "stopped: unsupported D3D12 display texture dimension" not in output:
+            raise SystemExit(output + f"Expected dimension mismatch in {name}")
+        print(f"{name} rejected mismatched texture dimension")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-build", action="store_true")
+    parser.add_argument("--samples", type=int, default=0, help="timed 1800-frame runs per program after warmup")
+    args = parser.parse_args()
+    if not 0 <= args.samples <= 100:
+        parser.error("choose 0 to 100 samples")
+    cases = (("textured12", False), ("textured12", True), ("textured12-grid", True),
+             ("textured12-large", True),
+             ("passes12-lab", False), ("filter12-lab", False),
+             ("filter12-split", True), ("filter12-regions", True))
+    times = {"present12": [], "textured12-live": [], "filter12-live": []}
+    if not args.no_build:
+        subprocess.run(["tools/mac-build", "--lab"], cwd=ROOT, check=True)
+        probes = dict.fromkeys(name for name, _ in cases)
+        subprocess.run(["tools/build-probe", *probes, *times, *READS, "displayline12", "math66-lab", "angles66-lab",
+                        "half66-lab", "loops66-lab", "table66-lab", "csheap12-linear-lab",
+                        *LINE_MISMATCH, *STORAGE, *BAD_STORAGE],
+                       cwd=ROOT, check=True)
+    for name, pad in cases:
+        verify(name, pad)
+    verify("textured12", True, deferred=8)
+    verify("textured12", False, deferred=8)
+    verify("filter12-split", True, deferred=0)
+    check("present12", 1800, True, deferred=1799)
+    verify_readback("deptharray12-rewrite-lab", 8, cooperative=True)
+    for name, copies in READS.items():
+        verify_readback(name, copies)
+    verify_line_target()
+    verify_storage()
+    verify_math("math66")
+    verify_math("angles66")
+    verify_math("half66")
+    verify_math("loops66")
+    verify_math("table66")
+    if args.samples:
+        for trial in range(args.samples + 1):
+            for name in (reversed(times) if trial % 2 else times):
+                fps = check(name, 1800, True)
+                if trial:
+                    times[name].append(1000 / fps)
+        for name, ms in times.items():
+            _, uploads, size = PROGRAMS[name.partition("-")[0]]
+            print(f"{name} offscreen_frames=1800 texture_uploads={uploads} texture_bytes={size} "
+                  f"runs={len(ms)} median_mean_ms={median(ms):.4f} "
+                  f"min_mean_ms={min(ms):.4f} max_mean_ms={max(ms):.4f}")
+
+
+if __name__ == "__main__":
+    main()

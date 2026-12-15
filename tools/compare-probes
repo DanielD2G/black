@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Compare median Black counters on identical PE inputs. Negative changes mean less work or time."""
+
+import argparse
+from contextlib import contextmanager, nullcontext
+import os
+from pathlib import Path
+import re
+import runpy
+from statistics import median
+import subprocess
+import sys
+
+
+CURRENT = Path(__file__).resolve().parents[1] / "target/mac/release/black"
+
+
+def measure(binary, probe, env):
+    try:
+        child = subprocess.run(
+            [binary, probe], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, errors="replace", timeout=60, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError("Black timed out") from None
+    except OSError:
+        raise ValueError("could not start Black") from None
+    if child.returncode:
+        raise ValueError(f"Black exited with status {child.returncode}")
+
+    return parse_measurement(child.stdout)
+
+
+def parse_measurement(output):
+    def field(pattern, name):
+        values = re.findall(pattern, output, re.MULTILINE)
+        if len(values) != 1:
+            raise ValueError(f"missing or ambiguous {name}")
+        return int(values[0], 0 if name == "result" else 10)
+
+    if re.search(r"^stopped:", output, re.MULTILINE):
+        raise ValueError("Black stopped before returning")
+    result = field(r"^returned (0x[0-9a-fA-F]{1,16})$", "result")
+    counters = {key: field(rf"(?<!\S){key}=([0-9]{{1,20}})(?!\S)", key)
+                for key in ("translated_instructions", "imports_called", "elapsed_us", "host_dispatches")}
+    if not counters["elapsed_us"] or not counters["host_dispatches"] or not counters["translated_instructions"]:
+        raise ValueError("empty measurement")
+    return dict(result=result, **counters)
+
+
+@contextmanager
+def device_pair(serial, binaries, rounds):
+    lab = runpy.run_path(str(Path(__file__).with_name("legion-cycle")))
+    with lab["tablet_lock"](serial) as check:
+        state = lab["controller"](serial, "state")
+        if state.get("phase") != "IDLE" or state.get("running") is not False:
+            raise ValueError("DroidDeck must be idle before measuring")
+
+        def adb(*args, timeout=30):
+            check()
+            try:
+                result = subprocess.run(["adb", "-s", serial, *args], capture_output=True,
+                                        text=True, errors="replace", timeout=timeout)
+            except (subprocess.TimeoutExpired, OSError):
+                raise ValueError("Android measurement interrupted") from None
+            if result.returncode:
+                raise ValueError(f"adb {args[0]} failed with status {result.returncode}")
+            return result.stdout
+
+        folder = adb("shell", "umask 077 && mktemp -d /data/local/tmp/black.XXXXXXXX").strip()
+        if not re.fullmatch(r"/data/local/tmp/black\.[a-zA-Z0-9]{8}", folder):
+            raise ValueError("unexpected temporary directory")
+        try:
+            for path, name in zip(binaries, ("a", "b")):
+                adb("push", str(path), f"{folder}/{name}")
+            order = " ".join("ba" if n % 2 else "ab" for n in range(rounds))
+            script = (f"cd {folder} && chmod 700 a b || exit 2; for pair in {order}; do "
+                      'for name in "${pair%?}" "${pair#?}"; do echo "BLACK-SAMPLE $name"; '
+                      './"$name" probe.exe || exit 1; done; done')
+            def samples(probe):
+                adb("push", str(probe), f"{folder}/probe.exe")
+                result = adb("shell", script, timeout=180)
+                captures = re.split(r"^BLACK-SAMPLE ([ab])\r?\n", result, flags=re.M)
+                if (captures[0].strip() or len(captures) != 4 * rounds + 1
+                        or "".join(captures[1::2]) != order.replace(" ", "")):
+                    raise ValueError("incomplete or unordered Android samples")
+                return iter(captures[2::2])
+
+            yield samples
+        finally:
+            adb("shell", f"rm -f {folder}/a {folder}/b {folder}/probe.exe && rmdir {folder}")
+
+
+def compare(probe, binaries, samples, warmup, batch=None, *, paired=False):
+    runs = [[], []]
+    reference = None
+    env = {key: val for key, val in os.environ.items() if not key.startswith("BLACK_")}
+    for n in range(warmup + samples):
+        for index in ((1, 0) if n % 2 else (0, 1)):
+            label = ("baseline", "current")[index]
+            try:
+                row = parse_measurement(next(batch)) if batch else measure(binaries[index], probe, env)
+                if reference is None:
+                    reference = row
+                for key in ("result", "translated_instructions", "imports_called"):
+                    if row[key] != reference[key]:
+                        raise ValueError(f"{key} changed")
+            except ValueError as error:
+                raise ValueError(f"{probe.name} {label} round {n + 1}: {error}") from None
+            if n >= warmup:
+                runs[index].append(row)
+
+    def summary(key):
+        before, after = (median(row[key] for row in group) for group in runs)
+        change = 100 * (after / before - 1)
+        return f"baseline_{key}={before} current_{key}={after} {key}_change={change:+.2f}%"
+
+    report = f"{probe.name} samples={samples} {summary('elapsed_us')} {summary('host_dispatches')}"
+    if paired:
+        changes = [100 * (new["elapsed_us"] - old["elapsed_us"]) / old["elapsed_us"]
+                   for old, new in zip(*runs, strict=True)]
+        midpoint = median(changes)
+        spread = median(abs(x - midpoint) for x in changes)
+        report += (f" paired_median={midpoint:+.2f}% paired_mad_pp={spread:.2f}"
+                   f" faster={sum(x < 0 for x in changes)} tied={changes.count(0)}")
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", type=Path, required=True, help="reference Black binary")
+    parser.add_argument("--current", type=Path, help="candidate (default: release binary for selected platform)")
+    parser.add_argument("--serial", help="compare Android ARM64 binaries on an idle, reserved device")
+    parser.add_argument("--samples", type=int, default=9, help="measured rounds per PE (default: 9)")
+    parser.add_argument("--paired", action="store_true",
+                        help="report median paired time change, MAD in percentage points and round counts")
+    parser.add_argument("--warmup", type=int, default=2, help="unmeasured rounds per PE (default: 2)")
+    parser.add_argument("probes", type=Path, nargs="+", metavar="PE")
+    args = parser.parse_args(argv)
+    if args.samples < 1 or args.warmup < 0:
+        parser.error("samples must be positive and warmup cannot be negative")
+    if args.serial is not None and (not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,80}", args.serial)
+                                    or args.samples + args.warmup > 256):
+        parser.error("Android requires a valid serial and at most 256 rounds per PE")
+    default = CURRENT.parents[2] / "aarch64-linux-android/release/black" if args.serial else CURRENT
+    binaries = (args.baseline.resolve(), (args.current or default).resolve())
+    try:
+        session = device_pair(args.serial, binaries, args.samples + args.warmup) if args.serial else nullcontext()
+        with session as measure_device:
+            for probe in args.probes:
+                path = probe.resolve()
+                batch = measure_device(path) if measure_device else None
+                print(compare(path, binaries, args.samples, args.warmup, batch, paired=args.paired))
+    except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        print(f"FAIL {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,1209 @@
+mod position;
+use super::*;
+
+const EOF: u64 = u32::MAX as u64;
+const CACHE: usize = 8192;
+const FD_LIMIT: usize = 259;
+
+fn fail(image: &mut Image, code: u32, result: u64) -> Result<u64> {
+    put32(image, image.teb + 0x6050, code)?;
+    Ok(result)
+}
+
+// The guest uses UCRT errno numbers, which differ from both Darwin and Android.
+fn error_text(code: u32) -> &'static str {
+    match code {
+        0 => "No error",
+        1 => "Operation not permitted",
+        2 => "No such file or directory",
+        3 => "No such process",
+        4 => "Interrupted function call",
+        5 => "Input/output error",
+        6 => "No such device or address",
+        7 => "Arg list too long",
+        8 => "Exec format error",
+        9 => "Bad file descriptor",
+        10 => "No child processes",
+        11 => "Resource temporarily unavailable",
+        12 => "Not enough space",
+        13 => "Permission denied",
+        14 => "Bad address",
+        16 => "Resource device",
+        17 => "File exists",
+        18 => "Improper link",
+        19 => "No such device",
+        20 => "Not a directory",
+        21 => "Is a directory",
+        22 => "Invalid argument",
+        23 => "Too many open files in system",
+        24 => "Too many open files",
+        25 => "Inappropriate I/O control operation",
+        27 => "File too large",
+        28 => "No space left on device",
+        29 => "Invalid seek",
+        30 => "Read-only file system",
+        31 => "Too many links",
+        32 => "Broken pipe",
+        33 => "Domain error",
+        34 => "Result too large",
+        36 => "Resource deadlock avoided",
+        38 => "Filename too long",
+        39 => "No locks available",
+        40 => "Function not implemented",
+        41 => "Directory not empty",
+        42 => "Illegal byte sequence",
+        100 => "address in use",
+        101 => "address not available",
+        102 => "address family not supported",
+        103 => "connection already in progress",
+        104 => "bad message",
+        105 => "operation canceled",
+        106 => "connection aborted",
+        107 => "connection refused",
+        108 => "connection reset",
+        109 => "destination address required",
+        110 => "host unreachable",
+        111 => "identifier removed",
+        112 => "operation in progress",
+        113 => "already connected",
+        114 => "too many symbolic link levels",
+        115 => "message size",
+        116 => "network down",
+        117 => "network reset",
+        118 => "network unreachable",
+        119 => "no buffer space",
+        120 => "no message available",
+        121 => "no link",
+        122 => "no message",
+        123 => "no protocol option",
+        124 => "no stream resources",
+        125 => "not a stream",
+        126 => "not connected",
+        127 => "state not recoverable",
+        128 => "not a socket",
+        129 => "not supported",
+        130 => "operation not supported",
+        132 => "value too large",
+        133 => "owner dead",
+        134 => "protocol error",
+        135 => "protocol not supported",
+        136 => "wrong protocol type",
+        137 => "stream timeout",
+        138 => "timed out",
+        139 => "text file busy",
+        140 => "operation would block",
+        _ => "Unknown error",
+    }
+}
+
+fn error_string(image: &mut Image, op: &str, a: u64, b: u64, c: u64) -> Result<u64> {
+    let wide = op.starts_with("_w");
+    if op.ends_with("_s") {
+        if a == 0 || b == 0 {
+            return fail(image, 22, 22);
+        }
+        let text = error_text(c as u32);
+        paths::write(image, a, text, wide, text.len().min(b as usize - 1))?;
+        return Ok(0);
+    }
+    // Two buffers in the per-thread CRT area, after errno and before static TLS.
+    let ptr = image.teb + if wide { 0x6200 } else { 0x6100 };
+    let text = error_text(a as u32);
+    paths::write(image, ptr, text, wide, text.len())?;
+    Ok(ptr)
+}
+
+#[derive(Default)]
+pub(super) struct Cache {
+    start: usize,
+    bytes: Vec<u8>,
+}
+
+struct Mode {
+    access: u8,
+    binary: bool,
+    create: bool,
+    truncate: bool,
+    append: bool,
+    exclusive: bool,
+    temporary: bool,
+    deny: u8,
+}
+
+impl Mode {
+    fn flags(flags: u32, default: u32) -> Option<Self> {
+        let access = match flags & 3 {
+            0 => READ,
+            1 => WRITE,
+            2 => READ | WRITE,
+            _ => return None,
+        };
+        if flags & !0xd7fb != 0
+            || flags & 0xc000 == 0xc000
+            || flags & 0x208 != 0 && access & WRITE == 0
+        {
+            return None;
+        }
+        Some(Self {
+            access,
+            binary: flags & 0x8000 != 0 || flags & 0x4000 == 0 && default == 0x8000,
+            create: flags & 0x100 != 0,
+            truncate: flags & 0x200 != 0,
+            append: flags & 8 != 0,
+            temporary: flags & 0x40 != 0,
+            exclusive: flags & 0x500 == 0x500,
+            deny: 0,
+        })
+    }
+
+    fn parse(text: &str, default: u32, share: u32) -> Option<Self> {
+        let mut chars = text.trim().bytes();
+        let mut flags = match chars.next()? {
+            b'r' => 0,
+            b'w' => 0x301,
+            b'a' => 0x109,
+            _ => return None,
+        };
+        for byte in chars {
+            match byte {
+                b'+' if flags & 2 == 0 => flags = flags & !1 | 2,
+                b'b' if flags & 0xc000 == 0 => flags |= 0x8000,
+                b't' if flags & 0xc000 == 0 => flags |= 0x4000,
+                b'x' if flags & 0x200 != 0 => flags |= 0x400,
+                b'D' => flags |= 0x40,
+                b'R' | b'S' | b'N' | b'c' | b'n' | b'T' | b' ' => (),
+                _ => return None,
+            }
+        }
+        Self::flags(flags, default)?.sharing(share)
+    }
+
+    fn sharing(mut self, share: u32) -> Option<Self> {
+        self.deny = match share {
+            0x10 => READ | WRITE,
+            0x20 => WRITE,
+            0x30 => READ,
+            0x40 => 0,
+            0x80 if self.access == READ => WRITE,
+            0x80 => READ | WRITE,
+            _ => return None,
+        };
+        Some(self)
+    }
+}
+
+impl Handle {
+    fn sync(file: Rc<OpenFile>) -> Self {
+        Self {
+            file,
+            stream: None,
+            overlapped: false,
+            completion: None,
+            skip_completion: false,
+        }
+    }
+}
+
+impl Stream {
+    fn peek<'a>(&'a mut self, source: &'a [u8], files: &'a Temporary) -> io::Result<&'a [u8]> {
+        let pos = self.file.pos.get();
+        match &self.file.data {
+            Data::Exe => Ok(&source[pos..]),
+            Data::Temp(path) => Ok(&files[path][pos..]),
+            Data::Installed(file) => {
+                let cache = &mut self.cache;
+                let left = file.size - pos;
+                if pos < cache.start || cache.start + cache.bytes.len() < pos + left.min(2) {
+                    cache.bytes.resize(CACHE.min(left), 0);
+                    if let Err(e) = file.read(pos, &mut cache.bytes) {
+                        cache.bytes.clear();
+                        return Err(e);
+                    }
+                    cache.start = pos;
+                }
+                Ok(&cache.bytes[pos - cache.start..])
+            }
+            Data::Stdio(_) | Data::Directory => Err(io::ErrorKind::PermissionDenied.into()),
+        }
+    }
+
+    fn read_buffered(
+        &mut self,
+        source: &[u8],
+        files: &Temporary,
+        dest: &mut [u8],
+        line: bool,
+        locks: &locks::Locks,
+        low: bool,
+    ) -> io::Result<usize> {
+        if low {
+            let saved = self.eof;
+            let result = self.read(source, files, dest, line, locks);
+            self.eof = saved;
+            return result;
+        }
+        self.writing = false;
+        if self.pushback.is_empty() {
+            return self.read(source, files, dest, line, locks);
+        }
+        let mut n = 0;
+        while n < dest.len()
+            && let Some((byte, _)) = self.pushback.pop()
+        {
+            dest[n] = byte;
+            n += 1;
+            if line && byte == b'\n' {
+                return Ok(n);
+            }
+        }
+        if n == dest.len() {
+            return Ok(n);
+        }
+        match self.read(source, files, &mut dest[n..], line, locks) {
+            Ok(read) => Ok(n + read),
+            Err(_) if n != 0 => {
+                self.failed = true;
+                Ok(n)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read(
+        &mut self,
+        source: &[u8],
+        files: &Temporary,
+        dest: &mut [u8],
+        line: bool,
+        locks: &locks::Locks,
+    ) -> io::Result<usize> {
+        let total = self.file.data.size(source, files);
+        let limit = locks.read_limit(
+            self.file.data.key(&self.file.path),
+            self.handle,
+            self.file.pos.get(),
+        );
+        if self.file.pos.get() >= total && !dest.is_empty() {
+            self.eof = true;
+            return Ok(0);
+        }
+        if limit < total
+            && !dest.is_empty()
+            && (self.file.pos.get() >= limit
+                || (self.binary && !line && self.file.pos.get().saturating_add(dest.len()) > limit))
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if self.binary && !line && dest.len() >= CACHE {
+            let n = dest.len().min(total.saturating_sub(self.file.pos.get()));
+            if n != 0 {
+                self.file
+                    .data
+                    .read(self.file.pos.get(), &mut dest[..n], source, files)?;
+                self.file.pos.set(self.file.pos.get() + n);
+            }
+            self.eof = n < dest.len();
+            return Ok(n);
+        }
+        let mut used = 0;
+        let binary = self.binary;
+        while used < dest.len() && self.file.pos.get() < limit {
+            let start = self.file.pos.get();
+            if start >= total {
+                self.eof = true;
+                break;
+            }
+            let src = self.peek(source, files)?;
+            let src = &src[..src.len().min(limit - start)];
+            let end = src.len().min(dest.len() - used);
+            if binary && !line {
+                dest[used..used + end].copy_from_slice(&src[..end]);
+                self.file.pos.set(self.file.pos.get() + end);
+                used += end;
+                continue;
+            }
+            let mut consumed = 0;
+            let mut stop = false;
+            while consumed < src.len() && used < dest.len() {
+                let byte = src[consumed];
+                if !binary && byte == 0x1a {
+                    stop = true;
+                    self.eof = true;
+                    self.text_end = Some(start + consumed);
+                    break;
+                }
+                if !binary
+                    && byte == b'\r'
+                    && consumed + 1 == src.len()
+                    && start + src.len() < total.min(limit)
+                {
+                    break;
+                }
+                let crlf = !binary && byte == b'\r' && src.get(consumed + 1) == Some(&b'\n');
+                consumed += 1 + usize::from(crlf);
+                dest[used] = if crlf { b'\n' } else { byte };
+                used += 1;
+                if line && dest[used - 1] == b'\n' {
+                    stop = true;
+                    break;
+                }
+            }
+            self.file.pos.set(start + consumed);
+            if stop {
+                break;
+            }
+        }
+        Ok(used)
+    }
+}
+
+impl Files {
+    fn bind(&mut self, fd: u32, id: u64) {
+        if self.fds.is_empty() {
+            self.fds.resize(FD_LIMIT, 0);
+        }
+        self.fds[fd as usize] = id;
+    }
+
+    pub(super) fn write(
+        &mut self,
+        id: u64,
+        data: &[u8],
+        trace: bool,
+        low: bool,
+    ) -> std::result::Result<(), u32> {
+        let stream = self.streams.get_mut(&id).ok_or(9u32)?;
+        if stream.file.access & WRITE == 0 || !low && stream.access & WRITE == 0 {
+            stream.failed = true;
+            return Err(9);
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let extra = if stream.binary {
+            0
+        } else {
+            data.iter().filter(|&&x| x == b'\n').count()
+        };
+        match &stream.file.data {
+            Data::Stdio(len) => {
+                // Unredirected output has no reader. Preserve offsets without retaining the bytes.
+                stream
+                    .file
+                    .pos
+                    .set(stream.file.pos.get().saturating_add(data.len() + extra));
+                len.set(len.get().max(stream.file.pos.get()));
+            }
+            Data::Temp(path) => {
+                let bytes = self.files.get_mut(path).ok_or(9u32)?;
+                let pos = if stream.append {
+                    bytes.len()
+                } else {
+                    stream.file.pos.get()
+                };
+                if self
+                    .locks
+                    .blocked(path, stream.handle, pos, data.len() + extra, true)
+                {
+                    stream.failed = true;
+                    return Err(13);
+                }
+                let Some(end) = handles::write_bytes(bytes, &mut self.bytes, pos, data, extra)
+                else {
+                    stream.failed = true;
+                    return Err(28);
+                };
+                stream.file.pos.set(end);
+            }
+            _ => {
+                stream.failed = true;
+                return Err(9);
+            }
+        }
+        if !low {
+            stream.writing = true;
+            stream.pushback.clear();
+        }
+        stream.text_end = None;
+        if trace && !stream.binary {
+            eprintln!(
+                "guest output {:?}",
+                String::from_utf8_lossy(&data[..data.len().min(512)])
+            );
+        }
+        Ok(())
+    }
+
+    pub(in crate::win) fn formatted_write(
+        &mut self,
+        image: &mut Image,
+        id: u64,
+        data: &[u8],
+        trace: bool,
+    ) -> Result<u64> {
+        match self.write(id, data, trace, false) {
+            Ok(()) => Ok(data.len() as u64),
+            Err(code) => fail(image, code, EOF),
+        }
+    }
+}
+
+impl System {
+    fn vacant_fd(&self) -> Option<u32> {
+        (3..FD_LIMIT)
+            .find(|&fd| self.files.fds.get(fd).copied().unwrap_or(0) == 0)
+            .map(|fd| fd as u32)
+    }
+
+    fn attach(&mut self, fd: u32, id: u64, handle: u64, binary: bool, append: bool) {
+        let h = self.files.handles.get_mut(&handle).unwrap();
+        h.stream = Some(id);
+        let stream = Stream {
+            fd,
+            file: h.file.clone(),
+            handle,
+            access: h.access,
+            append: append || h.append,
+            binary,
+            eof: false,
+            writing: false,
+            text_end: None,
+            pushback: Vec::new(),
+            failed: false,
+            cache: Cache::default(),
+        };
+        self.files.streams.insert(id, stream);
+        self.files.bind(fd, id);
+    }
+
+    pub(super) fn descriptor(&mut self, image: &mut Image, fd: u32) -> Result<Option<u64>> {
+        let id = self.files.fds.get(fd as usize).copied().unwrap_or(0);
+        match id {
+            0 if fd < 3 => {
+                let Some(handle) = self.files.next_handle() else {
+                    return Ok(None);
+                };
+                let id = self.alloc(image, 64)?;
+                let file = Rc::new(OpenFile {
+                    path: format!("\0stdio{fd}"),
+                    data: Data::Stdio(Cell::new(0)),
+                    pos: Cell::new(0),
+                    access: if fd == 0 { READ } else { WRITE },
+                    deny: 0,
+                    append: false,
+                    delete_on_close: false,
+                });
+                self.files.handles.insert(handle, Handle::sync(file));
+                self.attach(fd, id, handle, self.fmode == 0x8000, false);
+                Ok(Some(id))
+            }
+            0 | u64::MAX => Ok(None),
+            _ => Ok(Some(id)),
+        }
+    }
+
+    pub(crate) fn close_crt_streams(&mut self, image: &mut Image) -> Result<()> {
+        while let Some(s) = self.files.streams.values().next() {
+            self.close_disk_handle(image, s.handle)?;
+        }
+        Ok(())
+    }
+
+    fn detach(&mut self, id: u64) {
+        let s = self.files.streams.remove(&id).unwrap();
+        self.files.bind(s.fd, if s.fd < 3 { u64::MAX } else { 0 });
+    }
+
+    pub(super) fn close_disk_handle(&mut self, image: &mut Image, handle: u64) -> Result<u64> {
+        if let Some(id) = self.files.handles.get(&handle).and_then(|h| h.stream) {
+            self.detach(id);
+            self.free(id);
+        }
+        self.files.close_file(image, handle, &mut self.sync)
+    }
+
+    fn duplicate_fd(&mut self, image: &mut Image, fd: u32, target: Option<u32>) -> Result<u64> {
+        let Some(id) = self.descriptor(image, fd)? else {
+            return fail(image, 9, EOF);
+        };
+        let Some(to) = target.or_else(|| self.vacant_fd()) else {
+            return fail(image, 24, EOF);
+        };
+        if to as usize >= FD_LIMIT {
+            return fail(image, 9, EOF);
+        }
+        if to == fd {
+            return Ok(0);
+        }
+        let s = &self.files.streams[&id];
+        let (file, binary, append) = (s.file.clone(), s.binary, s.append);
+        let previous = self.files.fds[to as usize];
+        let Some(handle) = self.files.next_handle() else {
+            return fail(image, 24, EOF);
+        };
+        let slot = if matches!(previous, 0 | u64::MAX) {
+            self.alloc(image, 64)?
+        } else {
+            let old = self.files.streams[&previous].handle;
+            self.detach(previous);
+            self.files.close_file(image, old, &mut self.sync)?;
+            previous
+        };
+        self.files.handles.insert(handle, Handle::sync(file));
+        self.attach(to, slot, handle, binary, append);
+        Ok(if target.is_some() { 0 } else { to as u64 })
+    }
+
+    fn open_stream(&mut self, op: &str, cpu: &Cpu, image: &mut Image, trace: bool) -> Result<u64> {
+        let [a, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
+        let wide = op.starts_with("_w");
+        let dispatch = op.ends_with("_dispatch");
+        let shared = matches!(op, "_sopen" | "_wsopen" | "_sopen_s" | "_wsopen_s") || dispatch;
+        let low = shared || matches!(op, "_open" | "_wopen");
+        let secure = op.ends_with("_s");
+        let reopen = op.contains("freopen");
+        let error = |image: &mut Image, code: u32| {
+            fail(
+                image,
+                code,
+                if secure || dispatch {
+                    code as u64
+                } else if low {
+                    EOF
+                } else {
+                    0
+                },
+            )
+        };
+        let out = if dispatch {
+            image.read64(cpu.gpr[4] + 40)?
+        } else if secure {
+            a
+        } else {
+            0
+        };
+        if secure || dispatch {
+            if out == 0 || image.writable(out, if low { 4 } else { 8 }).is_err() {
+                return error(image, 22);
+            }
+            if low {
+                put32(image, out, u32::MAX)?;
+            } else {
+                image.put64(out, 0)?;
+            }
+        }
+        let (path_ptr, flags, share) = if secure { (b, c, d) } else { (a, b, c) };
+        if path_ptr == 0 || (!low && flags == 0) {
+            return error(image, 22);
+        }
+        let mut attributes = 0;
+        let mode = if low {
+            let flags = flags as u32;
+            if shared && flags & 0x100 != 0 {
+                let pmode = if secure {
+                    image.read64(cpu.gpr[4] + 40)?
+                } else {
+                    d
+                } as u32;
+                if (secure || dispatch && image.read64(cpu.gpr[4] + 48)? as u32 != 0)
+                    && pmode & !0x180 != 0
+                {
+                    return error(image, 22);
+                }
+                if pmode & 0x80 == 0 {
+                    attributes |= FILE_ATTRIBUTE_READONLY;
+                }
+            }
+            Mode::flags(flags, self.fmode)
+                .and_then(|m| m.sharing(if shared { share as u32 } else { 0x40 }))
+        } else {
+            string(image, flags, wide).ok().and_then(|text| {
+                Mode::parse(
+                    &text,
+                    self.fmode,
+                    if op.ends_with("fsopen") {
+                        c as u32
+                    } else {
+                        0x40
+                    },
+                )
+            })
+        };
+        let name = string(image, path_ptr, wide).ok();
+        let old = if secure { d } else { c };
+        let slot = if reopen {
+            let Some(s) = self.files.streams.get(&old) else {
+                return error(image, if old == 0 { 22 } else { 9 });
+            };
+            let (fd, handle) = (s.fd, s.handle);
+            let start = image.writable(old, 64)?;
+            image.mem[start..start + 64].fill(0);
+            self.detach(old);
+            self.files.close_file(image, handle, &mut self.sync)?;
+            Some((fd, old))
+        } else {
+            None
+        };
+        let (fd, id) = match self.create_stream(image, name, mode, attributes, slot, trace) {
+            Ok(value) => value,
+            Err(code) => {
+                if reopen {
+                    self.free(old);
+                }
+                return error(image, code);
+            }
+        };
+        if secure || dispatch {
+            if low {
+                put32(image, out, fd)?;
+            } else {
+                image.put64(out, id)?;
+            }
+            Ok(0)
+        } else if low {
+            Ok(fd as u64)
+        } else {
+            Ok(id)
+        }
+    }
+
+    fn create_stream(
+        &mut self,
+        image: &mut Image,
+        name: Option<String>,
+        mode: Option<Mode>,
+        mut attributes: u32,
+        slot: Option<(u32, u64)>,
+        trace: bool,
+    ) -> std::result::Result<(u32, u64), u32> {
+        let mode = mode.ok_or(22u32)?;
+        let name = name.ok_or(22u32)?;
+        if name.is_empty() {
+            return Err(2);
+        }
+        let path = self.files.path(&name).map_err(|_| 22u32)?;
+        if trace {
+            eprintln!(
+                "guest open {path:?} access={} binary={}",
+                mode.access, mode.binary
+            );
+        }
+        let Some(fd) = slot.map(|(fd, _)| fd).or_else(|| self.vacant_fd()) else {
+            return Err(24);
+        };
+        let desired = match mode.access {
+            READ => 0x8000_0000,
+            WRITE => 0x4000_0000,
+            _ => 0xc000_0000,
+        };
+        let disposition = match (mode.create, mode.truncate) {
+            _ if mode.exclusive => 1,
+            (true, true) => 2,
+            (false, false) => 3,
+            (true, false) => 4,
+            (false, true) => 5,
+        };
+        let mut sharing = (READ | WRITE) & !mode.deny;
+        if mode.temporary {
+            attributes |= FILE_FLAG_DELETE_ON_CLOSE;
+            sharing |= DELETE;
+        }
+        let handle = self
+            .open_file(
+                image,
+                path,
+                desired,
+                sharing as u32,
+                disposition,
+                attributes,
+            )
+            .map_err(|_| 22u32)?;
+        if handle == u64::MAX {
+            let code = match get32(image, image.teb + 0x68).unwrap_or(87) {
+                2 | 3 => 2,
+                4 => 24,
+                80 | 183 => 17,
+                87 => 22,
+                _ => 13,
+            };
+            return Err(code);
+        }
+        let id = if let Some((_, id)) = slot {
+            id
+        } else {
+            match self.alloc(image, 64) {
+                Ok(id) => id,
+                Err(_) => {
+                    self.files
+                        .close_file(image, handle, &mut self.sync)
+                        .map_err(|_| 9u32)?;
+                    return Err(12);
+                }
+            }
+        };
+        self.attach(fd, id, handle, mode.binary, mode.append);
+        Ok((fd, id))
+    }
+
+    fn read_character(&mut self, image: &mut Image, id: u64, source: &[u8]) -> Result<u64> {
+        let Some(s) = self.files.streams.get_mut(&id) else {
+            return fail(image, 9, EOF);
+        };
+        if s.access & s.file.access & READ == 0 {
+            s.failed = true;
+            return fail(image, 9, EOF);
+        }
+        s.writing = false;
+        if let Some((byte, _)) = s.pushback.pop() {
+            return Ok(byte as u64);
+        }
+        let mut ch = [0];
+        let pos = s.file.pos.get();
+        if s.binary
+            && let Some(&byte) = s.cache.bytes.get(pos.wrapping_sub(s.cache.start))
+            && !self
+                .files
+                .locks
+                .blocked(&s.file.path, s.handle, pos, 1, false)
+        {
+            s.file.pos.set(pos + 1);
+            ch[0] = byte;
+        } else {
+            match s.read(source, &self.files.files, &mut ch, false, &self.files.locks) {
+                Ok(0) => return Ok(EOF),
+                Ok(_) => (),
+                Err(e) => {
+                    s.failed = true;
+                    return fail(
+                        image,
+                        if e.kind() == io::ErrorKind::PermissionDenied {
+                            13
+                        } else {
+                            5
+                        },
+                        EOF,
+                    );
+                }
+            }
+        }
+        if let Some(stats) = self.load.as_mut()
+            && matches!(s.file.data, Data::Installed(_))
+        {
+            stats.read(1);
+        }
+        Ok(ch[0] as u64)
+    }
+
+    pub(crate) fn stdio(
+        &mut self,
+        op: &str,
+        cpu: &Cpu,
+        image: &mut Image,
+        trace: bool,
+        source: &[u8],
+    ) -> Result<u64> {
+        let [a, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
+        let fd = a as u32;
+        let op = match op {
+            "_fread_nolock_s" => "fread_s",
+            "_fseeki64_nolock" => "_fseeki64",
+            "_ftelli64_nolock" => "_ftelli64",
+            "_fclose_nolock" => "fclose",
+            "_fflush_nolock" => "fflush",
+            "getc" | "fgetc" | "_fgetc_nolock" | "_getc_nolock" => {
+                return self.read_character(image, a, source);
+            }
+            "_fputc_nolock" | "_putc_nolock" => "fputc",
+            "_fread_nolock" => "fread",
+            "_fseek_nolock" => "fseek",
+            "_ftell_nolock" => "ftell",
+            "_fwrite_nolock" => "fwrite",
+            "_ungetc_nolock" => "ungetc",
+            _ => op,
+        };
+        match op {
+            "strerror" | "_wcserror" | "strerror_s" | "_wcserror_s" => {
+                error_string(image, op, a, b, c)
+            }
+            "_open" | "_wopen" | "_fsopen" | "_wfsopen" | "_wfopen" | "fopen" | "_wfopen_s"
+            | "fopen_s" | "_sopen" | "_wsopen" | "_sopen_s" | "_wsopen_s" | "_sopen_dispatch"
+            | "_wsopen_dispatch" | "freopen" | "_wfreopen" | "freopen_s" | "_wfreopen_s" => {
+                self.open_stream(op, cpu, image, trace)
+            }
+            "_dup" | "_dup2" => self.duplicate_fd(image, fd, (op == "_dup2").then_some(b as u32)),
+            "_get_osfhandle" => {
+                let Some(id) = self.descriptor(image, fd)? else {
+                    return fail(image, 9, u64::MAX);
+                };
+                Ok(self.files.streams[&id].handle)
+            }
+            "_open_osfhandle" => {
+                let Some(h) = self.files.handles.get(&a) else {
+                    return fail(image, 9, EOF);
+                };
+                if h.stream.is_some() || h.data.directory() || h.overlapped {
+                    return fail(image, 22, EOF);
+                }
+                let flags = b as u32;
+                if flags & !0xc08b != 0 || flags & 0xc000 == 0xc000 || flags & 3 == 3 {
+                    return fail(image, 22, EOF);
+                }
+                let Some(fd) = self.vacant_fd() else {
+                    return fail(image, 24, EOF);
+                };
+                let Ok(id) = self.alloc(image, 64) else {
+                    return fail(image, 12, EOF);
+                };
+                self.attach(fd, id, a, flags & 0x4000 == 0, flags & 8 != 0);
+                Ok(fd as u64)
+            }
+            "_fdopen" | "_wfdopen" => {
+                if b == 0 {
+                    return fail(image, 22, 0);
+                }
+                let Some(mode) = string(image, b, op == "_wfdopen")
+                    .ok()
+                    .and_then(|text| Mode::parse(&text, self.fmode, 0x40))
+                else {
+                    return fail(image, 22, 0);
+                };
+                let Some(id) = self.descriptor(image, fd)? else {
+                    return fail(image, 9, 0);
+                };
+                let stream = self.files.streams.get_mut(&id).unwrap();
+                stream.reset_buffer();
+                stream.access = mode.access;
+                stream.failed = false;
+                stream.eof = false;
+                Ok(id)
+            }
+            "_get_stream_buffer_pointers" => {
+                if !self.files.streams.contains_key(&a) {
+                    return fail(image, 22, 22);
+                }
+                // The x64 CRT exposes addresses of the unbuffered FILE fields to basic_filebuf.
+                for (out, offset) in [(b, 8), (c, 0), (d, 16)] {
+                    if out != 0 {
+                        image.put64(out, a + offset)?
+                    }
+                }
+                Ok(0)
+            }
+            "__acrt_iob_func" if fd < 3 => Ok(self.descriptor(image, fd)?.unwrap_or(0)),
+            "_isatty" => {
+                if self.descriptor(image, fd)?.is_none() {
+                    return fail(image, 9, 0);
+                }
+                Ok(0)
+            }
+            "fclose" | "_close" => {
+                let id = if op == "_close" {
+                    let Some(id) = self.descriptor(image, fd)? else {
+                        return fail(image, 9, EOF);
+                    };
+                    id
+                } else {
+                    a
+                };
+                let Some(s) = self.files.streams.get(&id) else {
+                    return fail(image, 9, EOF);
+                };
+                self.close_disk_handle(image, s.handle)?;
+                Ok(0)
+            }
+            "fflush" if a == 0 => Ok(0),
+            "feof" | "ferror" | "clearerr" | "clearerr_s" | "_fileno" | "fflush" | "ftell"
+            | "_ftelli64" | "rewind" | "ungetc" | "fgetpos" | "fsetpos" | "_lseeki64"
+            | "_lseek" | "fseek" | "_fseeki64" => self.stream_position(op, cpu, image, source),
+            "_tell" | "_telli64" | "_filelength" | "_filelengthi64" | "_eof" | "_setmode"
+            | "_chsize" | "_chsize_s" | "_commit" => {
+                self.descriptor_status(op, fd, b, image, source)
+            }
+            "fputs" | "fputc" | "putc" | "fwrite" | "_write" => {
+                let ch = [a as u8];
+                let (id, ptr, len, success, bad) = match op {
+                    "_write" => {
+                        let Some(id) = self.descriptor(image, fd)? else {
+                            return fail(image, 9, EOF);
+                        };
+                        let len = c as u32 as usize;
+                        (id, b, len, len as u64, EOF)
+                    }
+                    "fputs" => {
+                        let p = image.offset(a, 1)?;
+                        let len = image.mem[p..]
+                            .iter()
+                            .take(1 << 20)
+                            .position(|&x| x == 0)
+                            .ok_or("unterminated fputs")?;
+                        image.offset(a, len + 1)?;
+                        (b, a, len, 0, EOF)
+                    }
+                    "fwrite" => {
+                        let Some(len) = b.checked_mul(c) else {
+                            return fail(image, 22, 0);
+                        };
+                        if len == 0 {
+                            return Ok(0);
+                        }
+                        (d, a, len as usize, c, 0)
+                    }
+                    _ => (b, 0, 1, ch[0] as u64, EOF),
+                };
+                if len > MAX_IO {
+                    return fail(image, 22, bad);
+                }
+                let bytes = if matches!(op, "fputc" | "putc") {
+                    &ch[..]
+                } else if len == 0 {
+                    &[]
+                } else {
+                    let p = image.offset(ptr, len)?;
+                    &image.mem[p..p + len]
+                };
+                match self.files.write(id, bytes, trace, op == "_write") {
+                    Ok(()) => Ok(success),
+                    Err(code) => {
+                        if self.guest_debug && op == "fwrite" {
+                            eprintln!(
+                                "compat CRT fwrite count={c} errno={code} bytes={len} temp_bytes={} temp_limit={MAX_TEMP}",
+                                self.files.bytes
+                            );
+                        }
+                        fail(image, code, bad)
+                    }
+                }
+            }
+            "fgets" | "fread" | "_read" | "fread_s" => {
+                let line = op == "fgets";
+                let bad = if op == "_read" { EOF } else { 0 };
+                let (id, unit, count) = match op {
+                    "_read" => {
+                        let Some(id) = self.descriptor(image, fd)? else {
+                            return fail(image, 9, bad);
+                        };
+                        (id, 1, c as u32 as u64)
+                    }
+                    "fread_s" => (image.read64(cpu.gpr[4] + 40)?, c, d),
+                    "fgets" if b as i32 <= 0 => return fail(image, 22, 0),
+                    "fgets" => (c, 1, b as u32 as u64 - 1),
+                    _ => (d, b, c),
+                };
+                let secure = op == "fread_s";
+                if secure && id == 0 {
+                    if a != 0
+                        && b <= MAX_IO as u64
+                        && let Ok(p) = image.writable(a, b as usize)
+                    {
+                        image.mem[p..p + b as usize].fill(0);
+                    }
+                    return fail(image, 22, 0);
+                }
+                let Some(size) = unit.checked_mul(count).filter(|&n| n <= MAX_IO as u64) else {
+                    return fail(image, 22, bad);
+                };
+                if size == 0 && !line {
+                    return Ok(0);
+                }
+                let Some(stream) = self.files.streams.get_mut(&id) else {
+                    return fail(image, 9, bad);
+                };
+                let low = op == "_read";
+                if stream.file.access & READ == 0 || !low && stream.access & READ == 0 {
+                    if !low {
+                        stream.failed = true;
+                    }
+                    return fail(image, 9, bad);
+                }
+                let ptr = if low { b } else { a };
+                let capacity = if secure { size.min(b) } else { size } as usize;
+                let dest = {
+                    if ptr == 0 {
+                        return fail(image, 22, bad);
+                    }
+                    let len = capacity + usize::from(line);
+                    let Ok(p) = image.writable(ptr, len) else {
+                        return fail(image, 22, bad);
+                    };
+                    &mut image.mem[p..p + len]
+                };
+                let mut read = |buf: &mut [u8]| {
+                    stream.read_buffered(
+                        source,
+                        &self.files.files,
+                        buf,
+                        line,
+                        &self.files.locks,
+                        low,
+                    )
+                };
+                let result = read(&mut dest[..capacity]);
+                let result = if capacity < size as usize && matches!(result, Ok(n) if n == capacity)
+                {
+                    match read(&mut [0]) {
+                        Ok(0) => result,
+                        Ok(_) => {
+                            dest.fill(0);
+                            return fail(image, 34, 0);
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    result
+                };
+                let len = match result {
+                    Ok(n) => n,
+                    Err(e) => {
+                        if !low {
+                            stream.failed = true;
+                        }
+                        let code = if e.kind() == io::ErrorKind::PermissionDenied {
+                            13
+                        } else {
+                            5
+                        };
+                        return fail(image, code, bad);
+                    }
+                };
+                if let Some(stats) = self.load.as_mut()
+                    && len != 0
+                    && matches!(stream.file.data, Data::Installed(_))
+                {
+                    stats.read(len);
+                }
+                if line {
+                    if len == 0 && size != 0 {
+                        return Ok(0);
+                    }
+                    dest[len] = 0;
+                    Ok(a)
+                } else {
+                    Ok(len as u64 / unit)
+                }
+            }
+            _ => Err(format!("unsupported stream operation {op}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(sys: &mut System, image: &mut Image, op: &str, args: [u64; 4]) -> u64 {
+        let mut cpu = Cpu::default();
+        cpu.gpr[4] = image.stack - 64;
+        [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]] = args;
+        sys.call(op, &mut cpu, image, false, &[]).unwrap();
+        cpu.gpr[0]
+    }
+
+    #[test]
+    fn crt_exit_closes_each_stream_once_with_duplicated_descriptors() {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let out = sys.descriptor(&mut img, 1).unwrap().unwrap();
+        assert_eq!(
+            call(&mut sys, &mut img, "ucrtbase.dll!_dup2", [1, 5, 0, 0]),
+            0
+        );
+        let dup = sys.descriptor(&mut img, 5).unwrap().unwrap();
+        assert_ne!(dup, out);
+        sys.close_crt_streams(&mut img).unwrap();
+        sys.close_crt_streams(&mut img).unwrap();
+        assert_eq!(sys.descriptor(&mut img, 1).unwrap(), None);
+        assert_eq!(sys.descriptor(&mut img, 5).unwrap(), None);
+        assert!(!sys.allocations.contains_key(&out));
+        assert!(!sys.allocations.contains_key(&dup));
+        assert!(sys.files.handles.is_empty());
+    }
+
+    #[test]
+    fn strerror_after_failed_write_uses_thread_local_messages() {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let first = img.teb;
+        let input = call(&mut sys, &mut img, "ucrtbase.dll!__acrt_iob_func", [0; 4]);
+        let data = img.stack - 1024;
+        assert_eq!(
+            call(
+                &mut sys,
+                &mut img,
+                "api-ms-win-crt-stdio-l1-1-0.dll!fwrite",
+                [data, 1, 8, input]
+            ),
+            0
+        );
+        assert_eq!(
+            call(&mut sys, &mut img, "ucrtbase.dll!ferror", [input, 0, 0, 0]),
+            1
+        );
+        let errno = call(
+            &mut sys,
+            &mut img,
+            "api-ms-win-crt-runtime-l1-1-0.dll!_errno",
+            [0; 4],
+        );
+        assert_eq!(get32(&img, errno), Ok(9));
+        let op = "api-ms-win-crt-runtime-l1-1-0.dll!strerror";
+        let msg = call(&mut sys, &mut img, op, [9, 0, 0, 0]);
+        let wide = call(&mut sys, &mut img, "ucrtbase.dll!_wcserror", [28, 0, 0, 0]);
+        assert_eq!(string(&img, msg, false).unwrap(), "Bad file descriptor");
+        assert_eq!(string(&img, wide, true).unwrap(), "No space left on device");
+        assert_eq!(get32(&img, errno), Ok(9));
+
+        img.teb = img.stack - 0x8000;
+        let other = call(&mut sys, &mut img, op, [13, 0, 0, 0]);
+        assert_ne!(msg, other);
+        assert_eq!(string(&img, other, false).unwrap(), "Permission denied");
+        assert_eq!(string(&img, msg, false).unwrap(), "Bad file descriptor");
+        let other_wide = call(
+            &mut sys,
+            &mut img,
+            "msvcrt.dll!_wcserror",
+            [u64::MAX, 0, 0, 0],
+        );
+        assert_ne!(wide, other_wide);
+        assert_eq!(string(&img, other_wide, true).unwrap(), "Unknown error");
+        assert_eq!(string(&img, wide, true).unwrap(), "No space left on device");
+
+        img.teb = first;
+        assert_eq!(call(&mut sys, &mut img, op, [0, 0, 0, 0]), msg);
+        assert_eq!(string(&img, msg, false).unwrap(), "No error");
+        assert_eq!(get32(&img, errno), Ok(9));
+    }
+
+    #[test]
+    fn secure_errors_truncate_in_character_units_and_preserve_sentinels() {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let dst = img.stack - 512;
+        let p = img.writable(dst, 128).unwrap();
+        let errno = img.teb + 0x6050;
+        for (op, wide) in [
+            ("ucrtbase.dll!strerror_s", false),
+            ("api-ms-win-crt-runtime-l1-1-0.dll!_wcserror_s", true),
+        ] {
+            put32(&mut img, errno, 34).unwrap();
+            for cap in [1, 5, 26, u64::MAX] {
+                img.mem[p..p + 128].fill(0xa5);
+                assert_eq!(call(&mut sys, &mut img, op, [dst, cap, 2, 0]), 0);
+                let expected = "No such file or directory";
+                let len = expected.len().min(cap as usize - 1);
+                assert_eq!(string(&img, dst, wide).unwrap(), &expected[..len]);
+                assert_eq!(img.mem[p + ((len + 1) << usize::from(wide))], 0xa5);
+                assert_eq!(get32(&img, errno), Ok(34));
+            }
+            for (ptr, cap) in [(dst, 0), (0, 4)] {
+                img.mem[p..p + 128].fill(0xa5);
+                put32(&mut img, errno, 0).unwrap();
+                assert_eq!(call(&mut sys, &mut img, op, [ptr, cap, 22, 0]), 22);
+                assert_eq!(get32(&img, errno), Ok(22));
+                assert_eq!(img.mem[p], 0xa5);
+            }
+        }
+        let end = img.base + img.main_len as u64;
+        assert!(error_string(&mut img, "_wcserror_s", end - 1, 1, 2).is_err());
+        assert!(error_string(&mut img, "strerror_s", u64::MAX, 2, 2).is_err());
+    }
+}

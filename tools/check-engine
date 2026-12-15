@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Load local Windows Unity libraries and verify IL2CPP allocation through Black."""
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("directory", type=Path, help="folder with UnityPlayer.dll and GameAssembly.dll")
+args = parser.parse_args()
+root = Path(__file__).resolve().parents[1]
+local = root / ".local"
+local.mkdir(exist_ok=True)
+subprocess.run(["tools/mac-build"], cwd=root, check=True)
+black = root / "target/mac/release/black"
+with tempfile.TemporaryDirectory(dir=local, prefix="engine-") as tmp:
+    folder = Path(tmp)
+    for name in ("UnityPlayer.dll", "GameAssembly.dll", "baselib.dll"):
+        path = args.directory / name
+        if name == "baselib.dll" and not path.exists():
+            continue
+        if not path.is_file() or path.is_symlink():
+            parser.error(f"expected a local file at {path}")
+        shutil.copyfile(path, folder / name)
+    exe = folder / "engine.exe"
+    subprocess.run([
+        "x86_64-w64-mingw32-gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-tree-vectorize",
+        "-nostdlib", "-Wl,--entry,entry,--no-insert-timestamp", "-o", exe, "probes/engine.c",
+        "-lkernel32",
+    ], cwd=root, check=True)
+    env = dict(BLACK_GAME_ROOT=tmp, BLACK_GAME_EXE=exe.name,
+               BLACK_EXPERIMENTAL_AVX="1", BLACK_OFFSCREEN="1")
+    success = 0x424c4143
+    for mode, expected in [([], f"returned {success:#x}"), (["--compare-stores"], f"stop=Ok({success})")]:
+        result = subprocess.run([black, *mode, exe], cwd=folder, env=env, capture_output=True,
+                                timeout=120, text=True)
+        if result.returncode or not result.stdout.rstrip().endswith(expected):
+            raise SystemExit(result.stderr + result.stdout)
+        print(result.stdout.strip())

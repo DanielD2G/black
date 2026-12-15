@@ -1,0 +1,45 @@
+#!/bin/bash
+# Compare two verified macOS builds with identical guest clock inputs and process ID.
+set -euo pipefail
+if [[ $# -lt 4 || -z "$3" ]]; then
+    echo "usage: tools/compare-startup BEFORE AFTER EXPECTED_STOP EXE..." >&2
+    exit 2
+fi
+root=$(cd "$(dirname "$0")/.." && pwd)
+umask 077
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/black-startup.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+tmp=$(cd "$tmp" && pwd)
+shopt -s nullglob
+
+build() {
+    local target="$1/target/mac/release" vk
+    local core=("$target"/deps/libblack-*.rlib)
+    local sha=("$target"/deps/libsha2-*.rlib)
+    local obj=("$target"/build/black-*/out/vulkan.o)
+    if [[ ! -s "$1/.verified-tree" || ${#core[@]} != 1 || ${#sha[@]} != 1 || ${#obj[@]} != 1 ]]; then
+        echo "Expected one verified Mac release build in $1" >&2
+        exit 2
+    fi
+    vk=$(sed -n 's/^cargo:rustc-link-arg=-Wl,-rpath,//p' "${obj[0]%/out/*}/output")
+    test -f "$vk/libMoltenVK.dylib"
+    rustc --edition 2024 -O -D warnings -L "dependency=$target/deps" -L "native=$vk" \
+        --extern "black=${core[0]}" --extern "sha2=${sha[0]}" \
+        -C "link-arg=${obj[0]}" -C "link-arg=-Wl,-rpath,$vk" \
+        "$root/tools/startup.rs" -o "$tmp/$2"
+    echo "$2 tree=$(cat "$1/.verified-tree")"
+}
+build "$1" before
+build "$2" after
+expected=$3
+shift 3
+for input in "$@"; do
+    (
+        cd "$(dirname "$input")"
+        export BLACK_GAME_ROOT="$PWD" BLACK_GAME_EXE="${input##*/}" BLACK_OFFSCREEN=1
+        for order in "before after" "after before"; do
+            read -r first second <<< "$order"
+            "$tmp/$first" "$BLACK_GAME_EXE" "$expected" "$tmp/trace" record "$tmp/$second"
+        done
+    )
+done

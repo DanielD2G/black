@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Run Black sequentially against installed Steam games on one Legion."""
+
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCK_ROOT = Path("/tmp")
+GAMES = {
+    "castle": ("4231820", "Castlevania Belmont's Curse.exe", ""),
+    "ghost": ("2215430", "GhostOfTsushima.exe", "-nolauncher"),
+    "hades": ("1145350", "Ship/Hades2.exe", ""),
+}
+STARTING = {"PREPARING", "INSTALLING_RUNTIME", "STARTING_COMPOSITOR", "STARTING_GUEST", "STARTING_STEAM"}
+
+
+@contextmanager
+def tablet_lock(serial):
+    folder = LOCK_ROOT / f"droiddeck-{serial}.lock"
+    try:
+        folder.mkdir(mode=0o700)
+    except FileExistsError:
+        raise RuntimeError("Device already in use, leaving its lock untouched") from None
+    owner = folder / "owner"
+    identity = f"black-legion-cycle pid={os.getpid()} token={secrets.token_hex(16)}\n"
+    with owner.open("x", encoding="ascii") as stream:
+        stream.write(identity)
+
+    def check():
+        if folder.is_symlink() or owner.is_symlink() or owner.read_text(encoding="ascii") != identity:
+            raise RuntimeError("Device lock owner changed, leaving its lock untouched")
+
+    try:
+        yield check
+    finally:
+        check()
+        owner.unlink()
+        folder.rmdir()
+
+
+def processor_limit(value):
+    return bool(re.fullmatch(r"[1-9][0-9]?", value)) and int(value) <= 64
+
+
+def environment():
+    env = os.environ.copy()
+    env.update(BLACK_TEST_DISPLAY="0", BLACK_PROFILE="0", BLACK_TEST_LOOP="0",
+               BLACK_TEST_RECOVER="0", BLACK_TEST_INCREMENTAL="0")
+    env.pop("BLACK_TEST_PREBUILT", None)
+    for key in ("BLACK_OFFSCREEN", "BLACK_TEST_TRACE", "BLACK_EXPERIMENTAL_D3D12"):
+        env.setdefault(key, "1")
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", env.setdefault("BLACK_MAX_BLOCKS", "500000000")):
+        raise ValueError("invalid BLACK_MAX_BLOCKS")
+    processors = env.get("BLACK_PROCESSORS")
+    if processors is not None and not processor_limit(processors):
+        raise ValueError("invalid BLACK_PROCESSORS")
+    return env
+
+
+class IdleTimeout(RuntimeError):
+    pass
+
+
+def controller(serial, *args):
+    ctl = os.environ.get("DROIDDECKCTL", str(ROOT.parent / "DroidDeck/tools/droiddeckctl"))
+    result = subprocess.run([ctl, "--serial", serial, *args], capture_output=True, text=True, timeout=125)
+    if args[:2] == ("wait", "idle") and result.returncode == 5:
+        response = json.loads(result.stdout)
+        if (isinstance(response, dict) and response.get("ok") is False
+                and isinstance(response.get("error"), dict) and response["error"].get("code") == "TIMEOUT"):
+            raise IdleTimeout("Steam did not return to the launcher")
+    if not result.returncode:
+        try:
+            info = json.loads(result.stdout)
+            if isinstance(info, dict) and info.get("ok") is True:
+                if args[0] == "prefs" and isinstance(info.get("values"), dict):
+                    return info["values"]
+                if isinstance(info.get("session"), dict):
+                    return info["session"]
+        except json.JSONDecodeError:
+            pass
+    raise RuntimeError(f"droiddeckctl {args[0]} failed or returned no session")
+
+
+def ready(serial, previous=None, app=None, require_menu=False):
+    session = controller(serial, "state")
+    if previous is None:
+        if session.get("phase") == "IDLE" and not session.get("running"):
+            session = controller(serial, "start", "steam", "--wait", "--reuse")
+        elif session.get("mode") == "steam" and session.get("phase") in STARTING:
+            previous = session.get("id")
+            session = controller(serial, "wait", "ready")
+
+    deadline = time.monotonic() + 15
+    while True:
+        sid = session.get("id")
+        if (session.get("phase") != "READY" or session.get("mode") != "steam"
+                or session.get("running") is False or session.get("suspended") or not sid
+                or (previous is not None and sid != previous)):
+            raise RuntimeError("Steam session is not ready or changed during the cycle")
+        focus = session.get("focus") or {}
+        apps = focus.get("focusableApps") or [] if isinstance(focus, dict) else None
+        if not isinstance(apps, list) or not all(isinstance(app, int) for app in apps):
+            raise RuntimeError("Malformed Steam focus state")
+        active = set(apps) - {769, 413091}
+        if not active:
+            if require_menu and (769 not in apps or session.get("running") is not True):
+                raise RuntimeError("Steam menu not confirmed after idle timeout")
+            return sid
+        if not app or active != {int(app)} or time.monotonic() >= deadline:
+            raise RuntimeError("Another application is active in Steam")
+        time.sleep(0.25)
+        session = controller(serial, "state")
+
+
+def translation_metrics(output):
+    metrics = []
+    blocks = re.search(r"^elapsed_us=\d+ host_dispatches=\d+ compiled_blocks=([0-9]{1,20})\b", output, re.M)
+    if blocks:
+        metrics.append(f"compiled={blocks[1]}")
+    cache = re.search(
+        r"^profile cache compiled=\d+ evictions=\d+ recompiled=([0-9]{1,20}) changed=\d+ "
+        r"sites=\d+ dropped=([0-9]{1,20})(?: active_bytes=([0-9]{1,20}))?$", output, re.M)
+    if cache:
+        metrics.append(f"recompiled_min={cache[1]}")
+        if cache[3]:
+            metrics.append(f"jit_active_bytes={cache[3]}")
+    for api in ("d3d11", "d3d12"):
+        counts = re.findall(rf"^compat present {api} count=([1-9][0-9]{{0,19}})$", output, re.M)
+        if counts:
+            metrics.append(f"{api}_presents_min={max(map(int, counts))}")
+    samples = re.findall(
+        r"^compat load ms=[0-9]{1,20} blocks=[0-9]{1,20} interval=[0-9]{1,20} "
+        r"active=[0-9]{1,2} top=[0-9,=]{1,100} switches=([0-9]{1,20}) "
+        r"reads=([0-9]{1,20}) bytes=([0-9]{1,20})$", output, re.M)
+    if samples:
+        for key, column in zip(("switches", "reads", "read_bytes"), zip(*samples)):
+            metrics.append(f"{key}={sum(map(int, column))}")
+    runtime = re.findall(
+        r"^compat load_runtime blocks=[0-9]{1,20} wall_us=([0-9]{1,20}) cpu_us=(-1|[0-9]{1,20}) "
+        r"sleep_us=([0-9]{1,20}) host=([0-9]{1,20}) imports=([0-9]{1,20}) "
+        r"flushes=([0-9]{1,20}) full=([0-9]{1,20})$", output, re.M)
+    if runtime:
+        keys = ("wall_us", "cpu_us", "sleep_us", "host", "imports", "flushes", "full_flushes")
+        for key, column in zip(keys, zip(*runtime)):
+            if "-1" not in column:
+                metrics.append(f"{key}={sum(map(int, column))}")
+    frames = re.findall(
+        r"^compat load_present11 blocks=[0-9]{1,20} present11=([0-9]{1,20}) publish11_us=([0-9]{1,20})$",
+        output, re.M)
+    if frames:
+        for key, column in zip(("present11", "publish11_us"), zip(*frames)):
+            metrics.append(f"{key}={sum(map(int, column))}")
+    windows = re.findall(
+        r"^compat load_schedule blocks=[0-9]{1,20} dispatch=([0-9]{1,20}) pause=([0-9]{1,20}) "
+        r"yield=([0-9]{1,20}) wait=([0-9]{1,20}) exit=([0-9]{1,20}) lt64=([0-9]{1,20}) "
+        r"present12=([0-9]{1,20}) publish_us=([0-9]{1,20})$", output, re.M)
+    if windows:
+        keys = ("dispatch", "pause", "yield", "wait", "exit", "lt64", "present12", "publish_us")
+        for key, column in zip(keys, zip(*windows)):
+            total = sum(map(int, column))
+            if total:
+                metrics.append(f"{key}={total}")
+    return "".join(f"{metric} " for metric in metrics)
+
+
+def summary(name, output, total_ms):
+    elapsed = re.search(r"^elapsed_us=(\d+)\b", output, re.M)
+    steps = re.search(r"^phase=.*?\btranslated_instructions=(\d+)\b", output, re.M)
+    lines = output.splitlines()
+    faults = {line for line in lines if line.startswith(
+        ("compat pso12-v1 ", "compat pso12-v2 ", "compat pso12-v3 ", "compat pso12-v4 ")
+    )}
+    stop = next((line for line in reversed(lines) if line.startswith(("stopped:", "returned "))), "unknown")
+    rejections = [line[7:] for line in lines if line.startswith(
+        ("compat CreateGraphicsPipelineState rejected: ", "compat CreateComputePipelineState rejected: ")
+    )]
+    if rejections:
+        stop += " | " + rejections[-1][:300]
+    if stop.startswith("stopped: memory access "):
+        site = next((line[7:] for line in reversed(lines) if line.startswith("compat fault site=")), None)
+        if site:
+            stop += " | " + site[:180]
+    if stop.startswith("stopped: guest exception 0xe06d7363 "):
+        for pattern in (
+            r"compat C\+\+ exception type=\.[A-Za-z0-9_?$@.]{1,126}",
+            r"compat D3D12 (?:QueryInterface|GetDevice) iid_le=[0-9a-f]{32} status=0x[0-9a-f]{1,8}",
+        ):
+            field = next((line[7:] for line in reversed(lines) if re.fullmatch(pattern, line)), None)
+            if field:
+                stop += " | " + field
+    elapsed_ms = f"{int(elapsed[1]) / 1000:.3f}" if elapsed else "unknown"
+    overhead = f"{total_ms - int(elapsed[1]) / 1000:.3f}" if elapsed else "unknown"
+    instructions = steps[1] if steps else "unknown"
+    stop = "".join(c for c in stop if c.isprintable())
+    return (f"{name} total_ms={total_ms:.3f} {translation_metrics(output)}launcher_ms={overhead} black_ms={elapsed_ms} instructions={instructions} "
+            f"pso12_unique={len(faults)} {stop}", bool(faults))
+
+
+def coverage_hint(name, output):
+    match = re.search(r"^phase=entry ip=(0x[0-9a-f]{1,16}) translated_instructions=[0-9]+ [^\n]*\n"
+                      r"((?:compat [^\n]*\n){0,16})stopped: unsupported: ", output, re.M)
+    module = (re.search(r"^compat instruction site=([A-Za-z0-9_][A-Za-z0-9_.-]{0,74}\.[Dd][Ll][Ll])"
+                        r"\+(0x[0-9a-f]{1,8})(?: function=0x[0-9a-f]{1,8})?$", match[2], re.M)
+              if match else None)
+    if not match:
+        match = re.search(r"^stopped: import [a-zA-Z0-9_@?.$#!-]{1,150} from (0x[0-9a-f]{1,16})$", output, re.M)
+    if not match or name not in GAMES:
+        return None
+    path = Path(".local") / (module[1] if module else f"{name}.exe")
+    try:
+        with (ROOT / path).open("rb") as f:
+            dos = f.read(64)
+            if len(dos) != 64 or dos[:2] != b"MZ":
+                return None
+            f.seek(int.from_bytes(dos[60:64], "little"))
+            pe = f.read(84)
+    except OSError:
+        return None
+    if len(pe) != 84 or pe[:6] != b"PE\0\0\x64\x86" or pe[24:26] != b"\x0b\x02":
+        return None
+    base = int.from_bytes(pe[48:56], "little")
+    size = int.from_bytes(pe[80:84], "little")
+    site = base + int(module[2], 16) if module else int(match[1], 16)
+    if base <= site < base + size <= 1 << 64:
+        return f"tools/check-coverage {path} --at {site:#x}"
+    return None
+
+
+def game(serial, name, env, log, extra=""):
+    app, exe, args = GAMES[name]
+    launch = dict(env, BLACK_TEST_PREBUILT="1", BLACK_GAME_ARGS=" ".join(filter(None, [args, extra])))
+    command = [str(ROOT / "tools/steam-test"), serial, app, exe]
+    print(f"[Black] {name}", flush=True)
+    print(f"--- {name} ---", file=log, flush=True)
+    if "BLACK_PROCESSORS" in launch:
+        print(f"processor_limit={launch['BLACK_PROCESSORS']}", file=log, flush=True)
+    interrupted = False
+
+    def finish_first(_signum, _frame):
+        nonlocal interrupted
+        interrupted = True
+        print("Waiting for steam-test to restore launch options", file=sys.stderr, flush=True)
+
+    # Allow steam-test's finally block to finish before processing Ctrl-C.
+    before = time.monotonic()
+    old = signal.signal(signal.SIGINT, finish_first)
+    try:
+        result = subprocess.run(command, env=launch, capture_output=True, text=True,
+                                errors="replace", start_new_session=True)
+    finally:
+        signal.signal(signal.SIGINT, old)
+    total_ms = (time.monotonic() - before) * 1000
+    print(result.stdout.rstrip(), file=log)
+    if result.stderr:
+        print(result.stderr.rstrip(), file=log)
+    report, replay = summary(name, result.stdout, total_ms)
+    if launch.get("BLACK_TEST_SHADER_BATCH") == "1" and launch["BLACK_TEST_DISPLAY"] != "1":
+        report = ("diagnostic_shader11 " if name == "castle" else "diagnostic_shader12 ") + report
+    print(report, file=log, flush=True)
+    print(report, flush=True)
+    if replay:
+        print(f"tools/check-pipeline12 {shlex.quote(log.name)}", flush=True)
+
+    if hint := coverage_hint(name, result.stdout):
+        print(hint, flush=True)
+    lines = result.stdout.rstrip().splitlines()
+    for line in lines:
+        if (re.fullmatch(r"tools/check-embedded-shaders --pair12 \.local/shader-pairs/[0-9a-f]{64}\.pair", line)
+                or re.fullmatch(r"frames saved \.local/frames/[1-9][0-9]{0,9}-[a-z0-9_]{8}", line)
+                or re.fullmatch(r"tools/check-embedded-shaders --shader11 \.local/shaders11/[0-9a-f]{64}\.dxbc", line)):
+            print(line, flush=True)
+    code = result.returncode
+    if (code == 2 and "Steam launch options restored" in lines and lines[-1] == "exit=124"
+            and "Traceback (most recent call last)" not in result.stderr and not interrupted):
+        print(f"[Black] {name} reached the {launch['BLACK_TEST_SECONDS']}s timeout", flush=True)
+        return code
+    if ("Steam launch options restored" not in lines or code not in (0, 1)
+            or lines[-1] != f"exit={code}" or "Traceback (most recent call last)" in result.stderr):
+        raise RuntimeError(f"{name} did not confirm a clean Steam launch, exit and restoration")
+    if interrupted:
+        raise KeyboardInterrupt
+    return code
+
+
+def preflight(serial, probes, check, log):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+    for command, args in (("android-unit", []), ("android-probes", ["--reuse-pe", *probes])):
+        check()
+        start = time.monotonic()
+        result = subprocess.run([str(ROOT / "tools" / command), serial, *args], env=env,
+                                stdout=log, stderr=subprocess.STDOUT)
+        detail = f"{command}_ms={(time.monotonic()-start)*1000:.3f} exit={result.returncode}"
+        print(detail, file=log, flush=True)
+        print(f"[Black] {detail}", flush=True)
+        if result.returncode:
+            raise RuntimeError(f"{command} failed before Steam launch")
+    check()
+
+
+def cycle(serial, games, log, probes=None, wait_idle=False, profile=False, game_args=None,
+          display=False, seconds=40, processors=None):
+    if not 1 <= seconds <= 1800:
+        raise ValueError("seconds must be between 1 and 1800")
+    env = environment()
+    env["BLACK_TEST_SECONDS"] = str(seconds)
+    if profile:
+        env["BLACK_PROFILE"] = "1"
+    if display:
+        env.update(BLACK_TEST_DISPLAY="1", BLACK_PROBE_D3D12="1", BLACK_OFFSCREEN="0",
+                   BLACK_TEST_FOREGROUND="1")
+    print("[Black] Android display lab" if display else "[Black] Android release", flush=True)
+    start = time.monotonic()
+    build = subprocess.run([str(ROOT / "tools/android-build")], env=env, stdout=log,
+                           stderr=subprocess.STDOUT)
+    print(f"build_ms={(time.monotonic()-start)*1000:.3f} max_blocks={env['BLACK_MAX_BLOCKS']}",
+          file=log, flush=True)
+    if build.returncode:
+        raise RuntimeError("Android build failed")
+    status = 0
+    with tablet_lock(serial) as check:
+        if display:
+            result = subprocess.run([str(ROOT / "tools/steam-test"), "--verify-display", serial],
+                                    env=env, stdout=log, stderr=subprocess.STDOUT)
+            if result.returncode:
+                raise RuntimeError("Installed DroidDeck Black must match the D3D12 lab build")
+            check()
+        if probes is not None:
+            preflight(serial, probes, check, log)
+        before = time.monotonic()
+        session = ready(serial)
+        closes = len(games) > 1 and controller(
+            serial, "prefs", "get", "session", "returnAfterGame"
+        ).get("returnAfterGame") is not False
+        for index, name in enumerate(games):
+            check()
+            print(f"ready_ms={(time.monotonic()-before)*1000:.3f} game={name}", file=log, flush=True)
+            game_env = env
+            if processors and name in processors:
+                game_env = dict(env, BLACK_PROCESSORS=processors[name])
+            result = game(serial, name, game_env, log, (game_args or {}).get(name, ""))
+            status = max(status, result)
+            before = time.monotonic()
+            check()
+            if result != 2 and closes and index + 1 < len(games):
+                # DroidDeck requests exit a few seconds after a game finishes.
+                try:
+                    idle = controller(serial, "wait", "idle", "--timeout", "22")
+                except IdleTimeout:
+                    check()
+                    session = ready(serial, session, require_menu=True)
+                    print("Steam menu still active after return timeout, reusing session", file=log)
+                else:
+                    if idle.get("phase") != "IDLE" or idle.get("running"):
+                        raise RuntimeError("DroidDeck did not finish returning to the launcher")
+                    check()
+                    session = ready(serial)
+            elif wait_idle and (result == 2 or index + 1 == len(games)):
+                idle = controller(serial, "wait", "idle", "--timeout", "25")
+                if idle.get("phase") != "IDLE" or idle.get("running") is not False:
+                    raise RuntimeError("Final idle state not confirmed")
+                check()
+                print("DroidDeck IDLE", file=log, flush=True)
+                print("[Black] DroidDeck IDLE", flush=True)
+            else:
+                ready(serial, session, GAMES[name][0])
+            if result == 2:
+                break
+    print(f"cycle_ms={(time.monotonic()-start)*1000:.3f}", file=log, flush=True)
+    return status
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "DROIDDECKCTL, DROIDDECK_PACKAGE and BLACK_TEST_CRT are inherited. "
+        "Exit 0 for complete, 1 for a stopped guest, 2 for a failed test or controller."
+    ))
+    parser.add_argument("serial", metavar="SERIAL")
+    parser.add_argument("games", nargs="+", choices=GAMES)
+    parser.add_argument("--preflight", metavar="NAMES",
+                        help="run Android unit tests and prebuilt probes first (comma-separated names or all)")
+    parser.add_argument("--wait-idle", action="store_true",
+                        help="keep the lock until the launcher has automatically returned to IDLE")
+    parser.add_argument("--seconds", type=int, default=40, help="guest time limit per game (1–1800, default 40)")
+    parser.add_argument("--display", action="store_true",
+                        help="verify the matching DroidDeck Black lab APK and bring it forward for the game")
+    parser.add_argument("--profile", action="store_true", help="collect host dispatch counters in game logs")
+    parser.add_argument("--game-args", metavar="GAME=ARGS", action="append", default=[],
+                        help="append temporary guest arguments for a selected game in Black")
+    parser.add_argument("--processors", metavar="GAME=LIMIT", action="append", default=[],
+                        help="limit the processors reported to one guest, from 1 to 64")
+    args = parser.parse_args(argv)
+    processors = {}
+    for item in args.processors:
+        name, _, limit = item.partition("=")
+        if name not in args.games or name in processors or not processor_limit(limit):
+            parser.error("expected one GAME=LIMIT per selected game, from 1 to 64")
+        processors[name] = limit
+    game_args = {}
+    for item in args.game_args:
+        name, _, tail = item.partition("=")
+        if name not in args.games or name in game_args or not tail or not tail.isprintable():
+            parser.error("expected one GAME=ARGS per selected game")
+        game_args[name] = tail
+    probes = None
+    if args.preflight is not None:
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*(?:,[a-zA-Z0-9_][a-zA-Z0-9_-]*)*", args.preflight):
+            parser.error("invalid preflight names")
+        probes = [] if args.preflight == "all" else args.preflight.split(",")
+    if not re.fullmatch(r"[-a-zA-Z0-9_.:\[\]%]+", args.serial):
+        parser.error("SERIAL must identify a device")
+    try:
+        local = ROOT / ".local"
+        local.mkdir(mode=0o700, exist_ok=True)
+        logs = local.resolve() / "cycles"
+        logs.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=logs, delete=False,
+                                         prefix=time.strftime("%Y%m%d-%H%M%S-"), suffix=".log") as log:
+            print(f"[Black] log={log.name}", flush=True)
+            return cycle(args.serial, args.games, log, probes, args.wait_idle, args.profile, game_args,
+                         args.display, args.seconds, processors)
+    except KeyboardInterrupt:
+        return 130
+    except subprocess.TimeoutExpired:
+        print("droiddeckctl timed out", file=sys.stderr)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"Cycle stopped. {exc}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

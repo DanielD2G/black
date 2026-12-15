@@ -1,0 +1,324 @@
+use super::number::*;
+use super::*;
+
+// Signed Q124. Separate binary exponents keep very small inputs out of the fixed-point tail.
+const ONE: i128 = 1 << 124;
+const PI: i128 = 0x3243f6a8885a308d313198a2e0370734;
+const LN2: i128 = 0xb17217f7d1cf79abc9e3b39803f2f6b;
+const LOG2E: i128 = 0x171547652b82fe1777d0ffda0d23a7d1;
+
+fn mul(a: i128, b: i128) -> i128 {
+    let parts = |v: i128| (v.unsigned_abs() >> 64, v.unsigned_abs() as u64 as u128);
+    let ((ah, al), (bh, bl)) = (parts(a), parts(b));
+    let cross = ah * bl + al * bh + ((al * bl) >> 64);
+    let n = ((ah * bh) << 4) + (cross >> 60);
+    if (a ^ b) < 0 { -(n as i128) } else { n as i128 }
+}
+
+fn ratio(a: i128, b: i128) -> i128 {
+    let (a, b) = (a.unsigned_abs(), b.unsigned_abs());
+    let (mut q, mut r) = (a / b, a % b);
+    for _ in 0..124 {
+        r <<= 1;
+        q <<= 1;
+        if r >= b {
+            q += 1;
+            r -= b;
+        }
+    }
+    q as i128
+}
+
+fn out(v: i128, exp: i32, sign: u16, cw: u16) -> (Raw, u16) {
+    finish(
+        v.unsigned_abs(),
+        BIAS + 3 + exp,
+        sign ^ if v < 0 { SIGN } else { 0 },
+        cw | 0x300,
+    )
+}
+
+fn parts(x: Raw) -> (i128, i32, u16) {
+    let (m, e) = split(x);
+    let (m, e2) = normalize(m, e & SPECIAL);
+    ((m as i128) << 61, e2 - BIAS, e & SIGN)
+}
+
+fn expm1(x: Raw, cw: u16) -> (Raw, u16) {
+    let (m, e) = split(x);
+    if m == 0 {
+        return (x, 0);
+    }
+    if e & SPECIAL == SPECIAL {
+        return (if e & SIGN == 0 { x } else { integer(-1) }, 0);
+    }
+    let (m, exp, sign) = parts(x);
+    if exp >= 0 {
+        if exp == 0 && m == ONE {
+            return (if sign == 0 { x } else { pack(INTEGER, 0xbffe) }, 32);
+        }
+        return (x, 32);
+    }
+    let a = mul(m, LN2);
+    let z = a.checked_shr((-exp) as u32).unwrap_or(0) * if sign == 0 { 1 } else { -1 };
+    let (mut sum, mut term) = (a, a);
+    for i in 2..40 {
+        term = mul(term, z) / i;
+        if term == 0 {
+            break;
+        }
+        sum += term;
+    }
+    let (v, f) = out(sum, exp, sign, cw);
+    (v, f | 32)
+}
+
+fn log2(x: Raw, y: Raw, plus: bool, cw: u16) -> (Raw, u16) {
+    let (a, xe) = split(x);
+    let (b, ye) = split(y);
+    let sign = ye & SIGN;
+    let neg = xe & SIGN != 0;
+    let abs = (xe & SPECIAL, a);
+    let unit = (BIAS as u16, INTEGER);
+    if a == 0 && plus {
+        return if ye & SPECIAL == SPECIAL {
+            (INDEFINITE, 1)
+        } else {
+            (pack(0, sign ^ xe & SIGN), 0)
+        };
+    }
+    if a == 0 || (neg && plus && abs == unit) {
+        return if b == 0 {
+            (INDEFINITE, 1)
+        } else {
+            (pack(INTEGER, SPECIAL | (sign ^ SIGN)), 4)
+        };
+    }
+    if neg && (!plus || abs > unit) {
+        return (INDEFINITE, 1);
+    }
+    if xe & SPECIAL == SPECIAL {
+        return if b == 0 {
+            (INDEFINITE, 1)
+        } else {
+            (pack(INTEGER, SPECIAL | sign), 0)
+        };
+    }
+    let negative = if plus { neg } else { abs < unit };
+    let result_sign = sign ^ if negative { SIGN } else { 0 };
+    if !plus && abs == unit {
+        return if ye & SPECIAL == SPECIAL {
+            (INDEFINITE, 1)
+        } else {
+            (pack(0, sign), 0)
+        };
+    }
+    if ye & SPECIAL == SPECIAL {
+        return (pack(INTEGER, SPECIAL | result_sign), 0);
+    }
+    if b == 0 {
+        return (pack(0, result_sign), 0);
+    }
+    let (ym, ey, _) = parts(y);
+    let (mut m, mut e, _) = parts(x);
+    // Keep the exponent of x - 1 separate when a Q124 quotient would lose significant bits.
+    let near_one = |m: i128, e: i32| {
+        let x = m.checked_shr((-e) as u32).unwrap_or(0) * if negative { -1 } else { 1 };
+        let factor = ONE - x / 2 + mul(x, x) / 3;
+        out(mul(mul(m, ym), mul(factor, LOG2E)), e + ey, result_sign, cw)
+    };
+    if plus {
+        if e < -32 {
+            return near_one(m, e);
+        }
+        if e >= 0 {
+            m += ONE.checked_shr(e as u32).unwrap_or(0);
+        } else {
+            m = ONE + (m >> -e) * if neg { -1 } else { 1 };
+            e = 0;
+        }
+        if m >= 2 * ONE {
+            m >>= 1;
+            e += 1;
+        }
+        if m < ONE {
+            let shift = m.leading_zeros() - 3;
+            m <<= shift;
+            e -= shift as i32;
+        }
+    }
+    if m > ONE + ONE / 2 {
+        m >>= 1;
+        e += 1;
+    }
+    if e == 0 && (m - ONE).abs() < ONE >> 32 {
+        let delta = (m - ONE).abs();
+        let shift = delta.leading_zeros() - 3;
+        return near_one(delta << shift, -(shift as i32));
+    }
+    let z = ratio(m - ONE, m + ONE) * if m < ONE { -1 } else { 1 };
+    let mut term = z;
+    let mut sum = z;
+    let sq = mul(z, z);
+    for i in (3..101).step_by(2) {
+        term = mul(term, sq);
+        if term == 0 {
+            break;
+        }
+        sum += term / i;
+    }
+    let frac = mul(2 * sum, LOG2E);
+    let (v, f) = if e == 0 {
+        let shift = frac.unsigned_abs().leading_zeros() - 3;
+        out(mul(frac << shift, ym), ey - shift as i32, sign, cw)
+    } else {
+        out(
+            mul(((e as i128) << 108) + (frac >> 16), ym),
+            ey + 16,
+            sign,
+            cw,
+        )
+    };
+    (v, f | if z != 0 { 32 } else { 0 })
+}
+
+fn atan(x: Raw, y: Raw, cw: u16) -> (Raw, u16) {
+    let (a, xe) = split(x);
+    let (b, ye) = split(y);
+    let (sx, sy) = (xe & SIGN, ye & SIGN);
+    let (xi, yi) = (xe & SPECIAL == SPECIAL, ye & SPECIAL == SPECIAL);
+    let angle = if xi && yi {
+        PI / 4
+    } else if b == 0 || xi {
+        0
+    } else if a == 0 || yi {
+        PI / 2
+    } else {
+        let (a, ex, _) = parts(x);
+        let (b, ey, _) = parts(y);
+        let invert = (ey, b) > (ex, a);
+        let (n, d) = if invert { (a, b) } else { (b, a) };
+        let delta = (ey - ex).unsigned_abs();
+        let k = ratio(n, d);
+        if delta > 40 && !invert && sx == 0 {
+            return out(k, -(delta as i32), sy, cw);
+        }
+        let t = k.checked_shr(delta).unwrap_or(0);
+        let rotate = t > ONE * 2 / 5;
+        let z = if rotate { -ratio(ONE - t, ONE + t) } else { t };
+        let sq = -mul(z, z);
+        let (mut term, mut s) = (z, z);
+        for i in (3..151).step_by(2) {
+            term = mul(term, sq);
+            if term == 0 {
+                break;
+            }
+            s += term / i;
+        }
+        if rotate {
+            s += PI / 4;
+        }
+        if invert { PI / 2 - s } else { s }
+    };
+    out(if sx != 0 { PI - angle } else { angle }, 0, sy, cw)
+}
+
+pub(super) fn binary(m: M, x: Raw, y: Raw, cw: u16) -> (Raw, u16) {
+    if let Some(r) = exceptional(x, y) {
+        return r;
+    }
+    let (v, f) = if m == M::Fpatan {
+        atan(x, y, cw)
+    } else {
+        log2(x, y, m == M::Fyl2xp1, cw)
+    };
+    (v, f | denorm(x) | denorm(y))
+}
+
+// Intel x87 reduces angles against a 66-bit value of pi.
+fn sincos(m: i128, e: i32) -> (i128, i128) {
+    const HALF_PI: u128 = 0x3243f6a8885a308d3;
+    let (quadrant, z) = if e < -1 {
+        (0, m >> -e)
+    } else {
+        let n = ((m as u128) >> 61) << (e + 2);
+        let (q, r) = (n / HALF_PI, n % HALF_PI);
+        let up = u128::from(r > HALF_PI / 2);
+        ((q + up) & 3, ((r as i128) - (up * HALF_PI) as i128) << 59)
+    };
+    let zz = -mul(z, z);
+    let (mut s, mut c, mut a, mut b) = (z, ONE, z, ONE);
+    for n in (2..44).step_by(2) {
+        a = mul(a, zz) / (n * (n + 1));
+        b = mul(b, zz) / (n * (n - 1));
+        if a == 0 && b == 0 {
+            break;
+        }
+        s += a;
+        c += b;
+    }
+    match quadrant {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    }
+}
+
+pub(super) fn unary(op: M, x: Raw, cw: u16) -> (Raw, Raw, u16) {
+    if let Some((r, f)) = exceptional(x, x) {
+        return (r, r, f);
+    }
+    if op == M::F2xm1 {
+        let (r, f) = expm1(x, cw);
+        return (r, r, f | denorm(x));
+    }
+    let (m, e) = split(x);
+    let one = integer(1);
+    if m == 0 {
+        return (if op == M::Fcos { one } else { x }, one, 0);
+    }
+    if e & SPECIAL == SPECIAL {
+        return (INDEFINITE, INDEFINITE, 1);
+    }
+    let (m, exp, sign) = parts(x);
+    if exp >= 63 {
+        return (x, x, C2);
+    }
+    let ((s, sf), (c, cf)) = if exp < -34 {
+        let above = op == M::Fptan;
+        let tiny = (m as u128) << 2;
+        (
+            finish(
+                if above { tiny + 1 } else { tiny - 1 },
+                BIAS + 1 + exp,
+                sign,
+                cw | 0x300,
+            ),
+            out(ONE - 1, 0, 0, cw),
+        )
+    } else {
+        let (s, c) = sincos(m, exp);
+        if op == M::Fptan {
+            let shift = c.unsigned_abs().leading_zeros() - 3;
+            let t = ratio(s, c << shift);
+            (
+                out(
+                    t,
+                    shift as i32,
+                    sign ^ if (s ^ c) < 0 { SIGN } else { 0 },
+                    cw,
+                ),
+                (one, 0),
+            )
+        } else {
+            (out(s, 0, sign, cw), out(c, 0, 0, cw))
+        }
+    };
+    let f = denorm(x) | 32;
+    match op {
+        M::Fcos => (c, one, cf | f),
+        M::Fsincos => (s, c, sf | cf | f),
+        _ => (s, one, sf | f),
+    }
+}

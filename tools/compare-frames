@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Compare complete, matching D3D11 or D3D12 windows from local Black logs."""
+
+import argparse
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import runpy
+
+stats = runpy.run_path(str(Path(__file__).with_name("frame-stats")))
+
+
+@dataclass
+class Run:
+    app: str
+    display: str
+    frames: tuple
+    metrics: dict
+
+
+def swap_metrics(lines, display, frames, total):
+    mode = re.fullmatch(r"lab (\d+x\d+) buffers=([23])", display)
+    if mode is None:
+        raise ValueError("swap timing requires a D3D12 lab run")
+    first, last = frames
+    pid = end = None
+    previous = covered = 0
+    times = dict.fromkeys(("submit", "send", "feedback", "complete"), 0)
+    ready = False
+    for line in lines:
+        match = re.search(r"I/Black(Screen|Lab)\(\s*(\d+)\): (.*)$", line.strip())
+        if not match:
+            continue
+        kind, process, body = match.groups()
+        if pid is not None and process != pid:
+            raise ValueError("different display processes")
+        pid = process
+        if kind == "Screen" and body.startswith("Frame "):
+            if ready or body != f"Frame {mode[1]}":
+                raise ValueError("different display configuration")
+            ready = True
+        if kind == "Screen" and body.startswith("latches="):
+            if end is not None:
+                raise ValueError("multiple display sessions")
+            end = stats["numbers"](body).get("latches")
+        if kind != "Lab" or not body.startswith("swap12 "):
+            continue
+        data = stats["numbers"](body)
+        count, n = data.get("count"), data.get("n", 0)
+        if (not ready or not 1 <= n <= 64 or count != previous + n
+                or data.get("buffered") != int(mode[2] == "3")
+                or any(data.get(key + "_us", -1) < 0 for key in times)):
+            raise ValueError("inconsistent D3D12 swap windows")
+        if previous + 1 >= first and count <= last:
+            covered += n
+            for key in times:
+                times[key] += data[key + "_us"]
+        previous = count
+    if not covered or previous != total or end != total:
+        raise ValueError("need complete matching D3D12 display and guest logs with whole swap windows")
+    result = {f"swap_{key}_ms_frame": value / (1000 * covered) for key, value in times.items()}
+    result["swap_frames"] = covered
+    return result
+
+
+def display11(line, chain):
+    match = re.fullmatch(r"compat display11 buffers=([23]) slots=([23])"
+                         r"(?: width=(\d+) height=(\d+) format=(\d+))?", line.strip())
+    if not match:
+        raise ValueError("invalid D3D11 display")
+    buffers, slots, width, height, fmt = (int(n or 0) for n in match.groups())
+    if match[3] is None:
+        # Older logs list the requested DXGI_SWAP_CHAIN_DESC1 in hexadecimal.
+        if not chain or chain[7] != buffers:
+            raise ValueError("missing or inconsistent D3D11 chain")
+        width, height, fmt = chain[:3]
+    if (not 1 <= width <= 4096 or not 1 <= height <= 4096 or fmt not in (28, 87) or slots < buffers):
+        raise ValueError("unsupported D3D11 display")
+    return f"lab11 {width}x{height} buffers={buffers} slots={slots} format={fmt}"
+
+
+AUDIO_STATES = ("missing_neither", "missing_request", "missing_held", "missing_both")
+
+
+def audio_metrics(start, end):
+    def played(a):
+        return a["submitted"] - a["padding"] + a["missing_frames"]
+
+    samples = played(end) - played(start)
+    lost = end["missing_frames"] - start["missing_frames"]
+    if end["callbacks"] <= start["callbacks"] or not 0 <= lost <= samples or samples <= 0:
+        raise ValueError("inconsistent audio deltas")
+    out = dict(audio_frames=samples, audio_missing=lost, audio_missing_pct=lost * 100 / samples)
+    keys = (*AUDIO_STATES, "gaps", "longest_gap_frames")
+    if not any(k in a for a in (start, end) for k in keys):
+        return out
+    # Atomics can be sampled midway through a callback. Keep the totals but label a torn breakdown.
+    out["audio_detail_valid"] = 0
+    for a in (start, end):
+        if (any(a.get(k, -1) < 0 for k in keys)
+                or sum(a[k] for k in AUDIO_STATES) != a["missing_frames"]
+                or max(a["longest_gap_frames"], a["gaps"]) > a["missing_frames"]):
+            return out
+    if any(end[k] < start[k] for k in keys) or end["gaps"] - start["gaps"] > lost:
+        return out
+    out.update(audio_detail_valid=1, audio_gap_starts=end["gaps"] - start["gaps"])
+    out.update(("audio_" + key, end[key] - start[key]) for key in AUDIO_STATES)
+    return out
+
+
+def read_run(lines, frames, hz, swap_log=None):
+    app = display = api = None
+    audio = start = end = None
+    first, last = frames
+    cooperative = {}
+    windows = {}
+    total = None
+
+    def records():
+        nonlocal app, display, api, audio, start, end, total
+        chain = None
+        for line in lines:
+            if line.startswith("Steam launch app="):
+                match = re.fullmatch(r"Steam launch app=(\d+) game=\d+", line.strip())
+                if not match or app is not None:
+                    raise ValueError("expected one Steam launch")
+                app = match[1]
+            if line.startswith("compat DXGI D3D11 chain1 "):
+                desc = re.fullmatch(r"compat DXGI D3D11 chain1 \[([0-9a-f]+(?:, [0-9a-f]+){11})\] "
+                                    r"mode=.+ output=false valid=true busy=false", line.strip())
+                chain = [int(n, 16) for n in desc[1].split(", ")] if desc else None
+            if line.startswith("compat display11 "):
+                mode = display11(line, chain)
+                if display not in (None, mode) or api not in (None, 11):
+                    raise ValueError("expected a single display configuration")
+                api, display, chain = 11, mode, None
+            if line.startswith("compat DXGI Vulkan "):
+                match = re.fullmatch(r"compat DXGI Vulkan (\w+ \d+x\d+ buffers=\d+)", line.strip())
+                if not match or display not in (None, match[1]) or api not in (None, 12):
+                    raise ValueError("expected a single display configuration")
+                api, display = 12, match[1]
+            if line.startswith("compat audio capacity="):
+                a = stats["numbers"](line)
+                if any(a.get(k, -1) < 0 for k in ("submitted", "padding", "missing_frames", "callbacks")):
+                    raise ValueError("incomplete audio counters")
+                # Compare cumulative counters sampled before each frame boundary.
+                audio = a
+            if line.startswith("compat cooperative12 "):
+                c = stats["numbers"](line)
+                count = c.get("count", -1)
+                if first <= count <= last:
+                    if (count in cooperative or not 0 < c.get("deferred", 0) <= c.get("n", 0)
+                            or c.get("polls", -1) < c["deferred"] or c.get("ack_us", -1) < 0):
+                        raise ValueError("inconsistent cooperative presentation metrics")
+                    cooperative[count] = c
+            if line.startswith(("compat frame11 ", "compat frame12 ")) and " n=" in line:
+                data = stats["numbers"](line)
+                count = data.get("count")
+                total = count
+                if count is not None and first <= count <= last:
+                    windows[count] = data.get("n")
+                if count == first - 1:
+                    start = audio
+                if count == last:
+                    end = audio
+            yield line
+
+    groups = list(stats["periods"](records(), frames=frames))
+    if not app or not display or len(groups) != 1 or groups[0].api != api:
+        raise ValueError("expected one interval, launch and matching display mode")
+    p = groups[0]
+    n = p.totals["n"]
+    if (p.start, p.end) != frames or n != last - first + 1 or len(p.timings) != n:
+        raise ValueError("select whole windows with complete Present timings and no button transitions")
+    times = sorted(p.timings)
+    t = p.totals
+    metrics = dict(seconds=t["wall_us"] / 1e6, fps=n * 1e6 / t["wall_us"],
+                   p50_ms=times[(n - 1)//2] / 1000, p95_ms=times[(95*n - 1)//100] / 1000,
+                   p99_ms=times[(99*n - 1)//100] / 1000,
+                   within_budget_pct=sum(us * hz <= 1_000_000 for us in times) * 100 / n)
+    if p.cpu:
+        metrics.update(cpu_ms_frame=t["cpu_us"] / (1000*n), cpu_ms_second=1000*t["cpu_us"] / t["wall_us"])
+        metrics[f"{p.operation}_cpu_ms_frame"] = t[f"{p.operation}_cpu_us"] / (1000*n)
+    if p.jit_metrics:
+        metrics.update(imports_frame=t["imports"] / n, host_frame=t["host"] / n,
+                       jit_ms_frame=t["jit_us"] / (1000*n))
+    if p.link_windows == p.windows:
+        metrics["full_flush_frame"] = t["full_flush"] / n
+    if api == 12 and p.traffic["n"] == n:
+        metrics["geometry_selected_mib_frame"] = p.traffic["selected_bytes"] / (1048576 * n)
+        metrics["geometry_sent_mib_frame"] = p.traffic["sent_bytes"] / (1048576 * n)
+        metrics["geometry_packets_frame"] = p.traffic["packets"] / n
+    if api == 12 and p.transfer["n"] == n:
+        for channel in ("first", "changed", "repeated"):
+            metrics[f"{channel}_mib_frame"] = p.transfer[channel + "_bytes"] / (1048576 * n)
+        if p.transfer_cpu:
+            metrics["geometry_cpu_ms_frame"] = p.transfer["geometry_cpu_us"] / (1000 * n)
+            metrics["texture_cpu_ms_frame"] = p.transfer["texture_cpu_us"] / (1000 * n)
+        if "row_saved_bytes" in p.transfer:
+            metrics["rows_saved_mib_frame"] = p.transfer["row_saved_bytes"] / (1048576 * n)
+    if api == 12 and "execute_us" in t and "publish_us" in t:
+        metrics["execute_ms_frame"] = t["execute_us"] / (1000 * n)
+        metrics["publish_ms_frame"] = t["publish_us"] / (1000 * n)
+    if api == 12 and cooperative and {k: v["n"] for k, v in cooperative.items()} == windows:
+        deferred = sum(v["deferred"] for v in cooperative.values())
+        metrics["deferred_pct"] = 100 * deferred / n
+        metrics["polls_frame"] = sum(v["polls"] for v in cooperative.values()) / n
+        metrics["ack_ms_deferred"] = sum(v["ack_us"] for v in cooperative.values()) / (1000 * deferred)
+    if start and end:
+        metrics.update(audio_metrics(start, end))
+    if swap_log is not None:
+        metrics.update(swap_metrics(swap_log, display, frames, total))
+    return Run(app, display, frames, metrics)
+
+
+def report(runs, hz):
+    a = runs[0]
+    if any((r.app, r.display) != (a.app, a.display) for r in runs):
+        raise ValueError("different games or display configurations")
+    print(f"app={a.app} mode={a.display} hz={hz} budget_ms={1000/hz:.3f}")
+    for name, r in zip(("baseline", "candidate"), runs):
+        print(f"{name} frames={r.frames[0]}:{r.frames[1]}")
+    for key in a.metrics:
+        if all(key in r.metrics for r in runs):
+            values = " ".join(f"{r.metrics[key]:.3f}" for r in runs)
+            print(f"{key:24} {values}")
+
+
+def match_duration(lines, start, seconds):
+    """Choose only by elapsed wall time, before inspecting candidate timings."""
+    target = round(seconds * 1e6)
+    elapsed, last = 0, start - 1
+    for p in stats["periods"](lines, windows=True):
+        if p.end < start:
+            continue
+        if p.start != last + 1:
+            break
+        end = elapsed + p.totals["wall_us"]
+        if end >= target:
+            if elapsed and target - elapsed <= end - target:
+                return start, last
+            return start, p.end
+        elapsed, last = end, p.end
+    raise ValueError("candidate must span the baseline duration in whole consecutive windows")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hz", type=int, default=120)
+    parser.add_argument("--swap", action="store_true",
+                        help="include complete D3D12 presentation windows from the adjacent display.log")
+    parser.add_argument("--baseline", required=True, nargs=2, metavar=("LOG", "FIRST:LAST"))
+    parser.add_argument("--candidate", nargs=2, metavar=("LOG", "FIRST:LAST"),
+                        help="use FIRST:auto to select the closest whole windows by baseline duration")
+    args = parser.parse_args()
+    if args.hz <= 0:
+        parser.error("--hz must be positive")
+    runs = []
+    try:
+        for pair in (args.baseline, args.candidate):
+            if pair:
+                with Path(pair[0]).open(errors="replace") as lines:
+                    if runs and (match := re.fullmatch(r"([1-9]\d*):auto", pair[1])):
+                        frames = match_duration(lines, int(match[1]), runs[0].metrics["seconds"])
+                        lines.seek(0)
+                    else:
+                        frames = stats["frame_range"](pair[1])
+                    if args.swap:
+                        with Path(pair[0]).with_name("display.log").open(errors="replace") as swaps:
+                            runs.append(read_run(lines, frames, args.hz, swaps))
+                    else:
+                        runs.append(read_run(lines, frames, args.hz))
+        report(runs, args.hz)
+    except (argparse.ArgumentTypeError, OSError, ValueError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

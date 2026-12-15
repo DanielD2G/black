@@ -1,0 +1,63 @@
+#!/usr/bin/env -S python3 -I
+"""Inspect Black's Android ARM64 ELF files and direct dependencies without installing them."""
+
+import argparse
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import tempfile
+from zipfile import BadZipFile, ZipFile
+
+ANDROID = {"libaaudio.so", "libandroid.so", "liblog.so", "libEGL.so", "libGLESv2.so",
+           "libvulkan.so", "libdl.so", "libm.so", "libc.so"}
+LOCAL = {"libscreen.so", "libpattern.so", "libblack.so"}
+
+
+def inspect(tool, file, allowed):
+    text = subprocess.check_output([tool, "--file-header", "--dynamic", file], text=True,
+                                   env=dict(os.environ, LC_ALL="C"), timeout=10)
+    if not re.search(r"(?m)^\s*Class:\s+ELF64\s*$", text) or not re.search(
+            r"(?m)^\s*Machine:\s+AArch64\s*$", text):
+        raise ValueError(f"{file.name} is not AArch64 ELF64")
+    needed = re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", text)
+    if not needed or len(needed) != text.count("(NEEDED)"):
+        raise ValueError(f"{file.name} has an unexpected dynamic table")
+    extra = set(needed) - allowed
+    if extra:
+        raise ValueError(f"{file.name} has unreviewed dependencies: {sorted(extra)}")
+    print(file.name, "AArch64", *sorted(needed))
+
+
+def check(tool, apk, cli):
+    with ZipFile(apk) as archive, tempfile.TemporaryDirectory() as folder:
+        libs = [name for name in archive.namelist() if name.startswith("lib/") and not name.endswith("/")]
+        expected = {f"lib/arm64-v8a/{lib}" for lib in LOCAL}
+        if set(libs) != expected or len(libs) != len(expected):
+            raise ValueError(f"unexpected APK library inventory: {sorted(libs)}")
+        for name in sorted(libs):
+            file = Path(folder) / Path(name).name
+            file.write_bytes(archive.read(name))
+            inspect(tool, file, ANDROID | ({"libscreen.so"} if file.name == "libblack.so" else set()))
+    if cli:
+        inspect(tool, cli, ANDROID)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("apk", type=Path)
+    parser.add_argument("--cli", type=Path)
+    parser.add_argument("--readelf", type=Path)
+    args = parser.parse_args()
+    ndk = os.environ.get("ANDROID_NDK_HOME") or Path(os.environ.get("ANDROID_HOME", "")) / "ndk/27.3.13750724"
+    host = "darwin-x86_64" if platform.system() == "Darwin" else "linux-x86_64"
+    tool = args.readelf or Path(ndk) / "toolchains/llvm/prebuilt" / host / "bin/llvm-readelf"
+    try:
+        check(tool, args.apk, args.cli)
+    except (BadZipFile, ValueError, OSError, subprocess.SubprocessError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

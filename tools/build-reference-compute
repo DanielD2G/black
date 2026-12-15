@@ -1,0 +1,38 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+if [ $# != 3 ]; then
+    echo "usage: DXC=/path/to/dxc tools/build-reference-compute dxil-spirv-source android-build output-dir" >&2
+    exit 2
+fi
+src=$1
+build=$2
+out=$3
+umask 077
+ndk=${ANDROID_NDK_HOME:-"${ANDROID_HOME:?Set ANDROID_HOME or ANDROID_NDK_HOME}/ndk/27.3.13750724"}
+case $(uname -s) in
+    Darwin) host=darwin-x86_64 ;;
+    Linux) host=linux-x86_64 ;;
+    *) exit 2 ;;
+esac
+bin=$ndk/toolchains/llvm/prebuilt/$host/bin
+mkdir -p "$out"
+tmp=$(mktemp -d "$out/ref.XXXXXX")
+trap 'rm -f "$tmp/test.dxil" "$tmp/test.dxil.ll" "$tmp/reference_dxil_bytes.h"; rmdir "$tmp"' EXIT
+"${DXC:-dxc}" probes/dxil/reference.hlsl -Fo "$tmp/test.dxil" -E main -T cs_6_0 -O3 -Qstrip_debug -Qstrip_reflect
+python3 -I - "$tmp/test.dxil" >"$tmp/reference_dxil_bytes.h" <<'PY'
+from pathlib import Path
+import sys
+data = Path(sys.argv[1]).read_bytes()
+if not data.startswith(b"DXBC") or len(data) > 65536:
+    raise SystemExit("Invalid test shader")
+print("static const uint8_t bytes[] = {")
+for i in range(0, len(data), 32):
+    print(",".join(map(str, data[i:i+32])) + ",")
+print("};")
+PY
+lib=libdxil-spirv-c-shared.so
+"$bin/llvm-strip" -o "$out/$lib" "$build/$lib"
+"$bin/aarch64-linux-android31-clang" -DBLACK_REFERENCE_COMPUTE -std=c11 -Wall -Wextra -Werror \
+    -O2 -I"$src" -I"$tmp" -L"$out" -Wl,-rpath,'$ORIGIN' -Wl,-z,max-page-size=16384 \
+    probes/reference_dxil.c -ldxil-spirv-c-shared -lvulkan -o "$out/black-reference-compute"

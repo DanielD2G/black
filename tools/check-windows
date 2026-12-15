@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+cargo build --release --locked
+mkdir -p target/windows
+cd target/windows
+compile() {
+    x86_64-w64-mingw32-gcc -O2 -fno-tree-vectorize -nostdlib -Wall -Wextra -Werror "$@"
+}
+compile -shared -Wl,--entry,DllMain,--image-base,0x6f4000000000 -o HighWindow.dll ../../probes/windows/dll.c -lkernel32
+compile -Wl,--entry,entry -o plain.exe ../../probes/windows/bench.c -lkernel32
+compile -Wl,--entry,entry -DWITH_DLL -o window.exe ../../probes/windows/bench.c -lkernel32
+compile -Wl,--entry,entry -DWITH_DLL -DMODIFY_DLL -o edit.exe ../../probes/windows/bench.c -lkernel32
+export BLACK_GAME_ROOT="$PWD"
+for exe in plain.exe window.exe edit.exe; do
+    expected=0x48c678d9
+    if [ "$exe" = edit.exe ]; then expected=0x8987835f; fi
+    result=$(BLACK_GAME_EXE=$exe ../release/black "$exe") || { echo "$result"; exit 1; }
+    echo "$exe $result"
+    echo "$result" | grep -qx "returned $expected"
+done

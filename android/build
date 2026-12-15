@@ -1,0 +1,97 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+sdk=${ANDROID_HOME:?Set ANDROID_HOME}
+ndk=${ANDROID_NDK_HOME:-"$sdk/ndk/27.3.13750724"}
+case $(uname) in
+    Darwin) host=darwin-x86_64 ;;
+    Linux) host=linux-x86_64 ;;
+    *) echo 'Unsupported NDK host' >&2; exit 1 ;;
+esac
+bin="$ndk/toolchains/llvm/prebuilt/$host/bin"
+tools="$sdk/build-tools/36.0.0"
+jar="$sdk/platforms/android-36/android.jar"
+suffix=
+interactive_api=11
+if [ "${BLACK_PROBE_D3D12:-0}" = 1 ]; then
+    suffix=-d3d12
+    interactive_api=12
+fi
+out=target/display$suffix
+features=apk
+manifest=android/AndroidManifest.xml
+extra_java=
+extra_c=
+vulkan_flags=
+extra_libs=
+case "${1:-}" in
+    --lab)
+        out=target/display-lab$suffix
+        features=apk,lab
+        extra_java="android/lab/*.java"
+        extra_c=android/lab/renderer.c
+        vulkan_flags=-DBLACK_SSBO_DXIL
+        extra_libs=-lscreen
+        mkdir -p "$out"
+        sed -e '/<uses-sdk/a\
+    <uses-permission android:name="android.permission.INTERNET"/>
+' -e '/<service android:name=".PatternService"/a\
+        <provider android:name=".LabProvider" android:authorities="com.danielg.droiddeck.black.lab" android:exported="true" android:grantUriPermissions="false"/>
+' "$manifest" >"$out/AndroidManifest.xml"
+        manifest="$out/AndroidManifest.xml"
+        ;;
+    "") ;;
+    *) echo 'usage: android/build [--lab]' >&2; exit 2 ;;
+esac
+mkdir -p "$out/lib/arm64-v8a" "$out/classes" "$out/assets"
+flags="-O3 -Wall -Wextra -Werror -Wl,-z,max-page-size=16384 -Wl,--no-undefined -Wl,-s"
+"$bin/aarch64-linux-android31-clang++" $flags -std=c++20 -fno-exceptions -fno-rtti -nostdlib++ \
+    -fPIC -shared android/screen.cpp -landroid -llog -o "$out/lib/arm64-v8a/libscreen.so"
+"$bin/aarch64-linux-android28-clang" $flags -std=c11 native/presenter.c android/pattern.c \
+    -landroid -lEGL -lGLESv2 -o "$out/black-pattern"
+"$bin/aarch64-linux-android31-clang" $flags -std=c11 -DBLACK_SELF_TEST -fPIC -shared \
+    native/presenter.c android/pattern.c -landroid -lEGL -lGLESv2 -llog -o "$out/lib/arm64-v8a/libpattern.so"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android28-clang"
+export CC_aarch64_linux_android="$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
+export AR_aarch64_linux_android="${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER%/*}/llvm-ar"
+tools/build-tessellation android >&2
+export BLACK_TESS_DIR="$PWD/target/tessellation"
+cat native/tessellation/licenses/* >"$out/assets/tessellation-notices.txt"
+builtins=$("$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER" -print-libgcc-file-name)
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=$builtins"
+cargo rustc --locked --release --target aarch64-linux-android --features "$features" --lib --crate-type staticlib
+"$bin/aarch64-linux-android31-clang" $flags -std=c11 -DBLACK_DISPLAY $vulkan_flags -fvisibility=hidden -fPIC -shared \
+    native/presenter.c native/vulkan.c android/engine.c $extra_c "${CARGO_TARGET_DIR:-target}/aarch64-linux-android/release/libblack.a" \
+    -Wl,--exclude-libs,ALL -Wl,--gc-sections -L"$out/lib/arm64-v8a" $extra_libs -lc++_static -lc++abi -laaudio -landroid -llog -lvulkan -ldl -lm -o "$out/lib/arm64-v8a/libblack.so"
+x86_64-w64-mingw32-gcc -O2 -fno-tree-vectorize -nostdlib -Wl,--entry,entry,--no-insert-timestamp \
+    -o "$out/assets/clear12.exe" probes/clear12.c -ld3d12
+if [ "${BLACK_PROBE_D3D12:-0}" = 1 ]; then
+    python3 -I probes/shaders.py --d3d12 "$out/shaders12.h"
+    x86_64-w64-mingw32-gcc -O2 -fno-tree-vectorize -nostdlib -Wl,--entry,entry,--no-insert-timestamp \
+        -I"$out" -o "$out/assets/triangle.exe" probes/present12.c -ld3d12 -ldxgi -luser32 -lxinput1_4 -lhid
+else
+    python3 -I probes/shaders.py "$out/shaders.h"
+    x86_64-w64-mingw32-gcc -O2 -fno-tree-vectorize -nostdlib -Wl,--entry,entry,--no-insert-timestamp \
+        -I"$out" -DBLACK_INTERACTIVE -o "$out/assets/triangle.exe" probes/triangle.c \
+        -ld3d11 -ldxgi -luser32 -lxinput1_4
+fi
+echo "package com.danielg.droiddeck.black; final class Probe { static final int API = $interactive_api; }" > "$out/Probe.java"
+javac -encoding UTF-8 --release 11 -classpath "$jar" -d "$out/classes" "$out/Probe.java" android/BlackActivity.java android/PatternService.java $extra_java
+"$tools/d8" --release --min-api 31 --lib "$jar" --output "$out" \
+    "$out"/classes/com/danielg/droiddeck/black/*.class
+"$tools/aapt2" link -I "$jar" --manifest "$manifest" -o "$out/base.apk"
+(cd "$out" && zip -q -0 -X base.apk classes.dex assets/clear12.exe assets/triangle.exe \
+    assets/tessellation-notices.txt \
+    lib/arm64-v8a/libscreen.so lib/arm64-v8a/libpattern.so lib/arm64-v8a/libblack.so)
+"$tools/zipalign" -f -P 16 4 "$out/base.apk" "$out/aligned.apk"
+key=${BLACK_DISPLAY_KEY:-.local/black-display.keystore}
+if [ ! -f "$key" ]; then
+    test -z "${BLACK_DISPLAY_KEY:-}" || { echo "Missing display signing key" >&2; exit 1; }
+    mkdir -p .local
+    (umask 077; keytool -genkeypair -keystore "$key" -alias black -storepass android -keypass android \
+        -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=DroidDeck Black Local')
+fi
+"$tools/apksigner" sign --ks "$key" --ks-pass pass:android --out "$out/Black.apk" "$out/aligned.apk"
+"$tools/apksigner" verify "$out/Black.apk"
+"$tools/zipalign" -c -P 16 4 "$out/Black.apk"
+ls -lh "$out/Black.apk" "$out/black-pattern"

@@ -1,0 +1,137 @@
+#!/usr/bin/env -S python3 -I
+"""Compare fixed-work guest thread timings on an ARM64 Mac with native pthreads."""
+
+import argparse
+import os
+from pathlib import Path
+import platform
+import random
+import re
+from statistics import median
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKERS = (1, 2, 4)
+EXPECTED = 0x2e29249a
+
+
+def build(folder, n):
+    native = folder / f"native{n}"
+    guest = folder / f"guest{n}.exe"
+    common = ("-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", f"-DWORKERS={n}",
+              ROOT / "probes/thread-scaling.c")
+    subprocess.run(["clang", *common, "-fno-vectorize", "-fno-slp-vectorize", "-pthread",
+                    "-o", native], check=True)
+    subprocess.run(["x86_64-w64-mingw32-gcc", *common, "-fno-tree-vectorize", "-nostdlib",
+                    "-Wl,--entry,entry,--no-insert-timestamp", "-o", guest, "-lkernel32"], check=True)
+    return native, guest
+
+
+def sample(command, n, env, expected=EXPECTED):
+    result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=30, check=True)
+    values = re.findall(r"^returned (0x[0-9a-f]+)$", result.stdout, re.M)
+    times = re.findall(r"^elapsed_us=(\d+)\b", result.stdout, re.M)
+    if len(values) != 1 or int(values[0], 0) != expected or len(times) != 1 or int(times[0]) == 0:
+        raise ValueError(f"incorrect result for {command}: {result.stdout[-300:]}")
+    if len(command) == 2:
+        counters = re.findall(r"^threads=(\d+) switches=(\d+) active_tid=(\d+)$", result.stdout, re.M)
+        if len(counters) != 1 or int(counters[0][0]) != n + 1 or counters[0][2] != "1":
+            raise ValueError(f"unexpected thread completion for {command}")
+    return int(times[0]), result.stdout
+
+
+def work(log):
+    counters = re.findall(r"^phase=(\w+) ip=(\S+) translated_instructions=(\d+) "
+                          r"compiled_blocks=\d+ dispatches=(\d+) imports_called=(\d+)$", log, re.M)
+    if len(counters) != 1:
+        raise ValueError("missing or duplicate guest counters")
+    return counters[0]
+
+
+def overlap(log, n):
+    rows = re.findall(r"^parallel_batches=(\d+) parallel_blocks=(\d+) parallel_peak=(\d+) "
+                      r"parallel_rejected=\d+ parallel_cpu_ns=(\d+) parallel_wall_ns=(\d+)$", log, re.M)
+    if len(rows) != 1:
+        raise ValueError(f"missing or duplicate parallel counters for {n} workers")
+    batches, blocks, peak, cpu, wall = map(int, rows[0])
+    if peak != n or not min(batches, blocks, cpu, wall) or blocks > int(work(log)[3]):
+        raise ValueError(f"invalid parallel work for {n} workers: {rows}")
+    return cpu / wall
+
+
+def serial_reference(command, n, env, expected=EXPECTED):
+    _, log = sample(command, n, {**env, "BLACK_PARALLEL": "0"}, expected)
+    if "parallel_batches=" in log:
+        raise ValueError("serial reference unexpectedly executed parallel work")
+    return work(log)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--black", type=Path, default=ROOT / "target/mac/release/black")
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--samples", type=int, default=15)
+    parser.add_argument("--require-parallel", action="store_true",
+                        help="check serial equivalence, shared reads and simultaneous host CPU time")
+    args = parser.parse_args()
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        parser.error("requires an ARM64 Mac")
+    if not 1 <= args.samples <= 101:
+        parser.error("expected 1 to 101 samples")
+    rng = random.Random(215)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+    with tempfile.TemporaryDirectory(prefix="black-threads-") as temp:
+        programs = {n: build(Path(temp), n) for n in WORKERS}
+        names = ["native", "black"] + (["baseline"] if args.baseline else [])
+        times = {name: {n: [] for n in WORKERS} for name in names}
+        ratios = {n: [] for n in WORKERS if n > 1}
+        if args.require_parallel:
+            serial = {n: serial_reference([args.black.resolve(), programs[n][1]], n, env)
+                      for n in WORKERS}
+            exe = Path(temp) / "thread-read.exe"
+            subprocess.run(["x86_64-w64-mingw32-gcc", "-O2", "-std=c11", "-fno-tree-vectorize",
+                            "-nostdlib", "-Wl,--entry,entry,--no-insert-timestamp", "-o", exe,
+                            ROOT / "probes/thread-read.c", "-lkernel32"], check=True)
+            shared = [args.black.resolve(), exe]
+            reference = serial_reference(shared, 2, env, 0x268000016345678)
+            _, log = sample(shared, 2, env, 0x268000016345678)
+            if work(log) != reference:
+                raise ValueError("shared read counters differ from the serial reference")
+            print(f"shared_reads=verified workers=2 cpu_per_wall={overlap(log, 2):.3f}")
+        for i in range(-2, args.samples):
+            for n in rng.sample(WORKERS, len(WORKERS)):
+                native, guest = programs[n]
+                pair = [("black", [args.black.resolve(), guest])]
+                if args.baseline:
+                    pair.append(("baseline", [args.baseline.resolve(), guest]))
+                    if i % 2:
+                        pair.reverse()
+                pair.insert(0 if i % 2 else len(pair), ("native", [native]))
+                for name, command in pair:
+                    duration, log = sample(command, n, env)
+                    if args.require_parallel and name == "black":
+                        if work(log) != serial[n] or (n == 1 and "parallel_batches=" in log):
+                            raise ValueError(f"work differs from serial with {n} workers")
+                        if n > 1 and i >= 0:
+                            ratios[n].append(overlap(log, n))
+                    if i >= 0:
+                        times[name][n].append(duration)
+        print(f"samples={args.samples} warmups=2 checksum={EXPECTED:#x} iterations={4 << 22}")
+        for n in WORKERS:
+            for name in names:
+                t = times[name]
+                speedup = median(a/b for a, b in zip(t[1], t[n], strict=True))
+                print(f"{name} workers={n} median_us={median(t[n]):g} relative_to_one={speedup:.3f}x")
+            if args.baseline:
+                delta = [100 * (a/b - 1) for a, b in zip(times["black"][n], times["baseline"][n], strict=True)]
+                print(f"paired workers={n} time_change={median(delta):+.2f}%")
+            if args.require_parallel and n > 1:
+                ratio = median(ratios[n])
+                print(f"serial_work=verified workers={n} median_cpu_per_wall={ratio:.3f}")
+                if ratio <= 1.05:
+                    raise ValueError(f"no measurable simultaneous execution for {n} workers")
+
+
+if __name__ == "__main__":
+    main()

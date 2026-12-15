@@ -1,0 +1,679 @@
+use super::*;
+
+const X: u32 = 0x100012;
+const Y: u32 = 0x100022;
+const READ_X: u32 = 0x10000a;
+const IMM: u32 = 0x4001;
+const NULL: u32 = 0xd000;
+
+fn program(instructions: &[&[u32]]) -> Vec<u32> {
+    instructions.concat()
+}
+
+fn shader(program: &[u32]) -> Result<Builder> {
+    shader_with_outputs(program, &[])
+}
+
+fn shader_with_outputs(program: &[u32], outputs: &[Parameter]) -> Result<Builder> {
+    let mut b = Builder {
+        bound: VOLUME_PTR + 1,
+        ..Builder::default()
+    };
+    let mut code = vec![0; 8];
+    code.extend(program.iter().flat_map(|v| v.to_le_bytes()));
+    tokens(&mut b, Stage::Pixel, &code, &[], outputs)?;
+    Ok(b)
+}
+
+fn instructions(mut words: &[u32], op: u32) -> Vec<&[u32]> {
+    let mut matches = vec![];
+    while let Some(&word) = words.first() {
+        let (inst, rest) = words.split_at((word >> 16) as usize);
+        if word & 65535 == op {
+            matches.push(inst);
+        }
+        words = rest;
+    }
+    matches
+}
+
+#[test]
+fn fine_and_coarse_derivatives_require_fragment_derivative_control() {
+    for (opcode, spv) in [(122, 213), (123, 210), (124, 214), (125, 211)] {
+        let mut code = program(&[
+            &[0x02000068, 1],
+            &[0x05000000 | opcode, X, 0, IMM, 0],
+            &[0x0100003e],
+        ]);
+        let b = shader(&code).unwrap();
+        assert!(b.math.derivative_control);
+        assert_eq!(instructions(&b.body, spv).len(), 1);
+        let mut bytes = vec![0; 8];
+        bytes.extend(code.iter().flat_map(|v| v.to_le_bytes()));
+        assert!(tokens(&mut Builder::default(), Stage::Vertex, &bytes, &[], &[]).is_err());
+        code[2] |= 1 << 11;
+        assert!(shader(&code).is_err());
+    }
+}
+
+#[test]
+fn bit_insert_masks_width_and_offset_per_lane_and_checks_all_sources() {
+    let mut code = program(&[
+        &[0x02000068, 1],
+        &[0x0b00008c, X, 0, IMM, 63, IMM, 63, IMM, 1, IMM, 0],
+        &[0x0100003e],
+    ]);
+    let b = shader(&code).unwrap();
+    assert_eq!(b.temps[0].written, 1);
+    let shifts = instructions(&b.body, 196);
+    let masks = instructions(&b.body, 199);
+    assert_eq!(shifts.len(), 3);
+    assert_eq!(shifts[0][4], masks[0][2]);
+    assert_eq!(shifts[1][4], masks[1][2]);
+    assert_eq!(shifts[2][4], masks[1][2]);
+    for index in [5, 7, 9, 11] {
+        let original = code[index];
+        code[index] = READ_X;
+        assert!(shader(&code).is_err());
+        code[index] = original;
+    }
+    code[2] |= 4 << 11;
+    assert!(shader(&code).is_err());
+}
+
+#[test]
+fn integer_lanes_use_masks_and_low_products() {
+    let b = shader(&program(&[
+        &[0x02000068, 2],
+        &[0x08000026, NULL, X, 0, IMM, (-11i32) as u32, IMM, 5],
+        &[0x07000055, Y, 0, READ_X, 0, IMM, 39],
+        &[0x07000020, X, 1, READ_X, 0, IMM, (-55i32) as u32],
+        &[0x0500002b, Y, 1, READ_X, 0],
+        &[0x0100003e],
+    ]))
+    .unwrap();
+    assert_eq!(b.temps[0].written, 3);
+    assert_eq!(b.temps[1].written, 3);
+    assert!(instructions(&b.body, 152).is_empty());
+    assert_eq!(instructions(&b.body, 132).len(), 1);
+    let mask = instructions(&b.body, 199)[0];
+    assert_eq!(instructions(&b.body, 194)[0][4], mask[2]);
+    assert!(b.literals.contains_key(&[31; 4]));
+    let eq = instructions(&b.body, 170)[0];
+    assert_eq!(
+        &instructions(&b.body, 169)[0][3..],
+        &[eq[2], ALL_BITS, NO_BITS]
+    );
+    assert_eq!(instructions(&b.body, 111).len(), 1);
+}
+
+#[test]
+fn signed_extended_result_extracts_high_first_and_rejects_aliasing() {
+    let mut program = program(&[
+        &[0x02000068, 2],
+        &[0x09000026, X, 0, Y, 0, IMM, u32::MAX, IMM, 5],
+        &[0x0100003e],
+    ]);
+    let b = shader(&program).unwrap();
+    let product = instructions(&b.body, 152)[0];
+    let parts = instructions(&b.body, 81);
+    assert_eq!(&parts[0][3..], &[product[2], 1]);
+    assert_eq!(&parts[1][3..], &[product[2], 0]);
+    program[5] = X;
+    assert!(shader(&program).is_err());
+    assert!(shader(&[0x07000026, NULL, NULL, IMM, 0, IMM, 1, 0x0100003e]).is_err());
+}
+
+#[test]
+fn nested_loops_preserve_signed_bounds_and_outer_counters() {
+    let mut program = program(&[
+        &[0x02000068, 5],
+        &[0x05000036, X, 0, IMM, 0],
+        &[0x01000030],
+        &[0x07000021, X, 1, READ_X, 0, IMM, 4],
+        &[0x03040003, READ_X, 1],
+        &[0x05000036, X, 2, IMM, u32::MAX],
+        &[0x01000030],
+        &[0x07000022, X, 3, IMM, 2, READ_X, 2],
+        &[0x03040003, READ_X, 3],
+        &[0x08000026, NULL, X, 4, READ_X, 0, READ_X, 2],
+        &[0x0700001e, X, 2, READ_X, 2, IMM, 1],
+        &[0x01000016],
+        &[0x0700001e, X, 0, READ_X, 0, IMM, 1],
+        &[0x01000016],
+        &[0x0100003e],
+    ]);
+    let b = shader(&program).unwrap();
+    assert_eq!(instructions(&b.body, 246).len(), 2);
+    assert_eq!(instructions(&b.body, 175).len(), 1);
+    assert_eq!(instructions(&b.body, 173).len(), 1);
+    assert!(instructions(&b.body, 245).iter().all(|phi| phi[5] != 0));
+    let mul = program.iter().position(|&w| w == 0x08000026).unwrap();
+    program[mul + 3] = 0;
+    assert!(shader(&program).is_err());
+    program[mul + 3] = 4;
+    program[12] = u32::MAX;
+    assert!(shader(&program).is_err());
+}
+
+const IF_NZ: &[u32] = &[0x0304001f, IMM, 0x80000000];
+const IF_Z: &[u32] = &[0x0300001f, IMM, 0];
+const ELSE: &[u32] = &[0x01000012];
+const ENDIF: &[u32] = &[0x01000015];
+const RET: &[u32] = &[0x0100003e];
+
+#[test]
+fn branch_tests_integer_bits_and_merges_only_defined_lanes() {
+    let mut code = program(&[
+        &[0x02000068, 1],
+        &[0x05000036, X, 0, IMM, 0],
+        IF_NZ,
+        &[0x05000036, Y, 0, IMM, 1],
+        ENDIF,
+        RET,
+    ]);
+    let b = shader(&code).unwrap();
+    let bits = instructions(&b.body, 124)[0];
+    assert_eq!(bits[1], UINT);
+    assert_eq!(instructions(&b.body, 171)[0][3], bits[2]);
+    let branch = instructions(&b.body, 250)[0];
+    let phi = instructions(&b.body, 245)[0];
+    assert_eq!((phi[4], phi[6]), (LABEL, branch[2]));
+    assert_eq!(b.temps[0].value, phi[2]);
+    assert_eq!(b.temps[0].written, 1);
+    code.pop();
+    code.extend([0x05000036, X, 0, 0x10001a, 0, RET[0]]);
+    assert!(shader(&code).is_err());
+}
+
+#[test]
+fn branch_restores_entry_and_checks_both_output_masks() {
+    let target = [Parameter {
+        name: "SV_TARGET".into(),
+        index: 0,
+        register: 0,
+        system: 64,
+        component: 3,
+        mask: 15,
+    }];
+    let mut code = program(&[
+        &[0x03000065, 0x1020f2, 0],
+        &[0x02000068, 1],
+        IF_Z,
+        &[0x05000036, X, 0, IMM, 1],
+        &[0x05000036, 0x1020f2, 0, READ_X, 0],
+        ELSE,
+        &[0x05000036, 0x1020f2, 0, IMM, 0],
+        ENDIF,
+        RET,
+    ]);
+    let b = shader_with_outputs(&code, &target).unwrap();
+    let branches = instructions(&b.body, 250)[0];
+    assert_eq!(instructions(&b.body, 170)[0][2], branches[1]);
+    assert_eq!(b.temps[0].written, 0);
+    let phi = instructions(&b.body, 245)[0];
+    assert_eq!((phi[4], phi[6]), (branches[2], branches[3]));
+    assert_eq!(b.outputs[0], phi[2]);
+    let n = code.len();
+    code[n - 4] = READ_X;
+    assert!(shader_with_outputs(&code, &target).is_err());
+    code[n - 4] = IMM;
+    code[n - 6] = 0x102012;
+    assert!(shader_with_outputs(&code, &target).is_err());
+}
+
+#[test]
+fn early_returns_merge_only_paths_that_write_the_output() {
+    let target = [Parameter {
+        name: "SV_TARGET".into(),
+        index: 0,
+        register: 0,
+        system: 64,
+        component: 3,
+        mask: 15,
+    }];
+    let declare = &[0x03000065, 0x1020f2, 0];
+    let a = &[0x05000036, 0x1020f2, 0, IMM, 1];
+    let b = &[0x05000036, 0x1020f2, 0, IMM, 2];
+    let c = &[0x05000036, 0x1020f2, 0, IMM, 3];
+    let compile = |ops: &[&[u32]]| shader_with_outputs(&program(ops), &target);
+    let early = compile(&[declare, IF_Z, a, RET, ENDIF, IF_NZ, b, RET, ENDIF, c, RET]).unwrap();
+    let explicit =
+        compile(&[declare, IF_Z, a, ELSE, IF_NZ, b, ELSE, c, ENDIF, ENDIF, RET]).unwrap();
+    assert_eq!(early.body, explicit.body);
+    assert_eq!(early.outputs, explicit.outputs);
+    assert!(compile(&[declare, IF_Z, RET, ENDIF, a, RET]).is_err());
+    assert!(compile(&[declare, IF_Z, a, RET, ENDIF, RET]).is_err());
+}
+
+#[test]
+fn early_return_requires_an_immediate_endif_and_a_complete_tail() {
+    for ops in [
+        program(&[IF_Z, RET, ENDIF]),
+        program(&[IF_Z, RET, ELSE, ENDIF, RET]),
+        program(&[IF_Z, ELSE, RET, ENDIF, RET]),
+        program(&[IF_Z, RET, ENDIF, ENDIF, RET]),
+        program(&[IF_Z, RET, ENDIF, ELSE, RET]),
+        program(&[IF_Z, RET, ENDIF, &[0x02000068, 1], RET]),
+        program(&[IF_Z, RET, &[0x02000015, 0], RET]),
+        program(&[IF_Z, &[0x0200003e, 0], ENDIF, RET]),
+        program(&[IF_Z, IF_Z, RET, ENDIF, ENDIF, RET]),
+        program(&[&program(&[IF_NZ, RET, ENDIF]).repeat(33), RET]),
+    ] {
+        assert!(shader(&ops).is_err());
+    }
+}
+
+#[test]
+fn depth_output_requires_a_scalar_declaration_and_a_write_on_each_exit() {
+    let depth = [Parameter {
+        name: "SV_DEPTH".into(),
+        index: 0,
+        register: u32::MAX,
+        system: 65,
+        component: 3,
+        mask: 1,
+    }];
+    let declare = &[0x02000065, 0xc001][..];
+    let write = &[0x04000036, 0xc001, IMM, 0x3f000000][..];
+    let ordinary = &[0x05000036, 0x102012, 16, IMM, 0][..];
+    let valid = shader_with_outputs(&program(&[declare, write, RET]), &depth).unwrap();
+    assert_eq!(valid.written[DEPTH_SLOT], 1);
+    assert!(valid.written[..DEPTH_SLOT].iter().all(|&mask| mask == 0));
+    for invalid in [
+        program(&[declare, RET]),
+        program(&[write, RET]),
+        program(&[declare, declare, write, RET]),
+        program(&[declare, IF_Z, write, ENDIF, RET]),
+        program(&[declare, ordinary, RET]),
+        program(&[&[0x03000065, 0x102012, 16], write, RET]),
+        program(&[&[0x02000065, 0xc002], write, RET]),
+    ] {
+        assert!(shader_with_outputs(&invalid, &depth).is_err());
+    }
+}
+
+#[test]
+fn nested_branches_join_actual_exit_labels_after_discard() {
+    let code = program(&[
+        &[0x02000068, 1],
+        &[0x05000036, X, 0, IMM, 0],
+        IF_Z,
+        IF_NZ,
+        &[0x05000036, X, 0, IMM, 1],
+        &[0x0304000d, IMM, 0],
+        ENDIF,
+        ELSE,
+        &[0x05000036, X, 0, IMM, 2],
+        ENDIF,
+        RET,
+    ]);
+    let b = shader(&code).unwrap();
+    let merges = instructions(&b.body, 247);
+    let phis = instructions(&b.body, 245);
+    assert_eq!(phis.len(), 2);
+    assert_eq!(phis[0][6], merges[2][1]);
+    assert_eq!(phis[1][4], merges[1][1]);
+    assert_eq!(phis[1][3], phis[0][2]);
+    assert_eq!(b.temps[0].value, phis[1][2]);
+}
+
+#[test]
+fn branch_joins_counted_loop_exit_and_hides_unwritten_test_flag() {
+    let code = program(&[
+        &[0x02000068, 2],
+        &[0x05000036, X, 0, IMM, 0],
+        IF_NZ,
+        &[0x01000030],
+        &[0x07000021, X, 1, READ_X, 0, IMM, 4],
+        &[0x03040003, READ_X, 1],
+        &[0x0700001e, X, 0, READ_X, 0, IMM, 1],
+        &[0x01000016],
+        ENDIF,
+        RET,
+    ]);
+    let b = shader(&code).unwrap();
+    let phis = instructions(&b.body, 245);
+    assert_eq!(phis.len(), 2);
+    assert_eq!(phis[1][6], instructions(&b.body, 246)[0][1]);
+    assert_eq!(phis[1][5], phis[0][2]);
+    assert_eq!(b.temps[0].value, phis[1][2]);
+    assert_eq!(b.temps[1].written, 0);
+}
+
+#[test]
+fn rejects_incomplete_or_excessive_branching() {
+    for code in [
+        program(&[ELSE, RET]),
+        program(&[ENDIF, RET]),
+        program(&[IF_Z, ELSE, ELSE, ENDIF, RET]),
+        program(&[IF_Z, RET]),
+        program(&[
+            &[0x02000068, 1],
+            IF_Z,
+            &[0x05000036, X, 1, IMM, 0],
+            ENDIF,
+            RET,
+        ]),
+        program(&[
+            &[0x02000068, 1],
+            IF_Z,
+            &[0x05000036, 0x100002, 0, IMM, 0],
+            ENDIF,
+            RET,
+        ]),
+        program(&[IF_Z, &[0x02000068, 1], ENDIF, RET]),
+        program(&[&IF_Z.repeat(33), &ENDIF.repeat(33), RET]),
+        program(&[
+            &[0x02000068, 4096],
+            &program(&[IF_Z, ENDIF]).repeat(65),
+            RET,
+        ]),
+    ] {
+        assert!(shader(&code).is_err());
+    }
+}
+
+#[test]
+fn vertex_signature_skips_only_inactive_varyings_and_keeps_register_numbers() {
+    let mut bytes: Vec<u8> = [
+        3u32, 8, 80, 0, 0, 3, 1, 0xc03, 80, 1, 0, 3, 2, 0xf0f, 80, 2, 0, 3, 3, 15,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    bytes.extend_from_slice(b"TEXCOORD\0");
+    let outputs = signature(&bytes, false, Interface::VertexOutput).unwrap();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!((outputs[0].register, outputs[0].mask), (1, 3));
+    assert_eq!((outputs[1].register, outputs[1].index), (3, 2));
+    let code = program(&[
+        &[0x03000065, 0x102032, 1],
+        &[0x03000065, 0x1020f2, 3],
+        &[0x05000036, 0x102032, 1, IMM, 1],
+        &[0x05000036, 0x1020f2, 3, IMM, 2],
+        RET,
+    ]);
+    let check = |bytes: &[u8]| -> Result<()> {
+        let mut b = Builder::default();
+        let mut stream = vec![0; 8];
+        stream.extend(code.iter().flat_map(|v| v.to_le_bytes()));
+        let parameters = signature(bytes, false, Interface::VertexOutput)?;
+        tokens(&mut b, Stage::Vertex, &stream, &[], &parameters)
+    };
+    check(&bytes).unwrap();
+    bytes[53] = 0xe;
+    assert!(check(&bytes).is_err());
+    bytes[53] = 0xf;
+    bytes[40] = 1;
+    assert!(check(&bytes).is_err());
+}
+
+#[test]
+fn front_face_requires_a_pixel_input_uint_even_when_unused() {
+    let mut bytes = [1u32, 8, 32, 0, 9, 1, 6, 1]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    bytes.extend_from_slice(b"SV_IsFrontFace\0");
+    assert!(
+        signature(&bytes, false, Interface::PixelInput)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(signature(&bytes, false, Interface::VertexInput11).is_err());
+    assert!(signature(&bytes, false, Interface::PixelOutput).is_err());
+    for (offset, value) in [(12, 1), (20, 3), (24, 16), (28, 3), (29, 2), (32, b'X')] {
+        let mut bad = bytes.clone();
+        bad[offset] = value;
+        assert!(signature(&bad, false, Interface::PixelInput).is_err());
+    }
+    bytes[29] = 1;
+    let active = signature(&bytes, false, Interface::PixelInput).unwrap();
+    assert_eq!((active[0].system, active[0].register), (9, 6));
+    let declaration = &[0x04000863, 0x101012, 6, 9];
+    let check = |decls: &[&[u32]]| {
+        let mut code = vec![0; 8];
+        code.extend(
+            program(decls)
+                .iter()
+                .chain(RET)
+                .flat_map(|w| w.to_le_bytes()),
+        );
+        tokens(&mut Builder::default(), Stage::Pixel, &code, &active, &[])
+    };
+    assert!(check(&[declaration]).is_ok());
+    assert_eq!(check(&[]).unwrap_err(), "missing DXBC face declaration");
+    assert_eq!(
+        check(&[declaration, declaration]).unwrap_err(),
+        "duplicate DXBC declaration"
+    );
+}
+
+#[test]
+fn vertex_id_requires_an_unsigned_scalar_in_the_vertex_input_signature() {
+    let mut bytes = [1u32, 8, 32, 0, 6, 1, 0, 0x101]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    bytes.extend_from_slice(b"SV_VertexID\0");
+    let input = signature(&bytes, false, Interface::VertexInput11).unwrap();
+    assert_eq!(input[0].system, 6);
+    assert!(signature(&bytes, false, Interface::PixelInput).is_err());
+    for (offset, value) in [(12, 1), (16, 8), (20, 3), (28, 3), (32, b'X')] {
+        let mut bad = bytes.clone();
+        bad[offset] = value;
+        assert!(signature(&bad, false, Interface::VertexInput11).is_err());
+    }
+}
+
+const INLINE: &[u32] = &[0x1835, 10, 1, 2, 3, 4, 5, 6, 7, 8];
+
+#[test]
+fn immediate_constants_fold_static_indices_and_guard_each_dynamic_load() {
+    let mut b = shader(&program(&[
+        INLINE,
+        &[0x02000068, 3],
+        &[0x05000036, 0x1000f2, 0, 0x109e46, 1],
+        &[0x05000036, 0x1000f2, 1, 0x109e46, u32::MAX],
+        RET,
+    ]))
+    .unwrap();
+    assert_eq!(b.temps[0].value, b.literals[&[5, 6, 7, 8]]);
+    assert_eq!(b.temps[1].value, b.literals[&[0; 4]]);
+    assert!(b.variables.is_empty());
+    assert!(b.bindings.is_empty());
+    b.operand(&mut &[0x909e46, READ_X, 1][..]).unwrap();
+    b.operand(&mut &[0xd09e46, 1, READ_X, 1][..]).unwrap();
+    assert_eq!(instructions(&b.variables, 59).len(), 1);
+    assert_eq!(instructions(&b.body, 128).len(), 1);
+    let (array, _, count, written) = b.indexed[0].table.unwrap();
+    assert_eq!(written, 15);
+    let select = instructions(&b.body, 169);
+    let tests = instructions(&b.body, 176);
+    let loads = instructions(&b.body, 65);
+    assert_eq!(loads.len(), 2);
+    for i in 0..2 {
+        assert_eq!(tests[i][4], count);
+        assert_eq!(&select[i][3..], &[tests[i][2], tests[i][3], count]);
+        assert_eq!(&loads[i][3..], &[array, select[i][2]]);
+    }
+    let init = instructions(&b.variables, 59)[0][4];
+    let arrays = instructions(&b.constants, 44);
+    let table = arrays.iter().find(|a| a[2] == init).unwrap();
+    assert_eq!(
+        &table[3..],
+        &[
+            b.literals[&[1, 2, 3, 4]],
+            b.temps[0].value,
+            b.temps[1].value
+        ]
+    );
+}
+
+#[test]
+fn malformed_custom_data_and_aliases_of_immediate_constants_are_rejected() {
+    for length in [0, 1, 2, 3, 7, 9, 14, 16390, u32::MAX] {
+        let mut code = program(&[INLINE, RET]);
+        code[1] = length;
+        assert!(shader(&code).is_err());
+    }
+    for code in [
+        vec![0x1835],
+        program(&[&[0x1035, 6, 0, 0, 0, 0], RET]),
+        program(&[INLINE, INLINE, RET]),
+        program(&[INLINE, &[0x06000036, 0x2030f2, 0, 0, IMM, 0], RET]),
+        program(&[&[0x02000068, 1], &[0x05000036, X, 0, 0x109e46, 0], RET]),
+        program(&[
+            INLINE,
+            &[0x02000068, 1],
+            &[0x06000036, X, 0, 0x909e46, READ_X, 0],
+            RET,
+        ]),
+    ] {
+        assert!(shader(&code).is_err());
+    }
+    let mut table = vec![0x1835, 16386];
+    table.resize(16386, 0);
+    assert!(shader(&program(&[&table, RET])).is_ok());
+    table.resize(16390, 0);
+    table[1] = 16390;
+    assert!(shader(&program(&[&table, RET])).is_err());
+}
+
+#[test]
+fn loop_limits_are_invariant_and_increment_is_unconditional() {
+    let start = program(&[
+        INLINE,
+        &[0x02000068, 4],
+        &[0x05000036, X, 0, IMM, 0],
+        &[0x05000036, Y, 0, IMM, 2],
+        &[0x01000030],
+        &[0x07000050, X, 1, READ_X, 0, 0x10001a, 0],
+        &[0x03040003, READ_X, 1],
+    ]);
+    let increment = &[0x0700001e, X, 0, READ_X, 0, IMM, 1][..];
+    let end = &[0x01000016][..];
+    let load = &[0x06000036, X, 2, 0x909e46, READ_X, 0][..];
+    let body = program(&[IF_Z, load, ELSE, &[0x05000036, X, 2, IMM, 1], ENDIF]);
+    let b = shader(&program(&[&start, &body, increment, end, RET])).unwrap();
+    assert_eq!(instructions(&b.body, 174).len(), 1);
+    assert_eq!(instructions(&b.body, 246).len(), 1);
+    assert_eq!(instructions(&b.body, 247).len(), 1);
+    assert_eq!(instructions(&b.body, 65).len(), 1);
+    assert_eq!(b.temps[2].written, 0);
+    let mut signed = start.clone();
+    let cmp = signed.len() - 10;
+    signed[cmp] = 0x07000021;
+    let b = shader(&program(&[&signed, increment, end, RET])).unwrap();
+    assert_eq!(instructions(&b.body, 175).len(), 1);
+    signed[cmp + 5] = READ_X;
+    assert!(shader(&program(&[&signed, increment, end, RET])).is_err());
+    for bad in [
+        program(&[IF_Z, increment, ENDIF]),
+        program(&[IF_Z, increment]),
+        program(&[ELSE, increment]),
+        program(&[ENDIF, increment]),
+        program(&[IF_Z, ELSE, ELSE, ENDIF, increment]),
+        program(&[IF_Z, &[0x05000036, Y, 0, IMM, 1], ENDIF, increment]),
+        program(&[&IF_Z.repeat(33), &ENDIF.repeat(33), increment]),
+    ] {
+        assert!(shader(&program(&[&start, &bad, end, RET])).is_err());
+    }
+}
+
+#[test]
+fn integer_comparisons_minimum_and_low_multiply_add_keep_signedness() {
+    for (opcode, op) in [(32, 170), (33, 175), (39, 171), (79, 176), (80, 174)] {
+        let b = shader(&program(&[
+            &[0x02000068, 1],
+            &[0x07000000 | opcode, X, 0, IMM, u32::MAX, IMM, 1],
+            RET,
+        ]))
+        .unwrap();
+        let cmp = instructions(&b.body, op)[0];
+        let input = instructions(&b.body, 124)[0];
+        assert_eq!(cmp[3], input[2]);
+        assert_eq!(input[1] == BITS, opcode != 33);
+        assert_eq!(
+            &instructions(&b.body, 169)[0][3..],
+            &[cmp[2], ALL_BITS, NO_BITS]
+        );
+    }
+    let b = shader(&program(&[
+        &[0x02000068, 1],
+        &[0x07000054, X, 0, IMM, u32::MAX, IMM, 7],
+        &[0x09000023, Y, 0, READ_X, 0, IMM, u32::MAX, IMM, 2],
+        RET,
+    ]))
+    .unwrap();
+    let min = instructions(&b.body, 12)[0];
+    assert_eq!((min[1], min[3], min[4]), (BITS, GLSL, 38));
+    assert_eq!(
+        instructions(&b.body, 128)[0][3],
+        instructions(&b.body, 132)[0][2]
+    );
+    assert_eq!(b.temps[0].written, 3);
+}
+
+#[test]
+fn integer_extrema_preserve_ordering_with_negative_operands() {
+    for (op, ext, unsigned) in [
+        (36, 42, false),
+        (37, 39, false),
+        (83, 41, true),
+        (84, 38, true),
+    ] {
+        let b = shader(&program(&[
+            &[0x02000068, 1],
+            &[0x07000000 | op, X, 0, IMM, u32::MAX, IMM, 1],
+            RET,
+        ]))
+        .unwrap();
+        let inst = instructions(&b.body, 12)[0];
+        assert_eq!((inst[1] == BITS, inst[3], inst[4]), (unsigned, GLSL, ext));
+    }
+}
+
+#[test]
+fn derivatives_in_counted_loops_need_uniform_bounds_and_control() {
+    let compile = |uniform, depth, enclosing, may_discard, conditional| {
+        let mut b = Builder {
+            bound: VOLUME_PTR + 1,
+            pixel: true,
+            may_discard,
+            temps: vec![Register::default(); 3],
+            ..Builder::default()
+        };
+        b.temps[0] = Register {
+            value: b.literal([0, 2, 0, 0]),
+            written: 3,
+            uniform,
+            local_index: 0,
+        };
+        let code = program(&[
+            &[0x07000050, X, 1, READ_X, 0, 0x10001a, 0],
+            &[0x03040003, READ_X, 1],
+            if conditional { IF_Z } else { &[] },
+            &[0x0500000b, X, 2, READ_X, 0],
+            if conditional { ENDIF } else { &[] },
+            &[0x0700001e, X, 0, READ_X, 0, IMM, 1],
+            &[0x01000016],
+        ]);
+        b.counted_loop(&mut code.as_slice(), depth, enclosing, &mut 1024)
+    };
+    assert!(compile(3, 0, 0, false, false).is_ok());
+    for (mask, depth, enclosing, killed, branch) in [
+        (1, 0, 0, false, false),
+        (2, 0, 0, false, false),
+        (3, 1, 0, false, false),
+        (3, 0, 1, false, false),
+        (3, 0, 0, true, false),
+        (3, 0, 0, false, true),
+    ] {
+        assert_eq!(
+            compile(mask, depth, enclosing, killed, branch).unwrap_err(),
+            "unsupported DXBC loop opcode 11"
+        );
+    }
+}

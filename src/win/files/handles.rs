@@ -1,0 +1,532 @@
+use super::*;
+
+const CREATE_NEW: u32 = 1;
+const CREATE_ALWAYS: u32 = 2;
+const OPEN_EXISTING: u32 = 3;
+const OPEN_ALWAYS: u32 = 4;
+const TRUNCATE_EXISTING: u32 = 5;
+const STATUS_DISK_FULL: u64 = 0xc000007f;
+
+fn resize(data: &mut Vec<u8>, used: &mut usize, len: usize) -> bool {
+    if len > MAX_TEMP - (*used - data.len()) {
+        return false;
+    }
+    *used = *used - data.len() + len;
+    data.resize(len, 0);
+    if data.capacity() > len * 2 {
+        data.shrink_to_fit();
+    }
+    true
+}
+
+pub(super) fn write_bytes(
+    bytes: &mut Vec<u8>,
+    used: &mut usize,
+    pos: usize,
+    data: &[u8],
+    extra: usize,
+) -> Option<usize> {
+    if data.is_empty() {
+        return Some(pos);
+    }
+    let end = pos.checked_add(data.len() + extra)?;
+    let growth = end.saturating_sub(bytes.len());
+    if growth > MAX_TEMP - *used {
+        return None;
+    }
+    if extra != 0 {
+        if growth != 0 {
+            bytes.resize(end, 0);
+        }
+        let mut i = pos;
+        for &x in data {
+            if x == b'\n' {
+                bytes[i] = b'\r';
+                i += 1;
+            }
+            bytes[i] = x;
+            i += 1;
+        }
+    } else if growth == 0 {
+        bytes[pos..end].copy_from_slice(data);
+    } else {
+        if pos > bytes.len() {
+            bytes.reserve(growth);
+        }
+        bytes.resize(pos, 0);
+        bytes.extend_from_slice(data);
+    }
+    *used += growth;
+    Some(end)
+}
+
+impl Files {
+    pub(super) fn conflicts(&self, path: &str, access: u8, deny: u8) -> bool {
+        self.handles
+            .values()
+            .any(|h| (h.deny & access != 0 || deny & h.access != 0) && h.path == path)
+    }
+
+    pub(super) fn next_handle(&self) -> Option<u64> {
+        let mut id = 0x1000;
+        for &used in self.handles.keys() {
+            if id != used {
+                break;
+            }
+            id += 1;
+        }
+        (id < 0x1400).then_some(id)
+    }
+
+    pub(super) fn delete_temp(&mut self, path: String) {
+        if self.in_use(&path) {
+            self.pending_delete.insert(path);
+        } else {
+            self.pending_delete.remove(&path);
+            self.indices.remove(&path);
+            self.attributes.remove(&path);
+            self.times.remove(&path);
+            if let Some(file) = self.files.remove(&path) {
+                self.bytes -= file.len();
+            }
+        }
+    }
+
+    pub(super) fn close_file(
+        &mut self,
+        image: &mut Image,
+        id: u64,
+        sync: &mut sync::Sync,
+    ) -> Result<u64> {
+        let Some(handle) = self.handles.remove(&id) else {
+            return failure(image, 6, 0);
+        };
+        self.locks
+            .close(handle.data.key(&handle.path), id, image, sync);
+        if handle.delete_on_close || self.pending_delete.contains(&handle.path) {
+            self.delete_temp(handle.path.clone());
+        }
+        Ok(1)
+    }
+
+    pub(super) fn information(
+        &mut self,
+        image: &mut Image,
+        id: u64,
+        out: u64,
+        source: &[u8],
+    ) -> Result<u64> {
+        let Some(h) = self.handles.get(&id) else {
+            return failure(image, 6, 0);
+        };
+        if out == 0 {
+            return failure(image, 87, 0);
+        }
+        let Ok(p) = image.writable(out, 52) else {
+            return failure(image, 998, 0);
+        };
+        let index = if matches!(h.data, Data::Exe) {
+            1
+        } else if let Some(&index) = self.indices.get(&h.path) {
+            index
+        } else {
+            self.next_index += 1;
+            let index = self.next_index + 1;
+            self.indices.insert(h.path.clone(), index);
+            index
+        };
+        let size = h.data.size(source, &self.files) as u64;
+        let info = &mut image.mem[p..p + 52];
+        info[..4].copy_from_slice(&self.attrs(&h.path, h.data.directory()).to_le_bytes());
+        write_times(&mut info[4..28], self.times(&h.path, h.data.modified()));
+        info[28..32].copy_from_slice(&1u32.to_le_bytes());
+        info[32..36].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
+        info[36..40].copy_from_slice(&(size as u32).to_le_bytes());
+        info[40..44].copy_from_slice(&1u32.to_le_bytes());
+        info[44..48].copy_from_slice(&((index >> 32) as u32).to_le_bytes());
+        info[48..52].copy_from_slice(&(index as u32).to_le_bytes());
+        Ok(1)
+    }
+
+    pub(super) fn finish_file(
+        &mut self,
+        image: &mut Image,
+        id: u64,
+        truncate: bool,
+    ) -> Result<u64> {
+        let Some(h) = self.handles.get(&id) else {
+            return failure(image, 6, 0);
+        };
+        if h.access & WRITE == 0 || (truncate && h.append) {
+            return failure(image, 5, 0);
+        }
+        if truncate && matches!(h.data, Data::Stdio(_)) {
+            return failure(image, 5, 0);
+        }
+        if truncate {
+            let bytes = self
+                .files
+                .get_mut(&h.path)
+                .ok_or("missing temporary file")?;
+            if self.locks.blocked(
+                &h.path,
+                id,
+                h.pos.get().min(bytes.len()),
+                h.pos.get().abs_diff(bytes.len()),
+                true,
+            ) {
+                return failure(image, 33, 0);
+            }
+            if !resize(bytes, &mut self.bytes, h.pos.get()) {
+                return failure(image, 112, 0);
+            }
+        }
+        Ok(1)
+    }
+}
+
+impl System {
+    pub(super) fn open_file(
+        &mut self,
+        image: &mut Image,
+        path: String,
+        desired: u32,
+        share: u32,
+        disposition: u32,
+        flags: u32,
+    ) -> Result<u64> {
+        let bad = u64::MAX;
+        if !(CREATE_NEW..=TRUNCATE_EXISTING).contains(&disposition) || share & !7 != 0 {
+            return failure(image, 87, bad);
+        }
+        let delete_on_close = flags & FILE_FLAG_DELETE_ON_CLOSE != 0;
+        let read = desired & 0x9000_0001 != 0;
+        let write = desired & 0x5000_0002 != 0;
+        let append = !write && desired & 4 != 0;
+        let delete = delete_on_close || desired & 0x1001_0000 != 0;
+        let mut access = (u8::from(read) * READ)
+            | (u8::from(write || append) * WRITE)
+            | (u8::from(delete) * DELETE)
+            | (u8::from(desired & (0x5000_0000 | FILE_WRITE_ATTRIBUTES) != 0) * WRITE_ATTRIBUTES);
+        let deny = !share as u8 & (READ | WRITE | DELETE);
+        let input = self.input(&path);
+        let exists = input.is_ok();
+        let data = match input {
+            Ok(_) if disposition == CREATE_NEW => return failure(image, 80, bad),
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !path
+                    .rsplit_once('\\')
+                    .is_some_and(|(dir, _)| self.has_directory(dir))
+                {
+                    return failure(image, 3, bad);
+                }
+                if matches!(disposition, OPEN_EXISTING | TRUNCATE_EXISTING) {
+                    return failure(image, 2, bad);
+                }
+                if self.files.files.len() >= MAX_TEMP_FILES {
+                    return failure(image, 4, bad);
+                }
+                Data::Temp(path.clone())
+            }
+            Err(e) => return failure(image, io_error(&e), bad),
+        };
+        let truncate = exists && matches!(disposition, CREATE_ALWAYS | TRUNCATE_EXISTING);
+        let forbidden = match data {
+            Data::Temp(_) => 0,
+            Data::Directory => WRITE_ACCESS & !FILE_WRITE_ATTRIBUTES,
+            _ => WRITE_ACCESS,
+        };
+        // Changing attributes does not revoke access already granted to open handles.
+        if (truncate && !write)
+            || (exists && (write || append || delete_on_close) && self.files.read_only(&path))
+            || desired & forbidden != 0
+            || (delete_on_close && !matches!(data, Data::Temp(_)))
+            || (data.directory()
+                && (flags & FILE_FLAG_BACKUP_SEMANTICS == 0 || disposition != OPEN_EXISTING))
+            || self.files.pending_delete.contains(&path)
+        {
+            return failure(image, 5, bad);
+        }
+        if data.directory() {
+            access &= WRITE_ATTRIBUTES;
+        }
+        if self.files.conflicts(&path, access, deny) {
+            return failure(image, 32, bad);
+        }
+        let Some(id) = self.files.next_handle() else {
+            return failure(image, 4, bad);
+        };
+        if !exists {
+            if flags & SETTABLE != 0 {
+                self.files.set_attrs(&path, flags);
+            }
+            self.files.files.insert(path.clone(), Vec::new());
+        } else if truncate {
+            let bytes = self
+                .files
+                .files
+                .get_mut(&path)
+                .ok_or("missing temporary file")?;
+            if self.files.locks.blocked(&path, 0, 0, bytes.len(), true) {
+                return failure(image, 33, bad);
+            }
+            self.files.bytes -= bytes.len();
+            *bytes = Vec::new();
+        }
+        self.files.handles.insert(
+            id,
+            Handle {
+                file: Rc::new(OpenFile {
+                    path,
+                    data,
+                    pos: Cell::new(0),
+                    access,
+                    deny,
+                    append,
+                    delete_on_close,
+                }),
+                stream: None,
+                overlapped: flags & FILE_FLAG_OVERLAPPED != 0,
+                completion: None,
+                skip_completion: false,
+            },
+        );
+        if matches!(disposition, CREATE_ALWAYS | OPEN_ALWAYS) {
+            set_error(image, if exists { 183 } else { 0 })?;
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn read_file_preserves_code(&self, image: &Image, cpu: &Cpu) -> bool {
+        let [id, buf, size, out] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8] as u32 as u64, cpu.gpr[9]];
+        if pipe::owns(id) || xinput::hid::is_file(id) || out == 0 {
+            return false;
+        }
+        let Some(h) = self.files.handles.get(&id) else {
+            return false;
+        };
+        if h.overlapped
+            || h.completion.is_some()
+            || h.access & READ == 0
+            || !matches!(
+                h.data,
+                Data::Exe
+                    | Data::Temp(_)
+                    | Data::Installed(Entry {
+                        directory: false,
+                        ..
+                    })
+            )
+        {
+            return false;
+        }
+        let Some(slot) = cpu.gpr[4].checked_add(40) else {
+            return false;
+        };
+        let (Ok(arg), Ok(count)) = (image.offset(slot, 8), image.writable(out, 4)) else {
+            return false;
+        };
+        // transfer_file clears the DWORD before fetching lpOverlapped from the stack.
+        if (count < arg + 8 && arg < count + 4) || image.mem[arg..arg + 8] != [0; 8] {
+            return false;
+        }
+        let data = |p, n| !image.touches_code(p, n, cpu.watch_end);
+        data(out, 4) && data(image.teb + 0x68, 4) && data(buf, size)
+    }
+
+    pub(super) fn transfer_file(
+        &mut self,
+        write: bool,
+        cpu: &Cpu,
+        image: &mut Image,
+        trace: bool,
+        source: &[u8],
+    ) -> Result<u64> {
+        let [id, buf, size, out] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
+        if out != 0 && put32(image, out, 0).is_err() {
+            return failure(image, 998, 0);
+        }
+        let Some(h) = self.files.handles.get_mut(&id) else {
+            return failure(image, 6, 0);
+        };
+        let need = if write { WRITE } else { READ };
+        if h.access & need == 0 {
+            return failure(image, 5, 0);
+        }
+        let ov = image.read64(cpu.gpr[4] + 40)?;
+        if (h.overlapped || out == 0) && ov == 0 {
+            return failure(image, 87, 0);
+        }
+        let (mut offset, event) = if ov != 0 {
+            if image.writable(ov, 32).is_err() {
+                return failure(image, 998, 0);
+            }
+            let event = image.read64(ov + 24)?;
+            if event & !1 != 0 && !self.sync.is_event(event & !1) {
+                return failure(image, 6, 0);
+            }
+            (image.read64(ov + 16)? as usize, event)
+        } else {
+            (h.pos.get(), 0)
+        };
+        let completion = h.completion(event);
+        if completion.as_ref().is_some_and(|(port, _)| !port.reserve()) {
+            return failure(image, 8, 0);
+        }
+        let requested = size as u32 as usize;
+        let mut status = 0;
+        let count = if let Data::Stdio(len) = &h.data {
+            if !write {
+                0
+            } else {
+                if requested != 0 && image.offset(buf, requested).is_err() {
+                    return failure(image, 998, 0);
+                }
+                if offset > i64::MAX as usize - requested {
+                    return failure(image, 87, 0);
+                }
+                len.set(len.get().max(offset + requested));
+                requested
+            }
+        } else if write {
+            let bytes = self
+                .files
+                .files
+                .get_mut(&h.path)
+                .ok_or("missing temporary file")?;
+            if h.append || offset == usize::MAX {
+                offset = bytes.len();
+            }
+            if offset > i64::MAX as usize {
+                return failure(image, 87, 0);
+            }
+            if requested == 0 {
+                0
+            } else if requested > MAX_IO {
+                return failure(image, 8, 0);
+            } else if self
+                .files
+                .locks
+                .blocked(&h.path, id, offset, requested, true)
+            {
+                status = locks::CONFLICT;
+                0
+            } else if offset + requested > MAX_TEMP - (self.files.bytes - bytes.len()) {
+                status = STATUS_DISK_FULL;
+                0
+            } else {
+                let Ok(p) = image.offset(buf, requested) else {
+                    return failure(image, 998, 0);
+                };
+                let data = &image.mem[p..p + requested];
+                write_bytes(bytes, &mut self.files.bytes, offset, data, 0)
+                    .ok_or("invalid temporary file size")?;
+                if trace {
+                    eprintln!(
+                        "guest write {:?} \"{}\"",
+                        h.path,
+                        data[..data.len().min(512)].escape_ascii()
+                    );
+                }
+                requested
+            }
+        } else {
+            let available = h
+                .data
+                .size(source, &self.files.files)
+                .saturating_sub(offset);
+            let mut count = requested.min(available);
+            if self
+                .files
+                .locks
+                .blocked(h.data.key(&h.path), id, offset, count, false)
+            {
+                status = locks::CONFLICT;
+                count = 0;
+            }
+            if count > MAX_IO {
+                return failure(image, 8, 0);
+            }
+            if count > 0 {
+                let p = image.writable(buf, count)?;
+                if h.data
+                    .read(
+                        offset,
+                        &mut image.mem[p..p + count],
+                        source,
+                        &self.files.files,
+                    )
+                    .is_err()
+                {
+                    return failure(image, 30, 0);
+                }
+                if let Some(stats) = self.load.as_mut()
+                    && matches!(h.data, Data::Installed(_))
+                {
+                    stats.read(count);
+                }
+            } else if ov != 0 && requested != 0 && status == 0 {
+                status = STATUS_END_OF_FILE;
+            }
+            count
+        };
+        if !h.overlapped && status == 0 {
+            h.pos.set(offset + count)
+        }
+        // Port-only disk reads publish their status at dequeue. The payload is already
+        // copied directly to the guest, so the queue never needs a second buffer.
+        let pending = completion.is_some()
+            && event == 0
+            && count != 0
+            && !write
+            && matches!(h.data, Data::Installed(_));
+        if out != 0 && !pending {
+            put32(image, out, count as u32)?
+        }
+        if ov != 0 {
+            image.put64(ov, if pending { STATUS_PENDING } else { status })?;
+            image.put64(ov + 8, if pending { 0 } else { count as u64 })?;
+            if !h.overlapped && status == 0 {
+                image.put64(ov + 16, h.pos.get() as u64)?
+            }
+            if event != 0 {
+                self.sync.signal(event & !1, true);
+            }
+            if status == 0
+                && let Some((port, key)) = completion
+            {
+                self.sync.wake |= port.post_io(
+                    count as u32,
+                    key,
+                    ov,
+                    if pending { STATUS_PENDING } else { 0 },
+                );
+                if pending {
+                    return failure(image, 997, 0);
+                }
+            }
+        }
+        complete(image, status)
+    }
+}
+
+pub(super) fn io_error_code(status: u64) -> u32 {
+    match status {
+        0 => 0,
+        STATUS_END_OF_FILE => 38,
+        STATUS_DISK_FULL => 112,
+        STATUS_CANCELLED => 995,
+        STATUS_ACCESS_VIOLATION => 998,
+        locks::CONFLICT | locks::DENIED => 33,
+        locks::NOT_LOCKED => 158,
+        _ => 30,
+    }
+}
+
+pub(super) fn complete(image: &mut Image, status: u64) -> Result<u64> {
+    match io_error_code(status) {
+        0 => Ok(1),
+        error => failure(image, error, 0),
+    }
+}

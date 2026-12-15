@@ -1,0 +1,73 @@
+#!/bin/sh
+set -eu
+if [ "$#" -lt 2 ]; then
+  echo "usage: tools/android-test SERIAL FILE.exe ..." >&2
+  exit 2
+fi
+serial=$1
+shift
+option=""
+if [ "${BLACK_EXPERIMENTAL_AVX:-}" = 1 ]; then option=BLACK_EXPERIMENTAL_AVX=1; fi
+if [ "${BLACK_EXPERIMENTAL_D3D12:-}" = 1 ]; then option="$option BLACK_EXPERIMENTAL_D3D12=1"; fi
+if [ "${BLACK_PROFILE:-}" = 1 ]; then option="$option BLACK_PROFILE=1"; fi
+if [ "${BLACK_OFFSCREEN:-}" = 1 ]; then option="$option BLACK_OFFSCREEN=1"; fi
+if [ "${BLACK_GUEST_DEBUG:-}" = 1 ]; then option="$option BLACK_GUEST_DEBUG=1"; fi
+if [ "${BLACK_LOG:-}" = 1 ]; then option="$option BLACK_LOG=1"; fi
+mode=""
+case "$1" in --compare|--compare-stores|--compare-pages) mode=$1; shift ;; esac
+[ "$#" -gt 0 ] || exit 2
+root=$(CDPATH="" cd -- "$(dirname "$0")/.." && pwd)
+"$root/tools/android-build"
+device() { adb -s "$serial" "$@"; }
+dir=$(device shell 'umask 077 && mktemp -d /data/local/tmp/black.XXXXXXXX' | tr -d '\r')
+case "$dir" in
+    /data/local/tmp/black.????????) ;;
+    *) echo 'Invalid test directory' >&2; exit 2 ;;
+esac
+case "${dir##*/}" in *[!A-Za-z0-9.]* ) exit 2 ;; esac
+trap 'device shell "rm -rf $dir"' EXIT
+device push "$root/target/aarch64-linux-android/release/black" "$dir/black"
+device shell "chmod 700 $dir/black"
+if [ -n "${BLACK_TEST_DLL:-}" ]; then
+    name=${BLACK_TEST_DLL##*/}
+    case "$name" in
+        *[!A-Za-z0-9_.-]*) exit 2 ;;
+        ?*.dll|?*.DLL) ;;
+        *) exit 2 ;;
+    esac
+    device push "$BLACK_TEST_DLL" "$dir/$name"
+    option="$option BLACK_GAME_ROOT=$dir"
+fi
+if [ "${BLACK_TEST_BATCH:-}" = 1 ] && [ -z "${BLACK_TEST_DLL:-}" ] && [ "$#" -gt 1 ]; then
+    names=""
+    for file in "$@"; do
+        name=${file##*/}
+        case "$name" in *[!a-zA-Z0-9_.-]*|-*|.*) exit 2 ;; esac
+        [ "$file" = "target/$name" ] && [ "${name##*.}" = exe ] || exit 2
+        names="$names $name"
+    done
+    device push "$@" "$dir/"
+    device shell "cd $dir || exit 2
+        status=0
+        for file in $names; do
+            echo Testing target/\$file
+            $option ./black $mode \$file || {
+                rc=\$?
+                [ \$rc = 1 ] || exit \$rc
+                status=1
+            }
+        done
+        exit \$status"
+    exit 0
+fi
+n=0
+status=0
+for file in "$@"; do
+    n=$((n+1))
+    echo "Testing $file"
+    device push "$file" "$dir/$n.exe"
+    game=""
+    if [ -n "${BLACK_TEST_DLL:-}" ]; then game=BLACK_GAME_EXE=$n.exe; fi
+    device shell "cd $dir && $option $game ./black $mode $n.exe" || status=$?
+done
+exit "$status"

@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Run FEX preservation vectors on an idle Android device with Black."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import subprocess
+import tempfile
+
+TOOLS = Path(__file__).resolve().parent
+LANES = runpy.run_path(str(TOOLS / "check-fex-lanes"))
+
+
+def build_probes(work, fex):
+    folder = fex.resolve() / "unittests/ASM/SSELanePreservation"
+    if not folder.is_dir() or folder.resolve() != folder:
+        raise ValueError("Missing or redirected FEX cases")
+    directory = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        names = sorted(name for name in os.listdir(directory) if name.endswith(".asm"))
+        if not 1 <= len(names) <= 512:
+            raise ValueError("Expected 1 to 512 fixtures")
+        cases = [LANES["read_case"](directory, name) for name in names]
+    finally:
+        os.close(directory)
+    probes = work / "probes"
+    probes.mkdir(mode=0o700)
+
+    def assemble(pair):
+        number, values = pair
+        obj = work / f"{number}.o"
+        path = probes / f"{number:03d}.exe"
+        subprocess.run(["x86_64-w64-mingw32-as", "-o", obj], input=LANES["probe"](*values),
+                       timeout=10, check=True)
+        subprocess.run(["x86_64-w64-mingw32-ld", "--entry", "entry", "--no-insert-timestamp",
+                        "-o", path, obj], timeout=10, check=True)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(assemble, enumerate(cases)))
+    return list(zip(names, cases, strict=True))
+
+
+def check_results(output, cases):
+    parts = re.split(rb"^BLACK-CASE probes/([0-9]{3})\.exe\r?\n", output, flags=re.M)
+    if parts[0] or len(parts) != 2 * len(cases) + 1:
+        raise ValueError("Incomplete device output")
+    passed = qwords = 0
+    for i, (name, values) in enumerate(cases):
+        number, raw = parts[1 + i * 2:3 + i * 2]
+        match = re.fullmatch(rb"(.*)^BLACK-STATUS ([0-9]+)\r?\n", raw, re.M | re.S)
+        if int(number) != i or not match:
+            raise ValueError("Unordered results or missing exit status")
+        run = subprocess.CompletedProcess([], int(match[2]), match[1].replace(b"\r\n", b"\n"))
+        result, detail = LANES["classify"](run, values[2])
+        if result == "passed":
+            passed += 1
+            qwords += sum(map(len, values[2].values()))
+        else:
+            print(result, ascii(name), detail)
+    print(f"android total={len(cases)} passed={passed} qwords={qwords}")
+    return passed == len(cases)
+
+
+def run(serial, work):
+    lab = runpy.run_path(str(TOOLS / "legion-cycle"))
+    with lab["tablet_lock"](serial) as check:
+        def idle():
+            check()
+            state = lab["controller"](serial, "state")
+            if state.get("phase") != "IDLE" or state.get("running") is not False:
+                raise ValueError("DroidDeck must be idle")
+
+        def adb(*args, timeout=45):
+            check()
+            return subprocess.run(["adb", "-s", serial, *args], timeout=timeout, check=True,
+                                  stdout=subprocess.PIPE).stdout
+
+        idle()
+        folder = adb("shell", "umask 077 && mktemp -d /data/local/tmp/black.lanes.XXXXXXXX").decode().strip()
+        if not re.fullmatch(r"/data/local/tmp/black\.lanes\.[a-zA-Z0-9]{8}", folder):
+            raise ValueError("Unexpected device folder")
+        try:
+            adb("push", str(work / "black"), folder + "/black")
+            adb("push", str(work / "probes"), folder + "/probes")
+            return adb("shell", f"cd {folder} && chmod 700 black || exit 2; "
+                       'for x in probes/*.exe; do echo "BLACK-CASE $x"; '
+                       'BLACK_MAX_BLOCKS=256 timeout -k 1 3 ./black "$x"; echo "BLACK-STATUS $?"; done',
+                       timeout=120)
+        finally:
+            adb("shell", f"rm -f {folder}/black {folder}/probes/*.exe && "
+                         f"if [ -d {folder}/probes ]; then rmdir {folder}/probes; fi && rmdir {folder}")
+            idle()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--serial", required=True)
+    parser.add_argument("--fex", type=Path, required=True)
+    parser.add_argument("--black", type=Path, required=True)
+    args = parser.parse_args()
+    if not re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", args.serial):
+        parser.error("Invalid serial")
+    with tempfile.TemporaryDirectory(prefix="black-lanes-") as temp:
+        work = Path(temp)
+        shutil.copyfile(args.black, work / "black")
+        cases = build_probes(work, args.fex)
+        return int(not check_results(run(args.serial, work), cases))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

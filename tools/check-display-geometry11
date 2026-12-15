@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Check D3D11 indexed instance streams on Mac with existing Black and mac-lab builds."""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DEST = ROOT / "target/check-display-geometry11"
+WIDTH, HEIGHT, FRAMES = 256, 64, 8
+RESULT = hex(0xd1100000 | FRAMES)
+
+
+def build():
+    DEST.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["python3", "-I", "probes/shaders.py", DEST / "shaders.h"], cwd=ROOT, check=True)
+    for name, flags in (("verify", ["-DBLACK_READBACK"]), ("geometry", [])):
+        subprocess.run([
+            "x86_64-w64-mingw32-gcc", "-O2", "-fno-tree-vectorize", "-nostdlib",
+            "-Wall", "-Wextra", "-Werror", "-Wl,--entry,entry,--no-insert-timestamp",
+            "-I", DEST, *flags, "probes/display_geometry11.c", "-ld3d11", "-ldxgi", "-luser32",
+            "-o", DEST / f"{name}.exe",
+        ], cwd=ROOT, check=True)
+
+
+def failed(run):
+    output = run.stderr + run.stdout
+    match = re.search(r"^returned 0xee([0-9a-f]{6})$", run.stdout, re.MULTILINE)
+    if match:
+        frame, y, x = bytes.fromhex(match[1])
+        raise SystemExit(output + f"Guest readback mismatch frame={frame + 1} x={x} y={y}")
+    raise SystemExit(output + "Unexpected D3D11 geometry result")
+
+
+def local():
+    run = subprocess.run(["target/mac/release/black", DEST / "verify.exe"], env={"BLACK_OFFSCREEN": "1"},
+                         cwd=ROOT, capture_output=True, text=True, timeout=60)
+    if run.returncode or f"returned {RESULT}" not in run.stdout.splitlines():
+        failed(run)
+    print(f"geometry11 local frames={FRAMES} verified_pixels={FRAMES * WIDTH * HEIGHT}")
+
+
+def expected(frame):
+    image = bytearray()
+    for y in range(HEIGHT):
+        for right in range(2):
+            for x in range(WIDTH // 4):
+                patch = frame % 2 == 0 and x == y == 63
+                red = (x ^ y ^ frame ^ right ^ patch) & 1
+                green = ((x >> (1 + (frame >> 2))) ^ y ^ (frame >> 1) ^ patch) & 1
+                image.extend((red * 255, green * 255, 0, 255) * 2)
+    return image
+
+
+def verify(directory):
+    frames = [directory / f"frame-{i + 1}.rgba" for i in range(FRAMES)]
+    if set(directory.glob("frame-*.rgba")) != set(frames):
+        raise SystemExit(f"Expected exactly {FRAMES} D3D11 captures numbered from 1")
+    for frame, path in enumerate(frames):
+        pixels = path.read_bytes()
+        reference = expected(frame)
+        if len(pixels) != len(reference):
+            raise SystemExit(f"{path.name} expected {len(reference)} bytes, got {len(pixels)}")
+        if pixels != reference:
+            i = next(i for i in range(0, len(pixels), 4) if pixels[i:i + 4] != reference[i:i + 4])
+            y, x = divmod(i // 4, WIDTH)
+            raise SystemExit(f"{path.name} x={x} y={y} expected={reference[i:i + 4].hex()} "
+                             f"received={pixels[i:i + 4].hex()}")
+
+
+def remote(readback):
+    exe = "verify.exe" if readback else "geometry.exe"
+    reads = FRAMES if readback else 0
+    with tempfile.TemporaryDirectory(dir=DEST) as tmp:
+        command = ["tools/mac-lab", "--no-build", "--expect", RESULT, DEST / exe]
+        run = subprocess.run(command, env={**os.environ, "BLACK_LAB_CAPTURE": tmp}, cwd=ROOT,
+                             capture_output=True, text=True, timeout=180)
+        report = re.search(rf"^display frames={FRAMES} .*$", run.stdout, re.MULTILINE)
+        if run.returncode or not report:
+            failed(run)
+        traffic = f" readbacks={reads} readback_bytes={reads * WIDTH * HEIGHT * 4}"
+        if not report[0].endswith(traffic):
+            raise SystemExit(run.stderr + run.stdout + f"Expected{traffic}")
+        verify(Path(tmp))
+    print(f"geometry11 display frames={FRAMES} verified_pixels={FRAMES * WIDTH * HEIGHT} "
+          f"instance_buffer_bytes=65568 readbacks={reads}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-build", action="store_true", help="reuse previously built PE probes")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--local-only", action="store_true", help="check guest readback without the receiver")
+    mode.add_argument("--readback", action="store_true", help="also verify readback over the display link")
+    args = parser.parse_args()
+    if not args.no_build:
+        build()
+    local()
+    if not args.local_only:
+        remote(False)
+        if args.readback:
+            remote(True)
+
+
+if __name__ == "__main__":
+    main()

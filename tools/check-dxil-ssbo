@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Run a self-contained SSBO probe on Mac or build a standalone Android binary."""
+
+import argparse
+import os
+from pathlib import Path
+import struct
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def windows_probe(tmp, black, output, group, views=False):
+    shader = "cs_views" if views else "cs_group" if group else "cs_ssbo"
+    data = (tmp / f"{shader}.dxil").read_bytes()
+    header, symbol = ("cs_views.h", "cs_views66") if views else ("ssbo12_dxil.h", "cs_ssbo")
+    source = ROOT / ("probes/ssbo_views12.c" if views else "probes/ssbo12.c")
+    (tmp / header).write_text(
+        f"static const unsigned char {symbol}[] = {{" + ",".join(map(str, data)) + "};\n"
+    )
+    exe = tmp / "ssbo12.exe"
+    cases = {
+        "DEFAULT": "returned 0xcb120100",
+        "COPY": "returned 0xcb120000",
+        "BAD_COUNTER": "stopped: invalid or overlapping D3D12 buffer UAV counter",
+        "MISSING_COUNTER": "stopped: D3D12 buffer UAV binding mismatch",
+        "BAD_STRIDE": "stopped: D3D12 UAV stride or element mismatch",
+        "BAD_STATE": "stopped: stale D3D12 buffer UAV or incompatible state",
+    }
+    if group:
+        cases = {"GROUP": "returned 0xcb130100"}
+    if views:
+        cases = {
+            "DEFAULT": "returned 0xcb140040",
+            "BAD_STRIDE": "stopped: D3D12 buffer SRV binding mismatch",
+            "BAD_STATE": "stopped: stale D3D12 buffer SRV or incompatible heap or state",
+        }
+    env = {key: value for key, value in os.environ.items() if not key.startswith("BLACK_")}
+    env.update(BLACK_OFFSCREEN="1", BLACK_LOG="1")
+    for name, expected in cases.items():
+        flags = [] if name == "DEFAULT" else [f"-DBLACK_SSBO_{name}"]
+        sp.run(
+            [
+                "x86_64-w64-mingw32-gcc", "-O2", "-fno-tree-vectorize", "-nostdlib",
+                "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", tmp,
+                "-Wl,--entry,entry,--no-insert-timestamp", *flags,
+                source, "-ld3d12", "-o", exe,
+            ],
+            check=True,
+        )
+        if output:
+            with output.open("xb") as f:
+                f.write(exe.read_bytes())
+            print(output)
+            return
+        run = sp.run(
+            [black.resolve(), exe], env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, timeout=30
+        )
+        if run.returncode != int(expected.startswith("stopped:")) or expected not in run.stdout.splitlines():
+            raise SystemExit(f"SSBO {name} expected {expected}\n{run.stdout[-1200:]}")
+        print(f"SSBO {name} {expected}")
+
+
+def probe(tmp, out, maximal, black, pe_out, group, views):
+    sdk = Path(os.environ.get("ANDROID_HOME", Path.home() / "Library/Android/sdk"))
+    ndk = Path(os.environ.get("ANDROID_NDK_HOME", sdk / "ndk/27.3.13750724"))
+    llvm = ndk / "toolchains/llvm/prebuilt/darwin-x86_64"
+    dxc = os.environ.get("DXC", "dxc")
+    val = os.environ.get("SPIRV_VAL", ndk / "shader-tools/darwin-x86_64/spirv-val")
+    if views:
+        sp.run(["rustc", "--edition=2024", "--cfg", 'feature="ssbo-dxil"',
+                ROOT / "probes/ssbo_static.rs", "-o", tmp / "static"], check=True)
+        sp.run([tmp / "static", tmp / "maps"], env=dict(os.environ, SPIRV_VAL=str(val)), check=True)
+        if not (black or pe_out):
+            return
+        sp.run([dxc, ROOT / "probes/dxil/ssbo_views.hlsl", "-Fo", tmp / "cs_views.dxil",
+                "-E", "cs_views", "-T", "cs_6_6", "-HV", "2021", "-O3",
+                "-Qstrip_debug", "-Qstrip_reflect"], check=True)
+        return windows_probe(tmp, black, pe_out, False, views=True)
+    names = ["cs_ssbo"] if black or pe_out else ["cs_ssbo", "cs_ssbo_bad"]
+    if group:
+        names = ["cs_group", "cs_divergent", "cs_large", "cs_device"]
+    if maximal:
+        names.append("cs_maximal")
+    for name in names:
+        sp.run(
+            [
+                dxc,
+                ROOT / "probes/dxil" / ("group.hlsl" if group else "ssbo.hlsl"),
+                "-Fo",
+                tmp / f"{name}.dxil",
+                "-E",
+                name,
+                "-T",
+                "cs_6_6",
+                "-HV",
+                "2021",
+                "-O3",
+                "-Qstrip_debug",
+                "-Qstrip_reflect",
+            ],
+            check=True,
+        )
+    if (black or pe_out) and not group:
+        return windows_probe(tmp, black, pe_out, False)
+    feature = ["--cfg", 'feature="wave-dxil"'] if maximal else []
+    if group:
+        feature = ["--cfg", 'feature="ssbo-dxil"']
+    sp.run(
+        [
+            "rustc",
+            *feature,
+            "--edition=2024",
+            "--test",
+            ROOT / "probes/ssbo_dxil.rs",
+            "-o",
+            tmp / "probe",
+        ],
+        env=dict(os.environ, BLACK_SSBO_DIR=str(tmp)),
+        check=True,
+    )
+    if group:
+        sp.run([tmp / "probe", "--exact", "translate_group"], check=True)
+        sp.run([val, "--target-env", "vulkan1.0", tmp / "group.spv"], check=True)
+        if black or pe_out:
+            windows_probe(tmp, black, pe_out, True)
+        return
+    sp.run([tmp / "probe"], check=True)
+    module = tmp / "ssbo.spv"
+    sp.run([val, "--target-env", "vulkan1.0", module], check=True)
+    if maximal:
+        module = tmp / "maximal.spv"
+        sp.run([val, "--target-env", "vulkan1.1", module], check=True)
+    words = (str(x[0]) for x in struct.iter_unpack("<I", module.read_bytes()))
+    (tmp / "ssbo_words.h").write_text("static const uint32_t shader[] = {" + ",".join(words) + "};\n")
+    exe = tmp / "run"
+    args = [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+        "-I",
+        tmp,
+        ROOT / "probes/ssbo_compute.c",
+        "-o",
+        exe,
+    ]
+    if maximal:
+        args.append("-DBLACK_MAXIMAL")
+    if out is not None:
+        sp.run(
+            [
+                llvm / "bin/aarch64-linux-android28-clang",
+                *args,
+                "-fPIE",
+                "-Wl,-z,max-page-size=16384",
+                "-lvulkan",
+            ],
+            check=True,
+        )
+        with out.open("xb") as f:
+            f.write(exe.read_bytes())
+        out.chmod(0o700)
+        print(out)
+    else:
+        molten = os.environ.get("BLACK_MOLTENVK_DIR", sdk / "emulator/lib64/vulkan")
+        headers = os.environ.get("BLACK_VULKAN_HEADERS", llvm / "sysroot/usr/include")
+        sp.run(
+            ["clang", *args, "-idirafter", headers, "-L", molten, "-lMoltenVK", f"-Wl,-rpath,{molten}"],
+            check=True,
+        )
+        sp.run([exe], check=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--black", type=Path, help="check the x64 Direct3D 12 cases using Black built with ssbo-dxil")
+    mode.add_argument("--pe-out", type=Path, help="write a new x64 Direct3D 12 positive test executable")
+    mode.add_argument(
+        "--android-out", type=Path, help="write a new arm64 executable instead of running on Mac"
+    )
+    parser.add_argument("--maximal", action="store_true", help="require maximal subgroup reconvergence")
+    parser.add_argument("--group", action="store_true", help="check group shared memory on the SSBO path")
+    parser.add_argument("--views", action="store_true", help="check static SRV and UAV tables in multiple spaces")
+    args = parser.parse_args()
+    if args.views and (args.maximal or args.group or args.android_out):
+        parser.error("--views uses the native Direct3D 12 probe")
+    if args.group and (args.maximal or args.android_out):
+        parser.error("--group uses the native Direct3D 12 probe")
+    if args.maximal and (args.black or args.pe_out):
+        parser.error("--maximal requires the standalone Vulkan probe")
+    with tempfile.TemporaryDirectory() as directory:
+        probe(Path(directory).resolve(), args.android_out, args.maximal, args.black, args.pe_out, args.group, args.views)

@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+dir="$PWD/target/library-probe"
+mkdir -p "$dir"
+cc=x86_64-w64-mingw32-gcc
+"$cc" -O2 -fno-tree-vectorize -nostdlib -shared -Wl,--entry,DllMain,--image-base,0x140000000,--out-implib,"$dir/libcheck.a" -o "$dir/Check.dll" probes/library.c -lkernel32
+"$cc" -O2 -fno-tree-vectorize -nostdlib -Wl,--entry,entry,--image-base,0x140000000 -o "$dir/dynamic.exe" probes/load.c -lkernel32
+"$cc" -O2 -fno-tree-vectorize -nostdlib -Wl,--entry,entry,--image-base,0x140000000 -DSTATIC_IMPORT -o "$dir/static.exe" probes/load.c -L"$dir" -lcheck -lkernel32
+cargo build --locked --release
+for exe in dynamic.exe static.exe; do
+    out=$(BLACK_GAME_ROOT="$dir" BLACK_GAME_EXE="$exe" target/release/black "$dir/$exe") || { echo "$out"; exit 1; }
+    echo "$exe $out"
+    echo "$out" | grep -qx 'returned 0x2a'
+done

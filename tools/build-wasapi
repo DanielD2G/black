@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p target
+build() {
+    name=$1
+    shift
+    x86_64-w64-mingw32-gcc -O2 -fno-tree-vectorize -fno-builtin -nostdlib -Wall -Wextra -Werror \
+        -Wl,--entry,entry,--no-insert-timestamp "$@" probes/wasapi.c -lkernel32 -lole32 -luuid \
+        -o "target/$name.exe"
+}
+build wasapi
+build wasapi-starved -DSTARVE
+x86_64-w64-mingw32-gcc -O2 -fno-tree-vectorize -fno-builtin -nostdlib -Wall -Wextra -Werror \
+    -Wl,--entry,entry,--no-insert-timestamp -DBLACK_LOOPBACK_MEMORY probes/audio-loopback.c \
+    -lkernel32 -lole32 -luuid -o target/audio-loopback-memory.exe

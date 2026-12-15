@@ -1,0 +1,38 @@
+[package]
+name = "black"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/DanielD2G/black"
+publish = false
+
+[features]
+apk = []
+guarded-dxil = []
+wave-dxil = []
+typed-dxil = []
+ssbo-dxil = []
+lab = ["dep:snow", "dep:zeroize", "guarded-dxil", "wave-dxil", "typed-dxil", "ssbo-dxil"]
+
+[dependencies]
+cms = { version = "0.2.3", default-features = false, features = ["alloc"] }
+der = { version = "0.7.10", default-features = false, features = ["alloc", "oid"] }
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
+libc = "0.2"
+rsa = { version = "0.9.10", default-features = false, features = ["u64_digit", "sha2"] }
+rustls-pki-types = { version = "1.16.0", default-features = false, features = ["alloc"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10.9", default-features = false, features = ["oid"] }
+snow = { version = "0.10.3", optional = true, default-features = false, features = ["std", "ring-accelerated"] }
+x509-cert = { version = "0.2.5", default-features = false }
+zeroize = { version = "1", optional = true }
+
+[profile.release]
+debug = 1
+
+[profile.iterate]
+inherits = "release"
+incremental = true
+debug = 0
+codegen-units = 64
+lto = "off"

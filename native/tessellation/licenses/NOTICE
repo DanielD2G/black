@@ -1,0 +1,12 @@
+Additional MIT notices in the selected dxil-spirv files, covered by the terms
+of dxil-spirv.MIT.
+
+Copyright (c) 2019-2025 Hans-Kristian Arntzen for Valve Corporation
+Copyright (c) 2024 Hans-Kristian Arntzen for Valve Corporation
+Copyright (c) 2025 Hans-Kristian Arntzen for Valve Corporation
+Copyright (c) 2026 Hans-Kristian Arntzen for Valve Corporation
+Copyright 2022 Philip Rebohle for Valve Corporation
+
+The glslang SPIR-V builder files also retain the BSD notices in SpvBuilder.BSD
+and spvIR.BSD. The SPIRV-Headers includes use the MIT license. AGS.MIT is the
+notice for the constants included from the AGS SDK.

@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Check pair reductions with source-built DXIL and exact D3D12 readback."""
+
+import argparse
+import os
+from pathlib import Path
+import struct
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def bits(x):
+    return struct.unpack("<I", struct.pack("<f", x))[0]
+
+
+def build(tmp, shader, volume, case, offsets, pitch=8, stride=64):
+    groups = (1, 5, 3) if volume else (13, 1, 1)
+    count = groups[1] + (groups[2] - 1) * pitch
+    outputs = 1 if volume else 2
+    data = [0x42223344] * 512
+    for i, offset in enumerate(offsets):
+        data[12 + offset // 4] = i
+    if case == "duplicate":
+        data[12 + offsets[-1] // 4] = 1
+    elif case == "descriptor":
+        data[12 + offsets[0] // 4] = 4
+    expected = []
+    for i in range(outputs):
+        expected.extend(data[256:512])
+    width = 64 if volume else 32
+    for z in range(groups[2]):
+        for y in range(groups[1]):
+            for x in range(groups[0]):
+                sums = [0.0, 0.0]
+                for lane in range(width):
+                    values = [((lane * 7 + x + 11*y + 3*z) % 53 - 24) / 8,
+                              ((lane * 13 - x + 2*y - 7*z) % 31 - 9) / 16]
+                    data.extend(map(bits, values))
+                    for c in (0, 1):
+                        sums[c] += values[c]
+                for c in (0, 1):
+                    dst = (z * pitch + y) * 2 + c if volume else x + c * 256
+                    expected[64 + dst] = bits(sums[c])
+    if case == "oracle":
+        expected[64] ^= 1
+    x, y, z = groups
+    header = (f"enum {{ GX={x + (case == 'groups')}, GY={y}, GZ={z}, WIDTH={x}, HEIGHT={y}, "
+              f"DEPTH={z}, STRIDE={stride}, COUNT={count - (case == 'short')}, "
+              f"SHORT_INPUT={int(case == 'short')}, OUTPUTS={outputs}, OUT_BYTES=1024 }};\n")
+    for ty, name, values in [("unsigned char", "shader", shader), ("UINT", "inputs", data),
+                             ("UINT", "expected", expected)]:
+        header += f"static const {ty} {name}[] = {{" + ",".join(map(str, values)) + "};\n"
+    (tmp / "sums_data.h").write_text(header)
+    exe = tmp / (("volume-" if volume else "list-") + case + ".exe")
+    sp.run(["x86_64-w64-mingw32-gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-fno-tree-vectorize",
+            "-nostdlib", "-I", tmp, "-Wl,--entry,entry,--no-insert-timestamp",
+            *(["-DVOLUME"] if volume else []), ROOT / "probes/sums12.c", "-ld3d12", "-o", exe], check=True)
+    return exe
+
+
+def check(tmp, black, shader, volume, offsets, pitch=8, stride=64):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+    env.update(BLACK_OFFSCREEN="1", BLACK_LOG="1")
+    cases = {
+        "ok": "returned 0xc6000100" if volume else "returned 0xc6000200",
+        "oracle": "returned 0xee000040",
+        "descriptor": "stopped: D3D12 direct descriptor index out of range",
+        "short": "stopped: D3D12 sum " + ("output" if volume else "input") + " too small",
+    }
+    if volume:
+        cases["groups"] = "stopped: invalid D3D12 sum row pitch"
+    else:
+        cases["duplicate"] = "stopped: duplicate or conflicting D3D12 storage buffer views"
+    for case, expected in cases.items():
+        exe = build(tmp, shader, volume, case, offsets, pitch, stride)
+        result = sp.run([black.resolve(), exe], env=env, text=True, timeout=20,
+                        stdout=sp.PIPE, stderr=sp.STDOUT)
+        if result.returncode != int(expected.startswith("stopped:")) or expected not in result.stdout.splitlines():
+            raise SystemExit(f"{case} expected {expected}\n{result.stdout[-2100:]}")
+        print(exe.name, expected, flush=True)
+
+
+def validate(tmp):
+    original = (ROOT / "probes/dxil/sums.hlsl").read_text()
+    negatives = {
+        "address": (False, "N + lane", "N + lane + 1"),
+        "same": (False, "base + 44", "base + 36"),
+        "writer": (False, "green[0]", "green[1]"),
+        "stride": (False, "lane / WaveGetLaneCount()", "lane / WaveGetLaneCount() + 1"),
+        "divergent": (False, "WaveIsFirstLane() &&", "lane == 3 &&"),
+        "operator": (False, "WaveActiveSum", "WaveActiveMax"),
+        "barrier": (False, "GroupMemoryBarrierWithGroupSync()", "GroupMemoryBarrier()"),
+        "channel": (True, "float2(r,s)", "float2(s,r)"),
+        "pitch": (True, "8 * g.z", "8 * g.y"),
+        "mip": (True, "g.z, 0", "g.z, 1"),
+        "bound": (True, "i < waves", "i <= waves"),
+    }
+
+    def compile_one(name, source, volume):
+        path = tmp / (name + ".hlsl")
+        path.write_text(source)
+        sp.run([os.environ.get("DXC", "dxc"), path, "-Fo", tmp / (name + ".dxil"),
+                "-T", "cs_6_6", "-E", "main", "-HV", "2021", "-O3",
+                "-Qstrip_debug", "-Qstrip_reflect", *(["-D", "VOLUME"] if volume else [])],
+               check=True)
+
+    for name in ("list", "volume"):
+        compile_one(name, original, name == "volume")
+    for name, (volume, src, dst) in negatives.items():
+        assert src in original
+        compile_one(name, original.replace(src, dst), volume)
+    sp.run(["rustc", "--edition=2024", "--cfg", 'feature="guarded-dxil"',
+            "--cfg", 'feature="ssbo-dxil"', "--cfg", 'feature="wave-dxil"',
+            ROOT / "probes/sums_dxil.rs", "-o", tmp / "validate"], check=True)
+    sp.run([tmp / "validate", tmp, *negatives], check=True)
+    for name in ("list", "volume"):
+        sp.run([os.environ.get("SPIRV_VAL", "spirv-val"), "--target-env", "vulkan1.0",
+                tmp / (name + ".spv")], check=True)
+    print("Validated two sum graphs and rejected eleven variants", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--black", type=Path, help="Black with guarded-dxil, ssbo-dxil and wave-dxil")
+    parser.add_argument("--pe-out", type=Path, help="write the two positive PEs into this new directory")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as path:
+        tmp = Path(path).resolve()
+        validate(tmp)
+        if args.pe_out:
+            args.pe_out.mkdir()
+        for name, volume, offsets in [("list", False, [16, 36, 44]), ("volume", True, [16, 36])]:
+            shader = (tmp / (name + ".dxil")).read_bytes()
+            if args.black:
+                check(tmp, args.black, shader, volume, offsets)
+            if args.pe_out:
+                exe = build(tmp, shader, volume, "ok", offsets)
+                (args.pe_out / exe.name).write_bytes(exe.read_bytes())

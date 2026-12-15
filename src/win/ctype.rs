@@ -1,0 +1,143 @@
+const UPPER: u8 = 1;
+const LOWER: u8 = 2;
+const DIGIT: u8 = 4;
+const SPACE: u8 = 8;
+const PUNCT: u8 = 16;
+const CONTROL: u8 = 32;
+const BLANK: u8 = 64;
+const HEX: u8 = 128;
+const ALPHA: u8 = UPPER | LOWER;
+const GRAPH: u8 = ALPHA | DIGIT | PUNCT;
+
+const FLAGS: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 128 {
+        let c = i as u8;
+        table[i] = match c {
+            9..=13 => CONTROL | SPACE,
+            32 => SPACE | BLANK,
+            b'0'..=b'9' => DIGIT | HEX,
+            b'A'..=b'F' => UPPER | HEX,
+            b'a'..=b'f' => LOWER | HEX,
+            _ if c.is_ascii_uppercase() => UPPER,
+            _ if c.is_ascii_lowercase() => LOWER,
+            _ if c.is_ascii_control() => CONTROL,
+            _ => PUNCT,
+        };
+        i += 1;
+    }
+    table
+};
+
+pub(super) fn locale_flags(c: u8) -> u16 {
+    let flags = FLAGS[c as usize];
+    // Black's __pctype_func also exposes C1_ALPHA for alphabetic bytes.
+    u16::from(flags) | (u16::from(flags & ALPHA != 0) << 8)
+}
+
+#[inline]
+pub(crate) fn byte_import(name: &str) -> Option<(&str, &str)> {
+    let (dll, op) = name.split_once('!')?;
+    const PRIVATE: &str = "api-ms-win-crt-private-l1-1-0.dll";
+    const UCRT: &str = "ucrtbase.dll";
+    Some(match (dll, op) {
+        (PRIVATE, "strchr" | "strrchr" | "strstr") => (UCRT, op),
+        (
+            PRIVATE | UCRT,
+            "_o___pctype_func" | "_o__isctype" | "_o__stricmp" | "_o__strnicmp" | "_o__tolower"
+            | "_o__toupper" | "_o_isalnum" | "_o_isalpha" | "_o_isblank" | "_o_iscntrl"
+            | "_o_isdigit" | "_o_isgraph" | "_o_islower" | "_o_isprint" | "_o_ispunct"
+            | "_o_isspace" | "_o_isupper" | "_o_isxdigit" | "_o_strcoll" | "_o_tolower"
+            | "_o_toupper",
+        ) => (UCRT, &op[3..]),
+        _ => (dll, op),
+    })
+}
+
+#[inline]
+pub(crate) fn byte_classify(dll: &str, op: &str, arg: u64, mask: u64) -> Option<u64> {
+    if op == "__toascii" {
+        return matches!(
+            dll,
+            "api-ms-win-crt-convert-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll"
+        )
+        .then_some(arg & 127);
+    }
+    if !matches!(
+        dll,
+        "api-ms-win-crt-string-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll"
+    ) {
+        return None;
+    }
+    let n = arg as u32;
+    let c = n as u8;
+    let flags = if n < 256 { FLAGS[c as usize] } else { 0 };
+    let bits = match op {
+        "isspace" => SPACE,
+        "isalpha" => ALPHA,
+        "isalnum" => ALPHA | DIGIT,
+        "iscntrl" => CONTROL,
+        "isdigit" => DIGIT,
+        "isgraph" => GRAPH,
+        "islower" => LOWER,
+        "isprint" => GRAPH | BLANK,
+        "ispunct" => PUNCT,
+        "isupper" => UPPER,
+        "isxdigit" => HEX,
+        "isblank" => return Some(u64::from(matches!(n, 9 | 32))),
+        "isascii" | "__isascii" => return Some(u64::from(n < 128)),
+        "_isctype" => return Some(u64::from(flags) & mask),
+        "__iscsym" => {
+            return Some(u64::from(
+                n == u32::from(b'_') || flags & (ALPHA | DIGIT) != 0,
+            ));
+        }
+        "__iscsymf" => return Some(u64::from(n == u32::from(b'_') || flags & ALPHA != 0)),
+        "_tolower" => return Some(u64::from(n.wrapping_add(32))),
+        "_toupper" => return Some(u64::from(n.wrapping_sub(32))),
+        "tolower" | "toupper" if n == u32::MAX => return Some(u64::from(n)),
+        "tolower" if n < 256 => return Some(u64::from(c.to_ascii_lowercase())),
+        "toupper" if n < 256 => return Some(u64::from(c.to_ascii_uppercase())),
+        _ => return None,
+    };
+    Some(u64::from(flags & bits != 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c_locale_byte_masks_and_case_maps() {
+        for c in 0..=255u8 {
+            let classify = |op, mask| byte_classify("ucrtbase.dll", op, u64::from(c), mask);
+            let expected = u64::from(c.is_ascii_uppercase())
+                | (u64::from(c.is_ascii_lowercase()) << 1)
+                | (u64::from(c.is_ascii_digit()) << 2)
+                | (u64::from(c.is_ascii_whitespace() || c == 11) << 3)
+                | (u64::from(c.is_ascii_punctuation()) << 4)
+                | (u64::from(c.is_ascii_control()) << 5)
+                | (u64::from(c == b' ') << 6)
+                | (u64::from(c.is_ascii_hexdigit()) << 7);
+            for mask in 0..512 {
+                assert_eq!(classify("_isctype", mask), Some(expected & mask));
+            }
+            assert_eq!(
+                u64::from(locale_flags(c)),
+                expected | (u64::from(c.is_ascii_alphabetic()) << 8)
+            );
+            assert_eq!(classify("toupper", 0), Some(c.to_ascii_uppercase() as u64));
+            assert_eq!(classify("tolower", 0), Some(c.to_ascii_lowercase() as u64));
+            assert_eq!(classify("__toascii", 0), Some(u64::from(c & 127)));
+            assert_eq!(
+                classify("__iscsym", 0),
+                Some(u64::from(c.is_ascii_alphanumeric() || c == b'_'))
+            );
+            assert_eq!(
+                classify("__iscsymf", 0),
+                Some(u64::from(c.is_ascii_alphabetic() || c == b'_'))
+            );
+        }
+    }
+}

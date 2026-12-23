@@ -194,9 +194,20 @@ uint64_t entry(void) {
             ID3D10Blob_GetBufferSize(blob), &IID_ID3D12RootSignature, (void **)&root)))
         return 4;
     ID3D10Blob_Release(blob);
+#ifdef BLACK_SSBO_FRAGMENT
+    static D3D12_GRAPHICS_PIPELINE_STATE_DESC pso = {
+        .VS = {vertex, sizeof(vertex)}, .PS = {pixel, sizeof(pixel)},
+        .RasterizerState = {.FillMode = D3D12_FILL_MODE_SOLID, .CullMode = D3D12_CULL_MODE_NONE,
+                            .DepthClipEnable = TRUE},
+        .SampleMask = UINT_MAX, .SampleDesc = {1, 0},
+        .PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE};
+    pso.pRootSignature = root;
+    HRESULT hr = ID3D12Device_CreateGraphicsPipelineState(dev, &pso, &IID_ID3D12PipelineState, (void **)&pipeline);
+#else
     const D3D12_COMPUTE_PIPELINE_STATE_DESC pso = {.pRootSignature = root, .CS = {cs_ssbo, sizeof(cs_ssbo)}};
     pipeline = (ID3D12PipelineState *)(uintptr_t)1;
     HRESULT hr = ID3D12Device_CreateComputePipelineState(dev, &pso, &IID_ID3D12PipelineState, (void **)&pipeline);
+#endif
     if (hr == E_INVALIDARG && !pipeline)
         return (UINT)hr;
     if (FAILED(hr) || (uintptr_t)pipeline <= 1)
@@ -220,11 +231,23 @@ uint64_t entry(void) {
         transition(outputs[i], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
 #ifndef BLACK_SSBO_COPY
-    ID3D12GraphicsCommandList_SetComputeRootSignature(list, root);
     ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1, &heap);
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heap);
+#ifdef BLACK_SSBO_FRAGMENT
+    const D3D12_VIEWPORT vp = {0, 0, 16, 16, 0, 1};
+    const D3D12_RECT rect = {0, 0, 16, 16};
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, root);
+    ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 0, gpu);
+    ID3D12GraphicsCommandList_OMSetRenderTargets(list, 0, NULL, FALSE, NULL);
+    ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
+    ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &rect);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 0, 0);
+#else
+    ID3D12GraphicsCommandList_SetComputeRootSignature(list, root);
     ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, 0, gpu);
     ID3D12GraphicsCommandList_Dispatch(list, THREADS / 64, 1, 1);
+#endif
 #endif
     const D3D12_RESOURCE_BARRIER sync = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {NULL}};
     ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &sync);

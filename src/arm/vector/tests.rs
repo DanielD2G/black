@@ -1056,10 +1056,13 @@ fn adjacent_scalar_stores_preserve_order_and_commit_visible_stores_before_faults
                     0x56, a, prefix, 0x0f, 0x11, 0x5e, b, 0xc3,
                 ]);
                 v.split_stores = split;
-                let base = v.image.base + 0x20000;
-                v.image.readonly_end = base + 8192;
-                v.image.permissions[32] = if high_writable { 2 } else { 4 };
-                v.image.permissions[33] = if high_writable { 4 } else { 2 };
+                let base = v.image.base + 0x2f000;
+                let ro = if high_writable {
+                    base - 65536 + 4096
+                } else {
+                    base + 4096
+                };
+                v.image.protect_pages(ro, ro + 65536, 2);
                 let warm = base + if high_writable { 4096 } else { 0 };
                 v.cpu.gpr[7] = warm + 128;
                 v.cpu.gpr[6] = if border {
@@ -1087,7 +1090,7 @@ fn adjacent_scalar_stores_preserve_order_and_commit_visible_stores_before_faults
                     result.unwrap();
                 }
                 assert_eq!(v.cpu.flags(), 0xad7);
-                (v.cpu.ymm, v.image.mem[0x20000..0x22000].to_vec())
+                (v.cpu.ymm, v.image.mem[0x2f000..0x31000].to_vec())
             };
             for high in [true, false] {
                 for border in [true, false] {
@@ -1100,8 +1103,6 @@ fn adjacent_scalar_stores_preserve_order_and_commit_visible_stores_before_faults
 
 #[test]
 fn strided_vector_stores_commit_in_order_across_permissions_and_aliases() {
-    use crate::pe::Window;
-
     let run = |split, alias, gap| {
         let mut bytes = Vec::new();
         for i in 0..4 {
@@ -1110,20 +1111,16 @@ fn strided_vector_stores_commit_in_order_across_permissions_and_aliases() {
         bytes.push(0xc3);
         let mut v = vm(&bytes);
         v.split_stores = split;
-        let start = 0x6800_0000_0000;
-        let offset = v.image.mem.len();
-        v.image.mem.resize(offset + 12288, 0);
-        let window = |addr, off, protection| Window {
-            start: addr,
-            size: 4096,
-            offset: offset + off,
-            protection,
-        };
+        let start = 0x6_0000_0000 - 4160;
+        let lo = start + 64;
+        let offset = v.image.mem.offset(lo);
         if alias {
-            v.image.windows.push(window(start, 4096, 4));
+            v.image
+                .test_shared_views(&[(lo - 61440, 0, 65536, 4), (lo + 4096, 0, 65536, 2)]);
+        } else {
+            crate::arm::test_region(&mut v.image, lo, 4096, 4, 0);
+            crate::arm::test_region(&mut v.image, lo + 4096, 65536, 2, 0);
         }
-        v.image.windows.push(window(start + 64, 0, 4));
-        v.image.windows.push(window(start + 4160, 8192, 2));
         v.cpu.gpr[7] = start + 4096 - gap;
         v.cpu.gpr[3] = 16;
         for i in 0..4 {
@@ -1159,7 +1156,6 @@ fn strided_vector_stores_commit_in_order_across_permissions_and_aliases() {
 
 #[test]
 fn scalar_reload_fault_publishes_the_preceding_lane() {
-    use crate::pe::Window;
     for (prefix, width) in [(0xf3, 4), (0xf2, 8)] {
         for indexed in [false, true] {
             for offset in [16, 4096 - width, 4097 - width] {
@@ -1174,17 +1170,9 @@ fn scalar_reload_fault_publishes_the_preceding_lane() {
                 });
                 bytes.push(0xc3);
                 let mut v = vm(&bytes);
-                let base = 0x6400_0000_0000;
-                let p = v.image.mem.len();
-                v.image.mem.resize(p + 8192, 0);
-                for n in 0..2 {
-                    v.image.windows.push(Window {
-                        start: base + 65536 * n,
-                        offset: p + 4096 * n as usize,
-                        size: 4096,
-                        protection: 2,
-                    });
-                }
+                let base = crate::arm::TEST_PAGE;
+                let p = crate::arm::test_region(&mut v.image, base, 4096, 2, 0);
+                crate::arm::test_region(&mut v.image, base + 65536, 4096, 2, 0);
                 let bits = |x: f64| {
                     if width == 4 {
                         u64::from((x as f32).to_bits())
@@ -1200,7 +1188,8 @@ fn scalar_reload_fault_publishes_the_preceding_lane() {
                 v.cpu.gpr[3] = offset;
                 v.cpu.gpr[6] = base + 65536 + 64 - offset;
                 let address = p + offset as usize;
-                v.image.mem[address..address + 8].copy_from_slice(&bits(2.).to_le_bytes());
+                let n = (4096 - offset as usize).min(8);
+                v.image.mem[address..address + n].copy_from_slice(&bits(2.).to_le_bytes()[..n]);
                 let fault = offset + width > 4096;
                 assert_eq!(v.run().is_err(), fault);
                 assert_eq!(
@@ -1350,8 +1339,6 @@ fn scalar_compare_fault_keeps_the_previous_result_and_flags() {
 
 #[test]
 fn adjacent_scalar_reads_match_individual_loads_on_hits_crossings_and_faults() {
-    use crate::pe::Window;
-
     for (prefix, width) in [(0xf3, 4u8), (0xf2, 8)] {
         for opcode in [0x10, 0x58, 0x59] {
             for reverse in [false, true] {
@@ -1364,17 +1351,9 @@ fn adjacent_scalar_reads_match_individual_loads_on_hits_crossings_and_faults() {
                         0xc3,
                     ]);
                     v.split_stores = split;
-                    let base = 0x6700_0000_0000;
-                    let offset = v.image.mem.len();
-                    v.image.mem.resize(offset + 8192, 0);
-                    for (i, protection) in [2, high].into_iter().enumerate() {
-                        v.image.windows.push(Window {
-                            start: base + i as u64 * 4096,
-                            offset: offset + (1 - i) * 4096,
-                            size: 4096,
-                            protection,
-                        });
-                    }
+                    let base = crate::arm::TEST_PAGE;
+                    let offset = crate::arm::test_region(&mut v.image, base, 4096, 2, 0);
+                    crate::arm::test_region(&mut v.image, base + 4096, 4096, 2, 0);
                     let bits = |x: f64| {
                         if width == 4 {
                             u64::from((x as f32).to_bits())
@@ -1387,16 +1366,13 @@ fn adjacent_scalar_reads_match_individual_loads_on_hits_crossings_and_faults() {
                     } else {
                         base + 125
                     };
-                    let lo = offset + 4096 + (p - base) as usize;
-                    let hi = if boundary {
-                        offset
-                    } else {
-                        lo + width as usize
-                    };
+                    let lo = offset + (p - base) as usize;
+                    let hi = lo + width as usize;
                     for (dst, value) in [(lo, 3.0), (hi, -1.25)] {
                         let n = width as usize;
                         v.image.mem[dst..dst + n].copy_from_slice(&bits(value).to_le_bytes()[..n]);
                     }
+                    v.image.protect_pages(base + 4096, base + 8192, high);
                     v.cpu.gpr[3] = 32;
                     v.cpu.gpr[7] = base;
                     v.cpu.gpr[6] = p - 32;
@@ -1614,4 +1590,51 @@ fn vnni_dot_accumulates_before_saturation() {
             }
         }
     }
+}
+
+#[test]
+fn unaligned_store_fault_preserves_the_entire_vector() {
+    for (width, code) in [
+        (16, [0xf3, 0x0f, 0x7f, 0x07, 0xc3]),
+        (32, [0xc5, 0xfe, 0x7f, 0x07, 0xc3]),
+    ] {
+        for available in 1..width {
+            let mut v = vm(&code);
+            let base = crate::arm::TEST_PAGE;
+            let offset = crate::arm::test_region(&mut v.image, base, 4096, 4, 0x55);
+            crate::arm::test_region(&mut v.image, base + 4096, 4096, 2, 0x55);
+            v.cpu.gpr[7] = base + 4096 - available;
+            v.cpu.ymm[0] = [0x1234; 4];
+            assert!(v.run().is_err());
+            assert_eq!((v.ip, v.cpu.fault), (v.image.entry, v.cpu.gpr[7]));
+            assert_eq!(
+                &v.image.mem[offset + 4064..offset + 4128],
+                &[0x55; 64],
+                "width {width}, available {available}"
+            );
+        }
+    }
+}
+
+#[test]
+fn packed_register_chain_spills_before_the_next_memory_fault() {
+    let mut v = vm(&[
+        0xf3, 0x0f, 0x6f, 0x06, // movdqu xmm0,[rsi]
+        0x66, 0x0f, 0xfe, 0xc1, // paddd xmm0,xmm1
+        0x66, 0x0f, 0xef, 0xc2, // pxor xmm0,xmm2
+        0xf3, 0x0f, 0x7f, 0x07, // movdqu [rdi],xmm0
+        0xc3,
+    ]);
+    let start = v.image.gs + 0x1800;
+    v.cpu.gpr[6] = start;
+    v.cpu.gpr[7] = v.image.base + v.image.main_len as u64;
+    v.image.put64(start, 0x7fff_ffff_ffff_ffff).unwrap();
+    v.image.put64(start + 8, 0).unwrap();
+    v.cpu.ymm[0] = [0, 0, 17, 19];
+    v.cpu.ymm[1] = [1, 13, 0, 0];
+    v.cpu.ymm[2] = [7, 42, 0, 0];
+    assert!(v.run().is_err());
+    assert_eq!(v.ip, v.image.entry + 12);
+    assert_eq!(v.cpu.completed, 3);
+    assert_eq!(v.cpu.ymm[0], [0x7fff_ffff_0000_0007, 39, 17, 19]);
 }

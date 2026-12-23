@@ -11,6 +11,8 @@ struct Search {
     sensitive: bool,
     directories: bool,
     remaining: usize,
+    /// Names of the folder that memory already listed or that were deleted.
+    hidden: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -62,16 +64,21 @@ impl Search {
         let root = dir.eq_ignore_ascii_case("c:");
         let key = dir.to_ascii_lowercase();
         let mut virtuals = vec![];
+        let mut hidden = BTreeSet::new();
         let mut add = |path: &str, directory: bool, size: u64| {
             if let Some((parent, name)) = path.rsplit_once('\\')
                 && key == parent
                 && component(name)
                 && wildcard(pattern, name, sensitive)
             {
-                let name = if name.eq_ignore_ascii_case(pattern) {
+                hidden.insert(name.to_ascii_lowercase());
+                let kept = sys.files.spelling(path);
+                let name = if let Some(name) = &kept {
+                    name
+                } else if name.eq_ignore_ascii_case(pattern) {
                     pattern
                 } else {
-                    name
+                    sys.spelling.get(path).map_or(name, String::as_str)
                 };
                 virtuals.push((
                     name.to_owned(),
@@ -81,7 +88,7 @@ impl Search {
                 ));
             }
         };
-        for path in &sys.directories {
+        for path in sys.directories.iter() {
             add(path, true, 0);
         }
         if root
@@ -97,6 +104,9 @@ impl Search {
             for (path, bytes) in &sys.files.files {
                 add(path, false, bytes.len() as u64);
             }
+            for (path, size, _) in sys.files.unopened() {
+                add(path, false, size);
+            }
             if sys.files.mount.is_none() {
                 add(r"c:\game.exe", false, source.len() as u64);
             }
@@ -108,11 +118,14 @@ impl Search {
             sensitive,
             directories,
             remaining: MAX_NAMES,
+            hidden,
             virtuals: virtuals.into_iter(),
         };
         if !root && sys.directories.contains(&key) {
             return Ok(search);
         }
+        let deleted = sys.files.deleted_in(&key);
+        search.hidden.extend(deleted.map(str::to_owned));
         let Some(mount) = sys.files.mount.as_mut() else {
             return if root {
                 Ok(search)
@@ -127,7 +140,7 @@ impl Search {
             if !entry.directory {
                 return Err(io::ErrorKind::NotADirectory.into());
             }
-            entry.file
+            Arc::into_inner(entry.file).expect("fresh directory descriptor")
         };
         let ptr = unsafe { libc::fdopendir(fd.as_raw_fd()) };
         if ptr.is_null() {
@@ -178,6 +191,7 @@ impl Search {
             let Ok(text) = name.to_str() else { continue };
             if !component(text)
                 || !wildcard(&self.pattern, text, self.sensitive)
+                || self.hidden.contains(&text.to_ascii_lowercase())
                 || self.root && reserved(text)
             {
                 continue;

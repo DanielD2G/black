@@ -13,19 +13,22 @@ fn d32_checked_ranges_preserve_the_parent_and_read_only_flag() -> Result<()> {
     let s = array();
     let ptr = img.stack - 256;
     let out = ptr + 128;
-    s.dsv(&mut img, 0, out)?;
+    s.dsv(std::ptr::null_mut(), &mut img, 0, out)?;
     assert_eq!(words::<4>(&img, out + 16)?, [40, 0, 0, 8]);
     for (first, count, length) in [(0, 1, 1), (7, u32::MAX, 1), (2, u32::MAX, 6), (2, 3, 3)] {
         swap::write(&mut img, ptr, &[40, 4, 1, 0, first, count])?;
-        s.dsv(&mut img, ptr, out)?;
+        s.dsv(std::ptr::null_mut(), &mut img, ptr, out)?;
         assert_eq!(img.read64(out)?, s.key.handle);
         assert_eq!(img.read64(out + 8)?, s.key.serial);
         assert_eq!(words::<4>(&img, out + 16)?, [40, 1, first, length]);
     }
+    // A plain view reads the first slice.
+    swap::write(&mut img, ptr, &[40, 3, 1, 0, 0, 0])?;
+    s.dsv(std::ptr::null_mut(), &mut img, ptr, out)?;
+    assert_eq!(words::<4>(&img, out + 16)?, [40, 1, 0, 1]);
     for (slot, value) in [
         (0, 39),
         (0, 20),
-        (1, 3),
         (1, 5),
         (2, 2),
         (3, 1),
@@ -38,7 +41,10 @@ fn d32_checked_ranges_preserve_the_parent_and_read_only_flag() -> Result<()> {
         let mut bad = [40, 4, 0, 0, 2, 1];
         bad[slot] = value;
         swap::write(&mut img, ptr, &bad)?;
-        assert!(s.dsv(&mut img, ptr, out).is_err(), "{bad:?}");
+        assert!(
+            s.dsv(std::ptr::null_mut(), &mut img, ptr, out).is_err(),
+            "{bad:?}"
+        );
     }
     Ok(())
 }
@@ -96,7 +102,7 @@ fn d32_split_uses_one_heap_range_and_independent_subresource_states() -> Result<
     assert_eq!(g.commands.len(), 9);
     assert!(root.transition(DEPTH_WRITE, COPY_DEST));
     assert!(root.copy_access(COPY_DEST, 0).is_ok());
-    assert!(root.copy_access(COPY_SOURCE, 0).is_err());
+    assert!(root.copy_access(COPY_SOURCE, 0).is_ok());
     assert!(root.transfer(40, 2048, 2048, 0));
     assert!(!root.transfer(40, 2048, 2048, 1));
     assert!(!root.transfer(41, 2048, 2048, 0));
@@ -115,6 +121,6 @@ fn d32_split_uses_one_heap_range_and_independent_subresource_states() -> Result<
     }
     root.desc[8] = 20;
     assert!(!root.transfer(20, 2048, 2048, 0));
-    assert!(root.barrier(0, u32::MAX, DEPTH_WRITE, COPY_SOURCE).is_err());
+    assert!(root.barrier(0, u32::MAX, DEPTH_WRITE, COPY_SOURCE).is_ok());
     Ok(())
 }

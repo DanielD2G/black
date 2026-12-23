@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Run every check that needs no tablet on the working tree, several at a time.
+
+Each check writes target/check/NAME.log. Unlike tools/check-staged, this reuses
+the target directory, so a second run only builds what changed.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+LOGS = ROOT / "target/check"
+# Clippy keeps its own folders, so that it neither waits for the builds nor leaves a debug tree.
+LINT = "--release --target-dir target/lint"
+# Name, command and what it waits for. Those that share a Cargo folder go one after the other.
+CHECKS = {
+    "mac": ("tools/mac-build", None),
+    "unit": ("tools/mac-build --test", "mac"),
+    "probes": ("tools/mac-probes --reuse-pe", "mac"),
+    "saves": ("tools/check-saves", "mac"),
+    "lint-mac": (f"tools/mac-build --lint {LINT}/mac", None),
+    "lint-android": (f"tools/android-build --lint {LINT}/android", None),
+    "android": ("tools/android-build", None),
+    "tools": ("python3 -m unittest discover -s tools/tests", None),
+}
+FREE = 10 << 30
+
+
+def run(name, env, done, results, slots):
+    command, before = CHECKS[name]
+    if before in done:
+        done[before].wait()
+        if results[before][0]:
+            results[name] = None, 0
+            print(f"SKIP {name:13} {before} failed", flush=True)
+            done[name].set()
+            return
+    with slots:
+        start = time.monotonic()
+        with (LOGS / f"{name}.log").open("w") as log:
+            code = subprocess.run(command.split(), cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
+    results[name] = code, time.monotonic() - start
+    print(f"{'FAIL' if code else 'PASS'} {name:13} {results[name][1]:5.0f} s  {command}", flush=True)
+    done[name].set()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("-j", "--jobs", type=int, default=3, help="checks to run at once (default 3)")
+    parser.add_argument("checks", nargs="*", metavar="CHECK", help=f"some of: {' '.join(CHECKS)}")
+    args = parser.parse_args()
+    if unknown := set(args.checks) - set(CHECKS):
+        parser.error(f"unknown check: {' '.join(sorted(unknown))}")
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if shutil.disk_usage(ROOT).free < FREE:
+        parser.error("less than 10 GB free")
+    names = [name for name in CHECKS if not args.checks or name in args.checks]
+    # A switch in the caller's shell must not change what is checked.
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("BLACK_") or key in ("BLACK_MOLTENVK_DIR", "BLACK_VULKAN_HEADERS")}
+    env.setdefault("CARGO_BUILD_JOBS", "3")
+    env.setdefault("ANDROID_HOME", str(Path.home() / "Library/Android/sdk"))
+    LOGS.mkdir(parents=True, exist_ok=True)
+    start = time.monotonic()
+    done = {name: threading.Event() for name in names}
+    results, slots = {}, threading.Semaphore(args.jobs)
+    with ThreadPoolExecutor(len(names)) as pool:
+        for job in [pool.submit(run, name, env, done, results, slots) for name in names]:
+            job.result()
+    failed = [name for name in names if results[name][0] != 0]
+    for name in failed:
+        if results[name][0]:
+            lines = (LOGS / f"{name}.log").read_text(errors="replace").splitlines()
+            print(f"\n--- target/check/{name}.log", *lines[-25:], sep="\n")
+    print(f"{len(names) - len(failed)}/{len(names)} checks passed in {time.monotonic() - start:.0f} s")
+    return int(bool(failed))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -4,8 +4,6 @@
 
 #define CHECK(c) do { if (!(c)) return __LINE__; } while (0)
 enum { COUNT = 512, SPAN = 65536, STRIDE = 2 * SPAN };
-static const uintptr_t top = 0x400000010000ull;
-static const uintptr_t shared = 0x200000010000ull;
 
 static BOOL region(uintptr_t addr, uintptr_t alloc, SIZE_T size, DWORD state, DWORD type) {
     MEMORY_BASIC_INFORMATION m;
@@ -18,6 +16,12 @@ uint64_t entry(void) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     uintptr_t limit = (uintptr_t)si.lpMaximumApplicationAddress + 1;
+    uintptr_t top = 0x400000010000ull, shared = 0x200000010000ull;
+    if (top >= limit) {
+        CHECK(!VirtualAlloc((void *)top, SPAN, MEM_RESERVE, PAGE_READWRITE));
+        top = limit - 2 * COUNT * STRIDE;
+        shared = top - 2 * SPAN;
+    }
     CHECK(si.dwPageSize == 4096 && limit > top + COUNT * STRIDE);
     HMODULE main = GetModuleHandleW(NULL);
     CHECK(main);

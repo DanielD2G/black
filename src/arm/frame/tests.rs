@@ -1,6 +1,6 @@
-use crate::{pe::Window, tests::vm};
+use crate::tests::vm;
 
-const BASE: u64 = 0x6100_0000_0000;
+const BASE: u64 = 0x6_0000_0000;
 
 #[test]
 fn pop_memory_uses_the_incremented_stack_and_keeps_flags() {
@@ -70,18 +70,19 @@ fn pop_memory_fault_does_not_consume_the_stack() {
     for prefix in [&[][..], &[0x66][..]] {
         for fail_read in [false, true] {
             let mut v = vm(&[&[0x48, 0x89, 0xdc][..], prefix, &[0x8f, 0x06, 0xc3]].concat());
-            let offset = mapping(&mut v, BASE, if fail_read { 4 } else { 2 });
+            let base = crate::arm::TEST_PAGE;
+            let offset = mapping(&mut v, base, if fail_read { 4 } else { 2 });
             let expected = v.image.mem[offset..offset + 4096].to_vec();
             let stack = if fail_read {
-                BASE + 4095
+                base + 4095
             } else {
                 v.image.stack
             };
             v.cpu.gpr[3] = stack;
-            v.cpu.gpr[6] = BASE + 8;
+            v.cpu.gpr[6] = base + 8;
             assert!(v.run().unwrap_err().contains("memory access"));
             assert_eq!(v.ip, v.image.entry + 3);
-            assert_eq!(v.cpu.fault, if fail_read { stack } else { BASE + 8 });
+            assert_eq!(v.cpu.fault, if fail_read { stack } else { base + 8 });
             assert_eq!(v.cpu.gpr[4], stack);
             assert_eq!(&v.image.mem[offset..offset + 4096], expected);
         }
@@ -146,17 +147,10 @@ fn enter(width: usize, allocate: u16, level: u8) -> Vec<u8> {
 }
 
 fn mapping(v: &mut crate::vm::Vm<'_>, start: u64, protection: u64) -> usize {
-    let offset = v.image.mem.len();
-    v.image.mem.resize(offset + 4096, 0);
+    let offset = crate::arm::test_region(&mut v.image, start, 4096, protection, 0);
     for (i, byte) in v.image.mem[offset..].iter_mut().enumerate() {
         *byte = (i * 137) as u8;
     }
-    v.image.windows.push(Window {
-        start,
-        size: 4096,
-        offset,
-        protection,
-    });
     offset
 }
 
@@ -245,16 +239,22 @@ fn enter_validates_late_reads_writes_and_final_stack_access_before_commit() {
             (4096 + w - 1, 512, 0, 0, BASE + 4095, 4),
         ] {
             let mut v = vm(&enter(width, alloc, level));
-            let offset = mapping(&mut v, BASE, prot);
+            let base = if sp > 4096 {
+                crate::arm::TEST_PAGE
+            } else {
+                BASE
+            };
+            let bad = base.wrapping_add(bad.wrapping_sub(BASE));
+            let offset = mapping(&mut v, base, prot);
             let before = v.image.mem[offset..].to_vec();
-            v.cpu.gpr[3] = BASE + sp;
-            v.cpu.gpr[5] = BASE + bp;
+            v.cpu.gpr[3] = base + sp;
+            v.cpu.gpr[5] = base + bp;
             v.cpu.set_flags(0x8d5);
             let flags = v.cpu.flags();
             assert!(v.run().unwrap_err().contains("memory access"));
             assert_eq!(v.cpu.fault, bad);
-            assert_eq!(v.cpu.gpr[4], BASE + sp);
-            assert_eq!(v.cpu.gpr[5], BASE + bp);
+            assert_eq!(v.cpu.gpr[4], base + sp);
+            assert_eq!(v.cpu.gpr[5], base + bp);
             assert_eq!(v.ip, v.image.entry + 3);
             assert_eq!(v.cpu.flags(), flags);
             assert_eq!(&v.image.mem[offset..offset + 4096], before);
@@ -271,8 +271,9 @@ fn leave_checks_operand_width_before_updating_either_pointer() {
         }
         for fail in [false, true] {
             let mut v = vm(&code);
-            let offset = mapping(&mut v, BASE, 2);
-            let bp = BASE + 4096 - width as u64 + u64::from(fail);
+            let base = crate::arm::TEST_PAGE;
+            let offset = mapping(&mut v, base, 2);
+            let bp = base + 4096 - width as u64 + u64::from(fail);
             v.cpu.gpr[5] = bp;
             v.cpu.gpr[7] = v.image.stack;
             v.cpu.set_flags(0xed5);
@@ -288,8 +289,15 @@ fn leave_checks_operand_width_before_updating_either_pointer() {
                 );
             } else {
                 assert_eq!(v.run(), Ok(0));
-                assert_eq!(v.cpu.gpr[8], BASE + 4096);
-                assert_eq!(v.cpu.gpr[5], if width == 2 { BASE + 0x7788 } else { value });
+                assert_eq!(v.cpu.gpr[8], base + 4096);
+                assert_eq!(
+                    v.cpu.gpr[5],
+                    if width == 2 {
+                        (base & !65535) + 0x7788
+                    } else {
+                        value
+                    }
+                );
             }
             assert_eq!(v.cpu.flags(), flags);
         }
@@ -321,13 +329,9 @@ fn ancestor_can_alias_an_earlier_push_through_a_read_only_view() {
     let alias = BASE + 0x10000;
     for width in [2usize, 8] {
         let mut v = vm(&enter(width, 31, 4));
-        let offset = mapping(&mut v, BASE, 4);
-        v.image.windows.push(Window {
-            start: alias,
-            size: 4096,
-            offset,
-            protection: 2,
-        });
+        v.image
+            .test_shared_views(&[(BASE, 0, 4096, 4), (alias, 0, 4096, 2)]);
+        let offset = v.image.mem.offset(BASE);
         let old_bp = alias + 512;
         let new_bp = BASE + 512 - width as u64;
         v.cpu.gpr[3] = BASE + 512;
@@ -348,20 +352,15 @@ fn ancestor_can_alias_an_earlier_push_through_a_read_only_view() {
 }
 
 #[test]
-fn restricted_alias_blocks_writes_on_a_later_push() {
+fn restricted_page_blocks_writes_on_a_later_push() {
     let mut v = vm(&enter(8, 0, 1));
+    mapping(&mut v, BASE - 4096, 2);
     let offset = mapping(&mut v, BASE, 4);
-    v.image.windows.push(Window {
-        start: BASE - 4096 + 8,
-        size: 4096,
-        offset,
-        protection: 2,
-    });
     let before = v.image.mem[offset..].to_vec();
-    v.cpu.gpr[3] = BASE + 16;
+    v.cpu.gpr[3] = BASE + 8;
     v.cpu.gpr[5] = BASE + 512;
     assert!(v.run().unwrap_err().contains("memory access"));
-    assert_eq!(v.cpu.fault, BASE);
-    assert_eq!(v.cpu.gpr[4], BASE + 16);
+    assert_eq!(v.cpu.fault, BASE - 8);
+    assert_eq!(v.cpu.gpr[4], BASE + 8);
     assert_eq!(&v.image.mem[offset..offset + 4096], before);
 }

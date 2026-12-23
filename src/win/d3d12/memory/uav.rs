@@ -5,6 +5,7 @@ pub(super) mod resolve;
 const BUFFER_UAV: u64 = 5;
 const FLOAT_UAV: u64 = 6;
 const FLOAT_PAIR_UAV: u64 = 7;
+const TYPED_UAV: u64 = 8;
 const COUNTER_ALIGNMENT: u64 = 4096;
 
 impl Memory {
@@ -34,20 +35,9 @@ impl Memory {
             _,
         ] = desc;
         let width = match (dimension, format, stride, flags) {
-            (1, 16, 0, 0)
-                if cfg!(all(
-                    feature = "ssbo-dxil",
-                    feature = "guarded-dxil",
-                    feature = "wave-dxil"
-                )) && counter == 0 =>
-            {
-                8
-            }
-            (1, 41, 0, 0)
-                if cfg!(all(feature = "ssbo-dxil", feature = "guarded-dxil")) && counter == 0 =>
-            {
-                4
-            }
+            (1, format, 0, 0) if counter == 0 => u64::from(
+                layout::buffer_element_size(format).ok_or("invalid typed D3D12 UAV format")?,
+            ),
             (1, 39, 0, 1) if lo.is_multiple_of(4) && counter == 0 => 4,
             (1, 0, 4..=2048, 0) if stride.is_multiple_of(4) => u64::from(stride),
             _ => {
@@ -90,6 +80,8 @@ impl Memory {
                 FLOAT_PAIR_UAV
             } else if format == 41 {
                 FLOAT_UAV
+            } else if format != 0 && format != 39 {
+                TYPED_UAV | u64::from(format) << 32
             } else {
                 BUFFER_UAV | u64::from(stride) << 32
             },
@@ -131,6 +123,7 @@ impl Memory {
                     guest: 0,
                     refs: 1,
                     children: 1,
+                    dirty: Default::default(),
                 },
             );
             memory.regions.insert(
@@ -147,7 +140,6 @@ impl Memory {
                     promoted: false,
                     touched: false,
                     checks: input::Checks::default(),
-                    dirty: None,
                 },
             );
         }
@@ -241,8 +233,164 @@ fn buffer_uav_same_resource_needs_disjoint_counter() -> Result<()> {
         m.buffer_uav(1, 0, [0, 1, 0, 0, 2048, 4, 0, 0, 0, 0])
             .is_ok()
     );
-    assert!(m.transition(1, 0, 8).is_ok());
-    assert!(m.transition(3, 0, 8).is_err());
+    assert!(m.transition(1, 0, 8)?.is_some());
+    // Upload and readback heaps keep one access, whatever compatible state is named.
+    assert!(m.transition(4, 0, 0x800)?.is_none());
+    assert!(m.transition(5, 0, 0x400)?.is_none());
     assert!(m.transition(4, 0, 8).is_err());
+    assert!(m.transition(5, 0, 8).is_err());
     Ok(())
+}
+
+#[test]
+fn typed_uav_uses_the_same_element_size_as_srv() -> Result<()> {
+    let memory = Memory::uav_fixture();
+    for (format, size) in [(2, 16), (16, 8), (41, 4), (42, 4), (50, 2), (64, 1)] {
+        let desc = [format, 1, 1, 0, 2, 0, 0, 0, 0, 0];
+        let encoded = memory.buffer_uav(1, 0, desc)?;
+        let word = |i: usize| u64::from_le_bytes(encoded.as_chunks::<8>().0[i]);
+        let tag = match format {
+            16 => FLOAT_PAIR_UAV,
+            41 => FLOAT_UAV,
+            _ => TYPED_UAV | u64::from(format) << 32,
+        };
+        assert_eq!((word(0), word(3), word(4)), (tag, size, 2 * size));
+        assert!(memory.buffer_uav(1, 2, desc).is_err());
+    }
+    for format in [0, 9, 27, 29, 39, 40, 55, 71, 102, u32::MAX] {
+        assert!(
+            memory
+                .buffer_uav(1, 0, [format, 1, 0, 0, 1, 0, 0, 0, 0, 0])
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+unsafe extern "C" {
+    fn black_heap_clear12(
+        raw: *mut c_void,
+        heap: *mut c_void,
+        offset: u64,
+        size: u64,
+        values: *const u32,
+        words: u32,
+    ) -> i32;
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::win::d3d12) struct Fill {
+    dst: Reference,
+    offset: u64,
+    bytes: u64,
+    values: [u32; 4],
+    count: u32,
+}
+
+impl Fill {
+    pub(super) fn execute(self, raw: *mut c_void, memory: &mut Memory) -> Result<()> {
+        let (block, region) = memory.access(self.dst, surfaces::UAV, surfaces::UAV, false)?;
+        vk(
+            unsafe {
+                black_heap_clear12(
+                    raw,
+                    block.raw,
+                    region.offset + self.offset,
+                    self.bytes,
+                    self.values.as_ptr(),
+                    self.count,
+                )
+            },
+            "clear buffer UAV",
+        )
+    }
+}
+
+impl Graphics {
+    pub(in crate::win::d3d12) fn clear_buffer(
+        &mut self,
+        img: &Image,
+        cpu: &Cpu,
+        values: [u32; 4],
+    ) -> Result<()> {
+        let [gpu, host, handle] = [cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
+        let d = self.roots.clear_buffer_view(img, gpu, host)?;
+        let wide = |i: usize| u64::from(d[i]) | u64::from(d[i + 1]) << 32;
+        let dst = self.memory.reference(handle)?;
+        if wide(2) != handle || wide(4) != dst.serial || !matches!(d[0], 5..=8) {
+            return Err("D3D12 buffer clear descriptor mismatch".into());
+        }
+        let (mut pattern, mut count, width) = match (d[0], d[1]) {
+            (5, stride) => (values, 1, stride.max(4)),
+            (6, _) => (values, 1, 4),
+            (7, _) => (values, 2, 8),
+            (8, format) => {
+                let width =
+                    layout::buffer_element_size(format).ok_or("invalid UAV clear format")?;
+                let bits = match format {
+                    10..=14 | 34..=38 | 54..=59 => 16,
+                    28..=32 | 49..=52 | 61..=64 => 8,
+                    _ => 32,
+                };
+                let mut packed = [0; 4];
+                for i in 0..4 {
+                    let pos = (i * bits) % (8 * width as usize);
+                    packed[pos / 32] |=
+                        (values[pos / bits] & (u32::MAX >> (32 - bits))) << (pos % 32);
+                }
+                (packed, width.div_ceil(4), width)
+            }
+            _ => unreachable!(),
+        };
+        if width == 1 {
+            pattern[0] *= 0x01010101;
+        }
+        if width == 2 {
+            pattern[0] *= 0x10001;
+        }
+        if pattern[..count as usize].iter().all(|v| *v == pattern[0]) {
+            count = 1;
+        }
+        let total = wide(8);
+        let n = img.read64(cpu.gpr[4] + 48)? as u32;
+        if n > 4096 {
+            return Err("too many UAV clear rectangles".into());
+        }
+        let ptr = if n > 0 {
+            img.read64(cpu.gpr[4] + 56)?
+        } else {
+            0
+        };
+        if n > 0 {
+            img.offset(ptr, n as usize * 16)?;
+        }
+        for i in 0..n.max(1) {
+            let (from, to) = if n == 0 {
+                (0, total)
+            } else {
+                let [left, _, right, _] = words(img, ptr + u64::from(i) * 16)?;
+                let clip =
+                    |x: u32| (u64::from((x as i32).max(0) as u32) * u64::from(width)).min(total);
+                (clip(left), clip(right))
+            };
+            if from >= to {
+                continue;
+            }
+            let offset = wide(6) + from;
+            let bytes = to - from;
+            if !(offset | bytes).is_multiple_of(4)
+                || !self.memory.regions[&handle].range(offset, bytes)
+            {
+                return Err("unaligned or invalid buffer clear range".into());
+            }
+            self.record(Command::Memory(Operation::Fill(Fill {
+                dst,
+                offset,
+                bytes,
+                values: pattern,
+                count,
+            })))?;
+        }
+        Ok(())
+    }
 }

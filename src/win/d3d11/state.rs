@@ -1,4 +1,5 @@
 use super::*;
+use crate::hash::Numbers;
 use std::collections::HashMap;
 
 const DEPTH: usize = 0;
@@ -77,17 +78,22 @@ struct Object {
     refs: u32,
 }
 
+/// Cull mode, winding and depth test, then the constant depth bias, its slope
+/// factor and its clamp, and 1 when depth is clamped instead of clipped.
+pub(super) type Raster = [u32; 7];
+pub(super) const DEFAULT_RASTER: Raster = [2, 0, 19, 0, 0, 0, 0];
+
 #[derive(Default)]
 pub(super) struct States {
     pub(super) table: u64,
-    objects: HashMap<u64, Object>,
+    objects: Numbers<u64, Object>,
     cache: HashMap<Desc, u64>,
     counts: [usize; 2],
     bound: [u64; 2],
     reference: u32,
     depth: Option<u32>,
     stencil: [u32; 2],
-    raster: Option<Setting<[u32; 2]>>,
+    raster: Option<Setting<Raster>>,
     rects: Vec<u8>,
     scissor_enabled: bool,
     first_rect: [u32; 4],
@@ -103,10 +109,10 @@ impl States {
     }
 
     #[inline]
-    pub(super) fn render(&self) -> Result<[u32; 3]> {
-        let depth = self.depth.unwrap_or(19);
-        let [cull, ccw] = self.raster.unwrap_or(Ok([2, 0]))?;
-        Ok([cull, ccw, depth])
+    pub(super) fn render(&self) -> Result<Raster> {
+        let mut state = self.raster.unwrap_or(Ok(DEFAULT_RASTER))?;
+        state[2] = self.depth.unwrap_or(19);
+        Ok(state)
     }
 
     #[inline]
@@ -160,12 +166,8 @@ impl States {
                 self.scissor_enabled = d[7] != 0;
                 self.raster = Some(if d[0] == 2 {
                     Err("unsupported D3D11 wireframe fill")
-                } else if d[6] == 0 {
-                    Err("unsupported D3D11 disabled depth clipping")
-                } else if d[3] != 0 || d[5] != 0 {
-                    Err("unsupported D3D11 depth bias")
                 } else {
-                    Ok([d[1] - 1, d[2]])
+                    Ok([d[1] - 1, d[2], 0, d[3], d[5], d[4], u32::from(d[6] == 0)])
                 });
             }
         }
@@ -193,6 +195,98 @@ fn write(img: &mut Image, ptr: u64, data: &[u32]) -> Result<()> {
         *dst = value.to_le_bytes();
     }
     Ok(())
+}
+
+impl Graphics {
+    pub(super) fn set_depth_state11(&mut self, ptr: u64, reference: u32) -> Result<()> {
+        self.set_state11(DEPTH, ptr)?;
+        self.state.reference = reference;
+        Ok(())
+    }
+
+    pub(super) fn set_raster_state11(&mut self, ptr: u64) -> Result<()> {
+        self.set_state11(RASTER, ptr)
+    }
+
+    pub(super) fn set_scissors11(
+        &mut self,
+        count: u32,
+        rects: u64,
+        img: &dyn d3d12::Guest,
+    ) -> Result<()> {
+        let count = count as usize;
+        if count > MAX_RECTS || (count != 0 && rects == 0) {
+            return Err("invalid D3D11 scissor rectangle array".into());
+        }
+        let bytes = if count == 0 {
+            &[]
+        } else {
+            img.bytes(rects, count * 16)?
+        };
+        self.state.set_rects(bytes);
+        Ok(())
+    }
+
+    fn release_state11(&mut self, ptr: u64) -> Result<u64> {
+        let states = &mut self.state;
+        let obj = states.objects.get_mut(&ptr).ok_or("unknown D3D11 state")?;
+        let kind = obj.desc.kind();
+        if obj.refs <= u32::from(states.bound[kind] == ptr) {
+            return Err("D3D11 state reference underflow".into());
+        }
+        obj.refs -= 1;
+        if obj.refs != 0 {
+            return Ok(u64::from(obj.refs));
+        }
+        states.cache.remove(&obj.desc);
+        states.objects.remove(&ptr);
+        states.counts[kind] -= 1;
+        self.metadata.retain(|&(key, _), _| key != ptr);
+        self.trash.push(ptr);
+        Ok(0)
+    }
+
+    fn set_state11(&mut self, kind: usize, ptr: u64) -> Result<()> {
+        let states = &mut self.state;
+        let old = states.bound[kind];
+        if ptr == old {
+            return Ok(());
+        }
+        if ptr == 0 {
+            if kind == DEPTH {
+                states.depth = None;
+                states.stencil = [0; 2];
+            } else {
+                states.raster = None;
+                states.scissor_enabled = false;
+            }
+        } else {
+            let obj = states
+                .objects
+                .get_mut(&ptr)
+                .filter(|o| o.desc.kind() == kind)
+                .ok_or("invalid D3D11 state binding")?;
+            obj.refs = obj
+                .refs
+                .checked_add(1)
+                .ok_or("D3D11 state reference overflow")?;
+            let desc = obj.desc;
+            states.bind(desc);
+        }
+        states.bound[kind] = ptr;
+        if old != 0 {
+            self.release_state11(old)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_states11(&mut self) -> Result<()> {
+        self.set_state11(DEPTH, 0)?;
+        self.set_state11(RASTER, 0)?;
+        self.state.reference = 0;
+        self.state.set_rects(&[]);
+        Ok(())
+    }
 }
 
 impl System {
@@ -247,67 +341,6 @@ impl System {
         Ok(0)
     }
 
-    fn release_state11(&mut self, ptr: u64) -> Result<u64> {
-        let states = &mut self.gpu.state;
-        let obj = states.objects.get_mut(&ptr).ok_or("unknown D3D11 state")?;
-        let kind = obj.desc.kind();
-        if obj.refs <= u32::from(states.bound[kind] == ptr) {
-            return Err("D3D11 state reference underflow".into());
-        }
-        obj.refs -= 1;
-        if obj.refs != 0 {
-            return Ok(u64::from(obj.refs));
-        }
-        states.cache.remove(&obj.desc);
-        states.objects.remove(&ptr);
-        states.counts[kind] -= 1;
-        self.gpu.metadata.retain(|&(key, _), _| key != ptr);
-        self.free(ptr);
-        Ok(0)
-    }
-
-    fn set_state11(&mut self, kind: usize, ptr: u64) -> Result<()> {
-        let states = &mut self.gpu.state;
-        let old = states.bound[kind];
-        if ptr == old {
-            return Ok(());
-        }
-        if ptr == 0 {
-            if kind == DEPTH {
-                states.depth = None;
-                states.stencil = [0; 2];
-            } else {
-                states.raster = None;
-                states.scissor_enabled = false;
-            }
-        } else {
-            let obj = states
-                .objects
-                .get_mut(&ptr)
-                .filter(|o| o.desc.kind() == kind)
-                .ok_or("invalid D3D11 state binding")?;
-            obj.refs = obj
-                .refs
-                .checked_add(1)
-                .ok_or("D3D11 state reference overflow")?;
-            let desc = obj.desc;
-            states.bind(desc);
-        }
-        states.bound[kind] = ptr;
-        if old != 0 {
-            self.release_state11(old)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn clear_states11(&mut self) -> Result<()> {
-        self.set_state11(DEPTH, 0)?;
-        self.set_state11(RASTER, 0)?;
-        self.gpu.state.reference = 0;
-        self.gpu.state.set_rects(&[]);
-        Ok(())
-    }
-
     pub(super) fn state_call11(&mut self, method: &str, cpu: &Cpu, img: &mut Image) -> Result<u64> {
         let [this, b, c] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8]];
         let ctx = this == self.gpu.context;
@@ -320,10 +353,9 @@ impl System {
                 return self.create_state11(img, b, c, RASTER);
             }
             "OMSetDepthStencilState" if ctx => {
-                self.set_state11(DEPTH, b)?;
-                self.gpu.state.reference = c as u32;
+                self.gpu.set_depth_state11(b, c as u32)?;
             }
-            "RSSetState" if ctx => self.set_state11(RASTER, b)?,
+            "RSSetState" if ctx => self.gpu.set_raster_state11(b)?,
             "OMGetDepthStencilState" | "RSGetState" if ctx => {
                 let depth = method == "OMGetDepthStencilState";
                 if depth && c != 0 {
@@ -338,13 +370,7 @@ impl System {
                 }
             }
             "RSSetScissorRects" if ctx => {
-                let count = b as u32 as usize;
-                if count > MAX_RECTS || (count != 0 && c == 0) {
-                    return Err("invalid D3D11 scissor rectangle array".into());
-                }
-                let bytes = count * 16;
-                let start = if bytes == 0 { 0 } else { img.offset(c, bytes)? };
-                states.set_rects(&img.mem[start..start + bytes]);
+                self.gpu.set_scissors11(b as u32, c, img)?;
             }
             "RSGetScissorRects" if ctx => {
                 if c != 0 {
@@ -378,7 +404,7 @@ impl System {
                 states.retain(this)?;
             }
             "AddRef" => return states.retain(this),
-            "Release" => return self.release_state11(this),
+            "Release" => return self.gpu.release_state11(this),
             _ => return Err(format!("invalid D3D11 state method {method}")),
         }
         Ok(0)
@@ -394,13 +420,16 @@ mod tests {
     #[test]
     fn draw_values_use_comparison_write_mask_and_front_winding() -> Result<()> {
         let mut states = States::default();
-        assert_eq!(states.render()?, [2, 0, 19]);
+        assert_eq!(states.render()?, DEFAULT_RASTER);
         for comparison in 1..=8 {
             for write in [0, 1] {
                 let mut depth = [0; 13];
                 depth[..3].copy_from_slice(&[1, write, comparison]);
                 states.bind(Desc::depth(depth).unwrap());
-                assert_eq!(states.render()?, [2, 0, comparison + 1 + write * 16]);
+                assert_eq!(
+                    states.render()?,
+                    [2, 0, comparison + 1 + write * 16, 0, 0, 0, 0]
+                );
             }
         }
         states.bind(Desc::depth([0; 13]).unwrap());
@@ -410,7 +439,7 @@ mod tests {
                 raster[1] = cull;
                 raster[2] = ccw;
                 states.bind(Desc::raster(raster).unwrap());
-                assert_eq!(states.render()?, [cull - 1, ccw, 1]);
+                assert_eq!(states.render()?, [cull - 1, ccw, 1, 0, 0, 0, 0]);
             }
         }
         Ok(())
@@ -445,23 +474,21 @@ mod tests {
         let mut states = States::default();
         let stencil = [1, 1, 2, 1, 0x00ff, 1, 1, 1, 8, 1, 1, 1, 8];
         states.bind(Desc::depth(stencil).unwrap());
-        assert_eq!(states.render()?, [2, 0, 19]);
+        assert_eq!(states.render()?, DEFAULT_RASTER);
         assert_eq!(states.stencil(), [0x1e00e00, 0xff]);
         states.bind(Desc::depth([0; 13]).unwrap());
         assert_eq!(states.stencil(), [0; 2]);
-        for (field, value, reason) in [
-            (0, 2, "wireframe"),
-            (3, u32::MAX, "depth bias"),
-            (5, 0.5f32.to_bits(), "depth bias"),
-            (6, 0, "depth clipping"),
-        ] {
-            let mut d = RASTER_DESC;
-            d[field] = value;
-            states.bind(Desc::raster(d).unwrap());
-            assert!(states.render().unwrap_err().contains(reason));
-        }
+        let mut d = RASTER_DESC;
+        d[0] = 2;
+        states.bind(Desc::raster(d).unwrap());
+        assert!(states.render().unwrap_err().contains("wireframe"));
+        let [slope, clamp] = [0.5f32, 0.25].map(f32::to_bits);
+        d = RASTER_DESC;
+        d[3..7].copy_from_slice(&[u32::MAX, clamp, slope, 0]);
+        states.bind(Desc::raster(d).unwrap());
+        assert_eq!(states.render()?, [2, 0, 1, u32::MAX, slope, clamp, 1]);
         states.bind(Desc::raster(RASTER_DESC).unwrap());
-        assert_eq!(states.render()?, [2, 0, 1]);
+        assert_eq!(states.render()?, [2, 0, 1, 0, 0, 0, 0]);
         for (field, value) in [(0, 1), (1, 2), (2, 9), (3, 0), (5, 9), (11, 0)] {
             let mut d = stencil;
             d[field] = value;

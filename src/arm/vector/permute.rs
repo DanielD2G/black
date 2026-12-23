@@ -31,13 +31,13 @@ impl Emit {
         if size == 16 {
             return self.vload(i, k, v, 0, 16);
         }
-        let address = if i.op_kind(k) == Op::Memory {
+        let load = 0xad400000 | ((v + 1) << 10) | v;
+        if i.op_kind(k) == Op::Memory {
             self.vector_mem(i, 32, false)?;
-            PTR << 5
+            self.access(load | PTR << 5);
         } else {
-            reg(i.op_register(k))? << 15
-        };
-        self.emit(0xad400000 | address | ((v + 1) << 10) | v);
+            self.emit(load | reg(i.op_register(k))? << 15);
+        }
         Ok(())
     }
 

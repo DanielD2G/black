@@ -5,16 +5,9 @@ pub(super) const IOCP_APC_RETURN: u64 = RETURN + 40;
 
 impl Vm<'_> {
     pub(super) fn start_apc(&mut self, removed: Option<u64>) -> Result<()> {
-        let Some((callback, data, ticks)) = self.sys.pop_apc(self.image.tid) else {
+        let Some((callback, data, args)) = self.sys.pop_apc(self.image.tid) else {
             if let Some(addr) = removed {
                 // The caller observes these outputs only after the last APC, which may yield.
-                if self.image.touches_code(addr, 4, self.cpu.watch_end)
-                    || self
-                        .image
-                        .touches_code(self.image.teb + 0x68, 4, self.cpu.watch_end)
-                {
-                    self.clear_links(profile::Flush::Resume);
-                }
                 let error = if let Ok(p) = self.image.writable(addr, 4) {
                     self.image.mem[p..p + 4].fill(0);
                     crate::win::sync::WAIT_IO_COMPLETION as u32
@@ -30,9 +23,6 @@ impl Vm<'_> {
         let sp = self.cpu.gpr[4];
         let frame = (sp.checked_sub(80).ok_or("APC stack underflow")? & !15) + 8;
         self.image.writable(frame, 72)?;
-        if self.image.touches_code(frame, 72, self.cpu.watch_end) {
-            self.clear_links(profile::Flush::Import);
-        }
         // The continuation lives above the Win64 shadow space so callbacks can yield.
         let (resume, value) = match removed {
             Some(addr) => (IOCP_APC_RETURN, addr),
@@ -45,9 +35,9 @@ impl Vm<'_> {
         self.image.put64(frame + 64, value)?;
         self.cpu.gpr[4] = frame;
         self.cpu.gpr[1] = data;
-        if let Some(ticks) = ticks {
-            self.cpu.gpr[2] = ticks as u32 as u64;
-            self.cpu.gpr[8] = ticks >> 32;
+        if let Some([second, third]) = args {
+            self.cpu.gpr[2] = second;
+            self.cpu.gpr[8] = third;
         }
         self.ip = callback;
         Ok(())

@@ -11,6 +11,23 @@ _Static_assert(offsetof(ID3D11DeviceVtbl, CreateDepthStencilView) == 10 * 8, "Cr
 _Static_assert(offsetof(ID3D11DeviceContextVtbl, ClearDepthStencilView) == 53 * 8, "ClearDepthStencilView slot");
 _Static_assert(sizeof(D3D11_DEPTH_STENCIL_VIEW_DESC) == 24, "DSV descriptor ABI");
 
+#ifdef BLACK_DEPTH_D16
+#define TYPELESS DXGI_FORMAT_R16_TYPELESS
+#define DEPTH DXGI_FORMAT_D16_UNORM
+#define PLANE DXGI_FORMAT_R16_UNORM
+#elif defined(BLACK_DEPTH_D24)
+#define TYPELESS DXGI_FORMAT_R24G8_TYPELESS
+#define DEPTH DXGI_FORMAT_D24_UNORM_S8_UINT
+#define PLANE DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+#elif defined(BLACK_DEPTH_D32)
+#define TYPELESS DXGI_FORMAT_R32_TYPELESS
+#define DEPTH DXGI_FORMAT_D32_FLOAT
+#define PLANE DXGI_FORMAT_R32_FLOAT
+#else
+#define TYPELESS DXGI_FORMAT_R32G8X24_TYPELESS
+#define DEPTH DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+#define PLANE DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+#endif
 #define RES(t) ((ID3D11Resource *)(t))
 #define LAYER(z, r, g, b) {{-1, 1, z, 1, r, g, b, 1}, {3, 1, z, 1, r, g, b, 1}, {-1, -3, z, 1, r, g, b, 1}}
 enum { RED, GREEN, BLUE, YELLOW, WHITE, CYAN, MAGENTA, BLACK, SIDE = 64 };
@@ -33,7 +50,7 @@ static const UINT rgba[] = {
     [GREEN] = 0xff00ff00, [BLUE] = 0xffff0000, [CYAN] = 0xffffff00,
     [WHITE] = 0xffffffff, [MAGENTA] = 0xffff00ff, [BLACK] = 0xff000000,
 #ifdef BLACK_DEPTH_SAMPLE
-    [8] = 0xff000060, 0xff000050, 0xff000080, 0xff000040, 0xff0000bf, 0xff0000ff,
+    [8] = 0xff000060, 0xff000050, 0xff000087, 0xff000040, 0xff0000bf, 0xff0000ff,
 #endif
 };
 static const BYTE strips[][8] = {
@@ -154,7 +171,7 @@ uint64_t entry(void) {
 #endif
     if (FAILED(ID3D11Device_CreateRenderTargetView(dev, RES(color), NULL, &rtv)))
         return 2;
-    desc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+    desc.Format = TYPELESS;
     desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
 #ifdef BLACK_DEPTH_SAMPLE
     desc.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
@@ -162,7 +179,7 @@ uint64_t entry(void) {
     if (ID3D11Device_CreateTexture2D(dev, &desc, NULL, &depth) != S_OK || !depth || depth == color)
         return 3;
     D3D11_DEPTH_STENCIL_VIEW_DESC view = {
-        .Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT, .ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D};
+        .Format = DEPTH, .ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D};
     if (ID3D11Device_CreateDepthStencilView(dev, RES(depth), &view, &dsv) != S_OK || !dsv)
         return 4;
     D3D11_TEXTURE2D_DESC actual;
@@ -268,22 +285,24 @@ uint64_t entry(void) {
     if (error)
         return error;
 #ifdef BLACK_DEPTH_SAMPLE
-    D3D11_SHADER_RESOURCE_VIEW_DESC sr = {.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+    D3D11_SHADER_RESOURCE_VIEW_DESC sr = {.Format = PLANE,
         .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {0, UINT32_MAX}};
     ID3D11ShaderResourceView *srv;
     required = D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE;
     if (FAILED(ID3D11Device_CheckFormatSupport(dev, sr.Format, &support)) ||
-        (support & required) != required || (support & D3D11_FORMAT_SUPPORT_RENDER_TARGET) ||
+        (support & required) != required ||
+        (PLANE != DXGI_FORMAT_R32_FLOAT && PLANE != DXGI_FORMAT_R16_UNORM &&
+         (support & D3D11_FORMAT_SUPPORT_RENDER_TARGET)) ||
         ID3D11Device_CreateShaderResourceView(dev, RES(depth), NULL, NULL) != E_INVALIDARG ||
         ID3D11Device_CreateShaderResourceView(dev, RES(depth), &sr, NULL) != S_FALSE ||
         ID3D11Device_CreateShaderResourceView(dev, RES(depth), &sr, &srv) != S_OK)
         return 50;
     ID3D11ShaderResourceView_GetDesc(srv, &sr);
-    if (sr.Format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS || sr.Texture2D.MipLevels != 1 ||
+    if (sr.Format != PLANE || sr.Texture2D.MipLevels != 1 ||
         sr.Texture2D.MostDetailedMip || sr.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D)
         return 51;
     D3D11_SHADER_RESOURCE_VIEW_DESC bad = sr;
-    bad.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    bad.Format = DEPTH;
     if (ID3D11Device_CreateShaderResourceView(dev, RES(depth), &bad, NULL) != E_INVALIDARG)
         return 52;
     static const D3D11_INPUT_ELEMENT_DESC uv[] = {
@@ -305,7 +324,7 @@ uint64_t entry(void) {
     for (UINT pass = 2; pass <= 5; ++pass) {
         if (pass == 3) {
             // Clear between reads without replacing the descriptor.
-            ID3D11DeviceContext_ClearDepthStencilView(ctx, dsv, D3D11_CLEAR_DEPTH, 0.5f, 0);
+            ID3D11DeviceContext_ClearDepthStencilView(ctx, dsv, D3D11_CLEAR_DEPTH, 0.53125f, 0);
             ID3D11DeviceContext_ClearDepthStencilView(ctx, dsv, D3D11_CLEAR_STENCIL, 0, 0xb7);
         } else if (pass == 4) {
             ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, dsv);

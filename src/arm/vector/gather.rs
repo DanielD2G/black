@@ -55,7 +55,7 @@ impl Emit {
             self.narrow(VA, 4, false);
         }
         self.add_segment(i);
-        self.scalar_read_at(i, element, 0xb860680a | size);
+        self.indexed(0xb860680a | size);
         self.emit(0xb900010a | size);
         self.emit(0xb90000ff | size);
         self.words[skip] = 0xb400000a | (((self.words.len() - skip) as u32) << 5);

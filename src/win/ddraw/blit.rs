@@ -38,7 +38,7 @@ impl Region {
         self.start + (self.height - 1) * self.pitch + self.line()
     }
 
-    fn fill(self, mem: &mut [u8], color: u32) {
+    fn fill(self, mem: &mut crate::pe::arena::Arena, color: u32) {
         let bytes = self.format.bytes();
         let line = self.line();
         let dst = &mut mem[self.start..self.end()];
@@ -62,7 +62,7 @@ impl Region {
         }
     }
 
-    fn copy(self, src: Self, mem: &mut [u8]) {
+    fn copy(self, src: Self, mem: &mut crate::pe::arena::Arena) {
         let n = self.line();
         if self.pitch == n && src.pitch == n {
             mem.copy_within(src.start..src.end(), self.start);
@@ -153,7 +153,7 @@ impl Target<'_> {
 impl Effects {
     fn transform(
         &self,
-        mem: &mut [u8],
+        mem: &mut crate::pe::arena::Arena,
         src: Region,
         target: Target<'_>,
         palette: Option<&Palette>,

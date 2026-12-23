@@ -89,6 +89,75 @@ pub(in crate::win::d3d11) fn describe(img: &mut Image, addr: u64, words: &[u32])
     Ok(())
 }
 
+impl Graphics {
+    pub(super) fn release_material11(&mut self, ptr: u64) -> Result<u64> {
+        let objects = &mut self.material.objects;
+        let obj = objects.get_mut(&ptr).ok_or("D3D11 material release")?;
+        obj.refs -= 1;
+        if obj.refs != 0 {
+            return Ok(u64::from(obj.refs));
+        }
+        let obj = objects.remove(&ptr).unwrap();
+        let target = self.material.target_reads.remove(&ptr).is_some();
+        let borrowed = if target {
+            obj.id == u32::MAX
+        } else {
+            matches!(obj.kind, View { texture, .. }
+                if objects.get(&texture).is_some_and(|o| o.id == obj.id))
+        };
+        let owned_id = if obj.id == buffer::ID {
+            self.material.buffer_objects -= 1;
+            if let ShaderBuffer([size, ..]) = obj.kind {
+                self.material.buffer_bytes -= size;
+            }
+            self.material.structured.remove(&ptr).map(|(id, _)| id)
+        } else if let Staging { layout, .. } = obj.kind {
+            self.release_stage11(ptr, layout)?;
+            None
+        } else {
+            (!borrowed).then_some(obj.id)
+        };
+        if let Some(id) = owned_id {
+            #[cfg(feature = "lab")]
+            let local = if let Some(client) = self.draw.remote.as_mut() {
+                client.record(display::RELEASE, &[id], &[])?;
+                false
+            } else {
+                true
+            };
+            #[cfg(not(feature = "lab"))]
+            let local = true;
+            if local {
+                check(
+                    unsafe { black_gpu_material_release(self.raw, id) },
+                    "material release",
+                )?;
+            }
+            self.material.free_ids.push(id);
+        }
+        if obj.mapped && obj.id != buffer::ID {
+            self.material.mapped -= 1;
+        }
+        if !self.metadata.is_empty() {
+            self.metadata.retain(|&(key, _), _| key != ptr);
+        }
+        if obj.mapping != 0 {
+            self.trash.push(obj.mapping);
+        }
+        self.trash.push(ptr);
+        if target {
+            self.release_target11(false)?;
+        } else if let View { texture, .. } = obj.kind {
+            if self.geometry.contains(texture) {
+                self.release_geometry11(texture)?;
+            } else {
+                self.release_material11(texture)?;
+            }
+        }
+        Ok(0)
+    }
+}
+
 impl System {
     pub(super) fn add_material11(&mut self, img: &mut Image, obj: Object, out: u64) -> Result<u64> {
         let table = match obj.kind {
@@ -135,68 +204,6 @@ impl System {
         Ok(ptr)
     }
 
-    pub(super) fn release_material11(&mut self, ptr: u64) -> Result<u64> {
-        let objects = &mut self.gpu.material.objects;
-        let obj = objects.get_mut(&ptr).ok_or("D3D11 material release")?;
-        obj.refs -= 1;
-        if obj.refs != 0 {
-            return Ok(u64::from(obj.refs));
-        }
-        let obj = objects.remove(&ptr).unwrap();
-        let target = self.gpu.material.target_reads.remove(&ptr).is_some();
-        let borrowed = if target {
-            obj.id == u32::MAX
-        } else {
-            matches!(obj.kind, View { texture, .. } if objects[&texture].id == obj.id)
-        };
-        let owned_id = if obj.id == buffer::ID {
-            self.gpu.material.buffer_objects -= 1;
-            if let ShaderBuffer([size, ..]) = obj.kind {
-                self.gpu.material.buffer_bytes -= size;
-            }
-            self.gpu.material.structured.remove(&ptr).map(|(id, _)| id)
-        } else if let Staging { layout, .. } = obj.kind {
-            self.release_stage11(ptr, layout)?;
-            None
-        } else {
-            (!borrowed).then_some(obj.id)
-        };
-        if let Some(id) = owned_id {
-            #[cfg(feature = "lab")]
-            let local = if let Some(client) = self.gpu.draw.remote.as_mut() {
-                client.record(display::RELEASE, &[id], &[])?;
-                false
-            } else {
-                true
-            };
-            #[cfg(not(feature = "lab"))]
-            let local = true;
-            if local {
-                check(
-                    unsafe { black_gpu_material_release(self.gpu.raw, id) },
-                    "material release",
-                )?;
-            }
-            self.gpu.material.free_ids.push(id);
-        }
-        if obj.mapped && obj.id != buffer::ID {
-            self.gpu.material.mapped -= 1;
-        }
-        if !self.gpu.metadata.is_empty() {
-            self.gpu.metadata.retain(|&(key, _), _| key != ptr);
-        }
-        if obj.mapping != 0 {
-            self.free(obj.mapping);
-        }
-        self.free(ptr);
-        if target {
-            self.release_target11(false)?;
-        } else if let View { texture, .. } = obj.kind {
-            self.release_material11(texture)?;
-        }
-        Ok(0)
-    }
-
     pub(in crate::win::d3d11) fn material_object11(
         &mut self,
         method: &str,
@@ -221,7 +228,7 @@ impl System {
                 m.retain(this)?;
             }
             "AddRef" => return m.retain(this),
-            "Release" => return self.release_material11(this),
+            "Release" => return self.gpu.release_material11(this),
             "GetType" => describe(img, b, &[o.dimension()])?,
             "SetEvictionPriority" => o.priority = b as u32,
             "GetEvictionPriority" => return Ok(o.priority.into()),
@@ -232,6 +239,8 @@ impl System {
                 img.put64(b, texture)?;
                 if texture == self.gpu.target {
                     self.gpu.target_refs.retain(false)?;
+                } else if self.gpu.geometry.contains(texture) {
+                    self.gpu.geometry.retain(texture)?;
                 } else {
                     m.retain(texture)?;
                 }

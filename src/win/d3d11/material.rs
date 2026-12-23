@@ -1,8 +1,10 @@
 use super::dxbc::{BUFFER_BASE, Binding, SAMPLER_BASE, STAGE_SLOTS};
 use super::*;
-use std::collections::HashMap;
+use crate::hash::Numbers;
+use std::fmt::Write as _;
 
 mod attachment;
+pub(super) use attachment::DepthFormat;
 mod buffer;
 #[cfg(feature = "lab")]
 pub(in crate::win::d3d11) mod display;
@@ -13,6 +15,10 @@ const CS_OFFSET: usize = 2 * STAGE_SLOTS as usize;
 const UAV_OFFSET: usize = CS_OFFSET + STAGE_SLOTS as usize;
 const OM_OFFSET: usize = UAV_OFFSET + 8;
 const SLOT_COUNT: usize = OM_OFFSET + 8;
+
+/// Array and volume views as `Binding::layers` stores them.
+const ARRAY_VIEW: u32 = u32::MAX;
+const VOLUME_VIEW: u32 = u32::MAX - 1;
 
 fn graphics_uniform(b: &Binding) -> bool {
     b.number < 2 * STAGE_SLOTS
@@ -96,6 +102,7 @@ unsafe extern "C" {
     ) -> i32;
     fn black_gpu_material_release(gpu: *mut c_void, id: u32) -> i32;
     fn black_gpu_bind(gpu: *mut c_void, ids: *const u32, count: u32) -> i32;
+    fn black_gpu_fill_view11(gpu: *mut c_void, id: u32) -> i32;
 }
 
 #[derive(Clone, Copy)]
@@ -157,13 +164,13 @@ enum Upload {
 }
 
 impl Upload {
-    fn source(&self, img: &Image, index: u32) -> Result<(u64, u32, u32)> {
+    fn source(&self, img: &dyn d3d12::Guest, index: u32) -> Result<(u64, u32, u32)> {
         let (data, pitch, slice) = match *self {
             Self::Initial(base) => {
                 let addr = base
                     .checked_add(u64::from(index) * 16)
                     .ok_or("D3D11 subresource pointer")?;
-                let [lo, hi, pitch, slice] = words(img, addr)?;
+                let [lo, hi, pitch, slice] = d3d12::words(img, addr)?;
                 (u64::from(lo) | u64::from(hi) << 32, pitch, slice)
             }
             Self::Update {
@@ -189,7 +196,7 @@ impl Object {
     fn upload(
         &self,
         raw: *mut c_void,
-        img: &Image,
+        img: &dyn d3d12::Guest,
         upload: Upload,
         #[cfg(feature = "lab")] mut remote: Option<&mut lab::Client>,
     ) -> Result<()> {
@@ -207,19 +214,13 @@ impl Object {
                     return Err("D3D11 uniform update range".into());
                 }
                 let (data, _, _) = upload.source(img, 0)?;
-                let start = img.offset(data, size as usize)?;
+                let source = img.bytes(data, size as usize)?;
                 #[cfg(feature = "lab")]
                 if let Some(client) = remote {
-                    return client.record(
-                        display::CONSTANTS,
-                        &[self.id],
-                        &img.mem[start..start + size as usize],
-                    );
+                    return client.record(display::CONSTANTS, &[self.id], source);
                 }
                 check(
-                    unsafe {
-                        black_gpu_constants(raw, self.id, img.mem[start..].as_ptr(), size as usize)
-                    },
+                    unsafe { black_gpu_constants(raw, self.id, source.as_ptr(), source.len()) },
                     "constant upload",
                 )
             }
@@ -255,11 +256,11 @@ impl Object {
                         let mut h = (height >> (mip + i)).max(1);
                         let slices = (depth >> (mip + i)).max(1);
                         if region != 0 && depth != 0 {
-                            if words::<6>(img, region)? != [0, 0, 0, w, h, slices] {
+                            if d3d12::words::<6>(img, region)? != [0, 0, 0, w, h, slices] {
                                 return Err("D3D11 partial volume upload".into());
                             }
                         } else if region != 0 {
-                            let [x, y, 0, right, bottom, 1] = words(img, region)? else {
+                            let [x, y, 0, right, bottom, 1] = d3d12::words(img, region)? else {
                                 return Err("D3D11 texture depth".into());
                             };
                             if right <= x || bottom <= y {
@@ -288,7 +289,7 @@ impl Object {
                         } else {
                             0
                         };
-                        let start = img.offset(data, size)?;
+                        let source = img.bytes(data, size)?;
                         #[cfg(feature = "lab")]
                         if let Some(client) = remote.as_deref_mut() {
                             display::send_pixels(
@@ -298,12 +299,12 @@ impl Object {
                                 rect,
                                 row,
                                 [pitch, gap],
-                                &img.mem[start..start + size],
+                                source,
                             )?;
                             continue;
                         }
                         sources[i as usize] = Pixels {
-                            data: img.mem[start..].as_ptr(),
+                            data: source.as_ptr(),
                             size,
                             pitch,
                             slice: gap,
@@ -342,14 +343,17 @@ impl Object {
 pub(super) struct Material {
     buffer_bytes: u32,
     buffer_objects: u32,
-    structured: HashMap<u64, (u32, u64)>,
+    structured: Numbers<u64, (u32, u64)>,
     attachments: attachment::Attachments,
-    objects: HashMap<u64, Object>,
-    target_reads: HashMap<u64, bool>,
-    readback: HashMap<(u64, u32), staging::Readback>,
+    objects: Numbers<u64, Object>,
+    target_reads: Numbers<u64, bool>,
+    readback: Numbers<(u64, u32), staging::Readback>,
     pub tables: [u64; 3],
     next: u32,
-    zero_constants: Option<u32>,
+    /// Objects that stand for empty slots, by descriptor type.
+    nulls: Numbers<(u32, u32), u32>,
+    /// Comparison samplers without the comparison, by their description.
+    plain: Numbers<[u32; 13], u32>,
     free_ids: Vec<u32>,
     bound: [u64; SLOT_COUNT],
     slots: [u32; SLOT_COUNT],
@@ -363,14 +367,15 @@ impl Default for Material {
         Self {
             buffer_bytes: 0,
             buffer_objects: 0,
-            structured: HashMap::new(),
-            objects: HashMap::new(),
-            readback: HashMap::new(),
-            target_reads: HashMap::new(),
+            structured: Numbers::default(),
+            objects: Numbers::default(),
+            readback: Numbers::default(),
+            target_reads: Numbers::default(),
             attachments: Default::default(),
             tables: [0; 3],
             next: 0,
-            zero_constants: None,
+            nulls: Numbers::default(),
+            plain: Numbers::default(),
             free_ids: Vec::new(),
             bound: [0; SLOT_COUNT],
             slots: [u32::MAX; SLOT_COUNT],
@@ -476,7 +481,7 @@ impl Kind {
                     _,
                     bind @ (8 | 0x80 | 0x88),
                     0,
-                    buffer::STRUCTURED,
+                    buffer::STRUCTURED | buffer::RAW,
                     stride,
                 ],
             ) => unsafe { black_gpu_structured11(raw, id, size, stride, bind) },
@@ -508,6 +513,32 @@ impl Kind {
 }
 
 impl Material {
+    /// Maps a dynamic buffer that already has guest memory. `None` leaves
+    /// every other case, and every error, to the dispatcher.
+    pub(super) fn remap11(&mut self, ptr: u64, mode: u32) -> Option<(u64, u32)> {
+        let object = self
+            .objects
+            .get_mut(&ptr)
+            .filter(|o| !o.mapped && o.mapping != 0)?;
+        let size = match object.kind {
+            Uniform(size) if object.usage == 2 && mode == 4 => {
+                self.mapped += 1;
+                size
+            }
+            ShaderBuffer([size, 2, ..]) if matches!(mode, 2 | 4) => size,
+            _ => return None,
+        };
+        object.mapped = true;
+        Some((object.mapping, size))
+    }
+
+    /// Whether `ptr` is a buffer that `unmap_material11` can unmap.
+    pub(super) fn mapped_buffer(&self, ptr: u64) -> bool {
+        self.objects
+            .get(&ptr)
+            .is_some_and(|o| o.mapped && matches!(o.kind, Uniform(_) | ShaderBuffer(_)))
+    }
+
     fn commit_id(&mut self) {
         if self.free_ids.pop().is_none() {
             self.next += 1;
@@ -526,7 +557,14 @@ impl Material {
         self.dirty = true;
     }
 
-    pub(super) fn compute_ids(&self, bindings: &[Binding], ids: &mut [u32; 64]) -> Result<()> {
+    pub(super) fn compute_ids(
+        &mut self,
+        raw: *mut c_void,
+        img: &dyn d3d12::Guest,
+        bindings: &[Binding],
+        ids: &mut [u32; 64],
+        #[cfg(feature = "lab")] mut remote: Option<&mut lab::Client>,
+    ) -> Result<()> {
         if bindings.len() > ids.len() || self.mapped != 0 {
             return Err("D3D11 excessive descriptors or mapped compute constants".into());
         }
@@ -536,12 +574,31 @@ impl Material {
                 .get(slot)
                 .ok_or("D3D11 compute descriptor index")?;
             if *id == u32::MAX {
-                return Err(format!("unbound D3D11 compute descriptor {slot}"));
-            }
-            if *id == buffer::ID {
-                return Err(format!(
-                    "unsupported D3D11 raw/structured buffer compute access at slot {slot}"
-                ));
+                if b.number >= STAGE_SLOTS {
+                    return Err(format!("unbound D3D11 compute descriptor {slot}"));
+                }
+                *id = self.null_object(
+                    raw,
+                    b,
+                    false,
+                    #[cfg(feature = "lab")]
+                    remote.as_deref_mut(),
+                )?;
+            } else if *id == buffer::ID {
+                if b.layers != Binding::RAW {
+                    return Err(format!(
+                        "D3D11 compute shader reads the buffer at slot {slot} as an image"
+                    ));
+                }
+                *id = self.prepare_buffer(
+                    raw,
+                    img,
+                    b.vectors,
+                    self.bound[CS_OFFSET + slot],
+                    b.number >= STAGE_SLOTS,
+                    #[cfg(feature = "lab")]
+                    remote.as_deref_mut(),
+                )?;
             }
         }
         Ok(())
@@ -558,32 +615,184 @@ impl Material {
         )
     }
 
+    /// A comparison against an empty slot fails. The depth that makes it fail
+    /// is the far one when the bound sampler passes nearer or equal values.
+    fn passes_near(&self, bindings: &[Binding]) -> bool {
+        bindings.iter().any(|b| {
+            b.layers == Binding::COMPARISON
+                && (SAMPLER_BASE..BUFFER_BASE).contains(&(b.number % STAGE_SLOTS))
+                && matches!(
+                    self.objects
+                        .get(&self.bound[b.number as usize])
+                        .map(|o| o.kind),
+                    Some(Sampler([_, _, _, _, _, _, 5 | 7, ..]))
+                )
+        })
+    }
+
+    /// The object an empty slot reads from: zeros for textures and buffers,
+    /// the default state for samplers.
     #[cold]
-    fn zero_buffer(
+    fn null_object(
         &mut self,
         raw: *mut c_void,
-        #[cfg(feature = "lab")] remote: Option<&mut lab::Client>,
+        b: &Binding,
+        far: bool,
+        #[cfg(feature = "lab")] mut remote: Option<&mut lab::Client>,
     ) -> Result<u32> {
+        let missing = || format!("unbound D3D11 descriptor {} type={:#x}", b.number, b.layers);
+        let slot = b.number % STAGE_SLOTS;
+        let sampled = slot < SAMPLER_BASE && b.number < 2 * STAGE_SLOTS;
+        let texture = |depth, layers, misc| Texture {
+            samples: 1,
+            width: 1,
+            height: 1,
+            depth,
+            format: 28,
+            levels: 1,
+            layers,
+            bind: 8,
+            misc,
+            block: TexelBlock { bytes: 4, dim: 1 },
+        };
+        let (key, kind) = match b.layers {
+            0 if graphics_uniform(b) => ((0, 0), Uniform(65536)),
+            Binding::RAW if sampled && b.vectors <= 512 => {
+                let stride = b.vectors * 4;
+                let desc = if stride == 0 {
+                    [4, 1, 8, 0, buffer::RAW, 0]
+                } else {
+                    [stride, 1, 8, 0, buffer::STRUCTURED, stride]
+                };
+                ((b.layers, stride), ShaderBuffer(desc))
+            }
+            1 if sampled && b.vectors == 0 => ((1, 0), texture(0, 1, 0)),
+            6 if sampled => ((6, 0), texture(0, 6, 4)),
+            ARRAY_VIEW if sampled => ((ARRAY_VIEW, 0), texture(0, 2, 0)),
+            VOLUME_VIEW if sampled => ((VOLUME_VIEW, 0), texture(1, 1, 0)),
+            layers @ (0 | Binding::COMPARISON)
+                if (SAMPLER_BASE..BUFFER_BASE).contains(&slot) && b.vectors == 0 =>
+            {
+                let [filter, option] = if layers == 0 { [0x15, 1] } else { [0x95, 1] };
+                let lod = [f32::MIN.to_bits(), f32::MAX.to_bits()];
+                let compare = if layers == 0 { 0 } else { option };
+                let desc = [filter, 3, 3, 3, 0, 1, compare, 0, 0, 0, 0, lod[0], lod[1]];
+                ((2, filter), Sampler(desc))
+            }
+            Binding::COMPARISON | Binding::CUBE_COMPARISON if sampled => {
+                let cube = b.layers == Binding::CUBE_COMPARISON;
+                let mut depth = texture(0, if cube { 6 } else { 1 }, if cube { 4 } else { 0 });
+                if let Texture {
+                    format,
+                    bind,
+                    block,
+                    ..
+                } = &mut depth
+                {
+                    (*format, *bind, block.bytes) = (19, 0x48, 8);
+                }
+                ((b.layers, u32::from(far)), depth)
+            }
+            _ => return Err(missing()),
+        };
+        if let Some(&id) = self.nulls.get(&key) {
+            return Ok(id);
+        }
+        if key != (0, 0) && std::env::var_os("BLACK_GUEST_DEBUG").is_some() {
+            eprintln!(
+                "compat D3D11 null descriptor number={} type={key:x?}",
+                b.number
+            );
+        }
         #[cfg(feature = "lab")]
         let local = remote.is_none();
         #[cfg(not(feature = "lab"))]
         let local = true;
         if local && raw.is_null() {
-            return Err("missing D3D11 device for null constants".into());
+            return Err(missing());
         }
         let id = self.free_ids.last().copied().unwrap_or(self.next);
         check(
-            Uniform(65536).create(
+            kind.create(
                 raw,
                 id,
                 0,
                 #[cfg(feature = "lab")]
-                remote,
+                remote.as_deref_mut(),
             )?,
-            "zero constant buffer",
+            "null descriptor",
         )?;
         self.commit_id();
-        self.zero_constants = Some(id);
+        if let ShaderBuffer([size, ..]) = kind {
+            let zero = [0u8; 2048];
+            let zero = &zero[..size as usize];
+            #[cfg(feature = "lab")]
+            if let Some(client) = remote.as_deref_mut() {
+                client.record(display::CONSTANTS, &[id], zero)?;
+            }
+            if local {
+                check(
+                    unsafe { black_gpu_constants(raw, id, zero.as_ptr(), zero.len()) },
+                    "null buffer upload",
+                )?;
+            }
+        }
+        if let Texture {
+            layers, bind: 0x48, ..
+        } = kind
+        {
+            let depth = if far { 1f32 } else { 0. };
+            for face in 0..layers {
+                #[cfg(feature = "lab")]
+                if let Some(client) = remote.as_deref_mut() {
+                    let args = [id, 3, depth.to_bits(), 0, face];
+                    client.record(
+                        display::CLEAR_DEPTH,
+                        &args[..4 + usize::from(face != 0)],
+                        &[],
+                    )?;
+                    continue;
+                }
+                check(
+                    unsafe { attachment::black_gpu_clear_depth11(raw, id, 3, depth, 0, face) },
+                    "null depth clear",
+                )?;
+            }
+            let view = self.free_ids.last().copied().unwrap_or(self.next);
+            attachment::srv(
+                raw,
+                view,
+                id,
+                21,
+                true,
+                #[cfg(feature = "lab")]
+                remote,
+            )?;
+            self.commit_id();
+            self.nulls.insert(key, view);
+            return Ok(view);
+        }
+        if let Texture { layers, .. } = kind {
+            let zero = [0u8; 4];
+            for layer in 0..layers {
+                #[cfg(feature = "lab")]
+                if let Some(client) = remote.as_deref_mut() {
+                    display::send_pixels(client, id, layer, [0; 4], 4, [4, 0], &zero)?;
+                    continue;
+                }
+                let source = Pixels {
+                    data: zero.as_ptr(),
+                    size: 4,
+                    pitch: 4,
+                    slice: 0,
+                };
+                check(
+                    unsafe { black_gpu_pixels(raw, id, layer, 1, std::ptr::null(), &source) },
+                    "null texture upload",
+                )?;
+            }
+        }
+        self.nulls.insert(key, id);
         Ok(id)
     }
 
@@ -611,17 +820,13 @@ impl Material {
             };
             *dest = self.slots[slot];
             if *dest == u32::MAX {
-                if !graphics_uniform(b) {
-                    return Err(format!("unbound D3D11 descriptor {}", b.number));
-                }
-                *dest = match self.zero_constants {
-                    Some(id) => id,
-                    None => self.zero_buffer(
-                        raw,
-                        #[cfg(feature = "lab")]
-                        remote.as_deref_mut(),
-                    )?,
-                };
+                *dest = self.null_object(
+                    raw,
+                    b,
+                    self.passes_near(bindings),
+                    #[cfg(feature = "lab")]
+                    remote.as_deref_mut(),
+                )?;
                 continue;
             }
             if *dest == buffer::ID {
@@ -658,39 +863,188 @@ impl Material {
             #[cfg(feature = "lab")]
             None,
         )?;
-        check(
-            unsafe { black_gpu_bind(raw, ids.as_ptr(), bindings.len() as u32) },
-            "descriptor set",
-        )?;
+        let mut code = unsafe { black_gpu_bind(raw, ids.as_ptr(), bindings.len() as u32) };
+        if code != 0 && self.complete(raw, bindings, &mut ids)? {
+            code = unsafe { black_gpu_bind(raw, ids.as_ptr(), bindings.len() as u32) };
+        }
+        if code != 0 {
+            return Err(format!(
+                "Vulkan descriptor set returned {code}: {}",
+                self.describe(bindings, &ids)
+            ));
+        }
         self.dirty = false;
         Ok(())
     }
-}
 
-impl System {
-    pub(super) fn clear_material11(&mut self) -> Result<()> {
-        if self.gpu.material.objects.is_empty() {
-            return Ok(());
-        }
-        self.gpu.material.slots.fill(u32::MAX);
-        self.gpu.material.sampled.fill(0);
-        for i in 0..self.gpu.material.bound.len() {
-            let old = std::mem::take(&mut self.gpu.material.bound[i]);
-            if old != 0 {
-                self.release_material11(old)?;
+    /// Supplies what D3D11 lets a program leave out and Vulkan does not. Texels
+    /// that nobody wrote become zeros. A plain sampler where the shader compares,
+    /// or the reverse, becomes the default state of the declared kind.
+    #[cold]
+    fn complete(
+        &mut self,
+        raw: *mut c_void,
+        bindings: &[Binding],
+        ids: &mut [u32; 64],
+    ) -> Result<bool> {
+        let mut changed = false;
+        for (id, b) in ids.iter_mut().zip(bindings) {
+            let index = b.number as usize;
+            let slot = b.number % STAGE_SLOTS;
+            if index >= CS_OFFSET || slot >= BUFFER_BASE {
+                continue;
+            }
+            if slot < SAMPLER_BASE {
+                match unsafe { black_gpu_fill_view11(raw, *id) } {
+                    0 => {}
+                    1 => changed = true,
+                    code => check(code, "fill unwritten texture")?,
+                }
+                continue;
+            }
+            let Some(Sampler(desc)) = self.objects.get(&self.bound[index]).map(|o| o.kind) else {
+                continue;
+            };
+            let compares = desc[0] & 0x80 != 0;
+            if compares && b.layers != Binding::COMPARISON {
+                *id = self.plain_sampler(raw, desc)?;
+                changed = true;
+            } else if !compares && b.layers == Binding::COMPARISON {
+                *id = self.null_object(
+                    raw,
+                    b,
+                    false,
+                    #[cfg(feature = "lab")]
+                    None,
+                )?;
+                changed = true;
             }
         }
-        self.gpu.material.dirty = true;
+        Ok(changed)
+    }
+
+    /// The filter and addressing of a comparison sampler, for a shader that only samples.
+    fn plain_sampler(&mut self, raw: *mut c_void, mut desc: [u32; 13]) -> Result<u32> {
+        desc[0] &= !0x80;
+        desc[6] = 0;
+        if let Some(&id) = self.plain.get(&desc) {
+            return Ok(id);
+        }
+        let id = self.free_ids.last().copied().unwrap_or(self.next);
+        let status = Sampler(desc).create(
+            raw,
+            id,
+            0,
+            #[cfg(feature = "lab")]
+            None,
+        )?;
+        check(status, "sampler without comparison")?;
+        self.commit_id();
+        self.plain.insert(desc, id);
+        Ok(id)
+    }
+
+    #[cold]
+    pub(super) fn about(&self, ptr: u64) -> String {
+        match self.objects.get(&ptr).map(|o| o.kind) {
+            Some(Texture {
+                samples,
+                width,
+                height,
+                depth,
+                format,
+                levels,
+                layers,
+                bind,
+                misc,
+                ..
+            }) => format!(
+                "texture {width}x{height}x{depth} format={format} mips={levels} layers={layers} samples={samples} bind={bind:#x} misc={misc:#x}"
+            ),
+            Some(ShaderBuffer(desc)) => format!("buffer {desc:x?}"),
+            Some(_) => "other object".into(),
+            None => "unknown resource".into(),
+        }
+    }
+
+    #[cold]
+    fn describe(&self, bindings: &[Binding], ids: &[u32; 64]) -> String {
+        let mut text = String::new();
+        for (id, b) in ids.iter().zip(bindings) {
+            let bound = self.bound.get(b.number as usize).copied().unwrap_or(0);
+            let _ = write!(text, "[{} {:#x}/{} id={id} ", b.number, b.layers, b.vectors);
+            let _ = match self.objects.get(&bound).map(|o| o.kind) {
+                None => write!(text, "empty]"),
+                Some(Uniform(size)) => write!(text, "uniform {size}]"),
+                Some(Sampler([filter, ..])) => write!(text, "sampler {filter:#x}]"),
+                Some(ShaderBuffer(desc)) => write!(text, "buffer {desc:x?}]"),
+                Some(Staging { .. }) => write!(text, "staging]"),
+                Some(Texture { format, bind, .. }) => {
+                    write!(text, "texture format={format} bind={bind:#x}]")
+                }
+                Some(View {
+                    texture,
+                    dimension,
+                    format,
+                    base,
+                    count,
+                    layer_count,
+                    ..
+                }) => {
+                    let source = self.objects.get(&texture).map(|o| o.kind);
+                    let bind = match source {
+                        Some(Texture { bind, .. }) => bind,
+                        _ => 0,
+                    };
+                    write!(
+                        text,
+                        "view dim={dimension} format={format} mips={base}+{count} layers={layer_count} bind={bind:#x}]"
+                    )
+                }
+            };
+        }
+        text
+    }
+}
+
+impl Graphics {
+    pub(super) fn unmap_material11(&mut self, ptr: u64, img: &dyn d3d12::Guest) -> Result<()> {
+        let m = &mut self.material;
+        let object = m
+            .objects
+            .get_mut(&ptr)
+            .filter(|o| o.mapped)
+            .ok_or("D3D11 buffer not mapped")?;
+        if object.id == buffer::ID {
+            object.mapped = false;
+            object.version += 1;
+            return Ok(());
+        }
+        object.upload(
+            self.raw,
+            img,
+            Upload::Update {
+                level: 0,
+                region: 0,
+                data: object.mapping,
+                pitch: 0,
+                slice: 0,
+            },
+            #[cfg(feature = "lab")]
+            self.draw.remote.as_deref_mut(),
+        )?;
+        object.mapped = false;
+        m.mapped -= 1;
         Ok(())
     }
 
     fn unbind_sampled11(&mut self, output: Kind) -> Result<()> {
-        for (stage, mut mask) in self.gpu.material.sampled.into_iter().enumerate() {
+        for (stage, mut mask) in self.material.sampled.into_iter().enumerate() {
             while mask != 0 {
                 let index = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let slot = stage * STAGE_SLOTS as usize + index;
-                let m = &mut self.gpu.material;
+                let m = &mut self.material;
                 let ptr = m.bound[slot];
                 if output.overlaps(&m.objects[&ptr].kind) {
                     m.sampled[stage] &= !(1u128 << index);
@@ -706,7 +1060,7 @@ impl System {
 
     pub(super) fn set_pixel_uavs11(
         &mut self,
-        img: &Image,
+        img: &dyn d3d12::Guest,
         colors: usize,
         start: u32,
         count: u32,
@@ -721,15 +1075,14 @@ impl System {
         let mut list = [[0; 8]; 8];
         if count != 0 {
             let size = count as usize * 8;
-            let p = img.offset(ptr, size)?;
             list[start as usize..(start + count) as usize]
-                .copy_from_slice(img.mem[p..p + size].as_chunks::<8>().0);
+                .copy_from_slice(img.bytes(ptr, size)?.as_chunks::<8>().0);
         }
         self.set_unordered11(OM_OFFSET, 0, &list)
     }
 
     fn set_unordered11(&mut self, offset: usize, start: usize, list: &[[u8; 8]]) -> Result<()> {
-        let m = &mut self.gpu.material;
+        let m = &mut self.material;
         let old = &m.bound[offset..offset + 8];
         let mut next = [0; 8];
         next.copy_from_slice(old);
@@ -788,7 +1141,7 @@ impl System {
             }
         }
         for (i, &ptr) in next.iter().enumerate().take(end).skip(start) {
-            let m = &mut self.gpu.material;
+            let m = &mut self.material;
             let slot = offset + i;
             let old = std::mem::replace(&mut m.bound[slot], ptr);
             if old == ptr {
@@ -805,7 +1158,7 @@ impl System {
                     OM_OFFSET
                 };
                 for j in other..other + 8 {
-                    let m = &mut self.gpu.material;
+                    let m = &mut self.material;
                     let alias = m.bound[j];
                     if alias != 0 && kind.overlaps(&m.objects[&alias].kind) {
                         m.bound[j] = 0;
@@ -825,46 +1178,44 @@ impl System {
         Ok(())
     }
 
-    fn set_material11(
+    pub(super) fn set_material11(
         &mut self,
-        img: &Image,
-        method: &str,
+        img: &dyn d3d12::Guest,
+        method: Method,
         start: u32,
         count: u32,
         ptr: u64,
     ) -> Result<()> {
-        let (base, limit) = match &method[2..] {
-            "SetShaderResources" => (0, 128),
-            "SetSamplers" => (SAMPLER_BASE, 16),
-            "SetConstantBuffers" => (BUFFER_BASE, 14),
-            "SetUnorderedAccessViews" => (STAGE_SLOTS, 8),
+        let (stage, base, limit) = match method {
+            Method::VSSetShaderResources => (0, 0, 128),
+            Method::PSSetShaderResources => (1, 0, 128),
+            Method::CSSetShaderResources => (2, 0, 128),
+            Method::VSSetSamplers => (0, SAMPLER_BASE, 16),
+            Method::PSSetSamplers => (1, SAMPLER_BASE, 16),
+            Method::CSSetSamplers => (2, SAMPLER_BASE, 16),
+            Method::VSSetConstantBuffers => (0, BUFFER_BASE, 14),
+            Method::PSSetConstantBuffers => (1, BUFFER_BASE, 14),
+            Method::CSSetConstantBuffers => (2, BUFFER_BASE, 14),
+            Method::CSSetUnorderedAccessViews => (2, STAGE_SLOTS, 8),
             _ => return Err("D3D11 binding method".into()),
         };
         if start > limit || count > limit - start || (count != 0 && ptr == 0) {
             return Err("D3D11 binding range".into());
         }
-        let stage = match &method[..2] {
-            "PS" => 1,
-            "CS" => 2,
-            _ => 0,
-        };
         if count == 0 {
             return Ok(());
         }
         let size = count as usize * 8;
-        let p = img.offset(ptr, size)?;
-        let list = img.mem[p..p + size].as_chunks::<8>().0;
+        let list = img.bytes(ptr, size)?.as_chunks::<8>().0;
         if base == STAGE_SLOTS {
             return self.set_unordered11(UAV_OFFSET, start as usize, list);
         }
         for (i, bytes) in list.iter().enumerate() {
             let mut object = u64::from_le_bytes(*bytes);
             let slot = stage * STAGE_SLOTS as usize + (base + start) as usize + i;
-            let m = &mut self.gpu.material;
+            let m = &mut self.material;
             let old = m.bound[slot];
-            if base == 0
-                && object != 0
-                && m.conflicts_with_output(object, self.gpu.draw.render_target)
+            if base == 0 && object != 0 && m.conflicts_with_output(object, self.draw.render_target)
             {
                 object = 0;
             }
@@ -924,6 +1275,22 @@ impl System {
                 self.release_material11(old)?;
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn clear_material11(&mut self) -> Result<()> {
+        if self.material.objects.is_empty() {
+            return Ok(());
+        }
+        self.material.slots.fill(u32::MAX);
+        self.material.sampled.fill(0);
+        for i in 0..self.material.bound.len() {
+            let old = std::mem::take(&mut self.material.bound[i]);
+            if old != 0 {
+                self.release_material11(old)?;
+            }
+        }
+        self.material.dirty = true;
         Ok(())
     }
 }
@@ -1092,6 +1459,10 @@ impl System {
                 )
             }
             "CreateShaderResourceView" | "CreateUnorderedAccessView" if device => {
+                let unordered = method == "CreateUnorderedAccessView";
+                if self.gpu.geometry.contains(b) {
+                    return self.geometry_view11(img, b, c, d, unordered);
+                }
                 if let Some(obj) = m.objects.get(&b)
                     && matches!(obj.kind, ShaderBuffer(_))
                 {
@@ -1275,21 +1646,6 @@ impl System {
                 }
                 (Uniform(size), usage, c, d)
             }
-            "CSSetShaderResources"
-            | "CSSetUnorderedAccessViews"
-            | "CSSetSamplers"
-            | "CSSetConstantBuffers"
-            | "VSSetConstantBuffers"
-            | "PSSetConstantBuffers"
-            | "VSSetShaderResources"
-            | "PSSetShaderResources"
-            | "VSSetSamplers"
-            | "PSSetSamplers"
-                if ctx =>
-            {
-                self.set_material11(img, method, b as u32, c as u32, d)?;
-                return Ok(0);
-            }
             "UpdateSubresource" if ctx => {
                 let object = m.objects.get(&b).ok_or("D3D11 update resource")?;
                 if matches!(
@@ -1372,26 +1728,7 @@ impl System {
                 return Ok(0);
             }
             "Unmap" if ctx && c as u32 == 0 => {
-                let object = m
-                    .objects
-                    .get_mut(&b)
-                    .filter(|o| o.mapped)
-                    .ok_or("D3D11 buffer not mapped")?;
-                object.upload(
-                    raw,
-                    img,
-                    Upload::Update {
-                        level: 0,
-                        region: 0,
-                        data: object.mapping,
-                        pitch: 0,
-                        slice: 0,
-                    },
-                    #[cfg(feature = "lab")]
-                    self.gpu.draw.remote.as_deref_mut(),
-                )?;
-                object.mapped = false;
-                m.mapped -= 1;
+                self.gpu.unmap_material11(b, img)?;
                 return Ok(0);
             }
             _ => return Err(format!("unsupported D3D11 material call {method}")),
@@ -1451,8 +1788,8 @@ mod tests {
             ..vs
         };
         assert!(m.display_bindings(&[vs], &mut ids).is_err());
-        assert_eq!((m.zero_constants, m.next), (None, 0));
-        m.zero_constants = Some(7);
+        assert_eq!((m.nulls.len(), m.next), (0, 0));
+        m.nulls.insert((0, 0), 7);
         m.display_bindings(&[vs, ps], &mut ids)?;
         assert_eq!(&ids[..2], &[7, 7]);
         assert_eq!(m.slots[vs.number as usize], u32::MAX);
@@ -1476,7 +1813,16 @@ mod tests {
         ] {
             assert!(m.display_bindings(&[b], &mut ids).is_err());
         }
-        assert!(m.compute_ids(&[vs], &mut ids).is_err());
+        let img = crate::tests::vm(&[0xc3]).image;
+        m.compute_ids(
+            std::ptr::null_mut(),
+            &img,
+            &[vs],
+            &mut ids,
+            #[cfg(feature = "lab")]
+            None,
+        )?;
+        assert_eq!(ids[0], 7);
         Ok(())
     }
 
@@ -1509,28 +1855,34 @@ mod tests {
         }
         img.put64(addr, 1)?;
         img.put64(addr + 8, 2)?;
-        sys.set_material11(&img, "CSSetShaderResources", 0, 2, addr)?;
-        sys.set_material11(&img, "PSSetShaderResources", 127, 1, addr + 8)?;
+        sys.gpu
+            .set_material11(&img, Method::CSSetShaderResources, 0, 2, addr)?;
+        sys.gpu
+            .set_material11(&img, Method::PSSetShaderResources, 127, 1, addr + 8)?;
         sys.gpu.material.dirty = false;
         img.put64(addr, 3)?;
         img.put64(addr + 8, 4)?;
-        sys.set_material11(&img, "CSSetUnorderedAccessViews", 0, 2, addr)?;
+        sys.gpu
+            .set_material11(&img, Method::CSSetUnorderedAccessViews, 0, 2, addr)?;
         assert!(sys.gpu.material.dirty);
         assert_eq!(sys.gpu.material.objects[&2].refs, 1);
         assert_eq!(&sys.gpu.material.bound[CS_OFFSET..CS_OFFSET + 2], &[1, 0]);
         assert_eq!(sys.gpu.material.bound[STAGE_SLOTS as usize + 127], 0);
         sys.gpu.material.dirty = false;
         img.put64(addr, 2)?;
-        sys.set_material11(&img, "VSSetShaderResources", 0, 1, addr)?;
+        sys.gpu
+            .set_material11(&img, Method::VSSetShaderResources, 0, 1, addr)?;
         assert_eq!(sys.gpu.material.bound[0], 0);
         img.put64(addr, 5)?;
         assert!(
-            sys.set_material11(&img, "CSSetUnorderedAccessViews", 0, 2, addr)
+            sys.gpu
+                .set_material11(&img, Method::CSSetUnorderedAccessViews, 0, 2, addr)
                 .is_err()
         );
         img.put64(addr, 4)?;
         img.put64(addr + 8, 3)?;
-        sys.set_material11(&img, "CSSetUnorderedAccessViews", 0, 2, addr)?;
+        sys.gpu
+            .set_material11(&img, Method::CSSetUnorderedAccessViews, 0, 2, addr)?;
         assert!(!sys.gpu.material.dirty);
         let bindings = [0, STAGE_SLOTS, STAGE_SLOTS + 1].map(|number| Binding {
             number,
@@ -1538,37 +1890,60 @@ mod tests {
             layers: 1,
         });
         let mut ids = [0; 64];
-        sys.gpu.material.compute_ids(&bindings, &mut ids)?;
+        sys.gpu.material.compute_ids(
+            std::ptr::null_mut(),
+            &img,
+            &bindings,
+            &mut ids,
+            #[cfg(feature = "lab")]
+            None,
+        )?;
         assert_eq!(&ids[..3], &[1, 4, 3]);
         let pixel = [Binding {
             number: 2 * STAGE_SLOTS + 1,
             vectors: 0,
             layers: 1,
         }];
-        assert!(sys.set_pixel_uavs11(&img, 2, 1, 1, addr).is_err());
-        assert!(sys.set_pixel_uavs11(&img, 1, 7, 2, addr).is_err());
-        sys.set_pixel_uavs11(&img, 1, 1, 1, addr)?;
+        assert!(sys.gpu.set_pixel_uavs11(&img, 2, 1, 1, addr).is_err());
+        assert!(sys.gpu.set_pixel_uavs11(&img, 1, 7, 2, addr).is_err());
+        sys.gpu.set_pixel_uavs11(&img, 1, 1, 1, addr)?;
         assert!(sys.gpu.material.dirty);
         assert_eq!(&sys.gpu.material.bound[UAV_OFFSET..UAV_OFFSET + 2], &[0, 3]);
         sys.gpu.material.display_bindings(&pixel, &mut ids)?;
         assert_eq!(ids[0], 4);
-        sys.set_pixel_uavs11(&img, 1, 0, u32::MAX, 0)?;
+        sys.gpu.set_pixel_uavs11(&img, 1, 0, u32::MAX, 0)?;
         sys.gpu.material.display_bindings(&pixel, &mut ids)?;
-        sys.set_material11(&img, "CSSetUnorderedAccessViews", 0, 1, addr)?;
+        sys.gpu
+            .set_material11(&img, Method::CSSetUnorderedAccessViews, 0, 1, addr)?;
         assert!(sys.gpu.material.display_bindings(&pixel, &mut ids).is_err());
-        sys.set_pixel_uavs11(&img, 1, 1, 1, addr)?;
-        sys.set_pixel_uavs11(&img, 2, 0, u32::MAX, 0)?;
+        sys.gpu.set_pixel_uavs11(&img, 1, 1, 1, addr)?;
+        sys.gpu.set_pixel_uavs11(&img, 2, 0, u32::MAX, 0)?;
         assert!(sys.gpu.material.display_bindings(&pixel, &mut ids).is_err());
         assert!(
-            sys.set_material11(&img, "CSSetShaderResources", 0, 1, addr)
+            sys.gpu
+                .set_material11(&img, Method::CSSetShaderResources, 0, 1, addr)
                 .is_err()
         );
         assert!(
-            sys.set_material11(&img, "CSSetUnorderedAccessViews", 7, 2, addr)
+            sys.gpu
+                .set_material11(&img, Method::CSSetUnorderedAccessViews, 7, 2, addr)
                 .is_err()
         );
-        sys.clear_material11()?;
-        assert!(sys.gpu.material.compute_ids(&bindings, &mut ids).is_err());
+        sys.gpu.clear_material11()?;
+        // An empty output is still an error.
+        assert!(
+            sys.gpu
+                .material
+                .compute_ids(
+                    std::ptr::null_mut(),
+                    &img,
+                    &bindings[1..],
+                    &mut ids,
+                    #[cfg(feature = "lab")]
+                    None,
+                )
+                .is_err()
+        );
         assert!(sys.gpu.material.objects.values().all(|o| o.refs == 1));
         Ok(())
     }

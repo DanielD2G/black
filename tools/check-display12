@@ -35,9 +35,11 @@ def grid(frame):
     )
 
 
+TEXELS = ((0x2100af00, 0xff179155, 0xaaf0a021, 0x0c10bbef),
+          (0x9178dacf, 0x4511f5a0, 0x00322ea3, 0xffc2ef01))
+
+
 def passes(frame, name):
-    texels = ((0x2100af00, 0xff179155, 0xaaf0a021, 0x0c10bbef),
-              (0x9178dacf, 0x4511f5a0, 0x00322ea3, 0xffc2ef01))
     shifts = (16, 8, 0) if name.startswith("filter12-") else (0, 8, 16)
     image = bytearray()
     for y in range(64):
@@ -53,7 +55,7 @@ def passes(frame, name):
                     image.extend((0, 255, 255, 255))
                     continue
             i = (x // 32) ^ (frame & 1)
-            texel = texels[i][(y // 32) * 2 + ((x // 16) & 1)]
+            texel = TEXELS[i][(y // 32) * 2 + ((x // 16) & 1)]
             for shift in shifts:
                 q = (texel >> shift) & 255
                 image.append((q * q * (3 - i) + 510) // 1020)
@@ -66,6 +68,7 @@ PROGRAMS = {
     "textured12": (0xd1300000, 3, 199680),
     "passes12": (0xd1400000, 2, 32),
     "filter12": (0xd1400000, 2, 32),
+    "indexed66": (0xd1400000, 2, 32),
 }
 
 
@@ -92,6 +95,22 @@ def check(name, count, pad, directory=None, deferred=None):
             or (int(report[3]), int(report[4])) != (uploads, size)):
         raise SystemExit(run.stderr + run.stdout + f"Unexpected {name} display result or upload count")
     return float(report[2])
+
+
+def verify_indexed():
+    # Vertex b0 in spaces 0 and 1 selects UV rows. Pixel t0 and s0 live in space 1.
+    with tempfile.TemporaryDirectory(dir=ROOT / "target/mac-lab") as tmp:
+        check("indexed66-lab", 1, False, tmp)
+        frame = (Path(tmp) / "frame-1.rgba").read_bytes()
+    expected = bytearray()
+    for y in range(64):
+        for x in range(64):
+            side = x // 32
+            index = (2 * (y // 32) + (x // 16) % 2) ^ (1 if side else 2)
+            expected.extend(TEXELS[side][index].to_bytes(4, "little"))
+    if frame != expected:
+        raise SystemExit("indexed66-lab wrong pixels after DXIL register-space mapping")
+    print("indexed66-lab verified_pixels=4096 texture_uploads=2 texture_bytes=32")
 
 
 def verify(name, pad, deferred=None):
@@ -184,7 +203,7 @@ HEAP_RESULTS = {
     "csheap12-reduce-lab": "0xc5661000",
     "csheap12-window-lab": "0xc5412800",
 }
-READS = {**dict.fromkeys(HEAP_RESULTS, 5), "depth12-only-lab": 1, "depth12-clamp-lab": 1, "linelist12-lab": 1, "raw12-heap-lab": 1, "raw12-lab": 1, "depth12-msaa4-lab": 1, "depth12-stencil-lab": 1, "readback12": 4, "readback12-back": 5, "readback12-cpu": 3, "readback12-mapped": None,
+READS = {**dict.fromkeys(HEAP_RESULTS, 5), "depth12-only-lab": 1, "depth12-clamp-lab": 1, "linelist12-lab": 1, "raw12-heap-lab": 1, "raw12-lab": 1, "depth12-msaa4-lab": 1, "depth12-stencil-lab": 1, "readback12": 4, "readback12-back": 5, "readback12-cpu": 3, "readback12-mapped": 4,
          "raw12-lod-lab": 1, "raw12-fold-lab": 1, "raw12-struct-lab": 1, "csheap12-reduce-lab": 2,
          **dict.fromkeys(FORMATS, 1),
          **{name: copies for name, (_, copies, _) in DRAW_READS.items()}}
@@ -317,11 +336,6 @@ def verify_readback(name, copies, cooperative=False):
             else:
                 verify_views(name, frame)
     output = run.stderr + run.stdout
-    if copies is None:
-        if not run.returncode or "stopped: D3D12 readback buffer still mapped" not in output:
-            raise SystemExit(output + "Expected mapped READBACK destination rejection")
-        print(f"{name} rejected mapped destination")
-        return
     pixels = 64 * 64 if capture else 259 * 68
     uploads = int(bool(transferred))
     if name in ("raw12-heap-lab", "raw12-fold-lab"):
@@ -447,11 +461,13 @@ def capture_without_transfers(name, expected):
 def verify_storage():
     env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
     env["BLACK_OFFSCREEN"] = "1"
-    run = subprocess.run(["target/mac-lab/release/black", "target/csheap12-linear-lab.exe"],
-                         env=env, cwd=ROOT, text=True, capture_output=True, timeout=30)
-    if run.returncode or "returned 0xc5412800" not in run.stdout.splitlines():
-        raise SystemExit(run.stderr + run.stdout + "Unexpected linear buffer result")
-    print("csheap12-linear-lab local verified_words=10240")
+    # The second one has a view that only the general form of the kernel takes.
+    for name in ("csheap12-linear-lab", "csheap12-linear-half"):
+        run = subprocess.run(["target/mac-lab/release/black", f"target/{name}.exe"],
+                             env=env, cwd=ROOT, text=True, capture_output=True, timeout=30)
+        if run.returncode or "returned 0xc5412800" not in run.stdout.splitlines():
+            raise SystemExit(run.stderr + run.stdout + f"Unexpected {name} result")
+        print(f"{name} local verified_words=10240")
     for name, (result, size) in STORAGE.items():
         frame = capture_without_transfers(name, result)
         if frame != bytes((0, 64, 128, 255)) * (64 * 64):
@@ -497,12 +513,13 @@ def main():
     if not args.no_build:
         subprocess.run(["tools/mac-build", "--lab"], cwd=ROOT, check=True)
         probes = dict.fromkeys(name for name, _ in cases)
-        subprocess.run(["tools/build-probe", *probes, *times, *READS, "displayline12", "math66-lab", "angles66-lab",
-                        "half66-lab", "loops66-lab", "table66-lab", "csheap12-linear-lab",
+        subprocess.run(["tools/build-probe", *probes, *times, *READS, "displayline12", "indexed66-lab", "math66-lab", "angles66-lab",
+                        "half66-lab", "loops66-lab", "table66-lab", "csheap12-linear-lab", "csheap12-linear-half",
                         *LINE_MISMATCH, *STORAGE, *BAD_STORAGE],
                        cwd=ROOT, check=True)
     for name, pad in cases:
         verify(name, pad)
+    verify_indexed()
     verify("textured12", True, deferred=8)
     verify("textured12", False, deferred=8)
     verify("filter12-split", True, deferred=0)

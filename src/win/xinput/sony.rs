@@ -204,6 +204,10 @@ pub(in crate::win) struct Identity {
 }
 
 impl Identity {
+    pub(in crate::win) fn wireless(self) -> bool {
+        self.device.is_some_and(|d| d.bus == HidBus::Bluetooth)
+    }
+
     pub(in crate::win) fn attributes(self) -> (u16, u16, u16) {
         self.device
             .map_or((0, 1, 1), |d| (d.vendor, d.product, d.version))
@@ -295,6 +299,9 @@ impl System {
         if !same && slot.raw.is_some() {
             self.update_pad(index, None);
         }
+        self.input
+            .revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         let pad = layout.normalize(report);
         let slot = &mut self.input.slots[i];
         if !same {
@@ -315,6 +322,7 @@ impl System {
             slot.publish(self.input.disabled, !same);
         }
         if !same {
+            self.notify_interface(i, true);
             self.pad_changed(i, true);
         }
         Ok(true)

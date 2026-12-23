@@ -63,6 +63,9 @@ impl Emit {
             self.rr(0x2a000000 | sf, OUT, OUT, 9);
         }
 
+        if memory {
+            self.mem(OUT, w, false);
+        }
         let flags = self.words.len();
         if w >= 4 {
             if let Some(n) = count {
@@ -88,9 +91,17 @@ impl Emit {
         self.lsr(10, 10, bits - 1);
         self.emit(0xb3640149);
         self.put(FLAGS, 9);
+        if memory {
+            if let Some(pos) = skip {
+                self.emit(0x14000002);
+                self.words[pos] = 0x3400000b | (((self.words.len() - pos) as u32) << 5);
+                self.mem(OUT, w, false);
+            }
+            return Ok(());
+        }
         if let Some(pos) = skip {
             self.words[pos] = 0x3400000b | (((self.words.len() - pos) as u32) << 5);
-        } else if !memory {
+        } else {
             self.flag_words = Some(flags..self.words.len());
         }
         self.store_rmw(i, w)

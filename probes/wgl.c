@@ -111,6 +111,28 @@ uint64_t entry(void) {
     if (!SwapBuffers(dc) || GetPixel(second, 2, HEIGHT-3) != RGB(17,92,213) ||
         GetPixel(second, 2, 2) != RGB(0,0,255)) return 16;
     if (!wglMakeCurrent(second, main_rc) || wglGetCurrentDC() != second) return 17;
+    GLuint texture;
+    GLint width = 0, filter = 0;
+    GLubyte texels[8] = {1,2,3,4,5,6,7,8};
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &filter);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+    if (!texture || width != 2 || filter != GL_NEAREST || glGetError()) return 24;
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    if (glGetError() != GL_INVALID_OPERATION) return 25;
+    GLfloat size = 0;
+    glReadBuffer(GL_BACK);
+    glDrawBuffer(GL_BACK);
+    glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, 4, 4, 0);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 1, 1, 0, 0, 2, 2);
+    glGetTexLevelParameterfv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &size);
+    if (size != 4 || glGetError()) return 26;
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_BYTE, NULL);
+    if (glGetError() != GL_INVALID_OPERATION) return 27;
+    glDeleteTextures(1, &texture);
     GLubyte rgb[8] = {0,0,0,77,0,0,0,88};
     glReadPixels(1, 14, 1, 2, GL_RGB, GL_UNSIGNED_BYTE, rgb);
     if (rgb[0] != 17 || rgb[1] != 92 || rgb[2] != 213 || rgb[3] != 77 ||

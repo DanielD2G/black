@@ -3,22 +3,27 @@ pub use d3d11::lab::mac_lab_receiver;
 mod api_set;
 pub(crate) use api_set::api_set_host;
 mod audio;
+pub(crate) use audio::packets;
+mod automation;
+mod baselib_loader;
 #[cfg(all(not(feature = "apk"), any(target_os = "android", black_mac_vulkan)))]
 mod capture;
 mod char_step;
+mod com;
 mod compare;
 mod console;
 mod content;
-mod convert;
-pub(crate) use convert::digit_outputs;
+pub(crate) mod convert;
 mod counted;
+mod crt_startup;
 mod ctype;
 pub(crate) use ctype::{byte_classify, byte_import};
 mod crypt;
 #[cfg(any(target_os = "android", black_mac_vulkan))]
-mod d3d11;
+pub(crate) mod d3d11;
 #[cfg(any(target_os = "android", black_mac_vulkan))]
-mod d3d12;
+pub(crate) mod d3d12;
+#[cfg(any(target_os = "android", black_mac_vulkan))]
 pub(crate) const DESCRIPTOR_BYTES12: u64 = 64;
 mod d3d9;
 mod ddraw;
@@ -34,22 +39,32 @@ mod dxgi;
 mod eh4;
 mod environment;
 mod exception;
-mod files;
+mod fibers;
+pub(crate) mod files;
+pub(crate) use fibers::FIBER_RETURN;
+mod administration;
 mod float;
+#[cfg(any(target_os = "android", black_mac_vulkan))]
+mod frame12;
+pub(crate) mod glance;
 mod global;
 mod guid;
-mod heap;
+pub(crate) mod heap;
+mod icu;
+mod imports;
 pub(crate) mod load;
 mod locale;
-mod math;
+pub(crate) mod math;
 mod memory;
 mod mf;
 mod network;
 mod nls;
 mod ntdll;
+mod optional;
 mod paths;
 mod pipe;
 mod power;
+mod powrprof;
 mod process;
 mod processor;
 mod vkguest;
@@ -58,10 +73,12 @@ mod xaudio;
 pub(crate) use processor::CACHES;
 
 mod cpu_times;
-mod registry;
+pub(crate) mod registry;
 mod resources;
-mod scan;
+pub(crate) mod scan;
 mod setup;
+mod shell;
+mod startup;
 #[cfg(target_os = "android")]
 mod steam;
 mod steam_flat;
@@ -69,13 +86,15 @@ mod steam_flat;
 mod steam_init;
 #[cfg(any(target_os = "android", test))]
 mod steam_manual;
+#[cfg(any(target_os = "android", test))]
+mod steam_window;
 pub(crate) mod sync;
 mod task_alloc;
 mod time;
-mod tls;
+pub(crate) mod tls;
 mod token;
-mod unwind;
-pub(crate) use unwind::{Action as UnwindAction, unwind_preserves_code};
+pub(crate) mod unwind;
+pub(crate) use unwind::Action as UnwindAction;
 pub(crate) mod wide;
 pub(crate) mod windows;
 mod winhttp;
@@ -86,6 +105,7 @@ use crate::native::Cpu;
 use crate::pe::{Image, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub struct System {
@@ -100,6 +120,11 @@ pub struct System {
     #[cfg(any(target_os = "android", black_mac_vulkan))]
     interface_log: u8,
     #[cfg(any(target_os = "android", black_mac_vulkan))]
+    rejected11: u32,
+    #[cfg(any(target_os = "android", black_mac_vulkan))]
+    /// The causes already reported while a survey run skips failed D3D11 calls.
+    skipped11: Option<std::collections::HashSet<String>>,
+    #[cfg(any(target_os = "android", black_mac_vulkan))]
     rejected_buffers: u8,
     #[cfg(any(target_os = "android", black_mac_vulkan))]
     oom_reports12: u8,
@@ -107,13 +132,17 @@ pub struct System {
     dxgi: dxgi::Catalog,
     #[cfg(target_os = "android")]
     steam: Option<steam::Session>,
+    #[cfg(target_os = "android")]
+    steam_window: Option<steam_window::Window>,
+    module_base: u64,
     modules: BTreeMap<String, u64>,
     pub functions: BTreeMap<u64, Rc<str>>,
     clock: Instant,
+    pub(crate) counter_origin: u64,
     cpu_times: cpu_times::Counters,
     guest_debug: bool,
     catch_reports: u8,
-    missing_steam: u8,
+    missing: imports::Missing,
     pub(crate) load: Option<Box<load::Load>>,
     periods: BTreeMap<u32, u32>,
     environment: BTreeMap<String, environment::Value>,
@@ -123,6 +152,9 @@ pub struct System {
     last_source: u64,
     random_seeds: BTreeMap<u32, u32>,
     process_tokens: u64,
+    administration: administration::State,
+    providers: optional::Providers,
+    symbols: unwind::dbghelp::Symbols,
     ro_flags: u32,
     winrt: winrt::Strings,
     pointer_key: u64,
@@ -134,7 +166,7 @@ pub struct System {
     heap: u64,
     heap_end: u64,
     recycled: BTreeMap<u64, Vec<u64>>,
-    reservations: BTreeMap<u64, u64>,
+    reservations: memory::Reservations,
     private: memory::Private,
     pub(crate) termination: Option<u32>,
     pub(crate) tls_atexit: Option<u64>,
@@ -142,12 +174,18 @@ pub struct System {
     pub(crate) at_quick_exit: Vec<u64>,
     pub(crate) on_exit: BTreeMap<u64, Vec<u64>>,
     locale_data: u64,
+    locale_text: u64,
+    locales: [locale::Locale; 5],
     unsigned_locale: bool,
     new_mode: u32,
     app_type: u32,
+    calendars: icu::Calendars,
+    startup: startup::Startup,
     priority_class: u32,
     thread_names: BTreeMap<u32, String>,
     sections: BTreeMap<u64, u32>,
+    com: com::Com,
+    automation: automation::Automation,
     task_alloc: task_alloc::Allocator,
     audio: audio::Devices,
     dshow: dshow::State,
@@ -160,8 +198,11 @@ pub struct System {
     mf: mf::State,
     global: global::Movable,
     tls: tls::Slots,
-    fibers: BTreeMap<u32, BTreeMap<u32, u64>>,
+    fibers: fibers::Fibers,
+    jobs: process::jobs::Jobs,
     winsock: u32,
+    sockets: network::Sockets,
+    internet: winhttp::Client,
     http: winhttp::Client,
     security_interface: u64,
     error_mode: u32,
@@ -173,6 +214,7 @@ pub struct System {
     files: files::Files,
     certificates: crypt::Contexts,
     pub(crate) windows: windows::Windows,
+    pub(crate) glance: std::sync::Arc<glance::Glance>,
     maps: files::mapping::Mappings,
     searches: content::search::Searches,
     launch: paths::Launch,
@@ -181,10 +223,14 @@ pub struct System {
     pipes: pipe::Pipes,
     input: xinput::Input,
     pub(crate) libraries: dll::Libraries,
+    #[cfg(any(target_os = "android", black_mac_vulkan))]
+    frame12: frame12::Channel,
     resources: BTreeMap<u64, resources::Resource>,
     console: console::Console,
     standard_handles: [u64; 3],
-    directories: BTreeSet<String>,
+    directories: Arc<BTreeSet<String>>,
+    /// The host spelling of imported user files and folders, by path key.
+    spelling: BTreeMap<String, String>,
     fmode: u32,
     purecall_handler: u64,
     pub(crate) abort_behavior: u32,
@@ -194,10 +240,11 @@ pub struct System {
     pub(crate) sigabrt: u64,
     nerr_initialized: bool,
     private_heaps: BTreeMap<u64, heap::Heap>,
+    fast_heap: heap::native::Native,
     allocations: BTreeMap<u64, usize>,
     aligned: BTreeMap<u64, (u64, usize)>,
 }
-const MODULES: u64 = 0x7000_0000_0000;
+const MODULE_SPACE: u64 = 256 << 20;
 const SYMBOLS: u64 = 0xffff_1000_0000_0000;
 
 fn heap_size(n: u64) -> u64 {
@@ -234,7 +281,7 @@ fn mul_div_rounds_nearest_and_checks_output() {
     }
 }
 
-fn byte_boundary(bytes: &[u8], set: &[u8], invert: bool) -> Option<usize> {
+pub(crate) fn byte_boundary(bytes: &[u8], set: &[u8], invert: bool) -> Option<usize> {
     match set {
         [] => (invert && !bytes.is_empty()).then_some(0),
         [a] => bytes.iter().position(|x| (x == a) != invert),
@@ -263,7 +310,7 @@ pub(crate) fn byte_string(
     }
     let p = image.offset(ptr, 1)?;
     let cap = precision.unwrap_or(limit).min(limit);
-    let bytes = &image.mem[p..image.mem.len().min(p + cap)];
+    let bytes = &image.mem[p..image.mem.end(p).min(p.saturating_add(cap))];
     let (data, size) = match std::ffi::CStr::from_bytes_until_nul(bytes) {
         Ok(s) => (s.to_bytes(), s.to_bytes_with_nul().len()),
         Err(_) if precision == Some(bytes.len()) => (bytes, bytes.len()),
@@ -288,7 +335,7 @@ pub(crate) fn byte_compare(
     let n = if bounded { count } else { 1 << 20 };
     let p = image.offset(a, 1)?;
     let q = image.offset(b, 1)?;
-    let limit = n.min(image.mem.len() - p.max(q));
+    let limit = n.min(image.mem.end(p) - p).min(image.mem.end(q) - q);
     let left = &image.mem[p..p + limit];
     let right = &image.mem[q..q + limit];
     let binary = function == "memcmp";
@@ -383,18 +430,10 @@ impl System {
     }
     pub(crate) fn loader_lock(&mut self, image: &mut Image, enter: bool) -> Result<()> {
         let lock = image.gs + 0x3000;
-        let n = self.sections.get_mut(&lock).ok_or("missing loader lock")?;
-        if *n != 0 && image.read64(lock + 16)? != image.tid as u64 {
+        if !self.section(image, lock, image.tid, !enter)? {
             return Err("contended loader lock".into());
         }
-        *n = if enter {
-            n.checked_add(1)
-        } else {
-            n.checked_sub(1)
-        }
-        .ok_or("loader lock depth")?;
-        image.put64(lock + 8, ((*n as u64) << 32) | n.wrapping_sub(1) as u64)?;
-        image.put64(lock + 16, if *n == 0 { 0 } else { image.tid as u64 })
+        Ok(())
     }
     fn random_bytes(&mut self, image: &mut Image, addr: u64, n: u32) -> Result<()> {
         if n == 0 {
@@ -411,26 +450,37 @@ impl System {
         }
         self.random.as_mut().unwrap().read_exact(data)
     }
+    pub(crate) fn clock_origin(&self) -> Instant {
+        self.clock
+    }
     pub(crate) fn counter(&self) -> u64 {
-        self.clock.elapsed().as_nanos() as u64
+        crate::vm::fast::jit::elapsed(&self.counter_origin)
     }
     pub fn new(image: &Image) -> Self {
+        // Synthetic module handles can also be used as bases for projected DLLs.
+        let module_base = image.jit_len() as u64 - MODULE_SPACE;
         let mut modules = BTreeMap::new();
         for m in [
             "ntdll.dll",
             "msvcrt.dll",
+            "icu.dll",
+            "mscoree.dll",
+            "ucrtbase.dll",
             "kernel32.dll",
             "kernelbase.dll",
             "advapi32.dll",
             "user32.dll",
             "shell32.dll",
             "ole32.dll",
+            "oleaut32.dll",
+            "shcore.dll",
+            "uxtheme.dll",
+            "comctl32.dll",
+            "comctl32_v6.dll",
             "combase.dll",
             "psapi.dll",
             "version.dll",
-            #[cfg(any(target_os = "android", black_mac_vulkan))]
             "d3d11.dll",
-            #[cfg(any(target_os = "android", black_mac_vulkan))]
             "d3d12.dll",
             #[cfg(any(target_os = "android", black_mac_vulkan))]
             "dxgi.dll",
@@ -449,25 +499,61 @@ impl System {
                 .filter_map(|s| s.split_once('!').map(|i| i.0)),
         )
         .chain(xinput::DLLS)
+        .chain([
+            "hid.dll",
+            "cfgmgr32.dll",
+            "avrt.dll",
+            "mmdevapi.dll",
+            "msacm32.dll",
+            "wmvcore.dll",
+            "gameinput.dll",
+            "windows.gaming.input.dll",
+            "xaudio2_9redist.dll",
+        ])
         .chain(["winhttp.dll", "winmm.dll"])
+        .chain(["eossdk-win64-shipping.dll"])
+        .chain([
+            "dbghelp.dll",
+            "powrprof.dll",
+            "wintrust.dll",
+            "faultrep.dll",
+            "imagehlp.dll",
+        ])
+        .chain([
+            "wininet.dll",
+            "ws2_32.dll",
+            "iphlpapi.dll",
+            "normaliz.dll",
+            "secur32.dll",
+            "wldap32.dll",
+            "icmp.dll",
+            "security.dll",
+        ])
+        .chain([
+            "bcrypt.dll",
+            "bcryptprimitives.dll",
+            "ncrypt.dll",
+            "crypt32.dll",
+        ])
+        .chain(["cryptbase.dll", "cryptnet.dll", "msasn1.dll"])
         .chain(api_set::CRT)
         .chain(["quartz.dll"])
         .chain(["d3d9.dll"])
         .chain(["opengl32.dll"])
-        .chain(["xaudio2_8.dll", "xaudio2_9.dll"])
+        .chain(["xaudio2_7.dll", "xaudio2_8.dll", "xaudio2_9.dll"])
         .chain(["vulkan-1.dll"])
         .chain(["ddraw.dll"])
         .chain(["dsound.dll"])
         .chain(["mfplat.dll", "mf.dll", "mfreadwrite.dll"])
         {
-            let handle = MODULES + modules.len() as u64 * 0x10000;
+            let handle = module_base + modules.len() as u64 * 0x10000;
             modules.entry(m.to_owned()).or_insert(handle);
         }
         let guest_debug = std::env::var_os("BLACK_GUEST_DEBUG").is_some();
         Self {
             guest_debug,
             catch_reports: if guest_debug { 6 } else { 0 },
-            missing_steam: if guest_debug { 12 } else { 0 },
+            missing: imports::Missing::from_environment(),
             load: (std::env::var_os("BLACK_LOAD_STATS").is_some_and(|s| s == "1"))
                 .then(|| Box::new(load::Load::new())),
             #[cfg(any(target_os = "android", black_mac_vulkan))]
@@ -476,6 +562,12 @@ impl System {
             interface_log: if guest_debug { 64 } else { 0 },
             #[cfg(any(target_os = "android", black_mac_vulkan))]
             rejected_buffers: if guest_debug { 8 } else { 0 },
+            #[cfg(any(target_os = "android", black_mac_vulkan))]
+            rejected11: if guest_debug { 32 } else { 0 },
+            #[cfg(any(target_os = "android", black_mac_vulkan))]
+            skipped11: std::env::var_os("BLACK_SHADER_BATCH")
+                .is_some_and(|v| v == "1")
+                .then(Default::default),
             #[cfg(any(target_os = "android", black_mac_vulkan))]
             oom_reports12: if guest_debug { 4 } else { 0 },
             #[cfg(any(target_os = "android", black_mac_vulkan))]
@@ -491,14 +583,20 @@ impl System {
             #[cfg(target_os = "android")]
             steam: None,
             #[cfg(target_os = "android")]
+            steam_window: None,
+            #[cfg(target_os = "android")]
             discovery: Default::default(),
-            reservations: BTreeMap::new(),
+            reservations: Default::default(),
             private: Default::default(),
             app_type: 0,
+            calendars: Default::default(),
+            startup: Default::default(),
             priority_class: 0x20,
             thread_names: Default::default(),
             new_mode: 0,
             locale_data: 0,
+            locale_text: 0,
+            locales: Default::default(),
             unsigned_locale: false,
             termination: None,
             tls_atexit: None,
@@ -510,6 +608,8 @@ impl System {
                 (image.gs + 0x3040, 0),
                 (image.peb_lock(), 0),
             ]),
+            com: Default::default(),
+            automation: Default::default(),
             task_alloc: Default::default(),
             audio: Default::default(),
             dshow: Default::default(),
@@ -522,8 +622,11 @@ impl System {
             mf: Default::default(),
             global: Default::default(),
             tls: tls::Slots::new(image.teb),
-            fibers: BTreeMap::new(),
+            fibers: Default::default(),
+            jobs: Default::default(),
             winsock: 0,
+            sockets: Default::default(),
+            internet: Default::default(),
             http: Default::default(),
             security_interface: 0,
             error_mode: 0,
@@ -535,6 +638,7 @@ impl System {
             files: Default::default(),
             certificates: Default::default(),
             windows: Default::default(),
+            glance: Default::default(),
             maps: Default::default(),
             searches: Default::default(),
             launch: Default::default(),
@@ -543,9 +647,12 @@ impl System {
             pipes: Default::default(),
             input: Default::default(),
             libraries: Default::default(),
+            #[cfg(any(target_os = "android", black_mac_vulkan))]
+            frame12: Default::default(),
             resources: BTreeMap::new(),
             console: console::Console::default(),
             standard_handles: [0; 3],
+            spelling: BTreeMap::new(),
             directories: [
                 r"C:",
                 r"C:\Users",
@@ -559,6 +666,8 @@ impl System {
                 r"C:\Users\Player\AppData\Roaming",
             ]
             .map(|p| p.to_ascii_lowercase())
+            .into_iter()
+            .collect::<BTreeSet<_>>()
             .into(),
             fmode: 0,
             purecall_handler: 0,
@@ -572,11 +681,14 @@ impl System {
             heap_end: image.stack + 0x108 - (4 << 20),
             recycled: Default::default(),
             private_heaps: BTreeMap::new(),
+            fast_heap: Default::default(),
             allocations: BTreeMap::new(),
             aligned: BTreeMap::new(),
+            module_base,
             modules,
             functions: BTreeMap::new(),
             clock: Instant::now(),
+            counter_origin: crate::vm::fast::jit::uptime_ns(),
             cpu_times: cpu_times::Counters::default(),
             periods: Default::default(),
             environment: environment::initial(),
@@ -586,6 +698,9 @@ impl System {
             last_source: 0,
             random_seeds: BTreeMap::new(),
             process_tokens: 0,
+            administration: Default::default(),
+            providers: Default::default(),
+            symbols: Default::default(),
             ro_flags: 0,
             winrt: Default::default(),
             created: 116444736000000000
@@ -614,7 +729,7 @@ impl System {
         }
         if len == 0
             || !matches!(prot, 2 | 4 | 0x20 | 0x40)
-                && !(prot == 1 && ptr.wrapping_sub(img.base) >= img.main_len as u64)
+                && !(matches!(prot, 1 | 0x104) && ptr.wrapping_sub(img.base) >= img.main_len as u64)
         {
             return Err(format!("unsupported VirtualProtect {prot:#x}"));
         }
@@ -631,6 +746,7 @@ impl System {
             let prev = img.permissions[first] as u32;
             img.mem[p..p + 4].copy_from_slice(&prev.to_le_bytes());
             img.permissions[first..last].fill(prot as u8);
+            img.protect_pages(start, end, prot);
             if matches!(prot, 2 | 0x20) {
                 img.readonly_end = img.readonly_end.max(end);
             }
@@ -701,6 +817,7 @@ impl System {
                 })
             }
         }
+        img.protect_pages(start, end, prot);
         Ok(1)
     }
     fn alloc(&mut self, image: &mut Image, size: u64) -> Result<u64> {
@@ -777,6 +894,7 @@ impl System {
             return self.alloc(image, size);
         }
         let bytes = size
+            .max(1)
             .checked_add(alignment - 16)
             .ok_or("aligned allocation overflow")?;
         let base = self.alloc(image, bytes)?;
@@ -784,7 +902,11 @@ impl System {
         self.aligned.insert(addr, (base, size as usize));
         Ok(addr)
     }
+    #[cfg(test)]
     pub(crate) fn aligned_backing(&self, addr: u64) -> Option<(u64, u64)> {
+        if let Some(b) = self.native_block(addr) {
+            return Some((b.base, b.bytes));
+        }
         let &(base, _) = self.aligned.get(&addr)?;
         Some((base, *self.allocations.get(&base)? as u64))
     }
@@ -828,7 +950,7 @@ impl System {
         if xinput::is_dll(name) && xinput::Operation::lookup(name, &symbol).is_none()
             || name == "ntdll.dll" && !ntdll::exports(&symbol)
             || matches!(name.as_str(), "quartz.dll") && !dshow::exports(&symbol)
-            || matches!(name.as_str(), "d3d9.dll") && !d3d9::exports(&symbol)
+            || name == "d3d9.dll" && symbol != "Direct3DCreate9Ex" && !d3d9::exports(&symbol)
             || matches!(name.as_str(), "opengl32.dll") && !wgl::exports(&symbol)
             || matches!(name.as_str(), "xaudio2_8.dll" | "xaudio2_9.dll")
                 && !xaudio::exports(name, &symbol)
@@ -843,8 +965,15 @@ impl System {
                     symbol.as_str(),
                     "DwmGetWindowAttribute" | "DwmSetWindowAttribute"
                 )
-            || matches!(name.as_str(), "bcrypt.dll" | "bcryptprimitives.dll")
-                && symbol != "BCryptGenRandom"
+            || matches!(
+                name.as_str(),
+                "bcrypt.dll"
+                    | "bcryptprimitives.dll"
+                    | "ncrypt.dll"
+                    | "cryptbase.dll"
+                    | "cryptnet.dll"
+                    | "msasn1.dll"
+            ) && !imports::builtin(name, &symbol)
         {
             return Ok(0);
         }
@@ -875,9 +1004,15 @@ impl System {
                 .filter(|&id| id != 0)
                 .ok_or("not launched by Steam")?;
             self.steam = Some(steam::Session::connect(id)?);
+            // The game runs without it, only slower.
+            if !std::env::var_os("BLACK_STEAM_WINDOW").is_some_and(|v| v == "0") {
+                self.steam_window = steam_window::Window::open(id)
+                    .inspect_err(|e| eprintln!("no Steam session window: {e}"))
+                    .ok();
+            }
             self.discovery.attach();
             self.modules
-                .insert("steamclient64.dll".to_owned(), 0x6fff_0000_0000);
+                .insert("steamclient64.dll".to_owned(), self.module_base - 65536);
         }
         Ok(())
     }
@@ -916,8 +1051,105 @@ impl System {
             cpu.gpr[4] += 8;
             return Ok(());
         }
+        #[cfg(any(target_os = "android", black_mac_vulkan))]
+        if dll == "d3d12.dll"
+            && matches!(function, "#101" | "D3D12CreateDevice")
+            && self.wrap_device12(image, ret, trace)?
+        {
+            return Ok(());
+        }
         let wide = function.ends_with('W');
         let result = match (dll, function) {
+            (
+                "icu.dll",
+                "ucal_open"
+                | "ucal_close"
+                | "ucal_get"
+                | "ucal_getCanonicalTimeZoneID"
+                | "ucal_getDefaultTimeZone"
+                | "ucal_getTZDataVersion"
+                | "ucal_getTimeZoneDisplayName"
+                | "ucal_getTimeZoneTransitionDate"
+                | "ucal_openTimeZoneIDEnumeration"
+                | "ucal_setMillis"
+                | "uenum_close"
+                | "uenum_count"
+                | "uenum_unext",
+            ) => self.calendar(function, cpu, image)?,
+            ("mscoree.dll", "CorExitProcess") => {
+                self.termination = Some(a as u32);
+                return Err("guest process terminated".into());
+            }
+            ("ntdll.dll", "RtlNtStatusToDosError" | "RtlNtStatusToDosErrorNoTeb") => {
+                startup::dos_error(a as u32) as u64
+            }
+            ("ntdll.dll", "NtCreateFile" | "NtQueryDirectoryFile") => {
+                self.missing.unavailable(name, 0xc00000bb)
+            }
+            (
+                "ntdll.dll",
+                "atan" | "atan2" | "ceil" | "cos" | "fabs" | "floor" | "log" | "pow" | "sin"
+                | "sqrt" | "tan",
+            ) => {
+                math::scalar(cpu, function);
+                cpu.gpr[0]
+            }
+            ("ntdll.dll", "abs") => (a as i32).unsigned_abs() as u64,
+            (
+                "api-ms-win-crt-string-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll",
+                "wcsnlen" | "__strncnt" | "__wcsncnt",
+            ) => crt_startup::bounded_length(image, a, b, function != "__strncnt")?,
+            ("api-ms-win-crt-convert-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll", "_itow_s") => {
+                crt_startup::itow(image, a as i32, b, cpu.gpr[8], cpu.gpr[9] as u32)?
+            }
+            (
+                "api-ms-win-crt-environment-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll",
+                "_wgetcwd",
+            ) => self.crt_cwd(image, a, b as i32)?,
+            ("api-ms-win-crt-filesystem-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll", "_wchdir") => {
+                if a == 0 || self.path_api("SetCurrentDirectoryW", cpu, image)? == 0 {
+                    convert::errno(image, if a == 0 { 22 } else { 2 })?;
+                    u32::MAX as u64
+                } else {
+                    0
+                }
+            }
+            (
+                "api-ms-win-crt-filesystem-l1-1-0.dll"
+                | "api-ms-win-crt-stdio-l1-1-0.dll"
+                | "ucrtbase.dll"
+                | "msvcrt.dll",
+                "_lock_file" | "_unlock_file" | "fgetwc" | "fputwc" | "ungetwc" | "setvbuf",
+            ) => self.stdio(function, cpu, image, trace, source)?,
+            (
+                "api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll",
+                "_seh_filter_exe" | "_seh_filter_dll",
+            ) => 0, // EXCEPTION_CONTINUE_SEARCH
+            (
+                "api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll",
+                "_invoke_watson" | "_wassert",
+            ) => {
+                self.termination = Some(if function == "_wassert" {
+                    3
+                } else {
+                    0xc0000417
+                });
+                return Err("guest process terminated".into());
+            }
+            (
+                "api-ms-win-crt-math-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll",
+                "_dsign" | "_fdsign",
+            ) => (cpu.ymm[0][0] >> if function == "_dsign" { 48 } else { 16 }) & 0x8000,
+            (
+                "api-ms-win-crt-time-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll",
+                "_timespec32_get" | "_timespec64_get",
+            ) => crt_startup::timespec(image, a, b as u32, function == "_timespec64_get")?,
+            (
+                "api-ms-win-crt-time-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll",
+                "_Getdays" | "_Getmonths" | "_Gettnames" | "_W_Getdays" | "_W_Getmonths"
+                | "_W_Gettnames",
+            ) => crt_startup::names(self, image, function)?,
+
             (
                 "api-ms-win-crt-string-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
                 "towlower" | "towupper",
@@ -1082,6 +1314,25 @@ impl System {
                 | "rewind",
             ) => self.stdio(function, cpu, image, trace, source)?,
 
+            ("d3d11.dll", "D3DKMTCloseAdapter") => self.window(function, cpu, image)?,
+            ("d3d11.dll", "D3D11On12CreateDevice") => self.missing.unavailable(name, 0x80004001),
+            ("d3d12.dll", "D3D12GetDebugInterface" | "#102") => {
+                optional::unavailable(image, b, 0x887a002d, 0x80070057)
+            }
+            ("d3d12.dll", "D3D12EnableExperimentalFeatures") => 0x80004002,
+            #[cfg(any(target_os = "android", black_mac_vulkan))]
+            ("kernel32.dll", "BlackFrame12") => self.frame_call12(cpu, image)?,
+            (
+                "d3d12.dll",
+                "D3D12CreateVersionedRootSignatureDeserializer"
+                | "D3D12CreateRootSignatureDeserializer",
+            ) => self.missing.unavailable(
+                name,
+                optional::unavailable(image, cpu.gpr[9], 0x80004001, 0x80070057),
+            ),
+            ("d3d9.dll", "Direct3DCreate9Ex") => {
+                optional::unavailable(image, b, 0x8876086a, 0x8876086c)
+            }
             #[cfg(any(target_os = "android", black_mac_vulkan))]
             ("d3d11.dll", _) => self.d3d11(function, cpu, image)?,
             #[cfg(any(target_os = "android", black_mac_vulkan))]
@@ -1144,6 +1395,12 @@ impl System {
                 | "DescribePixelFormat"
                 | "SwapBuffers",
             ) => self.wgl_call(function, cpu, image),
+            ("xaudio2_9redist.dll", "XAudio2Create" | "XAudio2CreateWithVersionInfo") => {
+                self.xaudio_call("xaudio2_9.dll", function, cpu, image)
+            }
+            ("xaudio2_7.dll", op) if op.starts_with("XA::") => {
+                self.xaudio_call(dll, op, cpu, image)
+            }
             ("xaudio2_8.dll" | "xaudio2_9.dll", _) => self.xaudio_call(dll, function, cpu, image),
             ("vulkan-1.dll", _) => self.vkguest_call(function, cpu, image),
             ("ddraw.dll", _) => self.ddraw_call(function, cpu, image),
@@ -1220,7 +1477,7 @@ impl System {
                         let user = self.steam.as_ref().unwrap().user;
                         self.steam_interface(image, user, name)?
                     }
-                    Apps(method) => self.apps_call(image, a, cpu, method, true)?,
+                    Apps(method) => steam::allow_gap(self.apps_call(image, a, cpu, method, true))?,
                     User(method) => self.user_call(image, a, b, method, true)?,
                     Utils(method) => self.utils_call(a, method)?,
                     Friends(method) => self.friends_call(image, a, method)?,
@@ -1230,35 +1487,35 @@ impl System {
             ("steam_api64.dll" | "steamclient64.dll", f)
                 if f.starts_with("ISteamApps008.") && self.steam_ready() =>
             {
-                self.apps_call(image, a, cpu, f, false)?
+                steam::allow_gap(self.apps_call(image, a, cpu, f, false))?
             }
             #[cfg(target_os = "android")]
             ("steam_api64.dll" | "steamclient64.dll", f)
                 if f.starts_with("ISteamUser023.") && self.steam_ready() =>
             {
-                self.user_call(image, a, b, f, false)?
+                steam::allow_gap(self.user_call(image, a, b, f, false))?
             }
             #[cfg(target_os = "android")]
             ("steam_api64.dll" | "steamclient64.dll", f)
                 if f.starts_with("ISteamUtils010.") && self.steam_ready() =>
             {
-                self.utils_call(a, f)?
+                steam::allow_gap(self.utils_call(a, f))?
             }
             #[cfg(target_os = "android")]
             ("steam_api64.dll" | "steamclient64.dll", f)
                 if f.starts_with("ISteamFriends017.") && self.steam_ready() =>
             {
-                self.friends_call(image, a, f)?
+                steam::allow_gap(self.friends_call(image, a, f))?
             }
             #[cfg(target_os = "android")]
             ("steam_api64.dll" | "steamclient64.dll", f)
                 if f.starts_with("Valve.") && self.steam.is_some() =>
             {
-                self.extra_steam_call(image, cpu, f)?
+                steam::allow_gap(self.extra_steam_call(image, cpu, f))?
             }
             #[cfg(target_os = "android")]
             ("steamclient64.dll", f) if self.steam.is_some() => {
-                self.valve_client_call(image, cpu, f)?
+                steam::allow_gap(self.valve_client_call(image, cpu, f))?
             }
             #[cfg(target_os = "android")]
             ("steam_api64.dll", "SteamAPI_IsSteamRunning") if self.steam.is_some() => 1,
@@ -1266,6 +1523,33 @@ impl System {
             ("steam_api64.dll", "SteamAPI_Shutdown") if self.steam.is_some() => {
                 self.steam_shutdown();
                 0
+            }
+            #[cfg(not(target_os = "android"))]
+            ("steam_api64.dll", "SteamInternal_SteamAPI_Init") => {
+                let message = "No connected Steam client";
+                if b != 0 {
+                    paths::write(image, b, message, false, message.len())?;
+                }
+                2
+            }
+            (
+                "steam_api64.dll",
+                "SteamAPI_GetHSteamUser"
+                | "SteamAPI_GetHSteamPipe"
+                | "SteamAPI_Init"
+                | "SteamAPI_IsSteamRunning"
+                | "SteamAPI_RestartAppIfNecessary"
+                | "SteamAPI_Shutdown"
+                | "SteamInternal_FindOrCreateUserInterface",
+            ) => 0,
+            ("steam_api64.dll", "SteamInternal_ContextInit") => {
+                // The SDK dereferences the interface slot even when it is empty.
+                if image.writable(a, 24).is_ok() {
+                    image.put64(a + 16, 0)?;
+                    a + 16
+                } else {
+                    0
+                }
             }
             (
                 "api-ms-win-crt-environment-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
@@ -1346,7 +1630,7 @@ impl System {
                     0x800401f0
                 }
             }
-            ("ole32.dll", "CoInitialize" | "CoInitializeEx")
+            ("ole32.dll" | "combase.dll", "CoInitialize" | "CoInitializeEx")
             | ("kernelbase.dll" | "combase.dll", "RoInitialize") => {
                 let kind = if function == "RoInitialize" {
                     match a as u32 {
@@ -1366,15 +1650,21 @@ impl System {
                         1
                     }
                     None => {
+                        // A new thread may reuse the TEB of a thread that exited without CoUninitialize.
+                        self.leave_sta(image.teb);
                         self.apartment = Some((kind, 1));
                         0
                     }
                 }
             }
-            ("ole32.dll", "CoUninitialize")
+            ("ole32.dll" | "combase.dll", "CoUninitialize")
             | ("kernelbase.dll" | "combase.dll", "RoUninitialize") => {
                 self.apartment = match self.apartment {
                     Some((mode, n)) if n > 1 => Some((mode, n - 1)),
+                    Some((2, _)) => {
+                        self.leave_sta(image.teb);
+                        None
+                    }
                     _ => None,
                 };
                 0
@@ -1383,7 +1673,19 @@ impl System {
                 if f.starts_with("Windows")
                     || matches!(
                         f,
-                        "RoActivateInstance"
+                        "RoSetErrorReportingFlags"
+                            | "RoGetErrorReportingFlags"
+                            | "GetRestrictedErrorInfo"
+                            | "SetRestrictedErrorInfo"
+                            | "RoOriginateError"
+                            | "RoOriginateErrorW"
+                            | "RoTransformError"
+                            | "RoOriginateLanguageException"
+                            | "RoRegisterForApartmentShutdown"
+                            | "RoUnregisterForApartmentShutdown"
+                            | "RoRegisterActivationFactories"
+                            | "RoRevokeActivationFactories"
+                            | "RoActivateInstance"
                             | "RoGetActivationFactory"
                             | "RoGetAgileReference"
                             | "RoGetApartmentIdentifier"
@@ -1398,6 +1700,33 @@ impl System {
                 "kernel32.dll" | "kernelbase.dll",
                 "GetCurrentPackageId" | "GetCurrentPackageFamilyName" | "GetCurrentPackageFullName",
             ) => 15700,
+            ("psapi.dll", "GetProcessMemoryInfo") => {
+                self.process_memory_info(image, a, b, cpu.gpr[8] as u32)?
+            }
+            (
+                "powrprof.dll",
+                "CallNtPowerInformation" | "GetPwrCapabilities" | "PowerGetActiveScheme",
+            ) => powrprof::call(image, cpu, function)?,
+            ("faultrep.dll", "ReportFault") => 0,
+            (
+                "dbghelp.dll",
+                "SymInitialize"
+                | "SymInitializeW"
+                | "SymCleanup"
+                | "SymSetOptions"
+                | "SymGetOptions"
+                | "SymGetSearchPath"
+                | "SymLoadModule64"
+                | "SymGetModuleBase64"
+                | "SymGetModuleInfo64"
+                | "SymFunctionTableAccess64"
+                | "SymFromAddr"
+                | "SymGetSymFromAddr64"
+                | "StackWalk64"
+                | "SymGetLineFromAddr64"
+                | "UnDecorateSymbolName"
+                | "MiniDumpWriteDump",
+            ) => self.dbghelp(image, cpu, function)?,
             ("psapi.dll" | "kernelbase.dll", "GetMappedFileNameA" | "GetMappedFileNameW")
             | (
                 "kernel32.dll" | "kernelbase.dll",
@@ -1430,7 +1759,13 @@ impl System {
             }
             (
                 "advapi32.dll" | "kernelbase.dll",
-                "RegEnumKeyExA" | "RegEnumKeyExW" | "RegQueryInfoKeyA" | "RegQueryInfoKeyW",
+                "RegEnumKeyExA" | "RegEnumKeyExW" | "RegQueryInfoKeyA" | "RegQueryInfoKeyW"
+                | "RegEnumValueW" | "RegEnumValueA",
+            )
+            | (
+                "kernelbase.dll",
+                "RegOpenKeyExW" | "RegOpenKeyExA" | "RegQueryValueExA" | "RegQueryValueExW"
+                | "RegCloseKey",
             )
             | ("advapi32.dll", "RegEnumKeyA" | "RegEnumKeyW") => {
                 self.registry.call(image, cpu, function)?
@@ -1442,6 +1777,12 @@ impl System {
             )
             | ("shlwapi.dll", "CharNextWrapW" | "CharPrevWrapW") => {
                 char_step::step(image, cpu, function)?
+            }
+            ("ntdll.dll", "NtCurrentTeb") => image.teb,
+            ("ntdll.dll", "RtlGetLastWin32Error") => image.read64(image.teb + 0x68)? as u32 as u64,
+            ("ntdll.dll", "RtlSetLastWin32Error") => {
+                set_error(image, a as u32)?;
+                0
             }
             ("kernel32.dll" | "kernelbase.dll", f) => match f {
                 "AllocConsole"
@@ -1589,34 +1930,19 @@ impl System {
                     if trace {
                         eprintln!("lookup {sym:?} module={a:#x}")
                     }
-                    if a == 0 || a == image.base {
+                    let addr = if a == 0 || a == image.base {
                         let export = image.export_target(&sym)?;
                         self.pe_proc_address(image, image.base, export, trace)?
+                    } else if let Some(library) = self.libraries.by_base(a) {
+                        let export = library.module.export(image, &sym)?;
+                        self.pe_proc_address(image, a, export, trace)?
                     } else {
-                        if let Some(library) = self.libraries.by_base(a) {
-                            let export = library.module.export(image, &sym)?;
-                            self.pe_proc_address(image, a, export, trace)?
-                        } else if self.modules.get("steam_api64.dll") == Some(&a)
-                            && !dll::steam_export(&sym)
-                        {
-                            if self.missing_steam > 0
-                                && sym.len() <= 112
-                                && sym.starts_with("Steam")
-                                && sym.bytes().all(|v| v.is_ascii_alphanumeric() || v == b'_')
-                            {
-                                self.missing_steam -= 1;
-                                eprintln!("compat missing Steam export {sym}");
-                            }
-                            set_error(image, 127)?;
-                            0
-                        } else {
-                            let addr = self.resolve(image, a, sym)?;
-                            if addr == 0 {
-                                set_error(image, 127)?;
-                            }
-                            addr
-                        }
+                        self.public_proc(image, a, sym.clone())?
+                    };
+                    if addr == 0 {
+                        self.missing_proc(image, a, &sym, ret)?;
                     }
+                    addr
                 }
                 "VirtualQuery" => self.query(image, a, b, cpu.gpr[8])?,
                 "VirtualQueryEx" if a == u64::MAX => {
@@ -1627,15 +1953,21 @@ impl System {
                 ),
                 "VirtualFree" => self.virtual_free(image, a, b, cpu.gpr[8] as u32)?,
                 "VirtualProtect" => {
-                    let result = self.protect(image, a, b, cpu.gpr[8] & 0xffff_ffff, cpu.gpr[9])?;
-                    if result != 0
-                        && (a.wrapping_sub(image.base) < image.main_len as u64
-                            || image.can_alias_code())
-                    {
-                        cpu.watch_end = image.main_code_end();
-                    }
-                    result
+                    self.protect(image, a, b, cpu.gpr[8] & 0xffff_ffff, cpu.gpr[9])?
                 }
+                "GetLargePageMinimum" => 0,
+                "AllocateUserPhysicalPages"
+                | "AllocateUserPhysicalPagesNuma"
+                | "FreeUserPhysicalPages"
+                | "MapUserPhysicalPages"
+                | "MapUserPhysicalPagesScatter" => {
+                    set_error(image, 1314)?;
+                    0
+                }
+                "VirtualAlloc2" | "VirtualAlloc2FromApp" | "VirtualAllocEx" => {
+                    self.alloc_extended(image, cpu, f)?
+                }
+                "PrefetchVirtualMemory" => self.prefetch(image, cpu)?,
                 "VirtualAlloc" => {
                     let kind = cpu.gpr[8] as u32;
                     let protect = cpu.gpr[9] as u32;
@@ -1658,42 +1990,14 @@ impl System {
                     image.offset(a, 8)?;
                     0
                 }
-                "QueryDepthSList" => image.read64(a)? & 0xffff,
-                "InterlockedFlushSList"
-                | "InterlockedPopEntrySList"
-                | "InterlockedPushEntrySList" => {
-                    image.writable(a, 16)?;
-                    if a & 15 != 0 {
-                        return Err("unaligned SList header".into());
-                    }
-                    let header = image.read64(a)?;
-                    let depth = header as u16;
-                    let tail = image.read64(a + 8)?;
-                    let head = tail & !15;
-                    if f == "InterlockedPushEntrySList" || head != 0 {
-                        let (next, n) = match f {
-                            "InterlockedPushEntrySList" => {
-                                if b & 15 != 0 {
-                                    return Err("unaligned SList entry".into());
-                                }
-                                image.put64(b, head)?;
-                                (b, depth.wrapping_add(1))
-                            }
-                            "InterlockedPopEntrySList" => {
-                                (image.read64(head)?, depth.wrapping_sub(1))
-                            }
-                            _ => (0, 0),
-                        };
-                        image.put64(a, (header & !65535).wrapping_add(65536) | n as u64)?;
-                        image.put64(a + 8, next | (tail & 15))?;
-                    }
-                    head
-                }
+                "QueryDepthSList" => sync::atomic::load_once(image, a)? & 0xffff,
+                op if op.starts_with("Interlocked") => sync::interlocked::call(op, image, cpu)?,
                 "InitializeSListHead" => {
                     let p = image.writable(a, 16)?;
                     image.mem[p..p + 16].fill(0);
                     0
                 }
+                "SetCriticalSectionSpinCount" => sync::atomic::set_spin(image, a, b as u32)?,
                 "InitializeCriticalSectionEx"
                 | "InitializeCriticalSectionAndSpinCount"
                 | "InitializeCriticalSection" => {
@@ -1713,32 +2017,16 @@ impl System {
                 "TlsAlloc" | "TlsSetValue" | "TlsGetValue" | "TlsGetValue2" | "TlsFree" => {
                     self.tls_call(f, image, a as u32, b)?
                 }
-                "FlsAlloc" => {
-                    let id = (1..1088)
-                        .find(|key| !self.fibers.contains_key(key))
-                        .ok_or("out of thread slots")?;
-                    self.fibers.insert(id, BTreeMap::new());
-                    id as u64
+                "FlsAlloc" | "FlsSetValue" | "FlsGetValue" | "FlsGetValue2" | "FlsFree" => {
+                    self.fls(f, image, a, b)?
                 }
-                "FlsSetValue" => {
-                    self.fibers
-                        .get_mut(&(a as u32))
-                        .ok_or("unknown thread slot")?
-                        .insert(image.tid, b);
-                    1
-                }
-                "FlsGetValue" | "FlsGetValue2" => {
-                    if function != "FlsGetValue2" {
-                        set_error(image, 0)?
-                    }
-                    self.fibers
-                        .get(&(a as u32))
-                        .ok_or("unknown thread slot")?
-                        .get(&image.tid)
-                        .copied()
-                        .unwrap_or(0)
-                }
-                "FlsFree" => u64::from(self.fibers.remove(&(a as u32)).is_some()),
+                "ConvertThreadToFiber"
+                | "ConvertThreadToFiberEx"
+                | "ConvertFiberToThread"
+                | "IsThreadAFiber"
+                | "CreateFiber"
+                | "CreateFiberEx"
+                | "DeleteFiber" => self.fiber(f, cpu, image)?,
                 "EncodePointer" => {
                     (a ^ self.pointer_key).rotate_right((self.pointer_key & 63) as u32)
                 }
@@ -1748,7 +2036,9 @@ impl System {
                     self.heap_information(function, cpu, image)?
                 }
                 "HeapCreate" | "HeapDestroy" | "HeapAlloc" | "HeapReAlloc" | "HeapSize"
-                | "HeapFree" | "HeapValidate" => self.private_heap(function, cpu, image)?,
+                | "HeapFree" | "HeapValidate" | "HeapWalk" => {
+                    self.private_heap(function, cpu, image)?
+                }
                 "GetStartupInfoW" | "GetStartupInfoA" => {
                     let p = image.writable(a, 104)?;
                     image.mem[p..p + 104].fill(0);
@@ -1775,7 +2065,7 @@ impl System {
                 "GlobalMemoryStatusEx" => self.memory_status(image, a)?,
                 "GetPhysicallyInstalledSystemMemory" => memory::counters::installed(image, a)?,
                 "GetProcessId" | "GetExitCodeProcess" | "GetProcessIdOfThread" => {
-                    self.process_query(image, function, a, b)?
+                    self.process_query(image, function, self.startup.process_handle(a), b)?
                 }
                 "K32GetProcessMemoryInfo" => {
                     self.process_memory_info(image, a, b, cpu.gpr[8] as u32)?
@@ -1800,6 +2090,11 @@ impl System {
                     ),
                     _ => 0,
                 },
+                "SetThreadIdealProcessor" => self.sync.ideal_processor(image, a, b as u32)?,
+                "GetThreadGroupAffinity" | "SetThreadGroupAffinity" => {
+                    self.sync
+                        .group_affinity(cpu, image, f == "SetThreadGroupAffinity")?
+                }
                 "SetThreadAffinityMask" => {
                     let mask = self.sync.set_thread_affinity(image, a, b)?;
                     cpu.processor = u64::from(self.sync.current_processor(image.tid));
@@ -1821,15 +2116,78 @@ impl System {
                     set_error(image, 87)?;
                     0
                 }
+                "GetSystemTimeAdjustment"
+                | "SetProcessAffinityMask"
+                | "SetProcessWorkingSetSize"
+                | "ReadProcessMemory" => self.process_startup(image, function, cpu)?,
+                "CreateToolhelp32Snapshot"
+                | "Module32First"
+                | "Module32FirstW"
+                | "Module32Next"
+                | "Module32NextW"
+                | "Thread32First"
+                | "Thread32Next" => self.snapshot_threads(image, function, a, b)?,
+                "CloseHandle"
+                    if (0xf20000..0xf20400).contains(&a) && self.startup.close_snapshot(a) =>
+                {
+                    1
+                }
+                "GetLogicalDrives" => 1 << 2,
+                "FlushProcessWriteBuffers" => {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    0
+                }
+                "CreateHardLinkW"
+                | "CreateSymbolicLinkW"
+                | "DeleteVolumeMountPointW"
+                | "DebugBreak"
+                | "EnumResourceNamesW" => {
+                    set_error(
+                        image,
+                        if function == "EnumResourceNamesW" {
+                            1813
+                        } else {
+                            50
+                        },
+                    )?;
+                    0
+                }
+                "AddDllDirectory" | "RemoveDllDirectory" => {
+                    self.files
+                        .directory_cookie(image, a, function == "AddDllDirectory")?
+                }
+                "OpenProcess" => self.open_guest_process(image, cpu)?,
+                "CloseHandle" if self.startup.process_handles.remove(&a).is_some() => 1,
+                "GetFileMUIPath" => {
+                    set_error(image, 15100)?;
+                    0
+                }
+                "LoadModule" => 2,
+                "CreateUmsCompletionList"
+                | "CreateUmsThreadContext"
+                | "DeleteUmsCompletionList"
+                | "DeleteUmsThreadContext"
+                | "DequeueUmsCompletionListItems"
+                | "EnterUmsSchedulingMode"
+                | "ExecuteUmsThread"
+                | "GetCurrentUmsThread"
+                | "GetNextUmsListItem"
+                | "GetUmsCompletionListEvent"
+                | "QueryUmsThreadInformation"
+                | "SetUmsThreadInformation"
+                | "UmsThreadYield" => {
+                    set_error(image, 50)?;
+                    0
+                }
                 "GetProcessAffinityMask" => {
-                    if !matches!(a, u64::MAX | 0xffff_ffff) {
+                    if !matches!(self.startup.process_handle(a), u64::MAX | 0xffff_ffff) {
                         set_error(image, 6)?;
                         0
                     } else if b == 0 || cpu.gpr[8] == 0 {
                         set_error(image, 87)?;
                         0
                     } else {
-                        image.put64(b, processor::mask())?;
+                        image.put64(b, self.startup.affinity.unwrap_or_else(processor::mask))?;
                         image.put64(cpu.gpr[8], processor::mask())?;
                         1
                     }
@@ -1954,7 +2312,7 @@ impl System {
                     image.mem[p..p + 48].fill(0);
                     image.put64(a, 9 | (4096 << 32))?;
                     image.put64(a + 8, 65536)?;
-                    image.put64(a + 16, 0x7ffffffeffff)?;
+                    image.put64(a + 16, image.jit_len() as u64 - 1)?;
                     image.put64(a + 24, processor::mask())?;
                     image.put64(a + 32, logical_processors() as u64 | (8664u64 << 32))?;
                     image.put64(a + 40, 65536 | (6u64 << 32))?;
@@ -2000,47 +2358,32 @@ impl System {
                     }
                     n as u64
                 }
-                "GetStringTypeW" if a == 1 => {
-                    let n = if cpu.gpr[8] as i32 == -1 {
-                        string(image, b, true)?.encode_utf16().count() + 1
+                "GetStringTypeW" | "GetStringTypeA" | "GetStringTypeExW" | "GetStringTypeExA" => {
+                    startup::classify(image, function, cpu)?
+                }
+                "LCMapStringA" => startup::map_ansi(image, cpu)?,
+                "lstrcmpA" | "lstrcmpiA" => byte_compare(
+                    image,
+                    if function == "lstrcmpA" {
+                        "strcmp"
                     } else {
-                        cpu.gpr[8] as u32 as usize
-                    };
-                    if n > 65536 {
-                        return Err("character classification budget".into());
-                    }
-                    let src = image.offset(b, 2 * n)?;
-                    let dst = image.writable(cpu.gpr[9], 2 * n)?;
-                    for j in (0..2 * n).step_by(2) {
-                        let value =
-                            u16::from_le_bytes([image.mem[src + j], image.mem[src + j + 1]]);
-                        let ch =
-                            char::from_u32(value as u32).unwrap_or(char::REPLACEMENT_CHARACTER);
-                        let mut flags = 0x200u16;
-                        for (bit, present) in [
-                            (1, ch.is_uppercase()),
-                            (2, ch.is_lowercase()),
-                            (4, ch.is_ascii_digit()),
-                            (8, ch.is_whitespace()),
-                            (16, ch.is_ascii_punctuation()),
-                            (32, ch.is_control()),
-                            (64, matches!(ch, ' ' | '\t')),
-                            (128, ch.is_ascii_hexdigit()),
-                            (256, ch.is_alphabetic()),
-                        ] {
-                            if present {
-                                flags |= bit
-                            }
-                        }
-                        image.mem[dst + j..dst + j + 2].copy_from_slice(&flags.to_le_bytes());
-                    }
-                    1
+                        "_stricmp"
+                    },
+                    a,
+                    b,
+                    0,
+                )?,
+                "GetUserPreferredUILanguages"
+                | "GetSystemPreferredUILanguages"
+                | "GetThreadPreferredUILanguages"
+                | "SetThreadPreferredUILanguages" => {
+                    self.startup.languages(image, function, cpu)?
                 }
                 "MultiByteToWideChar" | "WideCharToMultiByte" => {
                     convert(image, cpu, function == "MultiByteToWideChar")?
                 }
                 "IsValidCodePage" => u64::from(matches!(a as u32, 437 | 1252 | 65001)),
-                "GetCPInfo" if matches!(a as u32, 0 | 437 | 1252 | 65001) => {
+                "GetCPInfo" if matches!(a as u32, 0 | 1 | 437 | 1252 | 65001) => {
                     let p = image.writable(b, 20)?;
                     image.mem[p..p + 20].fill(0);
                     image.mem[p] = if a as u32 == 65001 { 4 } else { 1 };
@@ -2081,7 +2424,12 @@ impl System {
                 "CreateDirectoryW" | "CreateDirectoryA" if b == 0 => {
                     self.disk(function, cpu, image, trace, source)?
                 }
-                "CreatePipe" | "PeekNamedPipe" => self.pipes.call(function, cpu, image)?,
+                "WaitNamedPipeW"
+                | "WaitNamedPipeA"
+                | "SetNamedPipeHandleState"
+                | "TransactNamedPipe"
+                | "CreatePipe"
+                | "PeekNamedPipe" => self.pipes.call(function, cpu, image)?,
                 "SetHandleInformation"
                 | "GetHandleInformation"
                 | "ReadFile"
@@ -2149,6 +2497,9 @@ impl System {
                     self.pipes.call(function, cpu, image)?
                 }
                 "CreateProcessA" | "CreateProcessW" => self.create_process(image, cpu, wide)?,
+                "ReadFileEx" | "WriteFileEx" => {
+                    self.transfer_ex(f == "WriteFileEx", cpu, image, trace, source)?
+                }
                 "CreateIoCompletionPort"
                 | "PostQueuedCompletionStatus"
                 | "GetQueuedCompletionStatus"
@@ -2194,6 +2545,13 @@ impl System {
                 | "GetOverlappedResultEx"
                 | "CancelIo"
                 | "CancelIoEx" => self.disk(function, cpu, image, trace, source)?,
+                "CopyFile2"
+                | "CopyFileExW"
+                | "CopyFileExA"
+                | "CreateFile2"
+                | "SetFileInformationByHandle" => {
+                    self.extended_file(function, cpu, image, trace, source)?
+                }
                 "CopyFileA" | "CopyFileW" | "MoveFileA" | "MoveFileW" | "MoveFileExA"
                 | "MoveFileExW" | "DeleteFileA" | "DeleteFileW" => {
                     self.disk(function, cpu, image, trace, source)?
@@ -2250,8 +2608,8 @@ impl System {
                     0
                 }
                 "CreateFileMappingA" | "CreateFileMappingW" | "OpenFileMappingA"
-                | "OpenFileMappingW" | "MapViewOfFile" | "MapViewOfFileEx" | "UnmapViewOfFile"
-                | "UnmapViewOfFileEx" | "FlushViewOfFile" => {
+                | "OpenFileMappingW" | "MapViewOfFile" | "MapViewOfFileEx" | "MapViewOfFile3"
+                | "UnmapViewOfFile" | "UnmapViewOfFileEx" | "FlushViewOfFile" => {
                     self.mapping(function, cpu, image, source)?
                 }
                 "CloseHandle" if a.wrapping_sub(0xfe0000) < 64 => {
@@ -2264,6 +2622,16 @@ impl System {
                         1
                     }
                 }
+                "CreateJobObjectA"
+                | "CreateJobObjectW"
+                | "OpenJobObjectA"
+                | "OpenJobObjectW"
+                | "AssignProcessToJobObject"
+                | "IsProcessInJob"
+                | "TerminateJobObject"
+                | "SetInformationJobObject"
+                | "QueryInformationJobObject" => self.job_api(f, cpu, image)?,
+                "CloseHandle" if self.jobs.owns(a) => self.job_api(f, cpu, image)?,
                 "CloseHandle" if self.maps.owns(a) => self.mapping(function, cpu, image, source)?,
                 "CreateWaitableTimerA"
                 | "CreateWaitableTimerW"
@@ -2315,7 +2683,12 @@ impl System {
                 "WaitForSingleObjectEx" | "WaitForMultipleObjectsEx" | "SleepEx" => {
                     self.wait_ex(function, cpu, image)?
                 }
-                "QueueUserAPC" => self.sync.queue_apc(cpu, image)?,
+                "SignalObjectAndWait" => self.signal_and_wait(cpu, image)?,
+                "QueueUserAPC2" if cpu.gpr[9] as u32 != 0 => {
+                    set_error(image, 50)?;
+                    0
+                }
+                "QueueUserAPC" | "QueueUserAPC2" => self.sync.queue_apc(cpu, image)?,
                 "OpenThread"
                 | "DuplicateHandle"
                 | "GetHandleInformation"
@@ -2489,15 +2862,6 @@ impl System {
                 }
                 "GetCurrentProcessId" => u64::from(self.process_id()),
                 "GetCurrentThreadId" => u64::from(self.visible_thread_id(image.tid)),
-                "RoSetErrorReportingFlags" => {
-                    self.ro_flags = a as u32;
-                    0
-                }
-                "RoGetErrorReportingFlags" => {
-                    let p = image.writable(a, 4)?;
-                    image.mem[p..p + 4].copy_from_slice(&self.ro_flags.to_le_bytes());
-                    0
-                }
                 "GetCurrentProcess" => u64::MAX,
                 // The VM drops links before this call and validates guest bytes on re-entry.
                 "FlushInstructionCache" if a == u64::MAX => 1,
@@ -2539,6 +2903,7 @@ impl System {
                         1
                     }
                 }
+                "NtCurrentTeb" => image.teb,
                 "GetLastError" => image.read64(image.teb + 0x68)? & 0xffff_ffff,
                 "SetLastError" => {
                     set_error(image, a as u32)?;
@@ -2555,6 +2920,19 @@ impl System {
                 "MulDiv" => mul_div(a as i32, b as i32, cpu.gpr[8] as i32) as u32 as u64,
                 "GetTickCount64" => self.clock.elapsed().as_millis() as u64,
                 "GetTickCount" => self.clock.elapsed().as_millis() as u32 as u64,
+                "GetTimeZoneInformationForYear" => {
+                    if cpu.gpr[8] == 0 {
+                        set_error(image, 87)?;
+                        0
+                    } else if b == 0 {
+                        u64::from(time::zone(image, cpu.gpr[8], false)? != u32::MAX as u64)
+                    } else {
+                        let p = image.offset(b, 172)?;
+                        let q = image.writable(cpu.gpr[8], 172)?;
+                        image.mem.copy_within(p..p + 172, q);
+                        1
+                    }
+                }
                 "GetTimeZoneInformation" | "GetDynamicTimeZoneInformation" => {
                     time::zone(image, a, f == "GetDynamicTimeZoneInformation")?
                 }
@@ -2621,7 +2999,7 @@ impl System {
                     self.termination = Some(a as u32);
                     return Err(format!("ExitProcess({})", a as u32));
                 }
-                _ => return Err(format!("import {name} from {ret:#x}")),
+                _ => return self.unbound(name, cpu, image, trace),
             },
             (
                 "api-ms-win-crt-convert-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
@@ -2648,8 +3026,10 @@ impl System {
                 scan::scan::<2>(image, cpu)?
             }
             (
-                "api-ms-win-crt-stdio-l1-1-0.dll",
-                "__stdio_common_vsprintf"
+                "api-ms-win-crt-stdio-l1-1-0.dll" | "ucrtbase.dll",
+                "__stdio_common_vsnprintf_s"
+                | "__stdio_common_vfwprintf"
+                | "__stdio_common_vsprintf"
                 | "__stdio_common_vsprintf_s"
                 | "__stdio_common_vswprintf_s"
                 | "__stdio_common_vswprintf_p"
@@ -2657,11 +3037,22 @@ impl System {
                 | "__stdio_common_vswprintf"
                 | "__stdio_common_vfprintf"
                 | "__stdio_common_vfprintf_s",
-            ) => {
+            )
+            | ("msvcrt.dll", "vsprintf") => {
                 use std::io::Write;
-                let unicode = function.contains("vswprintf");
-                let stream = function.contains("vfprintf");
-                let format_ptr = cpu.gpr[if stream { 8 } else { 9 }];
+                let unicode = function.contains("vswprintf") || function.contains("vfwprintf");
+                let stream = function.contains("vfprintf") || function.contains("vfwprintf");
+                let limited = function == "__stdio_common_vsnprintf_s";
+                // MSVCRT vsprintf(buffer, format, va_list) has no explicit
+                // capacity. The final write must still fit guest memory.
+                let legacy = function == "vsprintf";
+                let format_ptr = if legacy {
+                    b
+                } else if limited {
+                    image.read64(cpu.gpr[4] + 40)?
+                } else {
+                    cpu.gpr[if stream { 8 } else { 9 }]
+                };
                 let wide_fmt;
                 let fmt = if unicode {
                     wide_fmt = string(image, format_ptr, true)?;
@@ -2669,7 +3060,18 @@ impl System {
                 } else {
                     byte_string(image, format_ptr, 4096, None)?
                 };
-                let mut args = image.read64(cpu.gpr[4] + if stream { 40 } else { 48 })?;
+                let mut args = if legacy {
+                    cpu.gpr[8]
+                } else {
+                    let offset = if stream {
+                        40
+                    } else if limited {
+                        56
+                    } else {
+                        48
+                    };
+                    image.read64(cpu.gpr[4] + offset)?
+                };
                 let mut result = Vec::with_capacity(fmt.len());
                 let mut it = fmt.iter().copied();
                 while let Some(c) = it.next() {
@@ -2859,8 +3261,37 @@ impl System {
                         }
                     }
                 }
-                let cap = cpu.gpr[8] as usize;
-                if stream {
+                let (b, cap) = if legacy {
+                    if a == 0 {
+                        return Err("invalid format buffer".into());
+                    }
+                    (a, result.len() + 1)
+                } else {
+                    (b, cpu.gpr[8] as usize)
+                };
+                if limited {
+                    let count = cpu.gpr[9] as usize;
+                    if b == 0 || cap == 0 {
+                        convert::errno(image, 22)?;
+                        u32::MAX as u64
+                    } else {
+                        let mut n = result.len().min(count).min(cap - 1);
+                        if result.len() >= cap && count >= cap && count != usize::MAX {
+                            n = 0;
+                            convert::errno(image, 34)?;
+                        }
+                        let p = image.writable(b, n + 1)?;
+                        image.mem[p..p + n].copy_from_slice(&result[..n]);
+                        image.mem[p + n] = 0;
+                        if n < result.len() {
+                            u32::MAX as u64
+                        } else {
+                            n as u64
+                        }
+                    }
+                } else if stream && unicode {
+                    self.files.wide_write(image, b, &result, trace)?
+                } else if stream {
                     self.files.formatted_write(image, b, &result, trace)?
                 } else if unicode {
                     let s = std::str::from_utf8(&result).map_err(|_| "bad wide format")?;
@@ -2872,7 +3303,7 @@ impl System {
                             return Err("invalid wide format buffer".into());
                         }
                         let p = image.writable(b, (len + 1) * 2)?;
-                        for (out, c) in image.mem[p..]
+                        for (out, c) in image.mem[p..p + (len + 1) * 2]
                             .as_chunks_mut::<2>()
                             .0
                             .iter_mut()
@@ -2969,7 +3400,7 @@ impl System {
                     if function == "_onexit" { a } else { 0 }
                 }
             }
-            ("shell32.dll", "CommandLineToArgvW")
+            ("shell32.dll" | "shcore.dll", "CommandLineToArgvW")
             | (
                 "api-ms-win-crt-runtime-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
                 "_configure_narrow_argv"
@@ -3065,8 +3496,12 @@ impl System {
                 "_get_initial_narrow_environment" | "_get_initial_wide_environment" => {
                     image.gs + 0x6030
                 }
-                _ => return Err(format!("import {name} from {ret:#x}")),
+                _ => return self.unbound(name, cpu, image, trace),
             },
+            (
+                "api-ms-win-crt-math-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll",
+                "lround" | "lroundf" | "lroundl" | "llround" | "llroundf" | "llroundl",
+            ) => math::round_integer(cpu, image, function)?,
             ("api-ms-win-crt-math-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll", "_finite") => {
                 u64::from(f64::from_bits(cpu.ymm[0][0]).is_finite())
             }
@@ -3085,22 +3520,26 @@ impl System {
                 cpu.gpr[0]
             }
             (
-                "api-ms-win-crt-math-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll",
+                "api-ms-win-crt-math-l1-1-0.dll"
+                | "ucrtbase.dll"
+                | "msvcrt.dll"
+                | "vcruntime140.dll",
                 "sin" | "cos" | "tan" | "atan2" | "atan" | "acos" | "asin" | "pow" | "exp" | "log"
                 | "sqrt" | "fmod" | "ceil" | "floor" | "round" | "trunc" | "log2" | "log10"
                 | "exp2" | "fabs" | "fmin" | "fmax" | "sinf" | "cosf" | "tanf" | "atan2f" | "atanf"
                 | "acosf" | "asinf" | "powf" | "expf" | "logf" | "sqrtf" | "fmodf" | "ceilf"
                 | "floorf" | "roundf" | "truncf" | "log2f" | "log10f" | "exp2f" | "fabsf" | "fminf"
                 | "fmaxf" | "sinh" | "sinhf" | "cosh" | "coshf" | "tanh" | "tanhf" | "asinh"
-                | "asinhf" | "erf" | "erff" | "nextafter" | "nextafterf",
+                | "asinhf" | "erf" | "erff" | "nextafter" | "nextafterf" | "expm1" | "expm1l"
+                | "expm1f" | "log1p" | "log1pl" | "log1pf" | "lgamma" | "lgammal" | "lgammaf",
             ) => {
                 math::scalar(cpu, function);
                 cpu.gpr[0]
             }
             (
                 "api-ms-win-crt-time-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll",
-                "strftime" | "wcsftime",
-            ) => time::strftime(image, cpu, function == "wcsftime")?,
+                "strftime" | "wcsftime" | "_Strftime" | "_Wcsftime",
+            ) => time::strftime(image, cpu, matches!(function, "wcsftime" | "_Wcsftime"))?,
             (
                 "api-ms-win-crt-time-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll",
                 "_gmtime64" | "_localtime64" | "_gmtime64_s" | "_localtime64_s" | "_mkgmtime64"
@@ -3109,22 +3548,10 @@ impl System {
             ("api-ms-win-crt-heap-l1-1-0.dll", "_set_new_mode") => {
                 std::mem::replace(&mut self.new_mode, a as u32) as u64
             }
-            ("api-ms-win-crt-heap-l1-1-0.dll", "malloc") => self.alloc(image, a)?,
             (
                 "api-ms-win-crt-locale-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
                 "setlocale" | "_wsetlocale",
-            ) => {
-                let wide = function == "_wsetlocale";
-                if a as u32 > 5
-                    || b != 0 && !matches!(string(image, b, wide)?.as_str(), "" | "C" | "POSIX")
-                {
-                    0
-                } else {
-                    let ptr = image.gs + if wide { 0x605c } else { 0x6058 };
-                    paths::write(image, ptr, "C", wide, 1)?;
-                    ptr
-                }
-            }
+            ) => self.set_locale(image, a as u32, b, function == "_wsetlocale")?,
             (
                 "api-ms-win-crt-locale-l1-1-0.dll" | "ucrtbase.dll",
                 "_lock_locales" | "_unlock_locales",
@@ -3143,65 +3570,22 @@ impl System {
                 self.unsigned_locale = true;
                 0
             }
-            ("msvcrt.dll" | "api-ms-win-crt-heap-l1-1-0.dll", "calloc") => {
-                self.alloc(image, a.checked_mul(b).ok_or("calloc overflow")?)?
-            }
-            ("msvcrt.dll" | "api-ms-win-crt-heap-l1-1-0.dll", "_aligned_malloc") => {
-                self.aligned_alloc(image, a, b)?
-            }
-            ("msvcrt.dll" | "api-ms-win-crt-heap-l1-1-0.dll", "_aligned_free") => {
-                self.aligned_free(a)?;
-                0
-            }
-            ("msvcrt.dll" | "api-ms-win-crt-heap-l1-1-0.dll", "_aligned_msize") => {
-                self.aligned
-                    .get(&a)
-                    .map(|x| x.1)
-                    .or_else(|| self.allocations.get(&a).copied())
-                    .unwrap_or(usize::MAX) as u64
-            }
-            ("msvcrt.dll" | "api-ms-win-crt-heap-l1-1-0.dll", "_aligned_realloc") => {
-                if a == 0 {
-                    self.aligned_alloc(image, b, cpu.gpr[8])?
-                } else if b == 0 {
-                    self.aligned_free(a)?;
-                    0
-                } else {
-                    let len = self
-                        .aligned
-                        .get(&a)
-                        .map(|x| x.1)
-                        .or_else(|| self.allocations.get(&a).copied())
-                        .ok_or("invalid aligned realloc")?
-                        .min(b as usize);
-                    let new = self.aligned_alloc(image, b, cpu.gpr[8])?;
-                    if new != 0 {
-                        let p = image.offset(a, len)?;
-                        let q = image.writable(new, len)?;
-                        image.mem.copy_within(p..p + len, q);
-                        self.aligned_free(a)?;
-                    }
-                    new
-                }
-            }
-            ("msvcrt.dll", "malloc") => self.alloc(image, a)?,
-            ("msvcrt.dll" | "api-ms-win-crt-heap-l1-1-0.dll", "realloc") => {
-                if a == 0 {
-                    self.alloc(image, b)?
-                } else if b == 0 {
-                    self.free(a);
-                    0
-                } else {
-                    self.reallocate(image, a, b, 0)?
-                }
-            }
-            ("msvcrt.dll" | "api-ms-win-crt-heap-l1-1-0.dll", "free") => {
-                if a != 0 {
-                    self.free(a).ok_or("invalid free")?;
-                }
-                0
-            }
-            ("ntdll.dll", "RtlCompareMemory" | "RtlCompareMemoryUlong" | "memchr") => {
+            (
+                "msvcrt.dll"
+                | "ucrtbase.dll"
+                | "vcruntime140.dll"
+                | "api-ms-win-crt-heap-l1-1-0.dll",
+                op,
+            ) if let Some(op) = heap::Op::parse(op) => self.crt_heap(op, cpu, image)?,
+            (
+                "msvcrt.dll"
+                | "ucrtbase.dll"
+                | "vcruntime140.dll"
+                | "api-ms-win-crt-string-l1-1-0.dll"
+                | "api-ms-win-crt-private-l1-1-0.dll",
+                "memchr",
+            )
+            | ("ntdll.dll", "RtlCompareMemory" | "RtlCompareMemoryUlong" | "memchr") => {
                 ntdll::compare(image, function, a, b, cpu.gpr[8])?
             }
             ("ntdll.dll", "RtlZeroMemory" | "RtlFillMemory" | "RtlFillMemoryUlong") => {
@@ -3222,23 +3606,13 @@ impl System {
                     let dest = image.writable(a, n)?;
                     if function == "memset" {
                         image.mem[dest..dest + n].fill(b as u8)
-                    } else if let Ok(src) = image.offset(b, n) {
-                        image.mem.copy_within(src..src + n, dest)
                     } else {
-                        self.copy_mapped(image, b, dest, n, source)?
+                        let src = image.offset(b, n)?;
+                        image.mem.copy_within(src..src + n, dest)
                     }
                 }
                 a
             }
-            (
-                "api-ms-win-crt-string-l1-1-0.dll"
-                | "api-ms-win-crt-private-l1-1-0.dll"
-                | "msvcrt.dll"
-                | "vcruntime140.dll"
-                | "ucrtbase.dll"
-                | "ntdll.dll",
-                "memcmp",
-            ) if self.maps.comparing(a, b) => self.maps.compare(image, a, b, cpu.gpr[8], source)?,
             ("ntdll.dll", "memcmp") => byte_compare(image, function, a, b, cpu.gpr[8] as usize)?,
             (
                 "api-ms-win-crt-string-l1-1-0.dll"
@@ -3376,7 +3750,10 @@ impl System {
                 }
             }
             (
-                "vcruntime140.dll" | "msvcrt.dll" | "api-ms-win-crt-string-l1-1-0.dll",
+                "vcruntime140.dll"
+                | "msvcrt.dll"
+                | "ucrtbase.dll"
+                | "api-ms-win-crt-string-l1-1-0.dll",
                 "wcslen" | "wcschr" | "wcsrchr" | "wcsstr",
             ) => {
                 let units = |ptr| {
@@ -3457,7 +3834,7 @@ impl System {
                 0
             }
             ("msvcp140.dll", "_Query_perf_frequency") => 1_000_000_000,
-            ("msvcp140.dll", "_Query_perf_counter") => self.clock.elapsed().as_nanos() as u64,
+            ("msvcp140.dll", "_Query_perf_counter") => self.counter(),
             ("msvcp140.dll", "_Mtx_lock" | "_Mtx_unlock") => {
                 let depth = self.sections.get_mut(&a).ok_or("unknown mutex")?;
                 if *depth > 0 && image.read64(a + 72)? as u32 != image.tid {
@@ -3508,9 +3885,9 @@ impl System {
                 "shell32.dll",
                 "SHCreateDirectoryExW" | "SHCreateDirectoryExA" | "SHCreateDirectory" | "#165",
             ) if matches!(function, "#165" | "SHCreateDirectory") || cpu.gpr[8] == 0 => {
-                let path =
-                    self.files
-                        .path(&string(image, b, function != "SHCreateDirectoryExA")?)?;
+                let name = string(image, b, function != "SHCreateDirectoryExA")?;
+                let path = self.files.path(&name)?;
+                self.files.note(&name);
                 if trace {
                     eprintln!("guest mkdir -p {path:?}")
                 }
@@ -3524,11 +3901,12 @@ impl System {
                     267
                 } else {
                     for end in path.match_indices('\\').map(|(n, _)| n).chain([path.len()]) {
-                        if self.directories.len() >= 1024 {
+                        if self.directories.len() >= 1024 + self.files.imported_folders {
                             return Err("directory count limit".into());
                         }
                         if !self.has_directory(&path[..end]) {
-                            self.directories.insert(path[..end].to_owned());
+                            self.files.keep_folder(&path[..end], true);
+                            Arc::make_mut(&mut self.directories).insert(path[..end].to_owned());
                         }
                     }
                     0
@@ -3547,7 +3925,11 @@ impl System {
             ("ole32.dll", f) if f.starts_with("IMalloc::") => self.task_allocator(f, cpu, image)?,
             ("shell32.dll", "SHGetKnownFolderPath") => {
                 let out = cpu.gpr[9];
-                image.put64(out, 0)?;
+                if image.put64(out, 0).is_err() || image.offset(a, 16).is_err() {
+                    cpu.gpr[0] = 0x80070057;
+                    cpu.gpr[4] += 8;
+                    return Ok(());
+                }
                 let id = image.offset(a, 16)?;
                 let id = u128::from_le_bytes(image.mem[id..id + 16].try_into().unwrap());
                 let path = match id {
@@ -3568,7 +3950,7 @@ impl System {
                 if path.is_empty() || cpu.gpr[8] != 0 {
                     0x80070057
                 } else {
-                    self.directories.insert(path.to_ascii_lowercase());
+                    Arc::make_mut(&mut self.directories).insert(path.to_ascii_lowercase());
                     let n = (path.len() + 1) * 2;
                     let ptr = self.task_alloc_bytes(image, n as u64)?;
                     let p = image.writable(ptr, n)?;
@@ -3584,25 +3966,25 @@ impl System {
                     0
                 }
             }
-            ("shell32.dll", "SHGetFolderPathW") if cpu.gpr[8] == 0 && cpu.gpr[9] <= 1 => {
-                let path = match b as u32 & !0x8000 {
-                    5 => r"C:\Users\Player\Documents",
-                    0x1a => r"C:\Users\Player\AppData\Roaming",
-                    0x1c => r"C:\Users\Player\AppData\Local",
-                    0x28 => r"C:\Users\Player",
-                    id => return Err(format!("unknown folder {id:#x}")),
-                };
-                let out = image.read64(cpu.gpr[4] + 40)?;
-                let p = image.writable(out, (path.len() + 1) * 2)?;
-                for (dst, ch) in image.mem[p..]
-                    .as_chunks_mut::<2>()
-                    .0
-                    .iter_mut()
-                    .zip(path.encode_utf16().chain([0]))
-                {
-                    dst.copy_from_slice(&ch.to_le_bytes());
-                }
-                0
+            (
+                "shell32.dll",
+                "SHGetFolderPathW"
+                | "SHGetFolderPathA"
+                | "SHFileOperationW"
+                | "SHOpenFolderAndSelectItems"
+                | "ILCreateFromPathA"
+                | "ILCreateFromPathW"
+                | "#155"
+                | "#189"
+                | "ILFree"
+                | "DragFinish"
+                | "DragQueryFileW",
+            )
+            | ("shell32.dll" | "shlwapi.dll", "DllGetVersion") => {
+                self.shell_call(function, cpu, image, source)?
+            }
+            ("shlwapi.dll" | "shcore.dll", "SHDeleteKeyW" | "SHDeleteKeyA") => {
+                self.registry.call(image, cpu, function)?
             }
             (
                 "shell32.dll",
@@ -3676,7 +4058,14 @@ impl System {
                     0
                 }
             }
-            ("advapi32.dll", "EventUnregister") => {
+            ("advapi32.dll", "RegisterTraceGuidsW" | "RegisterTraceGuidsA") => {
+                self.register_trace(image, cpu)?
+            }
+            ("advapi32.dll", "GetTraceEnableFlags") => 0,
+            ("advapi32.dll", "GetTraceEnableLevel") => 5,
+            ("advapi32.dll", "GetTraceLoggerHandle") => u64::MAX,
+            ("advapi32.dll", "TraceEvent") => self.missing.unavailable(name, 120),
+            ("advapi32.dll", "EventUnregister" | "UnregisterTraceGuids") => {
                 if self.event_sources.remove(&a).is_some() {
                     0
                 } else {
@@ -3705,6 +4094,10 @@ impl System {
                 "advapi32.dll",
                 "CryptAcquireContextA"
                 | "CryptAcquireContextW"
+                | "CryptImportKey"
+                | "CryptDestroyKey"
+                | "CryptEncrypt"
+                | "CryptDecrypt"
                 | "CryptCreateHash"
                 | "CryptHashData"
                 | "CryptGetHashParam"
@@ -3713,35 +4106,121 @@ impl System {
                 | "CryptReleaseContext"
                 | "CryptContextAddRef",
             ) => self.provider(function, cpu, image)?,
-            ("advapi32.dll", "SystemFunction036" | "RtlGenRandom") => {
+            ("msasn1.dll", "ASN1_CreateModule") => self.asn1_module(cpu, image)?,
+            ("msasn1.dll", "ASN1_CloseModule") => {
+                self.free(a);
+                0
+            }
+            ("cryptnet.dll", "CryptRetrieveObjectByUrlA" | "CryptRetrieveObjectByUrlW") => {
+                crypt::retrieve_offline(cpu, image)?
+            }
+            ("cryptbase.dll", "SystemFunction036")
+            | ("advapi32.dll", "SystemFunction036" | "RtlGenRandom") => {
                 self.random_bytes(image, a, b as u32)?;
                 1
             }
-            ("bcrypt.dll" | "bcryptprimitives.dll", "BCryptGenRandom")
-                if a == 0 && cpu.gpr[9] as u32 == 2 =>
-            {
-                self.random_bytes(image, b, cpu.gpr[8] as u32)?;
-                0
-            }
-            ("ole32.dll", "CoCreateGuid") | ("rpcrt4.dll", "UuidCreate") => {
+            ("bcryptprimitives.dll", "BCryptGenRandom" | "ProcessPrng")
+            | (
+                "bcrypt.dll" | "ncrypt.dll",
+                "BCryptOpenAlgorithmProvider"
+                | "BCryptCloseAlgorithmProvider"
+                | "BCryptGetProperty"
+                | "BCryptGenRandom"
+                | "BCryptCreateHash"
+                | "BCryptHashData"
+                | "BCryptFinishHash"
+                | "BCryptDestroyHash"
+                | "BCryptHash",
+            )
+            | (
+                "ncrypt.dll",
+                "NCryptOpenStorageProvider"
+                | "NCryptFreeObject"
+                | "NCryptImportKey"
+                | "NCryptDeleteKey"
+                | "NCryptDecrypt",
+            ) => self.cng(function, cpu, image)?,
+            ("ole32.dll" | "combase.dll", "CoCreateGuid") | ("rpcrt4.dll", "UuidCreate") => {
                 self.random_bytes(image, a, 16)?;
                 let p = image.writable(a, 16)?;
                 image.mem[p + 7] = (image.mem[p + 7] & 15) | 0x40;
                 image.mem[p + 8] = (image.mem[p + 8] & 63) | 0x80;
                 0
             }
-            ("ole32.dll", "PropVariantClear") => self.clear_variant(image, a)?,
+            ("oleaut32.dll" | "shell32.dll", "DllCanUnloadNow") => 1,
+            ("combase.dll" | "shcore.dll", "DllGetActivationFactory") => {
+                if image.put64(b, 0).is_ok() {
+                    0x80040111
+                } else {
+                    0x80004003
+                }
+            }
+            (
+                "ole32.dll" | "combase.dll",
+                "CoAddRefServerProcess"
+                | "CoReleaseServerProcess"
+                | "CoGetContextToken"
+                | "CoGetObjectContext"
+                | "CoCreateFreeThreadedMarshaler"
+                | "CoMarshalInterThreadInterfaceInStream"
+                | "CoGetInterfaceAndReleaseStream"
+                | "CoSetProxyBlanket",
+            ) => self.com_call(function, cpu, image)?,
+            ("ole32.dll", f) if f.starts_with("Com::") => self.com_call(f, cpu, image)?,
+            ("ole32.dll" | "combase.dll", "PropVariantClear" | "PropVariantCopy")
+            | (
+                "oleaut32.dll",
+                "#2"
+                | "#4"
+                | "#6"
+                | "#7"
+                | "#8"
+                | "#9"
+                | "#12"
+                | "#15"
+                | "#16"
+                | "#17"
+                | "#19"
+                | "#20"
+                | "#23"
+                | "#24"
+                | "#77"
+                | "SysAllocString"
+                | "SysAllocStringLen"
+                | "SysFreeString"
+                | "SysStringLen"
+                | "SafeArrayCreate"
+                | "SafeArrayDestroy"
+                | "SafeArrayAccessData"
+                | "SafeArrayUnaccessData"
+                | "SafeArrayGetDim"
+                | "SafeArrayGetVartype"
+                | "SafeArrayGetLBound"
+                | "SafeArrayGetUBound"
+                | "VariantInit"
+                | "VariantClear"
+                | "VariantChangeType",
+            ) => self.automation_call(function, cpu, image)?,
+            ("ole32.dll" | "combase.dll", "CoCreateInstance") if b != 0 => {
+                let out = image.read64(cpu.gpr[4] + 40)?;
+                if image.put64(out, 0).is_err() {
+                    0x80004003
+                } else {
+                    0x80040110
+                }
+            }
             ("ole32.dll", op) if op.starts_with("Audio::") => self.audio_call(op, cpu, image)?,
-            ("ole32.dll", "CoCreateInstance") if dinput::class(image, a) => {
+            ("ole32.dll" | "combase.dll", "CoCreateInstance") if dinput::class(image, a) => {
                 self.dinput_instance(cpu, image)
             }
-            ("ole32.dll", "CoCreateInstance") if b == 0 => {
+            ("ole32.dll" | "combase.dll", "CoCreateInstance") if b == 0 => {
                 let class = image.offset(a, 16)?;
                 image.offset(cpu.gpr[9], 16)?;
                 let audio = image.mem[class..class + 16] == audio::CLASS;
+                let legacy_audio = image.mem[class..class + 16] == xaudio::CLASS;
                 let direct_sound = dsound::class(&image.mem[class..class + 16]);
                 let direct_show = dshow::class(&image.mem[class..class + 16]);
-                if trace && !audio && !direct_sound && !direct_show {
+                if trace && !audio && !legacy_audio && !direct_sound && !direct_show {
                     eprintln!("unregistered class {:02x?}", &image.mem[class..class + 16])
                 }
                 let out = image.read64(cpu.gpr[4] + 40)?;
@@ -3750,6 +4229,8 @@ impl System {
                     0x800401f0
                 } else if audio {
                     self.audio_enumerator(image, cpu.gpr[8] as u32, cpu.gpr[9], out)?
+                } else if legacy_audio {
+                    self.xaudio_legacy_instance(image, cpu.gpr[8] as u32, cpu.gpr[9], out)
                 } else if direct_sound {
                     self.dsound_instance(image, a, cpu.gpr[8] as u32, cpu.gpr[9], out)
                 } else if direct_show {
@@ -3794,18 +4275,27 @@ impl System {
                 }
             }
             ("advapi32.dll", "OpenProcessToken") => {
-                if a != u64::MAX || b as u32 != 8 {
-                    set_error(image, 5)?;
-                    0
-                } else if self.process_tokens == u64::MAX {
-                    set_error(image, 8)?;
-                    0
-                } else {
-                    let index = self.process_tokens.trailing_ones();
-                    image.put64(cpu.gpr[8], 0xfe0000 + index as u64)?;
-                    self.process_tokens |= 1 << index;
-                    1
-                }
+                self.open_token(image, a, b as u32, cpu.gpr[8])?
+            }
+            ("advapi32.dll", "AdjustTokenPrivileges") => self.adjust_token(image, cpu)?,
+            (
+                "advapi32.dll",
+                "LookupPrivilegeValueA"
+                | "LookupPrivilegeValueW"
+                | "OpenSCManagerA"
+                | "OpenSCManagerW"
+                | "CloseServiceHandle"
+                | "OpenServiceA"
+                | "OpenServiceW"
+                | "QueryServiceConfigA"
+                | "QueryServiceConfigW"
+                | "QueryServiceStatus",
+            ) => self
+                .administration
+                .call(image, function, a, b, cpu.gpr[8])?,
+            ("advapi32.dll", "GetTokenInformation") if self.token_query_denied(a) => {
+                set_error(image, 5)?;
+                0
             }
             ("advapi32.dll", "GetTokenInformation") => self.token_information(image, cpu)?,
             ("advapi32.dll", "GetSidSubAuthority") => {
@@ -3841,11 +4331,47 @@ impl System {
                     0xc000000d
                 }
             }
-            ("ntdll.dll", "NtSetInformationThread") => 0xc0000002,
-            ("winhttp.dll", _) => self.http.call(function, cpu, image)?,
-            ("iphlpapi.dll" | "ws2_32.dll" | "secur32.dll" | "security.dll", _) => {
-                self.network(dll, function, cpu, image)?
+            ("ntdll.dll", "RtlFlsAlloc" | "RtlFlsFree" | "RtlFlsGetValue" | "RtlFlsSetValue") => {
+                self.fls(function, image, a, b)?
             }
+            ("ntdll.dll", "NtQueueApcThread" | "NtTestAlert") => {
+                self.nt_apc(cpu, image, function)?
+            }
+            ("ntdll.dll", "NtAllocateVirtualMemoryEx") => {
+                self.alloc_extended(image, cpu, function)?
+            }
+            ("ntdll.dll", "NtSetInformationThread") => 0xc0000002,
+            (
+                "wininet.dll",
+                "InternetOpenA"
+                | "InternetOpenW"
+                | "InternetConnectA"
+                | "InternetConnectW"
+                | "InternetOpenUrlA"
+                | "InternetOpenUrlW"
+                | "HttpOpenRequestA"
+                | "HttpOpenRequestW"
+                | "HttpSendRequestA"
+                | "HttpSendRequestW"
+                | "HttpQueryInfoA"
+                | "HttpQueryInfoW"
+                | "HttpAddRequestHeadersA"
+                | "HttpAddRequestHeadersW"
+                | "InternetCloseHandle"
+                | "InternetReadFile"
+                | "InternetQueryDataAvailable"
+                | "InternetGetConnectedState"
+                | "InternetSetOptionA"
+                | "InternetSetOptionW"
+                | "InternetQueryOptionA"
+                | "InternetQueryOptionW",
+            ) => self.internet.internet(function, cpu, image)?,
+            ("winhttp.dll", _) => self.http.call(function, cpu, image)?,
+            (
+                "iphlpapi.dll" | "ws2_32.dll" | "secur32.dll" | "security.dll" | "normaliz.dll"
+                | "wldap32.dll" | "icmp.dll",
+                _,
+            ) => self.network(dll, function, cpu, image)?,
             ("dwmapi.dll", "DwmSetWindowAttribute") => self.windows.set_dwm_attribute(cpu, image),
             ("dwmapi.dll", "DwmGetWindowAttribute") => self.windows.dwm_attribute(cpu, image),
             (
@@ -3867,6 +4393,20 @@ impl System {
                 | "GetClipboardFormatNameA"
                 | "GetClipboardFormatNameW",
             ) => self.clipboard_call(function, cpu, image)?,
+            ("gdi32.dll", "CreateDIBSection") => self.dib_section(cpu, image)?,
+            ("gdi32.dll", "DeleteObject") => self.delete_gdi(image, cpu)?,
+            ("comctl32.dll" | "comctl32_v6.dll", "TaskDialogIndirect") => {
+                windows::task_dialog(image, cpu)?
+            }
+            ("user32.dll", "LoadStringW") => resources::load_string(image, cpu)?,
+            (
+                "shcore.dll",
+                "GetDpiForMonitor" | "SetProcessDpiAwareness" | "GetProcessDpiAwareness",
+            )
+            | ("uxtheme.dll", "EnableThemeDialogTexture" | "IsThemeDialogTextureEnabled")
+            | ("shell32.dll", "DragAcceptFiles") => {
+                self.windows.desktop_api(function, cpu, image)?
+            }
             ("user32.dll", "GetDesktopWindow") => DESKTOP_HWND,
             ("user32.dll", "GetDpiForSystem") => 96,
             ("user32.dll", "wsprintfA" | "wsprintfW" | "wvsprintfA" | "wvsprintfW") => {
@@ -3878,11 +4418,37 @@ impl System {
                 )?
             }
             ("user32.dll", "MessageBoxW" | "MessageBoxA") => {
-                return Err(format!("{name}: {:?}", string(image, b, wide)?));
+                if b > 65535
+                    && let Ok(text) = string(image, b, wide)
+                {
+                    eprintln!("guest {function} {text:?}");
+                }
+                // Headless desktop: acknowledge informational boxes, decline prompts.
+                match cpu.gpr[9] & 15 {
+                    0 => 1,
+                    1 | 3 | 5 | 6 => 2,
+                    2 => 3,
+                    4 => 7,
+                    _ => {
+                        set_error(image, 87)?;
+                        0
+                    }
+                }
             }
             (
                 "gdi32.dll",
-                "CreateDCW"
+                "D3DKMTEnumAdapters2"
+                | "D3DKMTOpenAdapterFromDeviceName"
+                | "D3DKMTCloseAdapter"
+                | "D3DKMTQueryAdapterInfo"
+                | "GetDeviceGammaRamp"
+                | "SetDeviceGammaRamp"
+                | "GetICMProfileW"
+                | "GetTextMetricsW"
+                | "GetTextExtentPoint32A"
+                | "SelectPalette"
+                | "RealizePalette"
+                | "CreateDCW"
                 | "CreateDCA"
                 | "DeleteDC"
                 | "GetDeviceCaps"
@@ -3923,7 +4489,6 @@ impl System {
                 | "FillRgn"
                 | "PaintRgn"
                 | "InvertRgn"
-                | "DeleteObject"
                 | "CreateCompatibleDC"
                 | "CreateCompatibleBitmap"
                 | "SelectObject"
@@ -3972,6 +4537,8 @@ impl System {
                 | "waveOutPause"
                 | "waveOutRestart"
                 | "waveOutGetID"
+                | "waveOutSetVolume"
+                | "waveOutGetVolume"
                 | "waveOutGetPosition",
             ) => self.wave_out(function, cpu, image)?,
             ("winmm.dll", "timeGetTime") => self.clock.elapsed().as_millis() as u32 as u64,
@@ -4000,6 +4567,9 @@ impl System {
                     97
                 }
             }
+            ("imm32.dll", "ImmLockIMC" | "ImmLockIMCC" | "ImmUnlockIMC" | "ImmUnlockIMCC") => {
+                self.lock_ime(function, a, image)?
+            }
             ("imm32.dll", "ImmDisableIME") => {
                 u64::from(matches!(a as u32, 0 | u32::MAX) || a as u32 == image.tid)
             }
@@ -4007,6 +4577,7 @@ impl System {
                 .windows
                 .imm(function, cpu, image)?
                 .ok_or_else(|| format!("import {name} from {ret:#x}"))?,
+            ("crypt32.dll", "CryptQueryObject") => self.query_crypt(cpu, image, source)?,
             (
                 "crypt32.dll",
                 "CryptVerifyMessageSignature"
@@ -4018,6 +4589,19 @@ impl System {
                 | "CertOpenStore"
                 | "CertAddStoreToCollection"
                 | "CertCloseStore"
+                | "CertAddEncodedCertificateToStore"
+                | "CertGetCertificateChain"
+                | "CertFreeCertificateChain"
+                | "CertVerifyCertificateChainPolicy"
+                | "CertFindCertificateInStore"
+                | "CertGetIssuerCertificateFromStore"
+                | "CryptMsgOpenToDecode"
+                | "CryptMsgUpdate"
+                | "CryptMsgClose"
+                | "CryptMsgGetParam"
+                | "CryptDecodeObjectEx"
+                | "CryptBinaryToStringA"
+                | "CryptBinaryToStringW"
                 | "CryptDecodeObject"
                 | "CryptMemAlloc"
                 | "CryptMemFree",
@@ -4037,6 +4621,53 @@ impl System {
                 | "WTHelperGetProvSignerFromChain"
                 | "WTHelperGetProvCertFromChain",
             ) => self.trust_helper(function, cpu),
+            (
+                "msacm32.dll",
+                "acmFormatSuggest"
+                | "acmStreamOpen"
+                | "acmStreamClose"
+                | "acmStreamReset"
+                | "acmStreamSize"
+                | "acmStreamPrepareHeader"
+                | "acmStreamConvert"
+                | "acmStreamUnprepareHeader",
+            ) => self.acm_call(image, cpu, function),
+            ("wmvcore.dll", "WMCreateSyncReader") => self.mf_call(dll, function, cpu, image),
+            (
+                "avrt.dll",
+                "AvSetMmThreadCharacteristicsA"
+                | "AvSetMmThreadCharacteristicsW"
+                | "AvSetMmThreadPriority"
+                | "AvRevertMmThreadCharacteristics",
+            ) => self.avrt(function, cpu, image)?,
+            ("mmdevapi.dll" | "xaudio2_7.dll", "DllGetClassObject" | "DllCanUnloadNow") => {
+                self.audio_server(dll, function, cpu, image)?
+            }
+            ("windows.gaming.input.dll", "DllGetActivationFactory" | "DllCanUnloadNow") => {
+                self.gaming_call(image, function, cpu)
+            }
+            ("windows.gaming.input.dll", op) if op.starts_with("Gaming::") => {
+                self.gaming_call(image, op, cpu)
+            }
+            ("gameinput.dll", "GameInputCreate") => {
+                if image.put64(a, 0).is_err() {
+                    0x80004003
+                } else {
+                    self.missing.unavailable(name, 0x80004001)
+                }
+            }
+            (
+                "setupapi.dll" | "cfgmgr32.dll",
+                "CM_Locate_DevNodeA"
+                | "CM_Locate_DevNodeW"
+                | "CM_Get_Parent"
+                | "CM_Get_Device_IDA"
+                | "CM_Get_Device_IDW"
+                | "CM_Get_Device_ID_Size",
+            )
+            | ("cfgmgr32.dll", "CM_Register_Notification" | "CM_Unregister_Notification") => {
+                self.config_api(function, cpu, image)?
+            }
             ("hid.dll", "HidD_GetHidGuid") => {
                 let p = image.writable(a, 16)?;
                 image.mem[p..p + 16].copy_from_slice(&xinput::hid::GUID);
@@ -4046,6 +4677,11 @@ impl System {
                 "setupapi.dll",
                 "SetupDiGetClassDevsA"
                 | "SetupDiGetClassDevsW"
+                | "SetupDiOpenDeviceInterfaceA"
+                | "SetupDiOpenDeviceInterfaceW"
+                | "SetupDiGetDeviceInterfacePropertyW"
+                | "SetupDiGetDevicePropertyW"
+                | "SetupGetInfDriverStoreLocationW"
                 | "SetupDiEnumDeviceInfo"
                 | "SetupDiEnumDeviceInterfaces"
                 | "SetupDiGetDeviceInterfaceDetailA"
@@ -4062,15 +4698,40 @@ impl System {
             ) => self.raw_controllers(function, cpu, image)?,
             ("hid.dll", op) => self.hid_api(op, cpu, image)?,
             ("user32.dll", op) => self.window(op, cpu, image)?,
+            (
+                "amd_ags_x64.dll"
+                | "amd_fidelityfx_dx12.dll"
+                | "libxess.dll"
+                | "sl.interposer.dll"
+                | "gfsdk_aftermath_lib.x64.dll"
+                | "gfsdk_ssao_d3d12.win64.dll"
+                | "dxcompiler.dll"
+                | "d3dcompiler_47.dll"
+                | "granny2_x64.dll"
+                | "crs-client.dll"
+                | "eossdk-win64-shipping.dll",
+                _,
+            ) => {
+                if self.sdk_guest(image, dll, function, trace)? {
+                    return Ok(());
+                }
+                let Some(code) = self.optional_sdk(dll, function, cpu, image)? else {
+                    return self.unbound(name, cpu, image, trace);
+                };
+                self.missing.unavailable(name, code)
+            }
             ("baselib.dll", op) => {
                 if !self.sync.native_baselib && self.guest_import(image, dll, op, trace)? {
                     return Ok(());
                 }
                 self.sync.native_baselib = true;
-                self.sync.baselib(op, a, b as u32, image.tid)?
+                if let Some(action) = baselib_loader::operation(op) {
+                    self.baselib_loader(image, action, cpu, trace)?
+                } else {
+                    self.sync.baselib(op, a, b as u32, image.tid)?
+                }
             }
-            _ if self.guest_import(image, dll, function, trace)? => return Ok(()),
-            _ => return Err(format!("import {name} from {ret:#x}")),
+            _ => return self.unbound(name, cpu, image, trace),
         };
         if trace
             && matches!(
@@ -4116,16 +4777,58 @@ fn desktop_mode(value: &str) -> Option<DesktopMode> {
     })
 }
 
+impl DesktopMode {
+    // Scale the mode once, before games choose their back buffers. Explicit
+    // resource sizes and viewports must stay in the same guest coordinates.
+    fn scaled(self, value: &str) -> Option<Self> {
+        if !value.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return None;
+        }
+        let factor = value.parse::<f64>().ok()?;
+        let width = (self.width as f64 * factor).round() as u32;
+        let height = (self.height as f64 * factor).round() as u32;
+        ((320..=4096).contains(&width) && (200..=4096).contains(&height)).then_some(Self {
+            width,
+            height,
+            hz: self.hz,
+        })
+    }
+}
+
 static DESKTOP_MODE: std::sync::LazyLock<DesktopMode> = std::sync::LazyLock::new(|| {
-    std::env::var("BLACK_DISPLAY_MODE")
+    let mode = std::env::var("BLACK_DISPLAY_MODE")
         .ok()
         .and_then(|s| desktop_mode(&s))
         .unwrap_or(DesktopMode {
             width: 1920,
             height: 1080,
             hz: 60,
-        })
+        });
+    std::env::var("BLACK_RENDER_SCALE")
+        .ok()
+        .and_then(|s| mode.scaled(&s))
+        .unwrap_or(mode)
 });
+
+#[test]
+fn desktop_scale_changes_both_axes_once_and_preserves_refresh() {
+    let panel = desktop_mode("3040x1904@165").unwrap();
+    assert_eq!(panel.scaled("1"), Some(panel));
+    assert_eq!(panel.scaled("0.5"), desktop_mode("1520x952@165"));
+    assert_eq!(panel.scaled(".75"), desktop_mode("2280x1428@165"));
+    let hd = desktop_mode("1920x1080@120").unwrap();
+    assert_eq!(hd.scaled("2"), desktop_mode("3840x2160@120"));
+    assert_eq!(hd.scaled("0.666667"), desktop_mode("1280x720@120"));
+    assert_eq!(
+        desktop_mode("641x401@60").unwrap().scaled(".5"),
+        desktop_mode("321x201@60")
+    );
+    for bad in [
+        "", ".", "1.2.3", "NaN", "inf", "-1", "+1", "1e0", "1 ", "0", ".10", "2",
+    ] {
+        assert_eq!(panel.scaled(bad), None, "{bad}");
+    }
+}
 
 #[test]
 fn desktop_modes_bound_guest_extents_and_signal_rate() {
@@ -4195,7 +4898,7 @@ fn bounded_string(image: &mut Image, cpu: &Cpu, op: &str) -> Result<u64> {
     if count != 0 {
         let src = image.offset(c, step)?;
         let max = count.min(room);
-        let end = (src + max * step).min(image.mem.len());
+        let end = (src + max * step).min(image.mem.end(src));
         let term = length(&image.mem[src..end]);
         n = term.unwrap_or(max);
         image.offset(c, (n + usize::from(term.is_some())) * step)?;
@@ -4311,7 +5014,7 @@ fn cp1252_encode(c: u16) -> Option<u8> {
 }
 fn convert(img: &mut Image, cpu: &Cpu, to_wide: bool) -> Result<u64> {
     let cp = cpu.gpr[1] as u32;
-    if !matches!(cp, 0 | 1252 | 65001) {
+    if !matches!(cp, 0 | 1 | 437 | 1252 | 65001) {
         set_error(img, 87)?;
         return Ok(0);
     }
@@ -4340,12 +5043,18 @@ fn convert(img: &mut Image, cpu: &Cpu, to_wide: bool) -> Result<u64> {
         return Ok(0);
     };
     let bytes = &img.mem[p..p + size];
+    let oem = matches!(cp, 1 | 437);
     let mut defaulted = false;
     let data: Vec<u8> = if to_wide {
         let chars: Vec<u16> = if cp == 65001 {
             String::from_utf8_lossy(bytes).encode_utf16().collect()
         } else {
-            bytes.iter().map(|&c| cp1252_decode(c)).collect()
+            let decode = if oem {
+                global::clipboard::cp437_decode
+            } else {
+                cp1252_decode
+            };
+            bytes.iter().map(|&c| decode(c)).collect()
         };
         chars.into_iter().flat_map(u16::to_le_bytes).collect()
     } else {
@@ -4357,9 +5066,14 @@ fn convert(img: &mut Image, cpu: &Cpu, to_wide: bool) -> Result<u64> {
         if cp == 65001 {
             String::from_utf16_lossy(&chars.collect::<Vec<_>>()).into_bytes()
         } else {
+            let encode = if oem {
+                global::clipboard::cp437_encode
+            } else {
+                cp1252_encode
+            };
             chars
                 .map(|c| {
-                    cp1252_encode(c).unwrap_or_else(|| {
+                    encode(c).unwrap_or_else(|| {
                         defaulted = true;
                         b'?'
                     })

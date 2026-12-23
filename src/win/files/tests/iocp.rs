@@ -403,3 +403,41 @@ fn alertable_batch_releases_its_waiter_without_stealing_an_assigned_packet() {
         empty(&mut g, port);
     }
 }
+
+#[test]
+fn a_wait_on_a_port_lasts_until_a_packet_and_takes_none() {
+    let mut g = Guest::new();
+    let port = g.call(CREATE_PORT, &[u64::MAX, 0, 0, 1]);
+    let event = g.call("CreateEventW", &[0, 1, 0, 0]);
+    let list = g.image.base + 256;
+    g.image.put64(list, event).unwrap();
+    g.image.put64(list + 8, port).unwrap();
+    let group = [2, list, 0, 0];
+    assert_eq!(g.call("WaitForMultipleObjects", &group), 258);
+    assert_eq!(g.call("WaitForSingleObject", &[port, 0]), 258);
+    g.call("WaitForMultipleObjects", &[2, list, 0, 5000]);
+    let wait = g.sys.sync.pending.take().unwrap();
+    assert_eq!(g.sys.poll_wait(&mut g.image, 1, &wait), Ok(None));
+    g.sys.sync.wake = false;
+    assert_eq!(g.call(POST, &[port, 1, 2, 3]), 1);
+    assert!(std::mem::take(&mut g.sys.sync.wake));
+    assert_eq!(g.sys.poll_wait(&mut g.image, 1, &wait), Ok(Some(1)));
+    drop(wait);
+    // Nothing waits any more, and the packet stays queued.
+    assert_eq!(g.call(POST, &[port, 4, 5, 6]), 1);
+    assert!(!g.sys.sync.wake);
+    assert_eq!(g.call("WaitForMultipleObjects", &group), 1);
+    let n = g.image.base + 480;
+    for left in [1, 258] {
+        assert_eq!(g.call(GET, &[port, n, n + 8, n + 16, 0]), 1);
+        assert_eq!(g.call("WaitForMultipleObjects", &group), left);
+    }
+    // A port is no event, and closing it ends its life as a waitable handle.
+    assert_eq!(g.call("SetEvent", &[port]), 0);
+    assert_eq!(g.call("GetLastError", &[]), 6);
+    assert_eq!(g.call("CloseHandle", &[port]), 1);
+    assert_eq!(g.call("WaitForSingleObject", &[port, 0]), u32::MAX.into());
+    assert_eq!(g.call("GetLastError", &[]), 6);
+    let next = g.call(CREATE_PORT, &[u64::MAX, 0, 0, 1]);
+    assert_eq!((next, g.call("WaitForSingleObject", &[next, 0])), (port, 258));
+}

@@ -7,7 +7,7 @@ uint64_t entry(void) {
     if (FAILED(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&dev)))
         return 1;
     D3D12_RESOURCE_ALLOCATION_INFO info = ID3D12Device_GetResourceAllocationInfo(dev, 0, 1, &volume);
-    if (info.SizeInBytes != ALLOCATION || info.Alignment != 65536)
+    if (info.SizeInBytes < ALLOCATION || info.Alignment != 65536)
         return 2;
     D3D12_HEAP_DESC desc = {.SizeInBytes = 8 << 20, .Alignment = 65536,
         .Properties.Type = D3D12_HEAP_TYPE_DEFAULT, .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES};

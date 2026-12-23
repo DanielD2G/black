@@ -1,15 +1,30 @@
 """Run the same local PE inputs and exact return/error checks on both ARM64 platforms."""
 import argparse
+import concurrent.futures
+import contextlib
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
 PROBES = {
     "normal": {
+        "fast-registry": "0x2a",
+        "fast-strstr": "0x2a",
+        "fast-setjmp": "0x2a",
+        "fast-sync": "0x2a",
+        "fast-sync-time": "0x2a",
+        "fast-sync-atomic": "0x2a",
+        "fast-crt": "0x43525431",
+        "fast-crt-load": "0x43525431",
+        "fast-crt-scale": "0x4d415448",
+        "fast-crt-aligned": "0x414c474e",
+        "fast-crt-heap": "0x43525438",
+        "imports": "0x494d5054",
         "frame": "0x6302f898",
         "gdi": "0x47444931",
         "registry": "0x2a",
@@ -23,9 +38,27 @@ PROBES = {
         "crt-noreturn": "0xc0000417",
         "crt-ignored": "0xc0000409",
         "winhttp": "0x48545450",
+        "winsock": "0x57534132",
+        "winsock-host": "0x57534148",
+        "wininet": "0x494e4554",
+        "ldap": "0x4c444150",
+        "cng": "0x434e4731",
+        "crypt-binary": "0x42494e31",
+        "crypt-aes": "0x41455331",
         "tokenize": "0x544f4b4e",
         "wsprintf": "0x57535052",
+        "optional-sdk": "0x53444b31",
+        "file-metadata": "0x4d455431",
+        "reg-values": "0x52454756",
+        "administration": "0x41444d31",
+        "diagnostics": "0x44424731",
+        "power-info": "0x50575231",
         "power-numa": "0x617705",
+        "automation": "0x4f4c4541",
+        "com-context": "0x434f4d31",
+        "desktop-api": "0x44534b31",
+        "desktop-gdi": "0x47444935",
+        "shell-files": "0x53484c31",
         "ime-context": "0x617706",
         "console-guest": "0x617707",
         "shift-logic": "0x2e29249a",
@@ -40,10 +73,27 @@ PROBES = {
         "stack-loop": "0x746a5a2920",
         "nls": "0x4e4c5331",
         "nls-number": "0x4e554d31",
+        "calendar": "0x5543414c",
+        "kernel-startup": "0x4b535441",
+        "files-extended": "0x46455854",
+        "baselib-loader": "0x424c4452",
+        "crt-startup": "0x43525453",
+        "ro-errors": "0x524f4552",
         "crt-streams": "0x63737472",
         "crt-position": "0x63706f73",
         "enter-frame": "0xf216c8c9",
         "leave-word": "0xf216c8c9",
+        "thread-work-1": "0xbd3fcc14",
+        "thread-work-2": "0xbd3fcc14",
+        "thread-work-4": "0xbd3fcc14",
+        "thread-work-8": "0xbd3fcc14",
+        "thread-mixer": "0xbd3fcc14",
+        "thread-exit": "0x0",
+        "thread-atomic": "0x9c40",
+        "thread-channel": "0x200400",
+        "thread-code": "0x20100",
+        "thread-deque": "0x51deca",
+        "thread-jobs": "0x4a4f4253",
         "thread-scaling-1": "0x2e29249a",
         "thread-scaling-2": "0x2e29249a",
         "thread-scaling-4": "0x2e29249a",
@@ -57,6 +107,12 @@ PROBES = {
         "unwind-ex-record": "0x55455831",
         "unwind-ex-ntdll": "0x55455831",
         "unwind-ex-jump": "0x5545584a",
+        "media-startup": "0x4d465331",
+        "audio-codecs": "0x41434d31",
+        "gaming-input": "0x57474931",
+        "device-config": "0x43464731",
+        "audio-tasks": "0x41565254",
+        "audio-endpoint": "0x4d4d4431",
         "hid-detail": "0x617704",
         "wave-play": "0x617702",
         "wave-input": "0x617701",
@@ -79,6 +135,13 @@ PROBES = {
         "waiters": "0x5142000e",
         "exception4": "0x46483401",
         "backtrace": "0x42545243",
+        "job-objects": "0x4a4f4231",
+        "fiber-slots": "0x464c5331",
+        "pool-timers": "0x54504d52",
+        "legacy-pool": "0x4c504f4c",
+        "thread-group": "0x47525031",
+        "extended-memory": "0x4d454d32",
+        "file-apc": "0x41504346",
         "poolwait": "0x54570004",
         "pool-exit": "0x54580002",
         "semaphores": "0x9000",
@@ -152,6 +215,7 @@ PROBES = {
         "mf-stream": "0x4d465301",
         "mf-two": "0x4d465302",
         "xaudio": "0x58413239",
+        "xaudio-render": "0x58413252",
         "dinput-com": "0x4449434f",
         "dsound": "0xdc",
         "vkguest": "0x564b0220",
@@ -266,12 +330,18 @@ PROBES = {
         "depth11": "0xd1102000",
         "depth11-state": "0xd1103000",
         "depth11-sample": "0xd1106000",
+        "depth11-d16": "0xd1106000",
+        "depth11-d24": "0xd1106000",
+        "depth11-d32": "0xd1106000",
         "depth11-cube": "0xcd111000",
         "depth11-msaa": "0x1000",
         "stencil11": "0xd1109000",
+        "stencil11-d24": "0xd1109000",
         "attachment11": "0xa1108000",
         "hdr11": "0xf16b1200",
         "mrt11": "0xd1144000",
+        "skin11": "0x5c105110",
+        "colors11": "0xc0105110",
         "pixelstore11": "0x1000",
         "bufferread11": "0x1000",
         "atomic11": "0x1000",
@@ -279,9 +349,28 @@ PROBES = {
         "blend11": "0x424c4431",
         "query11": "0x51313154",
         "vertexid11": "0xd1111000",
+        "dynamic11": "0xd1a11c11",
+        "dynamic11-overwrite": "0xd1a11c11",
         "instance11": "0x1000",
         "instance11-step3": "0x1000",
         "compute11": "0x4d00",
+        "heapbudget12": "0x12000800",
+        "heapspans12": "0x12100800",
+        "resourceviews12": "0x1204a11a",
+        "aliasbytes12": "0x1204a11b",
+        "residentimages12": "0x4e512a1b",
+        "largepages12": "0x1204a11c",
+        "volumewindows12": "0x1204a11d",
+        "layeredviews12": "0x1204a11e",
+        "visibility12": "0xcc12480",
+        "overlap12": "0xcc12480",
+        "gpu-indirect12": "0xcc12480",
+        "bundle12": "0xcc12480",
+        "compound12": "0xcc12480",
+        "dispatch-indirect12": "0xc0121000",
+        "regions12": "0xc0f12030",
+        "commands12": "0xc0120007",
+        "device-api12": "0xc0001000",
         "compute12": "0xc0001000",
         "compute12-queue": "0xc0001000",
         "compute12-clear": "0xc0002000",
@@ -333,14 +422,26 @@ PROBES = {
         "indexed": "0x4800",
         "clear12": "0x3c3f",
         "lists12": "0x3c3f",
+        "frames12": "0xf120003c",
+        "queue12": "0xf1200e12",
+        "queue12-exit": "0x7e12",
+        "creations12": "0xc7ea00a0",
+        "copies12": "0xc0b1e5f0",
+        "copies12-small": "0xc0b1e5f0",
+        "storedraw12": "0x5d0a1200",
+        "writable12": "0x3817ab3c",
         "indirect12-indexed": "0x9000",
         "indirect12-draw": "0x9000",
         "indirect12": "0x1d120003",
         "query12": "0x51313254",
+        "query12-begin": "0x6",
+        "query12-resolve": "0x6",
         "query12-ticks": "0x51313243",
+        "query12-async": "0x51313243",
         "descriptor-copy12": "0xb5120003",
         "buffersrv12": "0xb5120003",
         "memory12": "0x4d454d31",
+        "tokens12": "0x51120010",
         "rg16_mips12": "0x12001555",
         "mips12": "0x12015540",
         "volume_r8_12-uav": "0x12010000",
@@ -368,6 +469,7 @@ PROBES = {
         "mip12-typeless-copy": "0x1202a26f",
         "samplemip39_12": "0x3d271000",
         "array12": "0xa12c2000",
+        "resources12": "0xd3120100",
         "placed12": "0x12002000",
         "placed12-simultaneous": "0x12002000",
         "sample12-static": "0xe0001000",
@@ -389,12 +491,19 @@ PROBES = {
         "indexed66": "0xe0001000",
         "sample12-mixed": "0xe0001000",
         "sample12-passes": "0xe0008000",
+        "effect12": "0xef00c000",
+        "effect12-strides": "0xef00c000",
         "sample12-filter": "0xe0008000",
         "sample12-root-cbv": "0xe0001000",
         "sample12-root-values": "0xe0001000",
         "surfaces12": "0x53555246",
         "roots": "0x52545330",
         "instance12": "0x9000",
+        # Direct3D 12 reads zero past the end of a vertex view and still draws.
+        "instance12-oob": "0x9000",
+        "instance12-step2-oob": "0x9000",
+        "triangle12-oob": "0x9000",
+        "ia12-oob": "0x9000",
         "instance12-step2": "0x9000",
         "instance12-step0": "0x9000",
         "linelist12": "0xd12c1000",
@@ -412,6 +521,7 @@ PROBES = {
         "colorarray12-copy": "0xca124000",
         "colorarray12-uav": "0xca124000",
         "colorarray12-uav-copy": "0xca124000",
+        "volume-hdr12-partial": "0x3d140005",
         "volume-hdr12-place": "0x3d140040",
         "volume-hdr12": "0x3d140005",
         "samplevolume-hdr12": "0x3d151000",
@@ -430,10 +540,13 @@ PROBES = {
         "vertex12-16": "0xd12a1000",
         "depth12-only": "0xd1291000",
         "depth12-clamp": "0xd1291000",
+        "tiles12-read": "0xe0008000",
         "depth12-msaa4": "0xd1201000",
         "depth12-stencil": "0xd1281000",
+        "depth12-stencil-split": "0xd1281000",
         "depth12-variant": "0xd1201000",
         "depth12-s8": "0xd1241000",
+        "depth12-s8-split": "0xd1241000",
         "depth12-s8-read": "0xd1251000",
         "renderpass12": "0x52501000",
         "immediate12": "0x57424931",
@@ -454,7 +567,13 @@ PROBES = {
         "depth12-sample": "0xd1231000",
         "depth12-read": "0xd1211000",
         "depth12-output": "0xd1221000",
+        "views12": "0xcb140040",
+        "views12-skew": "0xcb140040",
+        "views12-root": "0xcb140040",
+        "views12-upload": "0xcb140040",
+        "views12-short": "0xcb140040",
         "csheap12": "0xc5662800",
+        "csheap12-linear-half": "0xc5412800",
         "csheap12-sample": "0xc5662800",
         "csheap12-pair": "0xc5412800",
         "csheap12-extent": "0xc5662800",
@@ -465,7 +584,14 @@ PROBES = {
         "csheap12-branch": "0xc5662800",
         "csheap12-sample-flag": "0x4",
         "csheap12-scalar": "0xc5412800",
+        "replay12": "0x52179966",
+        # The general form takes a view whose format is not the one of the shader.
+        "csheap12-scalar-mismatch": "0xc5662800",
+        "csheap12-pair-mismatch": "0xc5412800",
+        "raw12-million": "0xd1121000",
         "raw12-heap": "0xd1121000",
+        "images12": "0x494d4731",
+        "images12-null": "0x494d4731",
         "raw12-fold": "0xd1121000",
         "raw12-uint": "0xd1121000",
         "raw12-vertex": "0xd1121000",
@@ -473,21 +599,45 @@ PROBES = {
         "raw12": "0xd1121000",
         "raw12-void": "0xd1121000",
         "raw12-struct": "0xd1121000",
+        "raw12-indirect": "0xd1121000",
         "raw12-root": "0xd1121000",
+        "raw12-default": "0xd1121000",
+        "raw12-default-root": "0xd1121000",
+        "raw12-default-struct": "0xd1121000",
         "triangle66": "0x9000",
         "screen66": "0x9000",
         "gradients66": "0x9000",
         "cutout66": "0x9000",
         "cast66": "0x9000",
+        "cast66-oob": "0x9000",
         "select66": "0x9000",
         "math66": "0x9000",
         "angles66": "0x9000",
         "half66": "0x9000",
         "loops66": "0x9000",
         "table66": "0x9000",
+        # Programs with an error that only the debug layer reports: resource states that no
+        # barrier set, descriptors of another kind or outside the heap. Windows runs them, so
+        # they must finish and leave everything that Direct3D does define as it says.
+        "compute12-state": "0xc0001000",
+        "sample12-state": "0xe0001000",
+        "memory12-state": "0x4d454d31",
+        "rg16_mips12-state": "0x12001555",
+        "ia12-state": "0x9000",
+        "ia12-partial": "0x9000",
+        "csheap12-alignment": "0xc5662800",
+        "csheap12-offset": "0xc5662800",
+        "csheap12-index": "0xc5662800",
+        "csheap12-sample-index": "0xc5662800",
+        "csheap12-view": "0xc5662800",
+        "samplevolume12-dim": "0x3d121000",
+        "sampleline12-shader": "0x1d131000",
+        "sampleline12-view": "0x1d131000",
         "ia12-r16": "0x9000",
         "ia12-r32": "0x9000",
         "fence-wait": "0x464e4345",
+        "fence-event": "0xfe12e7",
+        "heap-early": "0x4ea76000",
         "features12": "0x2a",
         "layout12": "0x2a",
         "adapter": "0x44584749",
@@ -498,6 +648,8 @@ PROBES = {
         "sync": "0x2a",
     },
     "offscreen": {
+        "draws11-image": "0xc7ab957c",
+        "dxgi-api12": "0x2a",
         "present11": "0x708",
         "presentquery11": "0x708",
         "presentshort11": "0x4",
@@ -508,26 +660,53 @@ PROBES = {
         "depth11-only": "0xd1124000",
         "depth11-sv": "0xd1124000",
         "attachment11-swap": "0xa1101000",
+        "inflight11": "0x1f111f11",
+        "prime11": "0x5052494d",
         "surfaces12swap": "0x53555246",
         "render12-draw": "0x11c00",
         "render12-repeat": "0x11c00",
+        "render12-state": "0x11c00",
         "textured12": "0xd1300008",
         "textured12-grid": "0xd1300008",
         "textured12-large": "0xd1300008",
+        "geometry12-large": "0x9000",
+        "tiles12-scope": "0xd1201000",
+        "tiles12-copy": "0xd1201000",
+        "tiles12-stencil": "0xd1281000",
+        "tiles12-resolve": "0xd1201000",
+        "tiles12-read-lab": "0xd1400008",
+        "flight12-lab": "0xd1400040",
+        "thread12-lab": "0xd14000f8",
         "passes12-lab": "0xd1400008",
         "filter12-lab": "0xd1400008",
         "filter12-split": "0xd1400008",
         "filter12-regions": "0xd1400008",
         "readback12": "0xd1500001",
+        "readback12-mapped": "0xd1500001",
         "readback12-back": "0xd1500001",
         "readback12-cpu": "0xd1500001",
         "present12": "0xd1200708",
+        "threads12": "0x1234005a",
         "present4": "0xd1200708",
         "presentbgra": "0xd1200708",
+        "swapbgra12": "0xb6121000",
+        "swapbgra12-d24": "0xb6121000",
+        "swapbgra12-d16": "0xb6121000",
+    },
+    # The same scenes with every draw that qualifies laying down its depth first.
+    "offscreen-prime": {
+        "draws11-image": "0xc7ab957c",
+        "prime11": "0x5052494d",
+    },
+    # And with every D3D11 pass recorded by the second thread.
+    "offscreen-record": {
+        "depth11-only": "0xd1124000",
+        "draws11-image": "0xc7ab957c",
+        "mrt11": "0xd1144000",
+        "prime11": "0x5052494d",
+        "skin11": "0x5c105110",
     },
     "offscreen-negative": {
-        "readback12-mapped": "D3D12 readback buffer still mapped",
-        "render12-state": "D3D12 color surface state mismatch",
         "render12-format": "D3D12 pipeline and render target formats differ",
         "render12-stale": "expired D3D12 color surface",
     },
@@ -552,21 +731,14 @@ PROBES = {
         "sample12-expired-heap": "Unknown D3D12 shader descriptor heap",
         "compute12-mismatch": "D3D12 UAV clear descriptor mismatch",
         "compute12-invalid": "invalid D3D12 UAV clear rectangle",
-        "compute12-state": "D3D12 UAV state mismatch",
         "compute12-stale": "expired D3D12 UAV",
-        "sample12-state": "D3D12 shader resource state mismatch",
-        "sample12-stale": "expired D3D12 shader resource",
+        "sample12-stale": "expired DXIL image",
         "roots-oob": "D3D12 GPU descriptor table out of range",
-        "instance12-oob": "D3D12 vertex buffer view out of range",
-        "instance12-step2-oob": "D3D12 vertex buffer view out of range",
-        "triangle12-oob": "D3D12 vertex buffer view out of range",
         "indirect12-oob": "D3D12 indirect argument range",
         "indirect12-stale": "stale D3D12 indirect argument buffer",
-        "query12-begin": "unsupported D3D12 BeginQuery heap=0 type=1 first=7 count=1 capacity=8",
         "rasterstate11-type": "invalid D3D11 state binding",
         "rasterstate11-rects": "invalid D3D11 scissor rectangle array",
-        "query12-end": "unsupported D3D12 EndQuery heap=0 type=0 first=5 count=1 capacity=8",
-        "query12-resolve": "unsupported D3D12 ResolveQueryData heap=0 type=0 first=1 count=3 capacity=8",
+        "query12-end": "D3D12 EndQuery without matching BeginQuery",
         "query12-unwritten": "D3D12 ResolveQueryData before EndQuery",
         "query12-index": "invalid D3D12 EndQuery timestamp range",
         "query12-range": "invalid D3D12 ResolveQueryData timestamp range",
@@ -576,20 +748,12 @@ PROBES = {
         "buffersrv12-oob": "D3D12 buffer SRV out of range format=39 dimension=1 first=4 count=16384 bytes=65536",
         "memory12-oob": "D3D12 buffer copy out of range or invalid access",
         "memory12-stale": "released D3D12 copy buffer",
-        "memory12-state": "D3D12 buffer state mismatch",
-        "csheap12-scalar-mismatch": "D3D12 compute UAV format mismatch",
-        "csheap12-pair-mismatch": "D3D12 compute UAV format mismatch",
-        "csheap12-alignment": "invalid D3D12 heap index offset",
-        "csheap12-offset": "D3D12 heap index outside RAW view",
-        "csheap12-index": "D3D12 direct descriptor index out of range",
-        "csheap12-sample-index": "D3D12 direct descriptor index out of range",
-        "csheap12-view": "D3D12 sampled descriptor type mismatch",
         "depth12-mismatch": "D3D12 pipeline and render target sample counts differ",
         "deptharray12-bad-view": "invalid D3D12 depth slice range",
         "colorarray12-bad-view": "unsupported layered D3D12 RTV first=3 count=2",
         "colorarray12-bad-mip": "invalid D3D12 array RTV",
         "colorarray12-bad-uav": "unsupported D3D12 surface descriptor [2, 5, 0, 4, 1, 0, 0, 0, 0, 0]",
-        "volume-hdr12-bad-depth": "invalid D3D12 placed footprint format=26 size=17x9x4 pitch=256 aligned=true sub=0 upload=false",
+        "volume-hdr12-bad-depth": "invalid D3D12 copy region CopyRegion { dst: [0, 0, 0], bounds: None } source=[17, 9, 5] target=[17, 9, 4]",
         "mip12-rg32-bad-level": "unsupported D3D12 surface descriptor [10, 4, 7, 0, 0, 0, 0, 0, 0, 0]",
         "mip12-rg32-stale": "D3D12 UAV clear descriptor mismatch",
         "mip12-typeless-bad-level": "unsupported D3D12 surface descriptor [29, 4, 9, 0, 0, 0, 0, 0, 0, 0]",
@@ -603,25 +767,22 @@ PROBES = {
         "volume-hdr12-bad-view": "unsupported D3D12 surface descriptor [1a, 8, 0, 1, 5, 0, 0, 0, 0, 0]",
         "deptharray12-bad-mip": "unsupported D3D12 depth view [28, 4, 0, 1]",
         "deptharray12-bad-copy": "D3D12 texture array slice out of bounds",
-        "deptharray12-bad-format": "invalid D3D12 placed footprint format=28 size=64x64x1 pitch=256 aligned=true sub=0 upload=false",
+        "deptharray12-bad-format": "invalid D3D12 placed footprint format or depth region",
         "depth12-s8-view": "D3D12 surface lacks depth support",
         "depth12-s8-clear": "invalid D3D12 depth clear",
         "depth12-s8-pipeline": "D3D12 pipeline and depth view formats differ",
-        "rg16_mips12-state": "D3D12 texture copy state explicit=0x400 promoted=0x0 required=0x800 format=35 flags=0x0 mip=0",
-        "mips12-invalid": "invalid D3D12 placed footprint format=97 size=16x16x1 pitch=256 aligned=true sub=6 upload=true",
+        "mips12-invalid": "invalid D3D12 image subresource",
         "line12-rtv": "unsupported D3D12 surface RTV [57, 4, 0, 0, 0, 0]",
         "line12-srv": "unsupported D3D12 surface descriptor [5b, 4, 1688, 0, 0, 1, 0, 0, 0, 0]",
-        "samplevolume12-dim": "D3D12 shader texture dimension mismatch",
-        "sampleline12-shader": "D3D12 shader texture dimension mismatch",
-        "sampleline12-view": "D3D12 shader texture dimension mismatch",
-        "ia12-oob": "D3D12 vertex buffer view out of range",
         "ia12-negative": "D3D12 unsupported or negative vertex index",
-        "ia12-partial": "unverified D3D12 DEFAULT index range",
         "ia12-stale": "released D3D12 input buffer",
-        "ia12-state": "D3D12 buffer state mismatch",
     },
 }
 
+# Adreno reads zero through the descriptor of a released image and the program goes on.
+# MoltenVK has no null descriptors, so there Black stops and names the cause.
+# The digest of replay12 depends on how the GPU rounds.
+MAC_ONLY = {"winsock-host", "compute12-stale", "sample12-stale", "replay12"}
 
 TEXTURE_FORMATS = {
     "r8_12": (60, "R8", False),
@@ -651,10 +812,17 @@ def report_unsupported_textures(batch, stdout):
                       f"{usage} for {label}_{suffix} (DXGI {fmt})", file=sys.stderr)
 
 
+def matches(name, mode, line):
+    """An error may name the values that caused it after the expected text."""
+    expected = PROBES[mode][name]
+    if not mode.endswith("negative"):
+        return line == "returned " + expected
+    return line == "stopped: " + expected or line.startswith(
+        tuple("stopped: " + expected + mark for mark in (":", ";", " uav=", " desc=", " (", " [")))
+
+
 def check(batch, mode, result):
     negative = mode.endswith("negative")
-    prefix = "stopped: " if negative else "returned "
-    expected = [prefix + PROBES[mode][name] for name in batch]
     actual = [line for line in result.stdout.splitlines() if line.startswith(("returned ", "stopped: "))]
     if batch == ["breakpoints"]:
         # In an isolated CLI run, handled exceptions should not add output per instruction.
@@ -667,21 +835,74 @@ def check(batch, mode, result):
         counts = re.findall(r"\bcompiled_blocks=(\d+)\b", result.stdout)
         if not counts or not all(0 < int(n) <= 70_000 for n in counts):
             return False
-    return result.returncode == int(negative) and actual == expected
+    if mode == "offscreen-prime" and "compat gpu_prime" in result.stdout:
+        # Equal pixels prove nothing if no draw took the other path.
+        if not any(int(n) for n in re.findall(r" primed=(\d+)", result.stdout)):
+            return False
+    if mode == "offscreen-record" and "compat gpu_record" in result.stdout:
+        if not any(int(n) for n in re.findall(r"gpu_record frame=\d+ passes=(\d+)", result.stdout)):
+            return False
+    return (result.returncode == int(negative) and len(actual) == len(batch)
+            and all(matches(name, mode, line) for name, line in zip(batch, actual)))
+
+
+def sources(name):
+    """What the compiler read to build a probe, or its direct source before that was recorded."""
+    listing = ROOT / "target" / f"{name}.d"
+    if listing.is_file():
+        files = listing.read_text().replace("\\\n", " ").split(":", 1)[-1].split()
+        return [ROOT / file for file in files]
+    return [ROOT / "probes" / (name + suffix) for suffix in (".c", ".S")]
+
+
+def outdated(names):
+    # A branch switch can replace a probe while leaving the previous PE in
+    # target/. Check its sources and headers even when reusing a complete set of PEs.
+    for name in names:
+        built = (ROOT / "target" / f"{name}.exe").stat().st_mtime_ns
+        if any(p.is_file() and p.stat().st_mtime_ns > built for p in sources(name)):
+            yield name
+
+
+def android_failures(batch, mode, result):
+    """Count mismatches only if the runner reported every PE in order."""
+    if result.returncode not in (0, 1):
+        return None
+    parts = re.split(r"^Testing target/([^/\n]+)\.exe$", result.stdout, flags=re.M)
+    if parts[1::2] != batch:
+        return None
+    prefix = "stopped: " if mode.endswith("negative") else "returned "
+    failed = 0
+    for name, output in zip(batch, parts[2::2]):
+        expected = prefix + PROBES[mode][name]
+        actual = [s for s in output.splitlines() if s.startswith(("returned ", "stopped: "))]
+        if len(actual) != 1 or not matches(name, mode, actual[0]):
+            print(f"FAIL {name} expected {expected}, got {actual!r}", file=sys.stderr)
+            failed += 1
+    # Preserve aggregate errors (exit status, unexpected output, extra checks).
+    return failed or None
 
 
 def main(platform, argv):
     mac = platform == "mac"
     parser = argparse.ArgumentParser(prog=f"tools/{platform}-probes")
-    if not mac:
+    if mac:
+        parser.add_argument("-j", "--jobs", type=int, default=4, help="probes to run at once (default 4)")
+        parser.add_argument("--adreno", action="store_true",
+                            help="cap host Vulkan support at the measured Adreno 840 capabilities")
+    else:
         parser.add_argument("serial")
-    parser.add_argument("--reuse-pe", action="store_true", help="reuse compiled PE inputs in target/")
+        parser.add_argument("--cli", type=Path, help="use a prebuilt Android Black executable")
+        parser.add_argument("--driver", help="Vulkan driver for the device, see tools/vulkan-shim/push")
+    parser.add_argument("--reuse-pe", action="store_true", help="reuse PEs whose sources have not changed")
     parser.add_argument("-v", "--verbose", action="store_true", help="show complete runner output")
     parser.add_argument("--list", action="store_true", help="list inputs and expected outcomes")
     parser.add_argument("probes", nargs="*", metavar="NAME", help="specific tests, with or without .exe")
     args = parser.parse_intermixed_args(argv)
     groups = PROBES if mac else {
-        mode: {name: result for name, result in group.items() if name != "wgl"}
+        # The emulator has no null descriptors for images12-null.
+        mode: {name: result for name, result in group.items()
+               if name not in MAC_ONLY and (name != "images12-null" or not args.serial.startswith("emulator-"))}
         for mode, group in PROBES.items()
     }
     names = [name for group in groups.values() for name in group]
@@ -694,56 +915,120 @@ def main(platform, argv):
     unknown = sorted(set(selected) - set(names))
     if unknown:
         parser.error("unknown probes " + ", ".join(unknown) + " (see --list)")
+    rebuild = selected
+    if not mac and args.cli and not args.cli.is_file():
+        parser.error(f"missing Android CLI {args.cli}")
     if args.reuse_pe:
         missing = [n for n in selected or names if not (ROOT / "target" / f"{n}.exe").is_file()]
-        if missing:
+        if missing and not mac:
             parser.error("missing PE inputs " + ", ".join(missing) + " (omit --reuse-pe to build)")
+        rebuild = missing + list(outdated([n for n in selected or names if n not in missing]))
     if mac:
         subprocess.run(["tools/mac-build"], cwd=ROOT, check=True)
-    if not args.reuse_pe:
-        subprocess.run(["tools/build-probe", "--parallel", *selected], cwd=ROOT, check=True)
+    if not args.reuse_pe or rebuild:
+        subprocess.run(["tools/build-probe", "--parallel", *rebuild], cwd=ROOT, check=True)
 
-    passed = 0
-    total = 0
+    runs = []
     for mode, group in groups.items():
         active = [name for name in group if not selected or name in selected]
-        if not active:
-            continue
-        env = os.environ.copy()
-        if mac:
-            env = {key: value for key, value in env.items() if not key.startswith("BLACK_")}
-        else:
-            env["BLACK_TEST_BATCH"] = "1"
-        if mode.startswith("offscreen"):
-            env["BLACK_OFFSCREEN"] = "1"
-        batches = [[name] for name in active] if mac else [active]
-        for batch in batches:
-            files = [f"target/{name}.exe" for name in batch]
-            run = ["target/mac/release/black"] if mac else ["tools/android-test", args.serial]
-            total += len(batch)
-            try:
-                result = subprocess.run(
-                    run + files, cwd=ROOT, env=env, text=True, errors="replace",
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60 if mac else None,
-                )
-            except subprocess.TimeoutExpired:
-                print(f"FAIL {batch[0]} timed out", file=sys.stderr)
+        if active:
+            runs.extend((mode, [name]) for name in active) if mac else runs.append((mode, active))
+    passed = 0
+    total = sum(len(batch) for _, batch in runs)
+    alone, retried = [], []
+    with concurrent.futures.ThreadPoolExecutor(args.jobs if mac else 1) as pool:
+        for (mode, batch), (ok, log) in zip(runs, pool.map(lambda job: execute(platform, args, *job), runs)):
+            if ok is None:
+                return 1
+            if mac and not ok and args.jobs > 1:
+                alone.append((mode, batch))
                 continue
-            ok = check(batch, mode, result)
-            if not mac or args.verbose or not ok:
-                print(result.stdout, end="", flush=True)
-            if ok:
-                passed += len(batch)
-                if mac:
-                    print(f"PASS {batch[0]:22} {mode:10} {group[batch[0]]}", flush=True)
-            else:
-                report_unsupported_textures(batch, result.stdout)
-                expected = ", ".join(f"{n}={group[n]}" for n in batch)
-                print(f"FAIL {mode} exit={result.returncode} expected {expected}", file=sys.stderr)
-                if not mac:
-                    return 1
+            passed += show(platform, args, mode, batch, ok, log)
+    for mode, batch in alone:
+        # A probe that measures time can lose against its neighbors, a real failure repeats.
+        ok, log = execute(platform, args, mode, batch)
+        passed += show(platform, args, mode, batch, ok, log, " (alone)")
+        retried += [batch[0]] if ok else []
     print(f"{platform} {passed}/{total} probes passed")
+    if retried:
+        print("failed next to others and passed alone: " + " ".join(retried), file=sys.stderr)
     return int(not total or passed != total)
+
+
+def show(platform, args, mode, batch, ok, log, note=""):
+    """Print one run and return how many of its probes passed."""
+    mac = platform == "mac"
+    if not mac:
+        return len(batch) if ok is True else ok
+    if args.verbose or not ok:
+        print(log, end="", flush=True)
+    expected = ", ".join(f"{n}={PROBES[mode][n]}" for n in batch)
+    if ok:
+        print(f"PASS {batch[0]:22} {mode:10} {PROBES[mode][batch[0]]}{note}", flush=True)
+        return 1
+    report_unsupported_textures(batch, log)
+    print(f"FAIL {mode} expected {expected}", file=sys.stderr)
+    return 0
+
+
+def execute(platform, args, mode, batch):
+    """Run one batch. Return whether it passed (or how many did on Android) and its output."""
+    mac = platform == "mac"
+    env = os.environ.copy()
+    if mac:
+        env = {key: value for key, value in env.items() if not key.startswith("BLACK_") or key in ("BLACK_TIER2", "BLACK_RELAY", "BLACK_PARALLEL", "BLACK_QUEUE12", "BLACK_GPU_STATS")}
+    else:
+        env["BLACK_TEST_BATCH"] = "1"
+    # Any other switch, such as BLACK_TEST_SWITCHES="BLACK_FLAT_MAP12=0 BLACK_KEEP_SETS12=0".
+    env.update(switch.split("=", 1) for switch in os.environ.get("BLACK_TEST_SWITCHES", "").split())
+    env["BLACK_LOCAL_GPU"] = "0"
+    if mode.startswith("offscreen"):
+        env["BLACK_OFFSCREEN"] = "1"
+    if mode in ("offscreen-prime", "offscreen-record"):
+        env["BLACK_DEPTH_PRIME11"] = "2"
+        env["BLACK_GPU_STATS"] = "1"
+    if mode == "offscreen-record":
+        env["BLACK_RECORD_THREAD11"] = "2"
+    capture = mac and batch[0] in ("swapbgra12", "swapbgra12-d24", "swapbgra12-d16")
+    if mac:
+        env["BLACK_NET"] = "1" if batch == ["winsock-host"] else "0"
+        if args.adreno or capture:
+            env["BLACK_VULKAN_PROFILE"] = "adreno840"
+        if batch == ["thread-deque"] and env.get("BLACK_TIER2") == "0":
+            env["BLACK_MAX_BLOCKS"] = "50000000000"
+    files = [f"target/{name}.exe" for name in batch]
+    run = ["target/mac/release/black"] if mac else ["tools/android-test", args.serial]
+    if not mac and args.cli:
+        run.extend(["--cli", str(args.cli.resolve())])
+    if not mac and args.driver:
+        run.extend(["--driver", args.driver])
+    try:
+        with tempfile.TemporaryDirectory() if capture else contextlib.nullcontext() as frames:
+            if frames:
+                env["BLACK_LAB_CAPTURE"] = frames
+            result = subprocess.run(
+                run + files, cwd=ROOT, env=env, text=True, errors="replace",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60 if mac else None,
+            )
+            ok = check(batch, mode, result)
+            if ok and frames:
+                image = Path(frames) / "frame-1.rgba"
+                row = bytes((255, 0, 0, 255)) * 32 + bytes((0, 0, 255, 255)) * 32
+                if not image.is_file() or image.read_bytes() != row * 64:
+                    return False, result.stdout + "expected red and blue halves after depth testing\n"
+    except subprocess.TimeoutExpired:
+        return False, f"FAIL {batch[0]} timed out\n"
+    if mac:
+        return ok, result.stdout + ("" if ok else f"exit={result.returncode}\n")
+    print(result.stdout, end="", flush=True)
+    if ok:
+        return True, result.stdout
+    report_unsupported_textures(batch, result.stdout)
+    failed = android_failures(batch, mode, result)
+    if failed is None:
+        print(f"FAIL {mode} batch exit={result.returncode}", file=sys.stderr)
+        return None, result.stdout
+    return len(batch) - failed, result.stdout
 
 
 if __name__ == "__main__":

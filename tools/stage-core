@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Build, sign and stage the exact committed core-v2 revision without touching a device."""
+import argparse
+import ctypes
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+APK = "target/display-lab-d3d12/Black.apk"
+CLI = "target/lab/aarch64-linux-android/release/black"
+
+
+def git(root, env, *args):
+    return subprocess.check_output(["git", *args], cwd=root, env=env, text=True).strip()
+
+
+def private_inputs(local, checkout, cache):
+    # A symlink to the entire shared .local would expose unrelated private
+    # inputs and cause check-staged to reject both cache roots.
+    dest = checkout / ".local"
+    dest.mkdir(mode=0o700)
+    key = local / "black-display.keystore"
+    if key.is_symlink() or not key.is_file():
+        raise ValueError("missing local display signing key")
+    os.link(key, dest / key.name, follow_symlinks=False)
+    if cache:
+        # Clone only reusable dependency inputs. check-staged validates each
+        # seal against the pinned source and falls back to a cold build.
+        clone = getattr(ctypes.CDLL(None), "clonefile", None)
+        if clone:
+            for folder in (*local.glob("staged-registry-v1-*"), local / "pe-units-v1"):
+                if folder.is_dir() and not folder.is_symlink():
+                    if clone(os.fsencode(folder), os.fsencode(dest / folder.name), 0x0008):
+                        print(f"cache unavailable: {folder.name}", flush=True)
+
+
+def stage(revision, cache):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "BLACK_"))}
+    env["CARGO_BUILD_JOBS"] = "4"
+    if env.get("JAVA_HOME"):
+        env["PATH"] = str(Path(env["JAVA_HOME"]) / "bin") + os.pathsep + env.get("PATH", "")
+    signer = Path(env["ANDROID_HOME"]) / "build-tools/36.0.0/apksigner"
+
+    def resolve():
+        return git(ROOT, env, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}")
+
+    commit = resolve()
+    tree = git(ROOT, env, "rev-parse", commit + "^{tree}")
+    print(f"revision={revision} commit={commit} tree={tree}", flush=True)
+    local = (ROOT / ".local").resolve()
+    folder = local / "stage"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(dir=folder, prefix=".build-") as tmp:
+        # Use the verifier and the index from the same pinned commit, even
+        # while the developer's checkout, branch or index is changing.
+        checkout = Path(tmp) / "source"
+        git(ROOT, env, "clone", "--quiet", "--shared", "--no-checkout", str(ROOT), str(checkout))
+        git(checkout, env, "checkout", "--quiet", "--detach", commit)
+        if git(checkout, env, "write-tree") != tree:
+            raise ValueError("unexpected build index")
+        private_inputs(local, checkout, cache)
+        options = ["--cache-registry", "--cache-pe-incremental"] if cache else []
+        subprocess.run(["tools/check-staged", "--legion-apk", "--keep", "--serial-suites", *options],
+                       cwd=checkout, env=env, check=True)
+        markers = list((checkout / "target").glob("verify-*/.verified-tree"))
+        if len(markers) != 1 or markers[0].read_text().strip() != tree:
+            raise ValueError("verified tree does not match requested commit")
+        verified = markers[0].parent
+        apk = Path(tmp) / f"DroidDeck-Black-{commit}.apk"
+        cli = Path(tmp) / f"black-android-arm64-{commit}"
+        shutil.copy2(verified / APK, apk)
+        shutil.copy2(verified / CLI, cli)
+        subprocess.run([signer, "verify", apk], cwd=checkout, env=env, check=True)
+        subprocess.run(["tools/check-android-runtime", apk, "--cli", cli], cwd=checkout, env=env, check=True)
+        signature = cli.with_suffix(".sig")
+        subprocess.run(["java", "tools/SignRuntime.java", ".local/black-display.keystore", cli, signature],
+                       cwd=checkout, env=env, check=True)
+        if resolve() != commit:
+            raise ValueError("revision advanced during verification, rerun stage-core")
+        for file in (apk, signature, cli):
+            digest = hashlib.sha256(file.read_bytes()).hexdigest()
+            path = file.replace(folder / file.name)
+            print(f"{path} sha256={digest}")
+    print(f"stage_ms={(time.monotonic()-start)*1000:.3f}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--revision", default="refs/heads/core-v2", help="committed revision, default core-v2")
+    parser.add_argument("--cache", action="store_true", help="use verified registry and incremental PE caches on APFS")
+    args = parser.parse_args()
+    try:
+        stage(args.revision, args.cache)
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        sys.exit(f"stage-core: {exc}")

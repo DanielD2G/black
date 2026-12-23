@@ -1,5 +1,8 @@
+mod binary;
 mod chain;
+mod cng;
 mod layout;
+mod message;
 mod pe_digest;
 mod provider;
 mod store;
@@ -23,6 +26,8 @@ const INVALID_ARGUMENT: u32 = 0x80070057;
 pub(super) struct Contexts {
     next: u16,
     providers: provider::Providers,
+    cng: cng::Cng,
+    messages: message::Messages,
     stores: store::Stores,
     trust: trust::States,
     entries: BTreeMap<u64, Context>,
@@ -55,6 +60,42 @@ impl Contexts {
 fn fail(img: &mut Image, code: u32) -> Result<u64> {
     set_error(img, code)?;
     Ok(0)
+}
+
+pub(super) fn retrieve_offline(cpu: &Cpu, img: &mut Image) -> Result<u64> {
+    if cpu.gpr[1] == 0 || img.read64(cpu.gpr[4] + 40)? == 0 {
+        return fail(img, 87);
+    }
+    // No URL cache. A cache-only miss never attempts an HTTP connection.
+    let cache_only = cpu.gpr[8] & 6 == 2;
+    fail(img, if cache_only { 2 } else { 12029 })
+}
+
+impl System {
+    // Wine msasn1/main.c, ASN1_CreateModule. The callback tables belong to
+    // the caller and remain guest addresses throughout the module's lifetime.
+    pub(super) fn asn1_module(&mut self, cpu: &Cpu, img: &mut Image) -> Result<u64> {
+        let sp = cpu.gpr[4];
+        let encoder = img.read64(sp + 40)?;
+        let decoder = img.read64(sp + 48)?;
+        let free = img.read64(sp + 56)?;
+        let sizes = img.read64(sp + 64)?;
+        if [encoder, decoder, free, sizes].contains(&0) {
+            return Ok(0);
+        }
+        let magic = img.read64(sp + 72)? as u32;
+        let rule = cpu.gpr[2] as u32;
+        let module = self.alloc(img, 48)?;
+        img.put64(module, u64::from(magic) | (u64::from(rule) << 32))?;
+        img.put64(module + 8, (cpu.gpr[8] & 0xffff_ffff) | (cpu.gpr[9] << 32))?;
+        img.put64(module + 16, free)?;
+        img.put64(module + 24, sizes)?;
+        if rule & 0x703 != 0 {
+            img.put64(module + 32, encoder)?;
+            img.put64(module + 40, decoder)?;
+        }
+        Ok(module)
+    }
 }
 
 fn count(img: &Image, ptr: u64) -> Result<u32> {
@@ -156,6 +197,7 @@ fn name(cert: &Certificate, issuer: bool, kind: u32, attr: Option<Oid>) -> Optio
 }
 
 impl System {
+    #[cfg(test)]
     pub(super) fn message_store(&self, handle: u64) -> Option<&[Vec<u8>]> {
         self.certificates
             .entries
@@ -166,7 +208,7 @@ impl System {
 
     fn signer_cert(&self, p: u64) -> Option<Certificate> {
         let entry = self.certificates.entries.get(&p)?;
-        Certificate::from_der(self.message_store(entry.store)?.get(entry.signer)?).ok()
+        Certificate::from_der(entry.certs.get(entry.signer)?).ok()
     }
 
     fn crypt_alloc(&mut self, img: &mut Image, len: usize) -> Result<u64> {
@@ -297,7 +339,37 @@ impl System {
     pub(super) fn crypt(&mut self, op: &str, cpu: &Cpu, img: &mut Image) -> Result<u64> {
         let [a, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         match op {
-            "CertOpenStore"
+            "CryptBinaryToStringA" | "CryptBinaryToStringW" => {
+                binary::encode(img, cpu, op.ends_with('W'))
+            }
+            "CertFreeCertificateChain" => Ok(0),
+            "CertGetCertificateChain" => {
+                let out = img.read64(cpu.gpr[4] + 64)?;
+                if out != 0 && img.put64(out, 0).is_err()
+                    || b == 0
+                    || img.read64(cpu.gpr[4] + 40)? == 0
+                {
+                    return fail(img, INVALID_ARGUMENT);
+                }
+                // A certificate store alone does not establish a trusted chain.
+                fail(img, 50)
+            }
+            "CertVerifyCertificateChainPolicy" => fail(
+                img,
+                if b == 0 || d == 0 {
+                    INVALID_ARGUMENT
+                } else {
+                    50
+                },
+            ),
+            "CryptMsgOpenToDecode" | "CryptMsgUpdate" | "CryptMsgGetParam" | "CryptMsgClose" => {
+                self.certificates.messages.call(op, cpu, img)
+            }
+            "CertFindCertificateInStore"
+            | "CertGetIssuerCertificateFromStore"
+            | "CertAddEncodedCertificateToStore"
+            | "CryptDecodeObjectEx"
+            | "CertOpenStore"
             | "CertCloseStore"
             | "CertAddStoreToCollection"
             | "CryptDecodeObject" => self.certificate_store(op, img, cpu),

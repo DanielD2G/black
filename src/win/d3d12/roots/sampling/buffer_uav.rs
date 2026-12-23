@@ -88,7 +88,7 @@ impl StoragePlan {
         &self,
         tables: &Tables,
         roots: &Roots,
-        img: &Image,
+        img: &dyn Guest,
         uploads: &Uploads,
         views: &mut Vec<BufferRequest>,
         mut bind_constant: impl FnMut(usize, *const c_void, u32),
@@ -106,10 +106,10 @@ impl StoragePlan {
                 if !heap.range(addr, 1) {
                     return Err("invalid D3D12 buffer table entry".into());
                 }
-                let start = img.offset(addr, 64)?;
+                let encoded = img.bytes(addr, 64)?;
                 views.push(BufferRequest {
                     binding,
-                    encoded: img.mem[start..start + 64].try_into().unwrap(),
+                    encoded: encoded.try_into().unwrap(),
                     counter: binding.number >= STAGE_SLOTS
                         && self.counters & (1 << (binding.number - STAGE_SLOTS)) != 0,
                 });
@@ -140,13 +140,17 @@ impl StoragePlan {
 
 #[cfg(test)]
 struct Captured {
-    tables: Rc<Tables>,
+    tables: Arc<Tables>,
     layout: StoragePlan,
 }
 
 #[cfg(test)]
 impl Captured {
-    fn capture(signature: &InputSignature, roots: &Roots, bindings: &[Binding]) -> Result<Self> {
+    fn capture(
+        signature: &InputSignature,
+        roots: &mut Roots,
+        bindings: &[Binding],
+    ) -> Result<Self> {
         if !roots.matches(signature, true) {
             return Err("missing D3D12 compute signature".into());
         }
@@ -158,7 +162,7 @@ impl Captured {
     fn resolve(
         &self,
         roots: &Roots,
-        img: &Image,
+        img: &dyn Guest,
         uploads: &Uploads,
         memory: &mut memory::Memory,
         limits: BufferLimits,
@@ -181,7 +185,7 @@ impl Captured {
 
 #[test]
 fn storage_table_distinguishes_equal_registers_across_spaces() -> Result<()> {
-    let sig = InputSignature(Rc::new(Layout::from_words(vec![
+    let sig = InputSignature(Arc::new(Layout::from_words(vec![
         1, 1, 24, 0, 0, 0, 0, 0, 36, 3, 44, 0, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 2,
     ])?));
     let view = |number| Binding {
@@ -228,7 +232,7 @@ fn storage_table_distinguishes_equal_registers_across_spaces() -> Result<()> {
     for number in [0, 128, 168, 176, u32::MAX] {
         assert!(StoragePlan::build(&sig, &[view(number), view(0), view(160)], &slots).is_err());
     }
-    let direct = InputSignature(Rc::new(Layout::from_words(vec![
+    let direct = InputSignature(Arc::new(Layout::from_words(vec![
         1, 2, 24, 0, 0, 0, 3, 0, 48, 0, 0, 56, 1, 0, 1, 64, 1, 1, 0, 0, 0,
     ])?));
     assert!(matches!(
@@ -243,7 +247,7 @@ fn storage_table_distinguishes_equal_registers_across_spaces() -> Result<()> {
 fn captured_uav_checks_live_table_and_virtual_counter() -> Result<()> {
     let mut img = crate::tests::vm(&[0xc3]).image;
     let base = img.gs + 0x800;
-    let sig = InputSignature(Rc::new(Layout::from_words(vec![
+    let sig = InputSignature(Arc::new(Layout::from_words(vec![
         1, 2, 24, 0, 0, 0, 0, 0, 48, 1, 0, 56, 1, 68, 1, 0, 4, 1, 4, 0, 0, 0,
     ])?));
     let mut roots = Roots::default();
@@ -255,14 +259,10 @@ fn captured_uav_checks_live_table_and_virtual_counter() -> Result<()> {
         visible: true,
         node: 0,
     };
-    let object = |contents| Item {
-        refs: 1,
-        contents,
-        name: None,
-    };
+    let object = |contents| Item { refs: 1, contents };
     roots
         .objects
-        .insert(1, object(Signature(Rc::clone(&sig.0))));
+        .insert(1, object(Signature(Arc::clone(&sig.0))));
     roots.objects.insert(10, object(Descriptors(heap)));
     let raw = Binding {
         number: 160,
@@ -281,7 +281,7 @@ fn captured_uav_checks_live_table_and_virtual_counter() -> Result<()> {
         layers: 0,
     };
     let layout = [counter, raw, cbv, table];
-    assert!(Captured::capture(&sig, &roots, &layout).is_err());
+    assert!(Captured::capture(&sig, &mut roots, &layout).is_err());
     img.put64(base - 8, 10)?;
     roots.set_heaps(&img, 1, base - 8)?;
     roots.set_signature(1, 1)?;
@@ -293,14 +293,14 @@ fn captured_uav_checks_live_table_and_virtual_counter() -> Result<()> {
         [table, Binding { number: 172, ..raw }],
         [raw, Binding { number: 164, ..raw }],
     ] {
-        assert!(Captured::capture(&sig, &roots, &bad).is_err());
+        assert!(Captured::capture(&sig, &mut roots, &bad).is_err());
     }
-    let captured = Captured::capture(&sig, &roots, &layout)?;
+    let captured = Captured::capture(&sig, &mut roots, &layout)?;
     assert_eq!(captured.layout.index(171), 0);
     assert_eq!(captured.layout.index(160), 1);
     assert_eq!(captured.layout.index(145), 2);
     assert_eq!(captured.layout.index(163), 3);
-    let no_counter = Captured::capture(&sig, &roots, &layout[1..])?;
+    let no_counter = Captured::capture(&sig, &mut roots, &layout[1..])?;
     let limits = BufferLimits {
         alignment: 64,
         bytes: 8192,

@@ -74,7 +74,8 @@ static void reset_queries(Gpu *g) {
 }
 
 int black_gpu_mark11(Gpu *g, QueryClock *clock, uint32_t part, uint64_t *batch) {
-    if (!clock && g->pending) {
+    // An event that follows a submission belongs to it.
+    if (!clock && (g->pending || (!g->recording && is_held12(g, g->batch)))) {
         *batch = g->batch;
         return VK_SUCCESS;
     }
@@ -82,8 +83,11 @@ int black_gpu_mark11(Gpu *g, QueryClock *clock, uint32_t part, uint64_t *batch) 
     *batch = g->batch;
     if (!clock)
         return VK_SUCCESS;
+    flush_tiles(g);
     QueryPage *p = g->writing;
     if (!p) {
+        if (!g->queries)
+            CHECK(query_page(g, &g->queries));
         end_draw(g);
         reset_queries(g);
         p = g->writing;
@@ -100,7 +104,7 @@ int black_gpu_mark11(Gpu *g, QueryClock *clock, uint32_t part, uint64_t *batch) 
     ++clock->refs;
     p->writes[i].clock = clock;
     p->writes[i].part = part;
-    vkCmdWriteTimestamp(g->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, p->pool, i);
+    write_stamp11(g, p->pool, i);
     return VK_SUCCESS;
 }
 
@@ -124,11 +128,14 @@ static int collect_queries(Gpu *g) {
 
 int black_gpu_poll11(Gpu *g, const QueryClock *clock, uint64_t batch, int flush, int *submitted,
                      uint64_t out[2]) {
-    if (batch == g->batch) {
+    if (is_held12(g, batch)) {
+        while (is_held12(g, batch))
+            CHECK(black_gpu_prior12(g, 0));
+    } else if (batch == g->batch) {
         if (g->recording) {
             if (!flush)
                 return VK_NOT_READY;
-            CHECK(black_gpu_submit(g));
+            CHECK(flush_batch11(g));
             *submitted = 1;
         }
         CHECK(black_gpu_complete(g, 0));

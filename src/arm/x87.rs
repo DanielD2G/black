@@ -19,12 +19,12 @@ const INDEFINITE: Raw = [0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff];
 #[derive(Clone, Default, Debug, PartialEq)]
 #[repr(C)]
 pub(crate) struct State {
-    status: u16,
-    used: u8,
-    stack: [Raw; 8],
-    opcode: u16,
-    ip: u64,
-    operand: u64,
+    pub(crate) status: u16,
+    pub(crate) used: u8,
+    pub(crate) stack: [Raw; 8],
+    pub(crate) opcode: u16,
+    pub(crate) ip: u64,
+    pub(crate) operand: u64,
 }
 
 fn split(v: Raw) -> (u64, u16) {
@@ -243,7 +243,38 @@ pub(crate) fn fxrstor(cpu: &mut Cpu, data: &FxArea, wide: bool) -> u32 {
     0
 }
 
-// Guest memory has passed the width-specific guard in the generated block.
+// The region ABI stages memory through native scratch. This helper never
+// dereferences a guest address or embeds a host address in cached code.
+pub(crate) unsafe extern "C" fn assist(cpu: &mut Cpu, bits: u64, code: u32, area: *mut u8) {
+    let mut raw = [0u8; 10];
+    raw[..8].copy_from_slice(&bits.to_le_bytes());
+    match code {
+        SAVE | SAVE64 => {
+            let mut data = [0u8; 512];
+            fxsave(cpu, &mut data, code == SAVE64);
+            // SAFETY: enter reserves 416 bytes above its fixed frame.
+            unsafe { area.copy_from_nonoverlapping(data.as_ptr(), 416) };
+        }
+        REM | CONTROL => {
+            unsafe { operation::<{ u32::MAX }>(cpu, &mut raw, code) };
+        }
+        20 | 21 => {
+            // FNSTENV stages the image first. The region commits the mask
+            // change only after the last guest store has succeeded.
+            let control = cpu.x87_control;
+            let status = cpu.x87.status;
+            unsafe { environment::transfer(cpu, area.cast(), code) };
+            cpu.x87_control = control;
+            cpu.x87.status = status;
+        }
+        _ => {
+            // Numeric operations read at most eight staged bytes.
+            unsafe { math::helper(M::Fcom)(cpu, &mut raw, code) };
+        }
+    }
+}
+
+// The JIT probes the complete operand before entering Rust. Mappings remain stable until return.
 unsafe extern "C" fn operation<const OP: u32>(cpu: &mut Cpu, address: *mut Raw, code: u32) -> u32 {
     let code = if OP <= REM { OP } else { code };
     let control = cpu.x87_control as u16;
@@ -331,16 +362,19 @@ impl Emit {
         self.emit(0x6a07011f); // tst w8, w7
         let exception = self.words.len();
         self.emit(0);
-        // x9 = &cpu.x87.stack[slot]. Touch exactly ten bytes at the guarded pointer.
+        // x9 = &cpu.x87.stack[slot]. Touch exactly ten bytes at the probed pointer.
         self.words
             .extend_from_slice(&[0x8b0608c9, 0x8b090409, 0x910bcd29]);
         if store {
-            self.words.extend_from_slice(&[
-                0xf940012a, 0x7940112b, 0xf90001aa, 0x790011ab, 0x0a270108, 0x110004c6,
-            ]);
+            self.words.extend_from_slice(&[0xf940012a, 0x7940112b]);
+            self.access(0xf90001aa);
+            self.access(0x790011ab);
+            self.words.extend_from_slice(&[0x0a270108, 0x110004c6]);
         } else {
+            self.access(0xf94001aa);
+            self.access(0x794011ab);
             self.words
-                .extend_from_slice(&[0xf94001aa, 0x794011ab, 0xf900012a, 0x7900112b, 0x2a070108]);
+                .extend_from_slice(&[0xf900012a, 0x7900112b, 0x2a070108]);
         }
         self.words
             .extend_from_slice(&[0x331508c5, 0x121678a5, 0x7905e005, 0x390bc808]);
@@ -389,7 +423,8 @@ impl Emit {
             m @ (M::Fxsave | M::Fxsave64 | M::Fxrstor | M::Fxrstor64) => {
                 let write = matches!(m, M::Fxsave | M::Fxsave64);
                 self.address(i, true)?;
-                self.checked_range::<false>(512, write, 16);
+                self.alignment(16);
+                self.probe(512, write);
                 self.wrote |= write;
                 match m {
                     M::Fxsave => SAVE,
@@ -401,7 +436,7 @@ impl Emit {
             M::Fld | M::Fstp if i.op0_kind() == Op::Memory && i.memory_size().size() == 10 => {
                 let write = i.mnemonic() == M::Fstp;
                 self.address(i, true)?;
-                self.guard(10, write);
+                self.probe(10, write);
                 self.wrote |= write;
                 if write { STORE } else { LOAD }
             }
@@ -409,7 +444,7 @@ impl Emit {
             M::Wait => return Ok(()),
             M::Fldcw => {
                 self.address(i, true)?;
-                self.guard(2, false);
+                self.probe(2, false);
                 memory = true;
                 CONTROL
             }
@@ -425,7 +460,7 @@ impl Emit {
                     _ => return Err("unsupported x87 layout".into()),
                 };
                 self.address(i, true)?;
-                self.guard(size, write);
+                self.probe(size, write);
                 self.wrote |= write;
                 ENV | layout | (u32::from(write) << 2)
             }
@@ -470,7 +505,7 @@ impl Emit {
                         M::Fst | M::Fstp | M::Fist | M::Fistp | M::Fisttp | M::Fbstp
                     );
                     self.address(i, true)?;
-                    self.guard(size, write);
+                    self.probe(size, write);
                     self.wrote |= write;
                 }
                 let reg = |r: R| {
@@ -492,12 +527,8 @@ impl Emit {
             self.x87_site(bytes, memory);
         }
         let transfer = matches!(code, LOAD | STORE).then(|| self.transfer_extended(write));
-        // AAPCS64 preserves neither the dispatch arguments nor the guest store bounds.
         self.words
-            .extend_from_slice(&[0xa9bc07e0, 0xa9010fe2, 0xa9027be4]);
-        if write {
-            self.emit(0xa90347ec);
-        }
+            .extend_from_slice(&[0xa9bd07e0, 0xa9010fe2, 0xa9027be4]);
         self.mov(1, if memory { PTR } else { 31 });
         self.imm(2, code as u64);
         let helper: unsafe extern "C" fn(&mut Cpu, *mut Raw, u32) -> u32 = match code {
@@ -508,13 +539,10 @@ impl Emit {
             _ => operation::<{ u32::MAX }>,
         };
         self.imm(16, helper as *const () as u64);
-        self.emit(0xd63f0200);
+        self.call_helper(memory);
         self.mov(A, 0);
-        if write {
-            self.emit(0xa94347ec);
-        }
         self.words
-            .extend_from_slice(&[0xa9427be4, 0xa9410fe2, 0xa8c407e0]);
+            .extend_from_slice(&[0xa9427be4, 0xa9410fe2, 0xa8c307e0]);
         if numeric || matches!(code, RESTORE | RESTORE64) {
             let skip = self.words.len();
             self.emit(0);
@@ -838,7 +866,8 @@ mod tests {
             }
         }
         let mut v = vm(&[0x0f, 0xae, 0x03, 0xc3]);
-        v.cpu.gpr[3] = v.image.base;
+        v.cpu.gpr[3] = crate::arm::TEST_PAGE;
+        crate::arm::test_region(&mut v.image, v.cpu.gpr[3], 4096, 2, 0);
         assert!(v.run().unwrap_err().contains("memory access"));
         let mut v = vm(&[0x48, 0x0f, 0xae, 0x0b, 0xc3]);
         let addr = v.image.gs + 0x400;

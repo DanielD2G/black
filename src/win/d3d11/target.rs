@@ -23,6 +23,29 @@ impl TargetRefs {
     }
 }
 
+impl Graphics {
+    pub(super) fn release_target11(&mut self, view: bool) -> Result<u64> {
+        let count = &mut self.target_refs.counts[usize::from(view)];
+        *count = count
+            .checked_sub(1)
+            .ok_or("D3D11 target reference underflow")?;
+        if *count != 0 {
+            return Ok(u64::from(*count));
+        }
+        let ptr = std::mem::take(if view {
+            &mut self.view
+        } else {
+            &mut self.target
+        });
+        self.metadata.retain(|&(p, _), _| p != ptr);
+        self.trash.push(ptr);
+        if view {
+            self.release_target11(false)?;
+        }
+        Ok(0)
+    }
+}
+
 impl System {
     pub(super) fn init_target11(&mut self, image: &mut Image) -> Result<()> {
         self.gpu.target = self.resource_object11(image, 0)?;
@@ -63,27 +86,6 @@ impl System {
         }
         self.gpu.target_refs.retain(true)?;
         image.put64(out, self.gpu.view)?;
-        Ok(0)
-    }
-
-    pub(super) fn release_target11(&mut self, view: bool) -> Result<u64> {
-        let count = &mut self.gpu.target_refs.counts[usize::from(view)];
-        *count = count
-            .checked_sub(1)
-            .ok_or("D3D11 target reference underflow")?;
-        if *count != 0 {
-            return Ok(u64::from(*count));
-        }
-        let ptr = std::mem::take(if view {
-            &mut self.gpu.view
-        } else {
-            &mut self.gpu.target
-        });
-        self.gpu.metadata.retain(|&(p, _), _| p != ptr);
-        self.free(ptr);
-        if view {
-            self.release_target11(false)?;
-        }
         Ok(0)
     }
 
@@ -138,7 +140,7 @@ impl System {
                 )?;
             }
             "AddRef" => return g.target_refs.retain(view),
-            "Release" => return self.release_target11(view),
+            "Release" => return self.gpu.release_target11(view),
             _ => return Err("D3D11 target interface".into()),
         }
         Ok(0)

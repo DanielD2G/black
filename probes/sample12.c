@@ -293,7 +293,12 @@ static int submit_phase(ID3D12CommandQueue *queue, ID3D12CommandAllocator *pool,
 }
 #endif
 
+#ifdef BLACK_RENDER_THREAD
+static DWORD WINAPI render_thread(void *arg) {
+    (void)arg;
+#else
 uint64_t entry(void) {
+#endif
 #ifdef BLACK_EMBEDDED
     if (!programs())
         return 1;
@@ -498,6 +503,11 @@ uint64_t entry(void) {
     }
     ID3D12CommandList *cmd[] = {(ID3D12CommandList *)list};
 #ifdef BLACK_LAB
+#ifdef BLACK_IN_FLIGHT
+    ID3D12CommandAllocator *alternate;
+    if (FAILED(ID3D12Device_CreateCommandAllocator(dev, 0, &IID_ID3D12CommandAllocator, (void **)&alternate)))
+        return 21;
+#endif
     UINT serial = 0, events = 0;
     if (!submit_phase(queue, pool, list, fence, ++serial))
         return 15;
@@ -527,6 +537,15 @@ uint64_t entry(void) {
 #endif
         UINT draws = 2;
         if (frame) {
+#ifdef BLACK_IN_FLIGHT
+            // Only the allocator from two frames ago needs to be idle.
+            if (frame >= 2 && (FAILED(ID3D12Fence_SetEventOnCompletion(fence, serial - 1, NULL)) ||
+                               ID3D12Fence_GetCompletedValue(fence) < serial - 1))
+                return 22;
+            ID3D12CommandAllocator *old = pool;
+            pool = alternate;
+            alternate = old;
+#endif
             if (FAILED(ID3D12CommandAllocator_Reset(pool)) ||
                 FAILED(ID3D12GraphicsCommandList_Reset(list, pool, NULL)))
                 return 9;
@@ -615,6 +634,15 @@ uint64_t entry(void) {
         D3D12_VIEWPORT vp = {0, 0, W, W, 0, 1};
         ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
         ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &clip);
+#ifdef BLACK_TILE_READ
+        // Start with a texture already in shader-read layout. Only the
+        // second draw in this pass samples the previous render target.
+        ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1, heaps);
+        ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 0, gpu_tables[0][swap]);
+        ID3D12GraphicsCommandList_DrawInstanced(list, 6, 1, 0, 0);
+        ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1, &sampled);
+        ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 0, table);
+#endif
         ID3D12GraphicsCommandList_DrawInstanced(list, 6, 1, 0, 0);
 #endif
 #ifdef BLACK_LAB
@@ -659,9 +687,15 @@ uint64_t entry(void) {
 #ifdef BLACK_LAB
         ++serial;
         if (FAILED(ID3D12CommandQueue_Signal(queue, fence, serial)) ||
+#ifndef BLACK_IN_FLIGHT
             FAILED(ID3D12Fence_SetEventOnCompletion(fence, serial, NULL)) ||
+#endif
             FAILED(IDXGISwapChain1_Present(chain, 1, 0)))
             return 17;
+#ifdef BLACK_IN_FLIGHT
+        if (FAILED(ID3D12CommandQueue_Wait(queue, fence, serial)))
+            return 24;
+#endif
 #else
         void *mapped;
         if (FAILED(ID3D12CommandQueue_Signal(queue, fence, frame + 1)) ||
@@ -690,6 +724,12 @@ uint64_t entry(void) {
     ID3D12Resource_Release(intermediate);
     ID3D12PipelineState_Release(compose);
     ID3D12DescriptorHeap_Release(sampled);
+#endif
+#ifdef BLACK_IN_FLIGHT
+    if (FAILED(ID3D12Fence_SetEventOnCompletion(fence, serial, NULL)) ||
+        ID3D12Fence_GetCompletedValue(fence) != serial)
+        return 23;
+    ID3D12CommandAllocator_Release(alternate);
 #endif
     ID3D12Resource_Release(src[0]);
     ID3D12Resource_Release(src[1]);
@@ -731,3 +771,15 @@ uint64_t entry(void) {
     return 0xe0000000 | (frames * W * W);
 #endif
 }
+
+#ifdef BLACK_RENDER_THREAD
+uint64_t entry(void) {
+    HANDLE worker = CreateThread(NULL, 0, render_thread, NULL, 0, NULL);
+    DWORD code = 0;
+    if (!worker || WaitForSingleObject(worker, INFINITE) != WAIT_OBJECT_0 ||
+        !GetExitCodeThread(worker, &code))
+        return 31;
+    CloseHandle(worker);
+    return code;
+}
+#endif

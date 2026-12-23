@@ -1,27 +1,42 @@
 use super::dxbc::{self, Parameter, Shader, Stage};
 use super::geometry::{Geometry, Index, STREAMS, Stream};
 use super::*;
-use std::collections::HashMap;
+use crate::hash::Numbers;
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 #[repr(C)]
 pub(in crate::win) struct Attribute {
-    pub(super) location: u32,
-    pub(super) offset: u32,
-    pub(super) format: u32,
+    pub(in crate::win) location: u32,
+    pub(in crate::win) offset: u32,
+    pub(in crate::win) format: u32,
     pub(in crate::win) slot: u32,
-    pub(super) rate: u32,
+    pub(in crate::win) rate: u32,
 }
 
 impl Attribute {
+    pub(in crate::win) fn end(&self) -> u32 {
+        self.offset + Self::width(self.format).unwrap_or(16)
+    }
+
+    #[cfg(all(test, black_mac_vulkan))]
+    pub(in crate::win) fn replay(location: u32, format: u32, offset: u32) -> Self {
+        Self {
+            location,
+            format,
+            offset,
+            slot: 0,
+            rate: 0,
+        }
+    }
+
     pub(in crate::win) fn width(format: u32) -> Option<u32> {
         match format {
-            2 => Some(16),
-            6 => Some(12),
-            10 | 13 | 16 | 17 => Some(8),
-            24 | 28 | 34 | 35 | 41 | 42 => Some(4),
-            49 | 51 | 54 | 56 | 58 => Some(2),
-            61 => Some(1),
+            2..=4 => Some(16),
+            6..=8 => Some(12),
+            10..=14 | 16..=18 => Some(8),
+            24..=26 | 28 | 30..=32 | 34..=38 | 41..=43 => Some(4),
+            49..=52 | 54 | 56..=59 => Some(2),
+            61..=64 => Some(1),
             _ => None,
         }
     }
@@ -36,9 +51,30 @@ impl Attribute {
 }
 
 unsafe extern "C" {
+    fn black_gpu_bgra_vertex12(gpu: *mut c_void) -> u32;
+    fn black_gpu_draw_parameters12(gpu: *const c_void) -> i32;
     pub(super) fn black_gpu_input_rate(gpu: *mut c_void, rate: u32) -> i32;
     pub(super) fn black_gpu_layer_output(gpu: *mut c_void) -> i32;
     pub(super) fn black_gpu_retire11(gpu: *mut c_void, program: u32);
+    fn black_gpu_prime_wanted11(gpu: *const c_void) -> u32;
+    fn black_gpu_program11(
+        gpu: *mut c_void,
+        program: u32,
+        flags: u32,
+        cost: u32,
+        first_cost: u32,
+        split: *const u32,
+        size: usize,
+        alone: *const u32,
+        alone_size: usize,
+    ) -> i32;
+    fn black_gpu_recipe11(
+        gpu: *mut c_void,
+        program: u32,
+        hash: u64,
+        operands: *const [u32; 3],
+        count: u32,
+    ) -> i32;
     pub(super) fn black_gpu_pipeline(
         gpu: *mut c_void,
         vs: *const u32,
@@ -118,10 +154,11 @@ impl Child {
 
 #[derive(Default)]
 pub(super) struct Drawing {
+    batch: Vec<NativeDraw>,
     #[cfg(feature = "lab")]
     pub(super) remote: Option<Box<lab::Client>>,
-    objects: HashMap<u64, Child>,
-    programs: HashMap<[u64; 3], u32>,
+    objects: Numbers<u64, Child>,
+    programs: Numbers<[u64; 3], u32>,
     serial: u32,
     bindings: Vec<dxbc::Binding>,
     bound: [u64; 3],
@@ -132,11 +169,13 @@ pub(super) struct Drawing {
     compiled: bool,
     vertex_id_streams: Option<u16>,
     pub(super) output: (u32, bool),
+    /// The read-only flags of the bound depth view.
+    pub(super) depth_read: u32,
     pipeline_output: (u32, bool),
-    blend_target: [u32; 8],
+    blend_targets: blend::Targets,
     #[cfg(feature = "lab")]
     scissor: Option<[u32; 4]>,
-    raster: [u32; 3],
+    raster: state::Raster,
     stencil: [u32; 2],
     #[cfg(feature = "lab")]
     blend_factors: [u32; 4],
@@ -392,33 +431,33 @@ fn save_rejection(name: &str, shaders: &[(&[u8], u32)]) {
     }
 }
 
-fn bytes(img: &Image, ptr: u64, len: u64) -> Result<&[u8]> {
+fn bytes(img: &dyn d3d12::Guest, ptr: u64, len: u64) -> Result<&[u8]> {
     if len == 0 || len > 1 << 20 {
         return Err("invalid DXBC byte length".into());
     }
-    let p = img.offset(ptr, len as usize)?;
-    Ok(&img.mem[p..p + len as usize])
+    img.bytes(ptr, len as usize)
 }
 
 fn layout(
-    img: &Image,
+    img: &dyn d3d12::Guest,
     ptr: u64,
     count: usize,
     inputs: &[Parameter],
     raw: *mut c_void,
+    dxil: bool,
 ) -> Result<Vec<Attribute>> {
     let mut attrs = Vec::with_capacity(inputs.len());
-    img.offset(ptr, count * 32)?;
+    img.bytes(ptr, count * 32)?;
     let mut streams = [(0u32, None); STREAMS];
     let mut bound = 0u32;
     for i in 0..count {
         let elem = ptr + i as u64 * 32;
-        let name = string(img, img.read64(elem)?, false)?;
-        let [index, format, slot, offset, rate, step] = words(img, elem + 8)?;
+        let name = img.string(img.read64(elem)?)?;
+        let [index, format, slot, offset, rate, step] = d3d12::words(img, elem + 8)?;
         let (next, previous_rate) = streams
             .get_mut(slot as usize)
             .ok_or("D3D input stream index")?;
-        let size = Attribute::width(format)
+        let size = Attribute::width(if dxil && format == 87 { 28 } else { format })
             .ok_or_else(|| format!("unsupported D3D input format {format}"))?;
         let offset = if offset == u32::MAX {
             (*next).next_multiple_of(size.min(4))
@@ -495,6 +534,9 @@ pub(in crate::win) struct Program {
     pub color_masks: [u32; 8],
     pub attributes: Vec<Attribute>,
     pub vertex_id_streams: Option<u16>,
+    /// The vertex shader reads SV_InstanceID, which excludes the start instance.
+    pub instance_id: bool,
+    pub flip_viewport: bool,
     pub bindings: Vec<Binding>,
 }
 
@@ -505,6 +547,40 @@ pub(crate) struct Registers12 {
 }
 
 impl Program {
+    pub fn dxil_layout(
+        img: &dyn d3d12::Guest,
+        vs: &[u8],
+        elements: u64,
+        count: u32,
+        raw: *mut c_void,
+    ) -> Result<(Vec<Attribute>, bool, u32)> {
+        let (inputs, [vertex_id, instance_id]) = dxbc::vertex_inputs12(vs)?;
+        // The converted shader subtracts the base vertex of the draw.
+        if vertex_id && unsafe { black_gpu_draw_parameters12(raw) } == 0 {
+            return Err("D3D12 vertex IDs need the base vertex of the draw".into());
+        }
+        if count > 32 {
+            return Err("D3D12 input layout too large".into());
+        }
+        let mut attrs = if count == 0 && inputs.is_empty() {
+            Vec::new()
+        } else {
+            layout(img, elements, count as usize, &inputs, raw, true)?
+        };
+        let mut swizzle = 0;
+        for a in attrs.iter_mut().filter(|a| a.format == 87) {
+            match unsafe { black_gpu_bgra_vertex12(raw) } {
+                87 => (),
+                28 => {
+                    a.format = 28;
+                    swizzle |= 1 << a.location;
+                }
+                _ => return Err("D3D12 BGRA vertex format unavailable".into()),
+            }
+        }
+        Ok((attrs, instance_id, swizzle))
+    }
+
     #[cfg(all(feature = "lab", feature = "apk"))]
     pub fn lab_compile12(raw: *mut c_void, vs: &[u8], ps: &[u8], layout: &[u8]) -> Result<Self> {
         let vertex = dxbc::compile12_with_heap(vs, Stage::Vertex, &mut Vec::new())?;
@@ -518,18 +594,28 @@ impl Program {
                 &mut Vec::new(),
             )?)
         };
-        if vertex.words.len() > 32768
-            || pixel.as_ref().is_some_and(|p| p.words.len() > 32768)
-            || layout.len() != vertex.inputs.len() * 12
-            || vertex.inputs.len() > 16
-        {
+        if vertex.words.len() > 32768 || pixel.as_ref().is_some_and(|p| p.words.len() > 32768) {
             return Err("unsupported D3D12 display shader".into());
         }
-        let mut attributes = Vec::with_capacity(vertex.inputs.len());
+        let attributes = Self::display_attributes(&vertex.inputs, layout)?;
+        Self::linked12(raw, vertex, pixel, attributes)
+    }
+
+    #[cfg(all(feature = "lab", feature = "apk"))]
+    pub fn display_dxil_layout(vs: &[u8], layout: &[u8]) -> Result<Vec<Attribute>> {
+        let (inputs, _) = dxbc::vertex_inputs12(vs)?;
+        Self::display_attributes(&inputs, layout)
+    }
+
+    #[cfg(all(feature = "lab", feature = "apk"))]
+    fn display_attributes(inputs: &[dxbc::Parameter], layout: &[u8]) -> Result<Vec<Attribute>> {
+        if layout.len() != inputs.len() * 12 || inputs.len() > 16 {
+            return Err("unsupported D3D12 display shader".into());
+        }
+        let mut attributes = Vec::with_capacity(inputs.len());
         for entry in layout.as_chunks::<12>().0 {
             let [location, offset, format] = [0, 4, 8].map(|i| lab::word(entry, i));
-            if !vertex
-                .inputs
+            if !inputs
                 .iter()
                 .any(|p| p.register == location && p.accepts_vertex_format(format))
                 || attributes
@@ -549,11 +635,11 @@ impl Program {
                 rate: 0,
             });
         }
-        Self::linked12(raw, vertex, pixel, attributes)
+        Ok(attributes)
     }
 
     pub fn compile(
-        img: &Image,
+        img: &dyn d3d12::Guest,
         vs: u64,
         ps: Option<u64>,
         (elements, count, patches): (u64, u32, bool),
@@ -599,7 +685,7 @@ impl Program {
         let attributes = if count == 0 {
             Vec::new()
         } else {
-            layout(img, elements, count as usize, &vertex.inputs, raw)?
+            layout(img, elements, count as usize, &vertex.inputs, raw, false)?
         };
         if !vertex.registers.is_empty() || pixel.as_ref().is_some_and(|p| !p.registers.is_empty()) {
             let registers = &mut registers.slots;
@@ -653,13 +739,20 @@ impl Program {
                 .filter(|a| a.rate == 0)
                 .fold(0u16, |mask, a| mask | 1 << a.slot)
         });
+        // OpDecorate BuiltIn InstanceIndex.
+        let instance_id = vertex
+            .words
+            .windows(4)
+            .any(|w| w[0] == (4 << 16 | 71) && w[2..] == [11, 43]);
         Ok(Self {
+            instance_id,
             vertex: vertex.words,
             pixel: words,
             writes_color,
             color_masks,
             attributes,
             vertex_id_streams,
+            flip_viewport: false,
             bindings,
         })
     }
@@ -671,9 +764,9 @@ impl Drawing {
     }
 
     fn parts(
-        objects: &mut HashMap<u64, Child>,
+        objects: &mut Numbers<u64, Child>,
         bound: [u64; 3],
-    ) -> Result<(&Shader, &mut Shader, &Input)> {
+    ) -> Result<(&mut Shader, &mut Shader, &Input)> {
         let [
             Some(Child {
                 part: Part::Vertex(vs),
@@ -705,9 +798,38 @@ impl Drawing {
         };
         Ok((vs, ps, input))
     }
+    pub(super) fn set_viewport(
+        &mut self,
+        count: u32,
+        address: u64,
+        img: &dyn d3d12::Guest,
+    ) -> Result<()> {
+        if count == 0 {
+            self.viewport = None;
+            return Ok(());
+        }
+        let vp = d3d12::words::<6>(img, address)?.map(f32::from_bits);
+        let [x, y, w, h, near, far] = vp;
+        if !vp.iter().all(|v| v.is_finite())
+            || x < 0.
+            || y < 0.
+            || w < 0.
+            || h < 0.
+            || x + w > 4096.
+            || y + h > 4096.
+            || near < 0.
+            || far > 1.
+            || near > far
+        {
+            return Err(format!("D3D11 viewport bounds {vp:?}"));
+        }
+        self.viewport = Some(vp);
+        Ok(())
+    }
+
     fn draw(
         &mut self,
-        (raw, img): (*mut c_void, &Image),
+        (raw, img, batch): (*mut c_void, &dyn d3d12::Guest, bool),
         range: DrawRange,
         material: &mut material::Material,
         geometry: &mut Geometry,
@@ -744,18 +866,27 @@ impl Drawing {
         {
             return Err("incomplete D3D11 draw state".into());
         }
-        let raster = state.render()?;
+        let mut raster = state.render()?;
         let scissor = state.scissor();
         if let Some([left, top, right, bottom]) = scissor
             && (right <= left || bottom <= top)
         {
             return Ok(());
         }
-        let stencil = if self.output.1 {
+        let mut stencil = if self.output.1 {
             state.stencil()
         } else {
             [0; 2]
         };
+        // A read-only view drops the writes that the state still asks for.
+        if self.depth_read & 1 != 0 {
+            raster[2] &= !16;
+        }
+        if self.depth_read & 2 != 0 {
+            stencil[1] &= !0xff00;
+        } else if self.depth_read != 0 && stencil[0] & 0x1f_f1ff != 0 && stencil[1] & 0xff00 != 0 {
+            return Err("D3D11 stencil writes with read-only depth".into());
+        }
         #[cfg(feature = "lab")]
         if let Some(client) = self.remote.as_mut()
             && self.stencil != stencil
@@ -774,28 +905,33 @@ impl Drawing {
         if let Some(client) = self.remote.as_mut()
             && self.raster != raster
         {
-            client.record(lab::RASTER, &raster, &[])?;
+            if raster[3..] != [0; 4] {
+                return Err("D3D11 depth bias or clamp on the display lab".into());
+            }
+            client.record(lab::RASTER, &raster[..3], &[])?;
             self.raster = raster;
         }
-        let color_count = material.color_count();
-        blend.check_outputs(color_count)?;
-        let (target, factors) = blend.render();
+        let (targets, factors) = blend.render();
         #[cfg(feature = "lab")]
         if let Some(client) = self.remote.as_mut()
-            && (self.blend_target != target || self.blend_factors != factors)
+            && (self.blend_targets != targets || self.blend_factors != factors)
         {
+            let count = material.color_count();
+            if targets[1..count].iter().any(|t| *t != targets[0]) {
+                return Err("independent D3D11 color blending on the display lab".into());
+            }
             let mut args = [0; 12];
-            args[..8].copy_from_slice(&target);
+            args[..8].copy_from_slice(&targets[0]);
             args[8..].copy_from_slice(&factors);
             client.record(lab::BLEND, &args, &[])?;
             self.blend_factors = factors;
-            self.blend_target = target;
+            self.blend_targets = targets;
         }
         if !self.compiled
             || geometry.strides_dirty
             || self.raster != raster
             || self.stencil[0] != stencil[0]
-            || self.blend_target != target
+            || self.blend_targets != targets
             || self.output != self.pipeline_output
         {
             let (vs, ps, input) = Self::parts(&mut self.objects, self.bound)?;
@@ -816,6 +952,7 @@ impl Drawing {
                 self.bindings.extend_from_slice(&vs.bindings);
                 self.bindings.extend_from_slice(&ps.bindings);
             }
+            let mut fresh = false;
             let program = match self.programs.entry(self.bound) {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -824,6 +961,7 @@ impl Drawing {
                     if let Some(client) = self.remote.as_mut() {
                         client.program(self.serial, self.bound, &input.attributes)?;
                     }
+                    fresh = true;
                     *entry.insert(self.serial)
                 }
             };
@@ -836,8 +974,37 @@ impl Drawing {
             #[cfg(not(feature = "lab"))]
             let local = true;
             if local {
-                let mut target = target;
-                target[7] &= ps.color_mask(color_count)?;
+                if fresh && unsafe { black_gpu_prime_wanted11(raw) } != 0 {
+                    vs.steady();
+                    let recipes = vs.recipes(ps);
+                    let study = ps.study();
+                    check(
+                        unsafe {
+                            black_gpu_program11(
+                                raw,
+                                program,
+                                study.flags,
+                                study.cost,
+                                study.first_cost,
+                                study.split.as_ptr(),
+                                study.split.len() * 4,
+                                study.alone.as_ptr(),
+                                study.alone.len() * 4,
+                            )
+                        },
+                        "shader study",
+                    )?;
+                    for recipe in recipes {
+                        let operands = recipe.packed();
+                        let count = operands.len() as u32;
+                        let of = operands.as_ptr();
+                        check(
+                            unsafe { black_gpu_recipe11(raw, program, recipe.hash, of, count) },
+                            "shader recipe",
+                        )?;
+                    }
+                }
+                let targets = blend::Blend::masked(targets, &ps.color_masks12());
                 check(
                     unsafe {
                         black_gpu_pipeline(
@@ -852,7 +1019,7 @@ impl Drawing {
                             self.bindings.as_ptr(),
                             self.bindings.len() as u32,
                             program,
-                            target.as_ptr(),
+                            targets.as_flattened().as_ptr(),
                             raster.as_ptr(),
                             stencil[0],
                         )
@@ -863,7 +1030,7 @@ impl Drawing {
             self.pipeline_output = self.output;
             self.raster = raster;
             self.stencil = stencil;
-            self.blend_target = target;
+            self.blend_targets = targets;
             self.compiled = true;
             geometry.strides_dirty = false;
         }
@@ -913,22 +1080,287 @@ impl Drawing {
             base,
             ..geometry.index
         });
-        let rc = unsafe {
+        let command = NativeDraw {
+            viewport,
+            streams: *streams,
+            first: range.first,
+            count,
+            index,
+            instances,
+            instance_start,
+            factors,
+            scissor,
+            stencil: stencil[1],
+        };
+        if batch {
+            self.batch.push(command);
+            Ok(())
+        } else {
+            command.execute(raw)
+        }
+    }
+}
+
+// Only consecutive draws can share a batch. A state change, readback,
+// resource release, or DXGI call must first retire the previous commands.
+// At this point all stack arguments and vertex/index views have been copied.
+struct NativeDraw {
+    viewport: [f32; 6],
+    streams: [Stream; STREAMS],
+    first: u32,
+    count: u32,
+    index: Option<Index>,
+    instances: u32,
+    instance_start: u32,
+    factors: [u32; 4],
+    scissor: Option<[u32; 4]>,
+    stencil: u32,
+}
+
+impl NativeDraw {
+    fn execute(&self, raw: *mut c_void) -> Result<()> {
+        check_draw(unsafe {
             black_gpu_draw(
                 raw,
-                viewport.as_ptr(),
-                streams.as_ptr(),
-                range.first,
-                count,
-                index.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
-                instances,
-                instance_start,
-                factors.as_ptr(),
-                scissor.as_ref().map_or(std::ptr::null(), |r| r.as_ptr()),
-                stencil[1],
+                self.viewport.as_ptr(),
+                self.streams.as_ptr(),
+                self.first,
+                self.count,
+                self.index
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref),
+                self.instances,
+                self.instance_start,
+                self.factors.as_ptr(),
+                self.scissor
+                    .as_ref()
+                    .map_or(std::ptr::null(), |r| r.as_ptr()),
+                self.stencil,
             )
+        })
+    }
+}
+
+impl Graphics {
+    pub(super) fn context_inner11(
+        &mut self,
+        method: Method,
+        cpu: &Cpu,
+        img: &dyn d3d12::Guest,
+        parallel: bool,
+    ) -> Result<u64> {
+        let [this, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
+        if this == 0 || self.raw.is_null() {
+            return Err("missing D3D11 object".into());
+        }
+        if this != self.context {
+            return Err(format!(
+                "unsupported D3D11 call {method:?} or invalid arguments"
+            ));
+        }
+        let sp = cpu.gpr[4];
+        let g = &mut *self;
+        if g.submitted
+            && matches!(
+                method,
+                Method::Draw
+                    | Method::DrawIndexed
+                    | Method::DrawInstanced
+                    | Method::DrawIndexedInstanced
+                    | Method::Dispatch
+            )
+        {
+            g.resume(false)?;
+        }
+        let draw = &mut g.draw;
+        match method {
+            Method::CSSetShader if d as u32 == 0 => self.bind_draw11(CS, b)?,
+            Method::Dispatch => {
+                let groups = [b as u32, c as u32, d as u32];
+                if groups.contains(&0) {
+                    return Ok(0);
+                }
+                let Some(Child {
+                    part: Part::Compute(program, shader),
+                    ..
+                }) = draw.objects.get(&draw.compute)
+                else {
+                    return Err("D3D11 dispatch without compute shader".into());
+                };
+                g.material.prepare_target_reads(
+                    &shader.bindings,
+                    g.raw,
+                    g.width,
+                    g.height,
+                    #[cfg(feature = "lab")]
+                    draw.remote.as_deref_mut(),
+                )?;
+                shader.dispatch(
+                    g.raw,
+                    img,
+                    *program,
+                    &mut g.material,
+                    groups,
+                    #[cfg(feature = "lab")]
+                    draw.remote.as_deref_mut(),
+                )?;
+            }
+            Method::VSSetShader | Method::PSSetShader if c == 0 && d as u32 == 0 => {
+                self.bind_draw11(
+                    if method == Method::VSSetShader {
+                        VS
+                    } else {
+                        PS
+                    },
+                    b,
+                )?;
+            }
+            Method::IASetInputLayout => self.bind_draw11(LAYOUT, b)?,
+            Method::IASetPrimitiveTopology if matches!(b as u32, 0 | 4) => {
+                draw.triangles = b as u32 == 4
+            }
+            Method::RSSetViewports if b as u32 == 0 => draw.viewport = None,
+            Method::RSSetViewports if b as u32 == 1 => {
+                draw.set_viewport(1, c, img)?;
+            }
+            Method::OMSetRenderTargets | Method::OMSetRenderTargetsAndUnorderedAccessViews => {
+                let mut views = [0; 4];
+                let combined = method != Method::OMSetRenderTargets;
+                let keep = combined && b as u32 == u32::MAX;
+                let count = if keep { 0 } else { b as u32 as usize };
+                if count > 8 {
+                    return Err("D3D11 RTV count".into());
+                }
+                for i in 0..count {
+                    let view = img.read64(
+                        c.checked_add(i as u64 * 8)
+                            .ok_or("D3D11 RTV array overflow")?,
+                    )?;
+                    match views.get_mut(i) {
+                        Some(slot) => *slot = view,
+                        None if view == 0 => {}
+                        None => return Err("D3D11 RTV count".into()),
+                    }
+                }
+                let (start, n, ptr) = if combined {
+                    (
+                        img.read64(sp + 40)? as u32,
+                        img.read64(sp + 48)? as u32,
+                        img.read64(sp + 56)?,
+                    )
+                } else {
+                    (count as u32, 0, 0)
+                };
+                if keep && n == u32::MAX {
+                    return Err("D3D11 invalid KEEP flags".into());
+                }
+                let colors = if keep {
+                    self.material.color_count()
+                } else {
+                    count
+                };
+                self.set_pixel_uavs11(img, colors, start, n, ptr)?;
+                if !keep {
+                    // A null slot past the last view is the same as no slot.
+                    let used = views.iter().rposition(|v| *v != 0).map_or(0, |i| i + 1);
+                    self.set_outputs11(&views[..used], d)?;
+                }
+            }
+            Method::Draw
+            | Method::DrawIndexed
+            | Method::DrawInstanced
+            | Method::DrawIndexedInstanced => {
+                g.draw_range(method, cpu, img, parallel)?;
+            }
+
+            Method::CSSetShaderResources
+            | Method::CSSetUnorderedAccessViews
+            | Method::CSSetSamplers
+            | Method::CSSetConstantBuffers
+            | Method::VSSetConstantBuffers
+            | Method::PSSetConstantBuffers
+            | Method::VSSetShaderResources
+            | Method::PSSetShaderResources
+            | Method::VSSetSamplers
+            | Method::PSSetSamplers => self.set_material11(img, method, b as u32, c as u32, d)?,
+            _ => {
+                return Err(format!(
+                    "unsupported D3D11 call {method:?} or invalid arguments"
+                ));
+            }
+        }
+        Ok(0)
+    }
+
+    pub(super) fn draw_range(
+        &mut self,
+        method: Method,
+        cpu: &Cpu,
+        img: &dyn d3d12::Guest,
+        batch: bool,
+    ) -> Result<()> {
+        let [b, c, d, sp] = [cpu.gpr[2], cpu.gpr[8], cpu.gpr[9], cpu.gpr[4]];
+        let (first, base, instances, instance_start) = match method {
+            Method::DrawIndexedInstanced => (
+                d,
+                Some(img.read64(sp.checked_add(40).ok_or("D3D11 draw stack overflow")?)? as i32),
+                c,
+                img.read64(sp.checked_add(48).ok_or("D3D11 draw stack overflow")?)?,
+            ),
+            Method::DrawInstanced => (
+                d,
+                None,
+                c,
+                img.read64(sp.checked_add(40).ok_or("D3D11 draw stack overflow")?)?,
+            ),
+            Method::DrawIndexed => (c, Some(d as i32), 1, 0),
+            _ => (c, None, 1, 0),
         };
-        check_draw(rc)
+        self.draw.draw(
+            (self.raw, img, batch),
+            DrawRange {
+                first: first as u32,
+                count: b as u32,
+                base,
+                instances: instances as u32,
+                instance_start: instance_start as u32,
+            },
+            &mut self.material,
+            &mut self.geometry,
+            &self.blend,
+            &self.state,
+        )?;
+        Ok(())
+    }
+
+    pub(in crate::win) fn flush_before(&self, method: &str, cpu: &Cpu) -> bool {
+        let n = self.draw.batch.len();
+        n != 0
+            && (n >= 256
+                || cpu.gpr[1] != self.context
+                || !matches!(
+                    method,
+                    "Draw" | "DrawIndexed" | "DrawInstanced" | "DrawIndexedInstanced"
+                ))
+    }
+
+    pub(in crate::win) fn flush_draws(&mut self) -> Result<()> {
+        for cmd in self.draw.batch.drain(..) {
+            cmd.execute(self.raw)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::win) fn draw_job(&mut self, lane: &mut dxgi::jobs::Lane) -> dxgi::jobs::Job {
+        let mut batch = std::mem::take(&mut self.draw.batch);
+        let gpu = dxgi::jobs::Backend(self.raw);
+        lane.start(false, move || {
+            let result = batch.drain(..).try_for_each(|cmd| cmd.execute(gpu.raw()));
+            move |sys: &mut System| {
+                sys.gpu.draw.batch = batch;
+                result
+            }
+        })
     }
 }
 
@@ -941,28 +1373,15 @@ pub(super) fn check_draw(rc: i32) -> Result<()> {
     }
 }
 
-impl System {
-    fn make_draw_object(&mut self, img: &mut Image, part: Part, out: u64) -> Result<u64> {
-        if out == 0 {
-            return Ok(1);
-        }
-        let address = self.object(img)?;
-        img.put64(out, address)?;
-        self.gpu
-            .draw
-            .objects
-            .insert(address, Child { refs: 1, part });
-        Ok(0)
-    }
-
+impl Graphics {
     fn release_draw11(&mut self, ptr: u64) -> Result<u64> {
-        let draw = &mut self.gpu.draw;
+        let draw = &mut self.draw;
         let child = draw.objects.get_mut(&ptr).ok_or("D3D11 pipeline release")?;
         child.refs -= 1;
         if child.refs != 0 {
             return Ok(child.refs as u64);
         }
-        let raw = self.gpu.raw;
+        let raw = self.raw;
         if let Part::Compute(program, _) = draw.objects.remove(&ptr).unwrap().part {
             #[cfg(feature = "lab")]
             if let Some(client) = draw.remote.as_mut() {
@@ -1001,15 +1420,15 @@ impl System {
                 client.drop_shader(ptr)?;
             }
         }
-        if !self.gpu.metadata.is_empty() {
-            self.gpu.metadata.retain(|&(key, _), _| key != ptr);
+        if !self.metadata.is_empty() {
+            self.metadata.retain(|&(key, _), _| key != ptr);
         }
-        self.free(ptr);
+        self.trash.push(ptr);
         Ok(0)
     }
 
     fn bind_draw11(&mut self, kind: usize, ptr: u64) -> Result<()> {
-        let draw = &mut self.gpu.draw;
+        let draw = &mut self.draw;
         let slot = if kind == CS {
             &mut draw.compute
         } else {
@@ -1039,10 +1458,41 @@ impl System {
         for kind in [VS, PS, LAYOUT, CS] {
             self.bind_draw11(kind, 0)?;
         }
-        self.gpu.draw.triangles = false;
+        self.draw.triangles = false;
         self.set_outputs11(&[], 0)?;
-        self.gpu.draw.viewport = None;
+        self.draw.viewport = None;
         Ok(())
+    }
+}
+
+impl System {
+    fn make_draw_object(&mut self, img: &mut Image, part: Part, out: u64) -> Result<u64> {
+        if out == 0 {
+            return Ok(1);
+        }
+        let address = self.object(img)?;
+        img.put64(out, address)?;
+        self.gpu
+            .draw
+            .objects
+            .insert(address, Child { refs: 1, part });
+        Ok(0)
+    }
+
+    // This subset only reads guest memory. Use the same decoded operations
+    // for the cached VM route and traced calls through System::d3d11.
+    pub(crate) fn context_call11(&mut self, method: Method, cpu: &Cpu, img: &Image) -> Result<u64> {
+        self.reclaim11()?;
+        let start = self.gpu.chain.meter.start();
+        self.gpu.submitter = Some(img.tid);
+        let parallel = self.dxgi.parallel;
+        let mut result = self.gpu.context_inner11(method, cpu, img, parallel);
+        if result.is_err() {
+            result = self.survey11(&format!("{method:?}"), result);
+        }
+        self.gpu.chain.meter.charge(start);
+        self.empty_trash11();
+        result
     }
 
     pub(super) fn draw_call(&mut self, method: &str, cpu: &Cpu, img: &mut Image) -> Result<u64> {
@@ -1076,7 +1526,7 @@ impl System {
                 img.put64(c, this)?;
                 child.retain()?;
             }
-            "Release" => return self.release_draw11(this),
+            "Release" => return self.gpu.release_draw11(this),
             "CreateVertexShader" | "CreatePixelShader" if device && d == 0 => {
                 let (stage, kind) = if method == "CreateVertexShader" {
                     (Stage::Vertex, VS)
@@ -1148,39 +1598,9 @@ impl System {
                 let part = Part::Compute(draw.serial, shader);
                 return self.make_draw_object(img, part, out);
             }
-            "CSSetShader" if ctx && d as u32 == 0 => self.bind_draw11(CS, b)?,
-            "Dispatch" if ctx => {
-                let groups = [b as u32, c as u32, d as u32];
-                if groups.contains(&0) {
-                    return Ok(0);
-                }
-                let Some(Child {
-                    part: Part::Compute(program, shader),
-                    ..
-                }) = draw.objects.get(&draw.compute)
-                else {
-                    return Err("D3D11 dispatch without compute shader".into());
-                };
-                g.material.prepare_target_reads(
-                    &shader.bindings,
-                    g.raw,
-                    g.width,
-                    g.height,
-                    #[cfg(feature = "lab")]
-                    draw.remote.as_deref_mut(),
-                )?;
-                shader.dispatch(
-                    g.raw,
-                    *program,
-                    &g.material,
-                    groups,
-                    #[cfg(feature = "lab")]
-                    draw.remote.as_deref_mut(),
-                )?;
-            }
             "CreateInputLayout" if device && (1..=32).contains(&(c as u32)) => {
                 let inputs = dxbc::inputs(bytes(img, d, img.read64(sp + 40)?)?)?;
-                let attrs = layout(img, b, c as u32 as usize, &inputs, g.raw)?;
+                let attrs = layout(img, b, c as u32 as usize, &inputs, g.raw, false)?;
                 return self.make_draw_object(
                     img,
                     Part::Layout(Input {
@@ -1189,13 +1609,6 @@ impl System {
                     }),
                     img.read64(sp + 48)?,
                 );
-            }
-            "VSSetShader" | "PSSetShader" if ctx && c == 0 && d as u32 == 0 => {
-                self.bind_draw11(if method == "VSSetShader" { VS } else { PS }, b)?;
-            }
-            "IASetInputLayout" if ctx => self.bind_draw11(LAYOUT, b)?,
-            "IASetPrimitiveTopology" if ctx && matches!(b as u32, 0 | 4) => {
-                draw.triangles = b as u32 == 4
             }
             "IAGetPrimitiveTopology" if ctx => {
                 let p = img.writable(b, 4)?;
@@ -1221,88 +1634,6 @@ impl System {
                         *chunk = value.to_le_bytes();
                     }
                 }
-            }
-            "RSSetViewports" if ctx && b as u32 == 0 => draw.viewport = None,
-            "RSSetViewports" if ctx && b as u32 == 1 => {
-                let vp = words::<6>(img, c)?.map(f32::from_bits);
-                let [x, y, w, h, near, far] = vp;
-                if !vp.iter().all(|v| v.is_finite())
-                    || x < 0.
-                    || y < 0.
-                    || w < 0.
-                    || h < 0.
-                    || x + w > 4096.
-                    || y + h > 4096.
-                    || near < 0.
-                    || far > 1.
-                    || near > far
-                {
-                    return Err(format!("D3D11 viewport bounds {vp:?}"));
-                }
-                draw.viewport = Some(vp);
-            }
-            "OMSetRenderTargets" | "OMSetRenderTargetsAndUnorderedAccessViews" if ctx => {
-                let mut views = [0; 4];
-                let combined = method != "OMSetRenderTargets";
-                let keep = combined && b as u32 == u32::MAX;
-                let count = if keep { 0 } else { b as u32 as usize };
-                if count > views.len() {
-                    return Err("D3D11 RTV count".into());
-                }
-                for (i, view) in views[..count].iter_mut().enumerate() {
-                    *view = img.read64(
-                        c.checked_add(i as u64 * 8)
-                            .ok_or("D3D11 RTV array overflow")?,
-                    )?;
-                }
-                let (start, n, ptr) = if combined {
-                    (
-                        img.read64(sp + 40)? as u32,
-                        img.read64(sp + 48)? as u32,
-                        img.read64(sp + 56)?,
-                    )
-                } else {
-                    (count as u32, 0, 0)
-                };
-                if keep && n == u32::MAX {
-                    return Err("D3D11 invalid KEEP flags".into());
-                }
-                let colors = if keep {
-                    self.gpu.material.color_count()
-                } else {
-                    count
-                };
-                self.set_pixel_uavs11(img, colors, start, n, ptr)?;
-                if !keep {
-                    self.set_outputs11(&views[..count], d)?;
-                }
-            }
-            "Draw" | "DrawIndexed" | "DrawInstanced" | "DrawIndexedInstanced" if ctx => {
-                let (first, base, instances, instance_start) = match method {
-                    "DrawIndexedInstanced" => (
-                        d,
-                        Some(img.read64(sp + 40)? as i32),
-                        c,
-                        img.read64(sp + 48)?,
-                    ),
-                    "DrawInstanced" => (d, None, c, img.read64(sp + 40)?),
-                    "DrawIndexed" => (c, Some(d as i32), 1, 0),
-                    _ => (c, None, 1, 0),
-                };
-                draw.draw(
-                    (g.raw, img),
-                    DrawRange {
-                        first: first as u32,
-                        count: b as u32,
-                        base,
-                        instances: instances as u32,
-                        instance_start: instance_start as u32,
-                    },
-                    &mut g.material,
-                    &mut g.geometry,
-                    &g.blend,
-                    &g.state,
-                )?;
             }
             _ => {
                 return Err(format!(

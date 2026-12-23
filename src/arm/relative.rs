@@ -86,7 +86,7 @@ impl Emit {
         } else {
             0xb8606800
         };
-        self.scalar_read_at(&load, 4, op | A);
+        self.indexed(op | A);
         self.count += 1;
         self.ip = add.ip();
         self.alu_ready(&add, 8, None)?;
@@ -154,15 +154,8 @@ mod tests {
                     let mut v = vm(&code);
                     v.split_stores = split;
                     let origin = v.image.entry + 64;
-                    let target = 0x56ab_0000_0000u64;
-                    let offset = v.image.mem.len();
-                    v.image.mem.resize(offset + 65536, 0x80);
-                    v.image.windows.push(crate::pe::Window {
-                        start: target,
-                        size: 65536,
-                        offset,
-                        protection: 4,
-                    });
+                    let target = 0x6_0000_0000u64;
+                    crate::arm::test_region(&mut v.image, target, 65536, 4, 0x80);
                     let fault = target + 65536 - available;
                     v.cpu.gpr[0] = fault - origin;
                     v.cpu.set_flags(0x8d5);

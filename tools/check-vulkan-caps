@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Build and run a read-only Vulkan capability query on one Android ARM64 device."""
+
+import os
+from pathlib import Path
+import re
+import runpy
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def display_rates(text):
+    for line in text.splitlines():
+        if "DisplayDeviceInfo{" not in line or "supportedModes" not in line:
+            continue
+        modes = re.findall(r"\b(?:fps|refreshRate)=([0-9.]+)", line.split("supportedModes", 1)[1].split("colorMode", 1)[0])
+        current = re.search(r"renderFrameRate[ =]+([0-9.]+)", line)
+        if modes:
+            yield "display Hz current={} supported={}".format(
+                f"{float(current[1]):.3f}" if current else "unknown",
+                ",".join(sorted({f"{float(rate):.3f}" for rate in modes}, key=float)),
+            )
+
+
+def main(serial):
+    if not re.fullmatch(r"[a-zA-Z0-9_.:-]+", serial):
+        raise ValueError("invalid serial")
+    sdk = Path(os.environ.get("ANDROID_HOME", Path.home() / "Library/Android/sdk"))
+    ndk = Path(os.environ.get("ANDROID_NDK_HOME", sdk / "ndk/27.3.13750724"))
+    host = "darwin-x86_64" if sys.platform == "darwin" else "linux-x86_64"
+    cc = ndk / "toolchains/llvm/prebuilt" / host / "bin/aarch64-linux-android28-clang"
+    adb = sdk / "platform-tools/adb"
+    deadline = time.monotonic() + 52
+
+    def run(*args):
+        subprocess.run(args, cwd=ROOT, check=True, timeout=max(0.1, deadline - time.monotonic()))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        local = Path(tmp) / "caps"
+        run(cc, "-std=c11", "-O1", "tools/vulkan-caps.c", "-lvulkan", "-lmediandk", "-landroid", "-ldl", "-o", local)
+        tablet_lock = runpy.run_path(str(ROOT / "tools/legion-cycle"))["tablet_lock"]
+        with tablet_lock(serial) as check:
+            remote = "/data/local/tmp/black-caps-" + secrets.token_hex(8)
+            device = [adb if adb.exists() else "adb", "-s", serial]
+            try:
+                check()
+                display = subprocess.check_output([*device, "shell", "dumpsys", "display"],
+                                                  text=True, timeout=6)
+                print("\n".join(display_rates(display)) or "display Hz unavailable", flush=True)
+                check()
+                run(*device, "push", local, remote)
+                check()
+                run(*device, "shell", "chmod", "700", remote, "&&", remote)
+            finally:
+                check()
+                subprocess.run([*device, "shell", "rm", "-f", remote], timeout=4, check=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("usage: tools/check-vulkan-caps SERIAL")
+    try:
+        main(sys.argv[1])
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        sys.exit(f"Vulkan capability query failed. {exc}")

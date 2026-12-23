@@ -27,7 +27,7 @@ case "${1:-}" in
     --lab-lint) exec cargo clippy --target-dir target/mac-lab --locked --features apk,lab --all-targets -- -D warnings ;;
     --lab) exec cargo build --target-dir target/mac-lab --release --locked --features apk,lab --bin black ;;
     --test) exec cargo test --release --locked ;;
-    --lint) exec cargo clippy --locked --all-targets -- -D warnings ;;
+    --lint) shift; exec cargo clippy --locked --all-targets "$@" -- -D warnings ;;
     "") exec cargo build --locked --release --bin black ;;
     *) echo "usage: tools/mac-build [--test|--lint|--inventory|--ssbo|--lab|--lab-test|--lab-lint]" >&2; exit 2 ;;
 esac

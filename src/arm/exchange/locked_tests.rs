@@ -1,4 +1,4 @@
-use crate::{pe::Window, tests::vm};
+use crate::tests::vm;
 use iced_x86::Mnemonic::{self, Adc, Neg, Not, Sbb};
 
 fn reference(m: Mnemonic, bits: u32, a: u64, b: u64, flags: u64) -> (u64, u64) {
@@ -99,15 +99,8 @@ fn faults_preserve_memory_and_flags() {
     for (op, modrm) in [(0x11, 0x33), (0x19, 0x33), (0xf7, 0x1b), (0xf7, 0x13)] {
         for protection in [2, 4] {
             let mut v = vm(&[0xf0, 0x48, op, modrm, 0xc3]);
-            let start = 0x5100_0000_0000;
-            let offset = v.image.mem.len();
-            v.image.mem.resize(offset + 4096, 0xa5);
-            v.image.windows.push(Window {
-                start,
-                offset,
-                size: 4096,
-                protection,
-            });
+            let start = crate::arm::TEST_PAGE;
+            let offset = crate::arm::test_region(&mut v.image, start, 4096, protection, 0xa5);
             v.cpu.gpr[3] = start + if protection == 4 { 4093 } else { 1 };
             v.cpu.gpr[6] = 5;
             v.cpu.set_flags(0xcd5);
@@ -139,7 +132,8 @@ fn repeated_qword_updates_with_carry() {
             0xf9, 0xf0, 0x48, op, modrm, 0xff, 0xc9, 0x75, 0xf7, 0x48, 0x8b, 3, 0xc3,
         ]);
         let mut v = vm(&code);
-        let p = v.image.gs + 0x500;
+        // Keep data clear of the watched code page on 16 KiB hosts.
+        let p = v.image.gs + 0x10500;
         v.cpu.gpr[3] = p;
         v.cpu.gpr[6] = 7;
         v.limit = 100_000_000;
@@ -186,7 +180,7 @@ fn lost_reservation_reloads_memory_and_reuses_the_original_carry() {
         let (expected, flags) = reference(m, 64, v.image.read64(p).unwrap(), 0, v.cpu.flags());
         let i = Decoder::new(64, &code, DecoderOptions::NONE).decode();
         let mut e = Emit::default();
-        e.instruction(&i, &code).unwrap();
+        e.locked_alu(&i, 8, false).unwrap();
         let load = e.words.iter().position(|&word| word == 0xc85ffda5).unwrap();
         // CLREX, MOV x5,#1, B past LDAXR. Only the first attempt uses stale data.
         e.words

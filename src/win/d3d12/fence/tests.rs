@@ -21,9 +21,11 @@ impl Guest {
             sys.gpu12.fences.insert(
                 handle,
                 Timeline {
+                    flags: 0,
                     refs: 1,
                     completed: 0,
                     queued: None,
+                    progress: Default::default(),
                     events: Vec::new(),
                 },
             );
@@ -175,4 +177,28 @@ fn fence_group_rejects_errors_before_arming_or_parking() {
     assert_eq!(g.call("SetEventOnCompletion", B, 2, 0), 0x8007000e);
     assert!(g.sys.gpu12.fences[&A].events.is_empty());
     assert!(g.sys.sync.pending.is_none());
+}
+
+#[test]
+fn fence_group_only_drains_queued_members_after_validation() -> Result<()> {
+    let mut guest = Guest::new();
+    guest.sys.gpu12.fences.get_mut(&A).unwrap().queued = Some(7);
+    let mut cpu = Cpu::default();
+    cpu.gpr[1] = DEVICE;
+    cpu.gpr[2] = guest.img.gs + 0x400;
+    cpu.gpr[8] = guest.img.gs + 0x440;
+    cpu.gpr[9] = 1;
+    cpu.gpr[4] = guest.img.stack;
+    guest.img.put64(cpu.gpr[4] + 40, 0)?;
+    guest.img.put64(cpu.gpr[4] + 48, 0)?;
+    guest.img.put64(cpu.gpr[8], 7)?;
+    guest.img.put64(cpu.gpr[2], B)?;
+    assert!(!guest.sys.wait_for_group(&cpu, &guest.img)?);
+    guest.img.put64(cpu.gpr[2], A)?;
+    assert!(guest.sys.wait_for_group(&cpu, &guest.img)?);
+    cpu.gpr[9] = 2;
+    guest.img.put64(cpu.gpr[2] + 8, 0)?;
+    assert!(!guest.sys.wait_for_group(&cpu, &guest.img)?);
+    assert_eq!(guest.sys.gpu12.fences[&A].queued, Some(7));
+    Ok(())
 }

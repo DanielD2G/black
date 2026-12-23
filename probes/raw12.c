@@ -23,7 +23,9 @@ static const UINT expected[] = {0xffff0000, 0xff0000ff, 0, 0};
 #elif defined(BLACK_RAW_HEAP)
 static const UINT data[] = {
     99, 99, 99, 99, // Prefix outside the raw view.
-#ifdef BLACK_RAW_VERTEX
+#ifdef BLACK_RAW_MILLION
+    999998, 999999, 999998, 999999, 99, 99, 99, 99, 0, 0, 1, 1,
+#elif defined(BLACK_RAW_VERTEX)
     1, 2, 1, 2, 3, 3, 3, 3, 0, 0, 1, 1, 0, 1, 2, UINT_MAX,
 #elif defined(BLACK_RAW_UINT)
     1, 2, 1, 2, 99, 99, 99, 99, 0, 0x3f000000, 0xbf000000, 0x3f800000,
@@ -229,6 +231,17 @@ uint64_t entry(void) {
         ((float *)mapped)[i] = data[i];
 #endif
     ID3D12Resource_Unmap(upload, 0, NULL);
+#ifdef BLACK_RAW_DEFAULT
+    // Black can copy an upload heap to an aligned place. It has to read this
+    // one where it is, although the view starts at a multiple of 16 bytes.
+    const D3D12_HEAP_PROPERTIES private = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+    ID3D12Resource *staging = upload;
+    if (FAILED(ID3D12Device_CreateCommittedResource(device, &private, 0, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
+            NULL, &IID_ID3D12Resource, (void **)&upload)))
+        return 15;
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, upload, 0, staging, 0, buffer.Width);
+    transition(list, upload, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+#endif
     buffer.Width = BYTES;
     if (FAILED(ID3D12Device_CreateCommittedResource(device, &host, 0, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
             NULL, &IID_ID3D12Resource, (void **)&readback)))
@@ -240,7 +253,9 @@ uint64_t entry(void) {
     ID3D12DescriptorHeap *views;
     D3D12_DESCRIPTOR_HEAP_DESC input = {.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = 1,
         .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
-#ifdef BLACK_RAW_VERTEX
+#ifdef BLACK_RAW_MILLION
+    input.NumDescriptors = 1000000;
+#elif defined(BLACK_RAW_VERTEX)
     input.NumDescriptors = 4;
 #elif defined(BLACK_RAW_HEAP)
     input.NumDescriptors = 3;
@@ -265,6 +280,9 @@ uint64_t entry(void) {
     if (FAILED(ID3D12Device_CreateDescriptorHeap(device, &input, &IID_ID3D12DescriptorHeap, (void **)&states)))
         return 11;
     D3D12_CPU_DESCRIPTOR_HANDLE texture = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(views);
+#ifdef BLACK_RAW_MILLION
+    texture.ptr += 999997ull * ID3D12Device_GetDescriptorHandleIncrementSize(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+#endif
     D3D12_CPU_DESCRIPTOR_HANDLE state = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(states);
     const D3D12_HEAP_PROPERTIES local = {.Type = D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC row = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -319,6 +337,41 @@ uint64_t entry(void) {
     ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, root);
     ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(list, 0, ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(views));
 #endif
+#ifdef BLACK_RAW_INDIRECT
+    static const UINT records[] = {
+        3, 1, 0, 0, 0, 0, 0, 0,
+        3, 1, 5, 7, 0, 0, 0, 0,
+        3, 1, 1, (UINT)-39, 0, 0, 0, 0,
+        3, 1, 1, 2, 9, 0, 0, 0,
+        0, 40, 41, 42, // Indices of the last two draws.
+    };
+    ID3D12Resource *source, *args;
+    ID3D12CommandSignature *draws[2];
+    const D3D12_HEAP_PROPERTIES device_local = {.Type = D3D12_HEAP_TYPE_DEFAULT};
+    buffer.Width = sizeof(records);
+    if (FAILED(ID3D12Device_CreateCommittedResource(device, &cpu, 0, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
+            NULL, &IID_ID3D12Resource, (void **)&source)) ||
+        FAILED(ID3D12Device_CreateCommittedResource(device, &device_local, 0, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
+            NULL, &IID_ID3D12Resource, (void **)&args)) ||
+        FAILED(ID3D12Resource_Map(source, 0, &none, &mapped)))
+        return 13;
+    for (UINT i = 0; i < sizeof(records) / sizeof(UINT); ++i)
+        ((UINT *)mapped)[i] = records[i];
+    ID3D12Resource_Unmap(source, 0, NULL);
+    for (UINT i = 0; i < 2; ++i) {
+        const D3D12_INDIRECT_ARGUMENT_DESC draw = {
+            .Type = i ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW};
+        const D3D12_COMMAND_SIGNATURE_DESC desc = {32, 1, &draw, 0};
+        if (FAILED(ID3D12Device_CreateCommandSignature(device, &desc, NULL, &IID_ID3D12CommandSignature,
+                (void **)&draws[i])))
+            return 14;
+    }
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, args, 0, source, 0, sizeof(records));
+    transition(list, args, D3D12_RESOURCE_STATE_COPY_DEST,
+               D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_INDEX_BUFFER);
+    const D3D12_INDEX_BUFFER_VIEW indices = {ID3D12Resource_GetGPUVirtualAddress(args) + 128, 16, DXGI_FORMAT_R32_UINT};
+    ID3D12GraphicsCommandList_IASetIndexBuffer(list, &indices);
+#endif
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(rtvs);
     const D3D12_VIEWPORT viewport = {0, 0, WIDTH, HEIGHT, 0, 1};
     const float clear[] = {1, 1, 1, 1};
@@ -332,7 +385,12 @@ uint64_t entry(void) {
         const UINT values[] = {offsets[i], 0xdeadbeef};
         ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &clip);
         ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(list, 1, 2, values, 0);
+#ifdef BLACK_RAW_INDIRECT
+        // Neither ID includes the start of the draw, even when only the GPU knows it.
+        ID3D12GraphicsCommandList_ExecuteIndirect(list, draws[i / 2], 1, args, i * 32, NULL, 0);
+#else
         ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, i & 1, 0);
+#endif
     }
     transition(list, target, rt, D3D12_RESOURCE_STATE_COPY_SOURCE);
     const D3D12_TEXTURE_COPY_LOCATION src = {.pResource = target};
@@ -359,6 +417,12 @@ uint64_t entry(void) {
             return 0xee000000 | i;
     ID3D12Resource_Unmap(readback, 0, &none);
     ID3D12GraphicsCommandList_Release(list);
+#ifdef BLACK_RAW_INDIRECT
+    ID3D12Resource_Release(source);
+    ID3D12Resource_Release(args);
+    ID3D12CommandSignature_Release(draws[0]);
+    ID3D12CommandSignature_Release(draws[1]);
+#endif
     ID3D12PipelineState_Release(pso);
     ID3D12RootSignature_Release(root);
 #ifdef BLACK_RAW_HEAP
@@ -371,6 +435,9 @@ uint64_t entry(void) {
 #endif
     ID3D12DescriptorHeap_Release(rtvs);
     ID3D12Resource_Release(upload);
+#ifdef BLACK_RAW_DEFAULT
+    ID3D12Resource_Release(staging);
+#endif
     ID3D12Resource_Release(readback);
     ID3D12Resource_Release(target);
 #ifdef BLACK_REMOTE_BLIT

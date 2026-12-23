@@ -6,6 +6,7 @@ use super::{
     qword, read,
     voice::{Matrix, Voice},
 };
+use crate::win::audio::work;
 use std::collections::VecDeque;
 
 struct Buffer {
@@ -84,6 +85,8 @@ pub(super) struct Source {
     sample: Sample,
     stride: usize,
     callback: u64,
+    /// The callback does something with each pass, so passes also run dry.
+    hears: bool,
     queue: VecDeque<Buffer>,
     played: u64,
     phase: u64,
@@ -100,7 +103,13 @@ pub(super) struct Pass<'a> {
 const SCALE: u64 = 1 << 24;
 
 impl Source {
-    pub fn new(sample: Sample, channels: usize, max_ratio: f32, callback: u64) -> Self {
+    pub fn new(
+        sample: Sample,
+        channels: usize,
+        max_ratio: f32,
+        callback: u64,
+        hears: bool,
+    ) -> Self {
         Self {
             started: false,
             ratio: 1.,
@@ -108,6 +117,7 @@ impl Source {
             sample,
             stride: channels * sample.bytes(),
             callback,
+            hears,
             queue: VecDeque::new(),
             played: 0,
             phase: 0,
@@ -124,6 +134,11 @@ impl Source {
 
     pub fn ready(&self) -> bool {
         self.started && !self.queue.is_empty()
+    }
+
+    /// A started voice keeps asking for data when its queue is empty.
+    pub fn live(&self) -> bool {
+        self.started && (self.hears || !self.queue.is_empty())
     }
 
     pub fn submit(&mut self, img: &Image, ptr: u64) -> Result<()> {
@@ -249,16 +264,12 @@ impl Source {
         let unit = u64::from(pass.rate) * SCALE;
         let step = (voice.rate as f64 * self.ratio as f64 * SCALE as f64).round() as u64;
         let mut written = 0;
-        if self.callback != 0 {
-            let required = (pass.out.len() as u64 * step + self.phase).div_ceil(unit);
-            pass.callbacks.voice(
-                id,
-                self.callback,
-                0,
-                self.bytes_required(required),
-                self.snapshot(),
-            );
-        }
+        let ends = self.queue.iter().any(|b| b.eos);
+        // Guest callbacks run once the pass is mixed, so what they submit can
+        // only reach the next one. Ask now for what that one will miss.
+        let ask = pass.callbacks.len();
+        pass.callbacks
+            .voice(id, self.callback, 0, 0, self.snapshot());
         while written < pass.out.len() && self.ready() {
             self.begin(id, pass.callbacks);
             let b = &self.queue[0];
@@ -274,7 +285,16 @@ impl Source {
             if step == unit && self.phase == 0 {
                 frames = out.len().min(limit - b.frame);
                 let src = &data[b.frame * self.stride..(b.frame + frames) * self.stride];
-                mix_span(self.sample, voice.channels, gains, src, &mut out[..frames]);
+                if work::recording() {
+                    let (sample, channels, gains, data) =
+                        (self.sample, voice.channels, *gains, src.to_vec());
+                    work::push(move |mix| {
+                        let out = work::span(mix, written, frames);
+                        mix_span(sample, channels, &gains, &data, out);
+                    });
+                } else {
+                    mix_span(self.sample, voice.channels, gains, src, &mut out[..frames]);
+                }
                 written += frames;
             } else {
                 let src = &data[b.frame * self.stride..limit * self.stride];
@@ -294,41 +314,45 @@ impl Source {
                     step,
                     phase: &mut self.phase,
                 };
-                let (consumed, produced) = match (self.sample, voice.channels) {
-                    (Sample::I16, 2) => linear.stereo(src, tail, out, gains, |s: &[u8; 4]| {
-                        [
-                            i16::from_le_bytes([s[0], s[1]]) as f32 * (1. / 32768.),
-                            i16::from_le_bytes([s[2], s[3]]) as f32 * (1. / 32768.),
-                        ]
-                    }),
-                    (Sample::Float, 2) => linear.stereo(src, tail, out, gains, |s: &[u8; 8]| {
-                        [Sample::Float.decode(s), Sample::Float.decode(&s[4..])]
-                    }),
-                    _ => linear.run(limit - b.frame, out, |index, t, dst| {
-                        let now = &src[index * self.stride..];
-                        let next = if now.len() == self.stride {
-                            tail
-                        } else {
-                            &now[self.stride..]
-                        };
-                        for (c, gain) in gains[..voice.channels].iter().enumerate() {
-                            let at = c * self.sample.bytes();
-                            let a = self.sample.decode(&now[at..]);
-                            let b = self.sample.decode(&next[at..]);
-                            let value = a + (b - a) * t;
-                            dst[0] += value * gain[0];
-                            dst[1] += value * gain[1];
+                let (consumed, produced) = if work::recording() {
+                    let (sample, channels, gains, stride) =
+                        (self.sample, voice.channels, *gains, self.stride);
+                    // Compute the same rational phase advance as Linear::run. Snapshot only
+                    // the input covered by this pass, including interpolation lookahead.
+                    let mut phase = *linear.phase;
+                    let remaining = (limit - b.frame) as u128 * unit as u128 - phase as u128;
+                    let produced = out.len().min(remaining.div_ceil(step as u128) as usize);
+                    let end = phase + produced as u64 * step;
+                    *linear.phase = end % unit;
+                    let last = ((end - step) / unit) as usize;
+                    let data = src[..((last + 2) * stride).min(src.len())].to_vec();
+                    let mut lookahead = [0; 32];
+                    lookahead[..stride].copy_from_slice(&tail[..stride]);
+                    work::push(move |mix| {
+                        let out = work::span(mix, written, produced);
+                        Linear {
+                            unit,
+                            step,
+                            phase: &mut phase,
                         }
-                    }),
+                        .mix(sample, channels, &gains, &data, &lookahead, out);
+                    });
+                    ((end / unit) as usize, produced)
+                } else {
+                    linear.mix(self.sample, voice.channels, gains, src, tail, out)
                 };
                 frames = consumed;
                 written += produced;
             }
             self.advance(id, frames, pass.callbacks);
         }
+        if self.callback != 0 && !ends {
+            let required = (pass.out.len() as u64 * step + self.phase).div_ceil(unit);
+            pass.callbacks.ask(ask, self.bytes_required(required));
+        }
         pass.callbacks
             .voice(id, self.callback, 1, 0, self.snapshot());
-        written
+        if self.hears { pass.out.len() } else { written }
     }
 }
 
@@ -339,6 +363,45 @@ struct Linear<'a> {
 }
 
 impl Linear<'_> {
+    fn mix(
+        self,
+        sample: Sample,
+        channels: usize,
+        gains: &Matrix,
+        src: &[u8],
+        tail: &[u8],
+        out: &mut [[f32; 2]],
+    ) -> (usize, usize) {
+        let stride = channels * sample.bytes();
+        match (sample, channels) {
+            (Sample::I16, 2) => self.stereo(src, tail, out, gains, |s: &[u8; 4]| {
+                [
+                    i16::from_le_bytes([s[0], s[1]]) as f32 * (1. / 32768.),
+                    i16::from_le_bytes([s[2], s[3]]) as f32 * (1. / 32768.),
+                ]
+            }),
+            (Sample::Float, 2) => self.stereo(src, tail, out, gains, |s: &[u8; 8]| {
+                [Sample::Float.decode(s), Sample::Float.decode(&s[4..])]
+            }),
+            _ => self.run(src.len() / stride, out, |index, t, dst| {
+                let now = &src[index * stride..];
+                let next = if now.len() == stride {
+                    tail
+                } else {
+                    &now[stride..]
+                };
+                for (c, gain) in gains[..channels].iter().enumerate() {
+                    let at = c * sample.bytes();
+                    let a = sample.decode(&now[at..]);
+                    let b = sample.decode(&next[at..]);
+                    let value = a + (b - a) * t;
+                    dst[0] += value * gain[0];
+                    dst[1] += value * gain[1];
+                }
+            }),
+        }
+    }
+
     fn run(
         self,
         frames: usize,

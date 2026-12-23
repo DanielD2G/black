@@ -10,23 +10,28 @@ esac
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk/toolchains/llvm/prebuilt/$host/bin/aarch64-linux-android28-clang"
 export CC_aarch64_linux_android="$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
 export AR_aarch64_linux_android="${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER%/*}/llvm-ar"
+builtins=$("$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER" -print-libgcc-file-name)
+# The program keeps the paths of its sources for its error messages: leave the folder of whoever builds it out.
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=$builtins --remap-path-prefix=$HOME=home"
+if [ "${1:-}" = "--example" ]; then
+    exec cargo build --locked --release --target aarch64-linux-android "$@"
+fi
 tools/build-tessellation android >&2
 export BLACK_TESS_DIR="$PWD/target/tessellation"
-builtins=$("$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER" -print-libgcc-file-name)
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=$builtins"
 if [ "${1:-}" = "--tests" ]; then
     shift
     exec cargo test --locked --release --target aarch64-linux-android "$@"
 fi
 if [ "${1:-}" = "--lint" ]; then
-    exec cargo clippy --locked --target aarch64-linux-android --all-targets -- -D warnings
+    shift
+    exec cargo clippy --locked --target aarch64-linux-android --all-targets "$@" -- -D warnings
 fi
 profile=--release
 if [ "${1:-}" = "--iterate" ]; then profile=--profile=iterate; fi
 if [ "${1:-}" = "--ssbo" ]; then
     exec cargo build --locked --release --target aarch64-linux-android --features ssbo-dxil --target-dir target/ssbo --bin black
 fi
-if [ "${BLACK_TEST_DISPLAY:-}" = 1 ]; then
+if [ "${BLACK_TEST_DISPLAY:-${BLACK_LOCAL_GPU:-0}}" = 1 ]; then
     exec cargo build --locked "$profile" --target aarch64-linux-android --features lab --target-dir target/lab
 fi
 cargo build --locked "$profile" --target aarch64-linux-android

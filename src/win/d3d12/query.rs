@@ -1,4 +1,10 @@
 use super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering::Relaxed},
+};
 
 const UNSUPPORTED: u64 = 0x887a0004;
 const OUT_OF_MEMORY: u64 = 0x8007000e;
@@ -7,18 +13,55 @@ const MAX_QUERIES: u32 = 1 << 20;
 unsafe extern "C" {
     fn black_query_pool12(gpu: *mut c_void, kind: u32, count: u32, out: *mut *mut c_void) -> i32;
     fn black_query_release12(gpu: *mut c_void, pool: *mut c_void);
+    fn black_query_begin12(gpu: *mut c_void, pool: *mut c_void, index: u32, precise: i32) -> i32;
     fn black_query_end12(gpu: *mut c_void, pool: *mut c_void, index: u32) -> i32;
     fn black_query_resolve12(
         gpu: *mut c_void,
         pool: *mut c_void,
         first: u32,
         count: u32,
+        binary: i32,
         destination: *mut c_void,
         offset: u64,
     ) -> i32;
 }
 
+// A connected group of logical queries needs one Vulkan slot per interval
+// between changes of membership. Only the first Begin owns the final count.
+#[derive(Default)]
+pub(super) struct Scope {
+    active: BTreeMap<(u64, u32), u32>,
+    intervals: Arc<AtomicU32>,
+}
+
+impl Scope {
+    pub(super) fn split(&self) {
+        self.intervals.fetch_add(1, Relaxed);
+    }
+
+    fn change(&mut self, serial: u64, index: u32, kind: u32, begin: bool) -> Result<()> {
+        let key = (serial, index);
+        if begin {
+            if self.active.contains_key(&key) {
+                return Err("duplicate D3D12 BeginQuery on active slot".into());
+            }
+            self.active.insert(key, kind);
+        } else if self.active.get(&key) == Some(&kind) {
+            self.active.remove(&key);
+        } else {
+            return Err("D3D12 EndQuery without matching BeginQuery".into());
+        }
+        if !self.active.is_empty() {
+            self.split();
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Operation {
+    intervals: Option<Arc<AtomicU32>>,
+    begin: bool,
+    binary: bool,
     heap: u64,
     serial: u64,
     first: u32,
@@ -33,6 +76,7 @@ struct Pool {
     kind: u32,
     count: u32,
     refs: u32,
+    ranges: BTreeMap<u32, Interval>,
 }
 
 impl Drop for Pool {
@@ -41,11 +85,64 @@ impl Drop for Pool {
     }
 }
 
+const TIMESTAMP: u32 = 2;
+
+/// The arguments of a query command.
+#[derive(Clone)]
+pub(crate) struct Call {
+    method: Method,
+    heap: u64,
+    kind: u32,
+    first: u32,
+    count: u32,
+    destination: Option<(u64, u64)>,
+}
+
+impl Call {
+    fn new(method: Method, cpu: &Cpu, resolve: Option<[u64; 3]>) -> Self {
+        Self {
+            method,
+            heap: cpu.gpr[2],
+            kind: cpu.gpr[8] as u32,
+            first: cpu.gpr[9] as u32,
+            count: resolve.map_or(1, |[count, ..]| count as u32),
+            destination: resolve.map(|[_, buffer, offset]| (buffer, offset)),
+        }
+    }
+
+    pub(super) fn load(method: Method, img: &Image, cpu: &Cpu) -> Result<Self> {
+        let resolve = if method == Method::ResolveQueryData {
+            let stack = cpu.gpr[4].checked_add(40).ok_or("D3D12 query stack")?;
+            img.offset(stack, 24)?;
+            let word = |i: u64| img.read64(stack + 8 * i);
+            Some([word(0)?, word(1)?, word(2)?])
+        } else {
+            None
+        };
+        Ok(Self::new(method, cpu, resolve))
+    }
+
+    /// Takes the arguments of a call that no other command of the list depends
+    /// on. Occlusion queries must match at Close, so the dispatcher follows them.
+    pub(crate) fn capture(method: Method, cpu: &Cpu) -> Option<Self> {
+        let resolve = if method == Method::ResolveQueryData {
+            let words: [u32; 6] = batch_args::read(&cpu.fast, cpu.gpr[4].checked_add(40)?)?;
+            Some([0, 2, 4].map(|i| u64::from(words[i]) | u64::from(words[i + 1]) << 32))
+        } else if cpu.gpr[8] as u32 == TIMESTAMP {
+            None
+        } else {
+            return None;
+        };
+        Some(Self::new(method, cpu, resolve))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Queries {
     pools: BTreeMap<u64, Pool>,
     count: u32,
     logged: u8,
+    run: Option<Run>,
 }
 
 impl Queries {
@@ -54,49 +151,84 @@ impl Queries {
     }
 
     pub(super) fn clear(&mut self) {
+        self.run = None;
         self.pools.clear();
         self.count = 0;
     }
 
+    /// The command that a list keeps for this call.
     pub(super) fn command(
         &self,
-        method: &str,
-        img: &Image,
-        cpu: &Cpu,
+        call: &Call,
         memory: &memory::Memory,
+        list: &mut CommandList,
     ) -> Result<Operation> {
-        let handle = cpu.gpr[2];
+        let &Call {
+            method,
+            heap: handle,
+            kind: query,
+            first,
+            count,
+            destination,
+        } = call;
         let Some(heap) = self.pools.get(&handle) else {
-            return Err(format!("D3D12 {method} on unknown or released query heap"));
-        };
-        let query = cpu.gpr[8] as u32;
-        let first = cpu.gpr[9] as u32;
-        let resolve = method == "ResolveQueryData";
-        let stack = cpu.gpr[4].checked_add(40).ok_or("D3D12 query stack")?;
-        let count = if resolve {
-            img.offset(stack, 24)?;
-            img.read64(stack)? as u32
-        } else {
-            1
-        };
-        if heap.kind != 1 || query != 2 || method == "BeginQuery" {
             return Err(format!(
-                "unsupported D3D12 {method} heap={} type={query} first={first} count={count} capacity={}",
+                "D3D12 {method:?} on unknown or released query heap"
+            ));
+        };
+        let resolve = method == Method::ResolveQueryData;
+        let begin = method == Method::BeginQuery;
+        if !matches!(
+            (heap.kind, query, list.kind),
+            (0, 0 | 1, 0) | (1, 2, 0 | 2) | (5, 2, 3)
+        ) || (begin && query == 2)
+        {
+            return Err(format!(
+                "unsupported D3D12 {method:?} heap={} type={query} first={first} count={count} capacity={}",
                 heap.kind, heap.count
             ));
         }
         if count == 0 || first >= heap.count || count > heap.count - first {
-            return Err(format!("invalid D3D12 {method} timestamp range"));
+            let name = if query == 2 { "timestamp" } else { "occlusion" };
+            return Err(format!("invalid D3D12 {method:?} {name} range"));
         }
-        let destination = if resolve {
-            let buffer = img.read64(stack + 8)?;
-            let offset = img.read64(stack + 16)?;
-            let dst = memory.query_destination(buffer, offset, u64::from(count) * 8)?;
-            Some((dst, offset))
-        } else {
-            None
+        let destination = match destination {
+            Some((buffer, offset)) => {
+                let dst = memory.query_destination(buffer, offset, u64::from(count) * 8)?;
+                Some((dst, offset))
+            }
+            None => None,
         };
+        let mut intervals = None;
+        if query != 2 && !resolve {
+            if begin && list.occlusion.is_none() {
+                let scope = Scope::default();
+                intervals = Some(scope.intervals.clone());
+                list.occlusion = Some(scope);
+            }
+            let scope = list
+                .occlusion
+                .as_mut()
+                .ok_or("D3D12 EndQuery without matching BeginQuery")?;
+            scope.change(heap.serial, first, query, begin)?;
+            if scope.active.is_empty() {
+                list.occlusion = None;
+            }
+        } else if resolve && let Some(scope) = &list.occlusion {
+            if scope
+                .active
+                .range((heap.serial, first)..(heap.serial, first + count))
+                .next()
+                .is_some()
+            {
+                return Err("D3D12 ResolveQueryData before EndQuery".into());
+            }
+            scope.split();
+        }
         Ok(Operation {
+            intervals,
+            begin,
+            binary: query == 1,
             heap: handle,
             serial: heap.serial,
             first,
@@ -105,28 +237,112 @@ impl Queries {
         })
     }
 
-    pub(super) fn execute(&self, op: &Operation, memory: &mut memory::Memory) -> Result<()> {
+    pub(super) fn execute(&mut self, op: &Operation, memory: &mut memory::Memory) -> Result<bool> {
         let q = self
             .pools
-            .get(&op.heap)
+            .get_mut(&op.heap)
             .filter(|q| q.serial == op.serial)
             .ok_or("released D3D12 query heap")?;
-        let Some((dst, offset)) = op.destination else {
-            return vk(
+        if let Some((dst, offset)) = op.destination {
+            if let Some(run) = &mut self.run {
+                run.pause()?;
+            }
+            memory.write_query(dst, offset, u64::from(op.count) * 8, |heap, start| {
+                q.resolve(op, heap, start)
+            })?;
+            return Ok(true);
+        }
+        if op.begin {
+            q.ranges.remove(&op.first);
+        }
+        if q.kind == 0 {
+            if let Some(run) = &mut self.run {
+                run.pause()?;
+                let key = (q.serial, op.first);
+                if op.begin {
+                    run.active.insert(key, run.next);
+                    run.precise += u32::from(!op.binary);
+                } else {
+                    let start = run
+                        .active
+                        .remove(&key)
+                        .ok_or("unmatched D3D12 query interval")?;
+                    q.ranges.insert(
+                        op.first,
+                        Interval {
+                            series: run.series.clone(),
+                            start,
+                            end: run.next,
+                        },
+                    );
+                    run.precise -= u32::from(!op.binary);
+                    if run.active.is_empty() {
+                        self.run = None;
+                    }
+                }
+                return Ok(false);
+            }
+            if let Some(count) = &op.intervals
+                && count.load(Relaxed) > 1
+            {
+                self.run = Some(Run::new(q.gpu, count.load(Relaxed), op)?);
+                return Ok(false);
+            }
+        }
+        if op.begin {
+            vk(
+                unsafe { black_query_begin12(q.gpu, q.raw, op.first, i32::from(!op.binary)) },
+                "BeginQuery",
+            )
+        } else {
+            vk(
                 unsafe { black_query_end12(q.gpu, q.raw, op.first) },
                 "EndQuery",
-            );
-        };
-        memory.write_query(dst, offset, u64::from(op.count) * 8, |heap, start| {
-            let rc =
-                unsafe { black_query_resolve12(q.gpu, q.raw, op.first, op.count, heap, start) };
-            if rc == 1 {
-                return Err("D3D12 ResolveQueryData before EndQuery".into());
+            )
+        }?;
+        Ok(true)
+    }
+
+    pub(super) fn running(&self) -> bool {
+        self.run.is_some()
+    }
+
+    pub(super) fn pause(&mut self) -> Result<()> {
+        if let Some(run) = &mut self.run {
+            run.pause()?;
+        }
+        Ok(())
+    }
+
+    // MoltenVK can associate an empty query outside a render pass with a
+    // neighboring draw. Empty intervals have no physical slot and sum to zero.
+    pub(super) fn before_draw(&mut self, cmd: &Command) -> Result<()> {
+        if let Some(run) = &mut self.run
+            && !run.open
+        {
+            match cmd {
+                Command::Draw(_)
+                | Command::Surface(surfaces::Operation {
+                    action: surfaces::Action::Draw(_),
+                    ..
+                }) => {}
+                Command::Indirect(batch) if batch.device_draw() => {}
+                _ => return Ok(()),
             }
-            vk(rc, "ResolveQueryData")
-        })
+            let s = &run.series;
+            vk(
+                unsafe { black_query_begin12(s.gpu, s.raw, run.next, i32::from(run.precise != 0)) },
+                "BeginQuery interval",
+            )?;
+            run.next += 1;
+            run.open = true;
+        }
+        Ok(())
     }
 }
+
+mod intervals;
+use intervals::{Interval, Run};
 
 impl System {
     pub(super) fn create_query_heap12(
@@ -168,10 +384,10 @@ impl System {
         let Ok(p) = img.offset(iid, 16) else {
             return Ok(dxgi::INVALID_ARG);
         };
-        if !QueryHeap.interface(u128::from_le_bytes(img.mem[p..p + 16].try_into().unwrap())) {
+        if !QueryHeap.supports(u128::from_le_bytes(img.mem[p..p + 16].try_into().unwrap())) {
             return Ok(0x80004002);
         }
-        if remote || kind > 1 {
+        if remote || !matches!(kind, 0 | 1 | 5) {
             return Ok(UNSUPPORTED);
         }
         let g = &self.gpu12;
@@ -187,7 +403,7 @@ impl System {
         } else {
             &mut raw
         };
-        match unsafe { black_query_pool12(g.raw, kind, count, dest) } {
+        match unsafe { black_query_pool12(g.raw, kind.min(1), count, dest) } {
             0 => {}
             -1 | -2 | -10 => return Ok(OUT_OF_MEMORY),
             -8 => return Ok(UNSUPPORTED),
@@ -204,6 +420,7 @@ impl System {
             kind,
             count,
             refs: 1,
+            ranges: BTreeMap::new(),
         };
         let refs = g.objects[Device as usize]
             .refs
@@ -287,4 +504,22 @@ fn query_heap_validation_cannot_create_objects_without_a_local_adapter() {
     assert_eq!(image.read64(out).unwrap(), 0);
     assert!(sys.gpu12.queries.pools.is_empty());
     assert_eq!(sys.gpu12.queries.count, 0);
+}
+
+#[test]
+fn crossing_occlusion_queries_match_by_heap_slot_and_kind() -> Result<()> {
+    let mut scope = Scope::default();
+    scope.change(7, 0, 0, true)?;
+    assert!(scope.change(7, 0, 1, true).is_err());
+    scope.change(8, 0, 1, true)?;
+    scope.change(7, 1, 0, true)?;
+    assert!(scope.change(7, 0, 1, false).is_err());
+    scope.change(7, 0, 0, false)?;
+    scope.split();
+    scope.change(8, 0, 1, false)?;
+    scope.change(7, 1, 0, false)?;
+    assert_eq!(scope.intervals.load(Relaxed), 6);
+    assert!(scope.active.is_empty());
+    assert!(scope.change(7, 0, 0, false).is_err());
+    Ok(())
 }

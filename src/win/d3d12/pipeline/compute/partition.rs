@@ -64,11 +64,11 @@ impl Dispatch {
                         base = Some(u32::from_le_bytes(data[..4].try_into().unwrap()));
                     }
                     (2 | 3, roots::Sample::StorageBuffer(addr)) => {
-                        let p = image.offset(addr, 64)?;
+                        let encoded = image.bytes(addr, 64)?;
                         samples.views.push(memory::BufferRequest {
                             binding: shader.bindings[i],
                             counter: true,
-                            encoded: image.mem[p..p + 64].try_into().unwrap(),
+                            encoded: encoded.try_into().unwrap(),
                         });
                     }
                     _ => return Err("invalid D3D12 partition descriptor".into()),

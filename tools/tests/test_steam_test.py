@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 loader = importlib.machinery.SourceFileLoader("steam_test", str(Path(__file__).resolve().parents[1] / "steam-test"))
 steam = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
 with mock.patch.dict(os.environ, {}, clear=True):
@@ -23,6 +24,57 @@ STATUS = [True] * 4 + [steam.STEAM + "/steamapps/common/Test", False]
 
 
 class TestDisplayMode(unittest.TestCase):
+    def test_render_scale_can_use_fused_or_compositor_output(self):
+        for mode in ("fsr1-fused", "surface", "cubic"):
+            env = {"BLACK_UPSCALE": mode, "BLACK_RENDER_SCALE": ".75"}
+            with self.subTest(mode=mode), mock.patch.dict(os.environ, env, clear=True):
+                module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+                loader.exec_module(module)
+                self.assertEqual(module.UPSCALE, mode)
+                self.assertIsNone(module.OUTPUT_SIZE)
+
+    def test_upscale_values_are_validated_before_launch(self):
+        for key, values in {
+            "BLACK_UPSCALE": ("fsr1", "bilinear", "", "fsr", "fsr1;exit"),
+            "BLACK_OUTPUT_SIZE": ("3040x1904", "4096x1", "0x1", "4097x1", "320x200@60", "1x2;exit"),
+            "BLACK_SHARPNESS": (".5", "1.00", "-0.01", "1.01", "nan", "1;exit"),
+        }.items():
+            for i, value in enumerate(values):
+                with self.subTest(key=key, value=value), mock.patch.dict(os.environ, {key: value}, clear=True):
+                    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+                    if i < 2:
+                        loader.exec_module(module)
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "invalid " + key):
+                            loader.exec_module(module)
+
+    def test_local_by_default_with_explicit_lab_and_headless_modes(self):
+        for env, expected in [
+            ({}, (True, True)),
+            ({"BLACK_TEST_DISPLAY": "1"}, (True, True)),
+            ({"BLACK_TEST_DISPLAY": "1", "BLACK_OFFSCREEN": "1"}, (True, True)),
+            ({"BLACK_LOCAL_GPU": "0"}, (True, False)),
+            ({"BLACK_TEST_DISPLAY": "0"}, (False, False)),
+            ({"BLACK_OFFSCREEN": "1"}, (False, False)),
+        ]:
+            with self.subTest(env=env), mock.patch.dict(os.environ, env, clear=True):
+                module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+                loader.exec_module(module)
+                self.assertEqual((module.DISPLAY, module.LOCAL_GPU), expected)
+
+    def test_scale_is_bounded_by_the_rounded_virtual_mode(self):
+        for value in ("", "0", "1;exit", "1e0", "-1", "NaN", "1.5.0", "0.1", "2"):
+            env = {"BLACK_RENDER_SCALE": value, "BLACK_DISPLAY_MODE": "3040x1904@165"}
+            with self.subTest(value=value), mock.patch.dict(os.environ, env, clear=True):
+                module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+                with self.assertRaisesRegex(SystemExit, "invalid BLACK_RENDER_SCALE"):
+                    loader.exec_module(module)
+        for value in (".5", "1", "2.0"):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"BLACK_RENDER_SCALE": value}, clear=True):
+                module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+                loader.exec_module(module)
+                self.assertEqual(module.RENDER_SCALE, value)
+
     def test_rejects_invalid_modes_before_accessing_the_device(self):
         for value in ("3040x1904@0", "9999x1904@165", "1920x1080@60;exit", "320x200@+30", "800x600"):
             with self.subTest(value=value), mock.patch.dict(os.environ, {"BLACK_DISPLAY_MODE":value}, clear=True):
@@ -38,7 +90,8 @@ class TestLaunch(unittest.TestCase):
         self.root = Path(temp.name)
         self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
         self.enterContext(mock.patch.multiple(
-            steam, ROOT=self.root, serial="test", appid=123, filename=PurePosixPath("Game.exe"), create=True
+            steam, ROOT=self.root, serial="test", appid=123, filename=PurePosixPath("Game.exe"),
+            LOCAL_GPU=False, DISPLAY=False, create=True
         ))
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
 
@@ -64,8 +117,18 @@ class TestLaunch(unittest.TestCase):
     def test_display_queue_only_applies_to_display_runs(self):
         self.check_launch_cleanup(True)
 
+    def test_local_gpu_selects_binder_for_the_game_and_disables_lab_commands(self):
+        lab = mock.Mock()
+        lab.local_launcher.return_value = ("/data/app/id/base.apk",
+                                           ["/system/bin/app_process", "/system/bin", "test.LocalGpu"])
+        with mock.patch.multiple(steam, LOCAL_GPU=True, lab=lab, create=True):
+            self.check_launch_cleanup(True)
+            lab.local_launcher.assert_called_once_with("test")
+            lab.launch.assert_not_called()
+
     def check_launch_cleanup(self, display):
         self.enterContext(mock.patch.object(steam, "DISPLAY", display))
+        self.enterContext(mock.patch.dict(os.environ, BLACK_OFFSCREEN="1"))
         self.enterContext(mock.patch.dict(os.environ, BLACK_LAB_BUFFERED11="1"))
         self.enterContext(mock.patch.dict(os.environ, BLACK_LAB_COOPERATIVE12="1"))
         events = []
@@ -88,6 +151,8 @@ class TestLaunch(unittest.TestCase):
         upload = self.enterContext(mock.patch.object(steam, "upload"))
         self.enterContext(mock.patch.object(steam, "PROCESSORS", "2"))
         self.enterContext(mock.patch.object(steam, "DISPLAY_MODE", "3040x1904@165"))
+        self.enterContext(mock.patch.object(steam, "RENDER_SCALE", "0.75"))
+        self.enterContext(mock.patch.multiple(steam, UPSCALE="fsr1", OUTPUT_SIZE="3040x1904", SHARPNESS="0.5"))
         self.enterContext(mock.patch.dict(os.environ, BLACK_LOAD_STATS="1"))
         with self.assertRaisesRegex(RuntimeError, "did not start"):
             steam.run()
@@ -95,9 +160,82 @@ class TestLaunch(unittest.TestCase):
         self.assertIn("export BLACK_LOAD_STATS=1", upload.call_args.kwargs["startup"])
         self.assertIn("export BLACK_PROCESSORS=2", upload.call_args.kwargs["startup"])
         self.assertIn("export BLACK_DISPLAY_MODE=3040x1904@165", upload.call_args.kwargs["startup"])
+        self.assertIn("export BLACK_RENDER_SCALE=0.75", upload.call_args.kwargs["startup"])
+        self.assertIn("export BLACK_UPSCALE=fsr1", upload.call_args.kwargs["startup"])
+        self.assertIn("export BLACK_OUTPUT_SIZE=3040x1904", upload.call_args.kwargs["startup"])
+        self.assertIn("export BLACK_SHARPNESS=0.5", upload.call_args.kwargs["startup"])
+        self.assertIn("unset BLACK_LAB_DIR BLACK_OFFSCREEN", upload.call_args.kwargs["startup"])
+        self.assertEqual("export BLACK_OFFSCREEN=1" in upload.call_args.kwargs["startup"], not display)
+        if steam.LOCAL_GPU:
+            script = upload.call_args.kwargs["startup"]
+            self.assertIn("BLACK_LOCAL_GPU=1 CLASSPATH=/data/app/id/base.apk", script)
+            self.assertIn("app_process /system/bin test.LocalGpu /system/bin/linker64", script)
+            self.assertNotIn("export BLACK_LAB_DIR", script)
+            display = False
+        else:
+            script = upload.call_args.kwargs["startup"]
+            self.assertIn("export BLACK_LOCAL_GPU=0", script)
+            self.assertEqual("export BLACK_LAB_DIR" in script, display)
         self.assertEqual("export BLACK_LAB_BUFFERED11=1" in upload.call_args.kwargs["startup"], display)
         self.assertEqual("export BLACK_LAB_COOPERATIVE12=1" in upload.call_args.kwargs["startup"], display)
         self.assertEqual(events, [("", OPT), (OPT, ""), "clean"])
+
+    def test_bench_requires_cloud_off_before_staging(self):
+        events = self.controller([STATUS, False])
+        with mock.patch.object(steam, "native") as native, self.assertRaisesRegex(RuntimeError, "Steam Cloud"):
+            steam.run(steam.bench.read())
+        native.assert_not_called()
+        self.assertEqual(events, ["state", "read", "read"])
+
+    def test_bench_rechecks_cloud_and_restores_options_before_launch(self):
+        events = self.controller([STATUS, True, "empty", True, "test", False, "test", True, "empty"])
+        recording = steam.bench.read()
+        with mock.patch.object(steam, "upload") as upload, mock.patch.object(steam, "native", side_effect=[WORK, ""]), \
+                mock.patch.dict(os.environ, steam.bench.FLAGS), self.assertRaisesRegex(RuntimeError, "Steam Cloud"):
+            steam.run(recording)
+        self.assertNotIn("launch", events)
+        self.assertIn("restore", events)
+        self.assertFalse(steam.option_record().exists())
+        self.assertEqual(upload.call_args.kwargs["recording"], recording)
+        script = upload.call_args.kwargs["startup"]
+        for flag in ("BLACK_LOAD_STATS", "BLACK_LOAD_THREADS", "BLACK_TIER2_STATS"):
+            self.assertIn(f"export {flag}=1", script)
+        self.assertIn('export HOME="$root' + WORK + '/home"', script)
+        self.assertIn('export BLACK_BENCH_FILE="$root' + WORK + '/input.pad"', script)
+        self.assertIn("unset WINEPREFIX STEAM_COMPAT_DATA_PATH", script)
+        self.assertNotIn("export BLACK_FRAME_DIR", script)
+
+    def test_bench_pair_reuses_translations_without_profile_state(self):
+        def local(script):
+            exec(script.replace("/root/.cache/", str(self.root) + "/"), {})
+
+        with mock.patch.object(steam, "native", side_effect=local):
+            os.environ["BLACK_BENCH_AOT"] = "warm:../data"
+            with self.assertRaises(ValueError):
+                steam.prepare_pair(WORK)
+            for mode in ("cold", "warm"):
+                os.environ["BLACK_BENCH_AOT"] = mode + ":" + "a" * 32
+                work = self.root / mode
+                work.mkdir()
+                clear = steam.prepare_pair(str(work))
+                profile = work / "home"
+                key = profile / ".local/share/black/n2.key"
+                if mode == "cold":
+                    self.assertIsNone(clear)
+                    self.assertEqual(key.stat().st_size, 32)
+                    self.assertEqual(key.stat().st_mode & 0o077, 0)
+                    self.assertTrue((key.parent.parent / "shaders").is_dir())
+                    (profile / "private").touch()
+                else:
+                    self.assertTrue(clear)
+                    self.assertTrue(key.exists())
+                    self.assertFalse((profile / "private").exists())
+
+    def test_bench_rejects_external_data_and_export_modes(self):
+        self.controller([STATUS] * 3)
+        for option in ("BLACK_TEST_FRAMES", "BLACK_TEST_SHADER_BATCH", "BLACK_GAME_ARGS"):
+            with mock.patch.dict(os.environ, {option: "1"}), self.assertRaisesRegex(ValueError, "isolated"):
+                steam.run(steam.bench.read())
 
     def test_unrelated_options_are_never_overwritten(self):
         steam.remember_option(OPT)
@@ -273,9 +411,14 @@ class TestLaunch(unittest.TestCase):
             return subprocess.check_output([sys.executable, "-I", "-c", code], text=True).strip()
 
         pacing = "compat pacing11 count=122 us=" + str([16100] * 120)
+        display = ("compat display12 count=122 n=120 graphics_cpu_us=23000 gpu_wait_us=0 dropped=0 us="
+                   + str([8333] * 120))
         words = ["ffffffff"] * (45 + 7 * 11)
         words[7], words[34] = "1", "8"
-        lines = pacing + "\ncompat pso12-v4 " + " ".join(words)
+        lines = pacing + "\n" + display + "\ncompat pso12-v4 " + " ".join(words)
+        lines += "\nVulkan display sync=fence_fd\nVulkan upscale=fsr1 input=1280x720 output=3040x1904"
+        lines += "\ntier2_thread frame=122 tid=1 n1=333 n2=444 disk=111"
+        lines += "\ncompat gpu frame=1 " + "passes=1 " * 42 + "submits=1"
         (self.root / "run.log").write_text(lines + "\n")
         (self.root / "done").write_text("exit=0\n")
         with mock.patch.object(steam, "native", side_effect=native):
@@ -318,6 +461,25 @@ class TestLaunch(unittest.TestCase):
                 steam.unpack_report(str(self.root), "black-z1 " + base64.b64encode(bad).decode())
         with self.assertRaises(ValueError):
             steam.unpack_report(str(self.root), "black-file1 ../report-tmp")
+
+    def test_report_keeps_tier2_parallel_and_long_per_thread_counters(self):
+        def native(code, timeout):
+            return subprocess.check_output([sys.executable, "-I", "-c", code], text=True).strip()
+
+        rows = ["parallel_invocations=5 parallel_peak=4",
+                "tier2_route_bug tid=1 from=0x1000 to=0x2000 crossings=1001",
+                "compat routepc12 count=120 tid=2" + " pc=0x2000 hits=4 target=cold"*20,
+                "compat frame_time count=120 tid=1" + " sample=1234"*40,
+                "compat gpu_pass frame=120 submit=0" + " ticks=1234"*35,
+                "tier2 guest=1 arm=2 compile_ns=3 executed=4 fallback=5 cuts=[]",
+                "compat imports12 count=120 fast=5 dispatcher=1 sleep=0",
+                "compat import_calls12 count=120 tid=1 fast=5 dispatcher=1 name=lib.dll!" + "x"*300,
+                "compat native_exit12 count=120 tid=1 total=24" + "".join(f" Reason{i}=1" for i in range(24)),
+                "compat cpu_ns12 count=120" + "".join(f" t{tid}=123456789012345" for tid in range(120, 136))]
+        with mock.patch.object(steam, "native", side_effect=native):
+            (self.root / "done").write_text("exit=0")
+            (self.root / "run.log").write_text("\n".join(rows))
+            self.assertEqual(steam.report(str(self.root), False).splitlines(), rows + ["exit=0"])
 
     def test_extended_run_keeps_report_timeout_longer_than_guest(self):
         with mock.patch.object(steam, "SECONDS", 590), mock.patch.object(steam, "native", return_value="exit=0") as native:
@@ -621,7 +783,7 @@ class TestLaunch(unittest.TestCase):
         def native(code):
             return subprocess.check_output([sys.executable, "-I", "-c", code], text=True).strip()
 
-        pixels = os.urandom(14000) + bytes(320 * 180 * 3 - 14000)
+        pixels = os.urandom(100_000) + bytes(320 * 180 * 3 - 100_000)
         (self.root / "frame-64.rgb").write_bytes(pixels)
         with (mock.patch.object(steam, "native", side_effect=native) as run,
               mock.patch.object(steam, "transfer", side_effect=RuntimeError("private response")),

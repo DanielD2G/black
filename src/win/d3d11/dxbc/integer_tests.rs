@@ -650,6 +650,7 @@ fn derivatives_in_counted_loops_need_uniform_bounds_and_control() {
             written: 3,
             uniform,
             local_index: 0,
+            ceiling: Ceiling::default(),
         };
         let code = program(&[
             &[0x07000050, X, 1, READ_X, 0, 0x10001a, 0],
@@ -676,4 +677,199 @@ fn derivatives_in_counted_loops_need_uniform_bounds_and_control() {
             "unsupported DXBC loop opcode 11"
         );
     }
+}
+
+#[test]
+fn ceilings_hold_for_every_integer_operation() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 16) as u32 >> (seed % 32)
+    };
+    for _ in 0..20_000 {
+        let highest = [next(), next(), next()];
+        let [a, b, c] = highest.map(|top| next() % top.max(1));
+        let [x, y, z] = highest.map(|top| Ceiling::exact([top; 4]));
+        for (opcode, value) in [
+            (1, a & b),
+            (30, a.wrapping_add(b)),
+            (36, (a as i32).max(b as i32) as u32),
+            (37, (a as i32).min(b as i32) as u32),
+            (41, a << (b & 31)),
+            (60, a | b),
+            (83, a.max(b)),
+            (84, a.min(b)),
+            (85, a >> (b & 31)),
+            (87, a ^ b),
+        ] {
+            let top = Ceiling::binary(opcode, x, y).lane(0);
+            assert!(value <= top, "{opcode}: {a:#x} {b:#x} in {highest:x?}");
+        }
+        let (width, offset) = (a & 31, b & 31);
+        let mask = ((1 << width) - 1) << offset;
+        let value = c & !mask | (next() << offset) & mask;
+        assert!(value <= Ceiling::insert(x, y, z).lane(0));
+    }
+    assert_eq!(Ceiling::default().lane(2), u32::MAX);
+    let fields = [2, 2, 3].map(|top| Ceiling::exact([top; 4]));
+    assert_eq!(Ceiling::insert(fields[0], fields[1], fields[2]).lane(0), 15);
+}
+
+#[test]
+fn texel_loads_query_the_levels_only_when_the_mip_can_differ_from_zero() {
+    let load = |mip: u32, between: &[u32]| {
+        let b = shader(&program(&[
+            &[0x04001858, 0x107000, 0, 0x5555],
+            &[0x02000068, 2],
+            &[0x08000036, 0x1000f2, 0, 0x4002, 1, 2, 0, mip],
+            between,
+            &[0x0700002d, 0x1000f2, 1, 0x100e46, 0, 0x107e46, 0],
+            RET,
+        ]))
+        .unwrap();
+        let fetch = instructions(&b.body, 95)[0].to_vec();
+        (instructions(&b.body, 106).len(), fetch[6] == ZERO)
+    };
+    assert_eq!(load(0, &[]), (0, true));
+    assert_eq!(load(1, &[]), (1, false));
+    // Reading the lane back through a conversion loses what was known about it.
+    assert_eq!(load(0, &[0x05000056, 0x100082, 0, 0x100e46, 0]), (1, false));
+    assert_eq!(load(0, &[0x05000036, 0x100012, 0, 0x100e46, 0]), (0, true));
+}
+
+#[test]
+fn an_index_is_checked_unless_its_loop_or_mask_keeps_it_inside() {
+    // The table holds two vectors.
+    const TABLE: u32 = 0xd09e46;
+    let checks = |before: &[u32], index: &[u32], after: &[u32]| {
+        let b = shader(&program(&[
+            INLINE,
+            &[0x02000068, 4],
+            before,
+            index,
+            after,
+            RET,
+        ]))
+        .unwrap();
+        assert_eq!(instructions(&b.body, 65).len(), 1);
+        instructions(&b.body, 176).len()
+    };
+    let load = |offset| [0x07000036, 0x1000f2, 2, TABLE, offset, READ_X, 0];
+    let run = |start: u32, op: u32, limit: u32, offset: u32, late: bool| {
+        let test = if op == 34 {
+            [0x07000000 | op, X, 1, IMM, limit, READ_X, 0]
+        } else {
+            [0x07000000 | op, X, 1, READ_X, 0, IMM, limit]
+        };
+        let before = program(&[
+            &[0x05000036, X, 0, IMM, start],
+            &[0x01000030],
+            &test,
+            &[0x03040003, READ_X, 1],
+        ]);
+        let step = [0x0700001e, X, 0, READ_X, 0, IMM, 1];
+        let end = [0x01000016];
+        if late {
+            checks(&before, &load(offset), &program(&[&step, &end]))
+        } else {
+            checks(&before, &step, &program(&[&load(offset), &end]))
+        }
+    };
+    for op in [33, 80] {
+        assert_eq!(run(0, op, 2, 0, true), 0);
+        assert_eq!(run(0, op, 3, 0, true), 1);
+        assert_eq!(run(0, op, 1, 1, true), 0);
+        assert_eq!(run(0, op, 2, 1, true), 1);
+        // The load after the increment sees the next value.
+        assert_eq!(run(0, op, 1, 0, false), 0);
+        assert_eq!(run(0, op, 2, 0, false), 1);
+    }
+    assert_eq!(run(0, 34, 1, 0, true), 0);
+    assert_eq!(run(0, 34, 2, 0, true), 1);
+    // A signed loop may start below zero or never meet its limit.
+    assert_eq!(run(u32::MAX, 80, 2, 0, true), 0);
+    assert_eq!(run(u32::MAX, 33, 2, 0, true), 1);
+    assert_eq!(run(0, 33, u32::MAX, 0, true), 1);
+    assert_eq!(run(0, 34, i32::MAX as u32, 0, true), 1);
+    // The counter keeps no bound once the loop has ended.
+    let end = program(&[
+        &[0x05000036, X, 0, IMM, 0],
+        &[0x01000030],
+        &[0x07000050, X, 1, READ_X, 0, IMM, 2],
+        &[0x03040003, READ_X, 1],
+        &[0x0700001e, X, 0, READ_X, 0, IMM, 1],
+        &[0x01000016],
+    ]);
+    assert_eq!(checks(&end, &load(0), &[]), 1);
+
+    let and = |mask| [0x07000001, X, 0, READ_X, 0, IMM, mask];
+    let arm = |mask| {
+        program(&[
+            &[0x05000036, X, 0, 0x10900a, 0],
+            &and(mask),
+            IF_Z,
+            &[0x05000036, X, 0, IMM, 1],
+            ENDIF,
+        ])
+    };
+    assert_eq!(checks(&arm(1), &load(0), &[]), 0);
+    assert_eq!(checks(&arm(1), &load(u32::MAX), &[]), 1);
+    assert_eq!(checks(&arm(3), &load(0), &[]), 1);
+}
+
+#[test]
+fn constant_buffer_indices_are_checked_by_the_shader_or_by_the_device() {
+    let checks = |device, mask, offset| {
+        let mut b = shader(&program(&[
+            &[0x04000859, 0x208e46, 0, 4],
+            &[0x02000068, 1],
+            &[0x06000036, X, 0, 0x20800a, 0, 0],
+            &[0x07000001, X, 0, READ_X, 0, IMM, mask],
+            RET,
+        ]))
+        .unwrap();
+        let start = b.body.len();
+        b.uniform_zero = device;
+        b.operand(&mut &[0x6208e46, 0, offset, READ_X, 0][..])
+            .unwrap();
+        assert_eq!(instructions(&b.body[start..], 65).len(), 1);
+        let tests = instructions(&b.body[start..], 176).len();
+        assert_eq!(instructions(&b.body[start..], 169).len(), 2 * tests);
+        tests
+    };
+    assert_eq!(checks(false, 3, 0), 0);
+    assert_eq!(checks(false, 3, 1), 1);
+    assert_eq!(checks(false, 1, 2), 0);
+    assert_eq!(checks(false, u32::MAX, 0), 1);
+    assert_eq!(checks(true, u32::MAX, 0), 0);
+}
+
+#[test]
+fn only_the_shortest_loops_ask_to_be_unrolled() {
+    let control = |unroll, limit| {
+        let mut b = Builder {
+            bound: VOLUME_PTR + 1,
+            unroll,
+            temps: vec![Register::default(); 2],
+            ..Builder::default()
+        };
+        b.temps[0] = Register {
+            written: 1,
+            ..Register::all(b.literal([0; 4]))
+        };
+        let code = program(&[
+            &[0x07000050, X, 1, READ_X, 0, IMM, limit],
+            &[0x03040003, READ_X, 1],
+            &[0x0700001e, X, 0, READ_X, 0, IMM, 1],
+            &[0x01000016],
+        ]);
+        b.counted_loop(&mut code.as_slice(), 0, 0, &mut 1024)
+            .unwrap();
+        instructions(&b.body, 246)[0][3]
+    };
+    assert_eq!(control(true, 8), 1);
+    assert_eq!(control(true, 9), 0);
+    assert_eq!(control(false, 8), 0);
 }

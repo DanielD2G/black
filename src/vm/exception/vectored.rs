@@ -55,7 +55,7 @@ impl Vm<'_> {
     #[cold]
     pub(in crate::vm) fn execute_fault(&mut self, address: u64) -> Result<()> {
         self.blocks += 1;
-        if self.vectored_record(0xc0000005, self.ip, Some(address))? {
+        if self.vectored_record(0xc0000005, self.ip, Some((8, address)))? {
             Ok(())
         } else {
             Err(format!(
@@ -66,7 +66,12 @@ impl Vm<'_> {
     }
 
     #[cold]
-    fn vectored_record(&mut self, status: u32, pc: u64, fetch: Option<u64>) -> Result<bool> {
+    pub(in crate::vm) fn vectored_record(
+        &mut self,
+        status: u32,
+        pc: u64,
+        access: Option<(u8, u64)>,
+    ) -> Result<bool> {
         if self.sys.vectored.is_empty() {
             return Ok(false);
         }
@@ -80,7 +85,6 @@ impl Vm<'_> {
             .checked_sub(SIZE as u64)
             .ok_or("exception stack")?;
         let p = self.image.writable(sp, SIZE)?;
-        self.unwind_write(sp, SIZE as u64);
         let frame = &mut self.image.mem[p..p + SIZE];
         frame.fill(0);
         frame[40..48].copy_from_slice(&(sp + 56).to_le_bytes());
@@ -91,10 +95,10 @@ impl Vm<'_> {
         if status == BREAKPOINT && pc == self.ip.wrapping_add(3) {
             frame[88..96].copy_from_slice(&self.cpu.gpr[0].to_le_bytes());
         }
-        if status == 0xc0000005 {
+        if matches!(status, 0xc0000005 | 0x80000001) {
             frame[80] = 2;
-            if let Some(address) = fetch {
-                frame[88] = 8;
+            if let Some((kind, address)) = access {
+                frame[88] = kind;
                 frame[96..104].copy_from_slice(&address.to_le_bytes());
             } else {
                 frame[96..104].copy_from_slice(&u64::MAX.to_le_bytes());

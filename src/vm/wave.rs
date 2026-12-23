@@ -2,24 +2,26 @@ use super::*;
 
 impl Vm<'_> {
     pub(super) fn drive_wave(&mut self) -> Result<()> {
-        if self.sys.poll_wave(&mut self.image)? {
-            self.clear_links(profile::Flush::Resume);
-        }
-        if self.sys.wave_playing() {
+        self.sys.poll_wave(&mut self.image)?;
+        let playing = self.sys.wave_playing();
+        if playing && self.scheduler.server == 0 {
             self.scheduler.until = self
                 .scheduler
                 .until
                 .min(self.blocks.saturating_add(threads::SLICE));
         }
-        while let Some([proc, handle, message, instance, header]) =
+        while let Some([proc, handle, message, instance, header, extra]) =
             self.sys.next_wave(&mut self.image)?
         {
-            self.wave_callback(proc, [handle, message, instance, header])?;
+            self.wave_callback(proc, [handle, message, instance, header, extra])?;
+        }
+        if self.sys.xaudio_called() || playing && self.scheduler.concurrent {
+            self.serve_audio()?;
         }
         Ok(())
     }
 
-    fn wave_callback(&mut self, proc: u64, args: [u64; 4]) -> Result<()> {
+    fn wave_callback(&mut self, proc: u64, args: [u64; 5]) -> Result<()> {
         if self.depth >= 16 {
             return Err("wave callback depth".into());
         }
@@ -29,12 +31,8 @@ impl Vm<'_> {
         let teb = self.image.teb + 0x68;
         let at = self.image.writable(teb, 4)?;
         let last_error: [u8; 4] = self.image.mem[at..at + 4].try_into().unwrap();
-        if self.image.touches_code(frame, 48, u64::MAX) || self.image.touches_code(teb, 4, u64::MAX)
-        {
-            self.clear_links(profile::Flush::Resume);
-        }
         self.image.put64(frame, RETURN)?;
-        self.image.put64(frame + 40, 0)?;
+        self.image.put64(frame + 40, args[4])?;
         let mut callback = Cpu {
             gs: self.cpu.gs,
             fs: self.cpu.fs,
@@ -45,7 +43,6 @@ impl Vm<'_> {
             x87_control: 0x27f,
             nzcv: 1 << 29,
             parity: 1,
-            watch_end: self.cpu.watch_end,
             ..Cpu::default()
         };
         callback.gpr[4] = frame;
@@ -81,9 +78,9 @@ fn wave_callback_preserves_the_interrupted_context_and_fifth_argument() {
     let ip = v.ip;
     let out = v.image.stack - 256;
     v.image.put64(out, 999).unwrap();
-    v.wave_callback(v.image.entry, [out, 42, 0x8765432123456789, 77])
+    v.wave_callback(v.image.entry, [out, 42, 0x8765432123456789, 77, 56])
         .unwrap();
-    for (i, expected) in [0, 42, 0x8765432123456789, 77].into_iter().enumerate() {
+    for (i, expected) in [56, 42, 0x8765432123456789, 77].into_iter().enumerate() {
         assert_eq!(v.image.read64(out + 8 * i as u64), Ok(expected));
     }
     assert_eq!(v.ip, ip);

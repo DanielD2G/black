@@ -18,9 +18,6 @@ fn compare_and_exchange_status_width_and_aliases() {
             for mode in 0..=4 {
                 let mem = mode < 2;
                 let lock = mode == 1;
-                if mem && bits > 16 {
-                    continue;
-                }
                 let mut code = Vec::new();
                 if lock {
                     code.push(0xf0);
@@ -201,5 +198,78 @@ fn locked_byte_and_word_alu_match_unlocked_status_and_preserve_neighbours() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn unaligned_concurrent_access_retries_at_the_exact_instruction() {
+    use crate::native::{Dispatch, Pages};
+    for op in [
+        &[0xf0, 0x48, 0x11, 0x33][..], // lock adc [rbx],rsi
+        &[0x48, 0x87, 0x33],           // xchg [rbx],rsi
+        &[0x48, 0x0f, 0xb1, 0x33],     // cmpxchg [rbx],rsi
+        &[0xf0, 0x0f, 0xc7, 0x0b],     // lock cmpxchg8b [rbx]
+    ] {
+        let bytes = [&[0xf9][..], op].concat(); // stc
+        let mut v = vm(&bytes);
+        let ip = v.image.entry;
+        let mut pages = Pages::new();
+        let mut table = Dispatch::new();
+        let block = crate::arm::translate(
+            ip,
+            &bytes,
+            false,
+            &mut pages,
+            &mut table,
+            &Default::default(),
+        )
+        .unwrap()
+        .next()
+        .unwrap()
+        .1;
+        let addr = v.image.gs + 0x53f;
+        v.image.put64(addr, 10).unwrap();
+        v.cpu.gpr[0] = 10;
+        v.cpu.gpr[3] = addr;
+        v.cpu.gpr[6] = 7;
+        v.cpu.set_flags(0x8d4);
+        let flags = v.cpu.flags();
+        let regs = v.cpu.gpr;
+        v.cpu.concurrent = 1;
+        v.cpu.remaining = 10;
+        let next = block.code.run(&mut v.cpu, &mut v.image, &table);
+        assert_eq!((next, v.cpu.trap, v.cpu.completed), (ip + 1, 11, 1));
+        assert_eq!((v.cpu.steps, v.cpu.remaining), (0, 10));
+        assert_eq!(v.image.read64(addr), Ok(10));
+        assert_eq!(v.cpu.gpr, regs);
+        assert_eq!(v.cpu.flags(), flags | 1);
+        assert_eq!(v.cpu.dirty, 0);
+    }
+}
+
+#[test]
+fn aligned_lse_paths_emit_acquire_release_operations() {
+    use super::{Decoder, DecoderOptions, Emit};
+    if !super::lse() {
+        return;
+    }
+    for (bytes, word) in [
+        (&[0x48, 0x87, 0x33][..], 0xf8e781a5),         // SWPAL
+        (&[0xf0, 0x66, 0x0f, 0xc1, 0x33], 0x78e601a5), // LDADDALH
+        (&[0x0f, 0xb0, 0x33], 0x08e5fda7),             // CASALB
+        (&[0xf0, 0x0f, 0xc7, 0x0b], 0xc8e5fda7),       // CASAL
+        (&[0xf0, 0x48, 0x0f, 0xc7, 0x0b], 0x4866fda8), // CASPAL
+        (&[0xf0, 0x0f, 0xab, 0x33], 0x38e831a5),       // LDSETALB
+        (&[0xf0, 0x0f, 0xb3, 0x33], 0x38e811a5),       // LDCLRALB
+        (&[0xf0, 0x0f, 0xbb, 0x33], 0x38e821a5),       // LDEORALB
+        (&[0xf0, 0x11, 0x33], 0xb8e801a5),             // ADC via LDADDAL
+        (&[0xf0, 0x19, 0x33], 0xb8e801a5),             // SBB via LDADDAL
+        (&[0xf0, 0xf7, 0x1b], 0x88e5fda7),             // NEG via CASAL
+        (&[0xf0, 0xf7, 0x13], 0xb8e821a5),             // NOT via LDEORAL
+    ] {
+        let i = Decoder::new(64, bytes, DecoderOptions::NONE).decode();
+        let mut e = Emit::default();
+        e.instruction(&i, bytes).unwrap();
+        assert!(e.words.contains(&word), "{bytes:x?} missing {word:08x}");
     }
 }

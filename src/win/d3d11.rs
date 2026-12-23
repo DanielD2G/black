@@ -9,11 +9,11 @@ mod material;
 mod query;
 mod state;
 mod swap;
+pub(crate) use swap::flight::{Immediate, Operation};
 mod target;
 use super::*;
 pub(super) use compute::validate_dispatch;
 pub(super) use draw::{Attribute, Program, Registers12};
-#[cfg(test)]
 pub(super) use dxbc::HeapBinding;
 pub(super) use dxbc::{BUFFER_BASE, Binding, ComputeShader, SAMPLER_BASE, STAGE_SLOTS};
 
@@ -38,6 +38,48 @@ pub(super) use geometry::{Index, STREAMS, Stream};
 use std::ffi::c_void;
 pub(super) use target::target_interface;
 
+macro_rules! context_methods {
+    ($($slot:literal => $method:ident),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u8)]
+        pub(crate) enum Method { $($method = $slot),* }
+
+        impl Method {
+            pub(crate) fn parse(name: &str) -> Option<Self> {
+                match name {
+                    $(stringify!($method) => Some(Self::$method),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+context_methods! {
+    7 => VSSetConstantBuffers,
+    8 => PSSetShaderResources,
+    9 => PSSetShader,
+    10 => PSSetSamplers,
+    11 => VSSetShader,
+    12 => DrawIndexed,
+    13 => Draw,
+    16 => PSSetConstantBuffers,
+    17 => IASetInputLayout,
+    20 => DrawIndexedInstanced,
+    21 => DrawInstanced,
+    24 => IASetPrimitiveTopology,
+    25 => VSSetShaderResources,
+    26 => VSSetSamplers,
+    33 => OMSetRenderTargets,
+    34 => OMSetRenderTargetsAndUnorderedAccessViews,
+    41 => Dispatch,
+    44 => RSSetViewports,
+    67 => CSSetShaderResources,
+    68 => CSSetUnorderedAccessViews,
+    69 => CSSetShader,
+    70 => CSSetSamplers,
+    71 => CSSetConstantBuffers,
+}
+
 const DEVICE: u128 = 0x40f1bbf99d8153824e88ac77db6f6ddb;
 const CONTEXT: u128 = 0xda906179f826af8e44fbe089c0bfa96c;
 const DEVICE_CHILD: u128 = 0xaeded5b0cf44c8bc489b16b01841e5c8;
@@ -45,9 +87,9 @@ const DXGI_DEVICE: u128 = 0x4cc8445ffd88328c44e6137754ec77fa;
 
 unsafe extern "C" {
     fn black_gpu_vertex_supported11(gpu: *mut c_void, format: u32) -> u32;
-    fn black_gpu_depth_samples11(gpu: *mut c_void, samples: u32) -> u32;
-    fn black_gpu_depth_supported11(gpu: *mut c_void) -> u32;
-    fn black_gpu_sampled_depth_supported11(gpu: *mut c_void, w: u32, h: u32) -> u32;
+    fn black_gpu_depth_samples11(gpu: *mut c_void, format: u32, samples: u32) -> u32;
+    fn black_gpu_depth_supported11(gpu: *mut c_void, format: u32) -> u32;
+    fn black_gpu_sampled_depth_supported11(gpu: *mut c_void, format: u32, w: u32, h: u32) -> u32;
     fn black_gpu_color_supported11(gpu: *mut c_void, format: u32) -> u32;
     fn black_gpu_destroy(gpu: *mut c_void);
     fn black_gpu_flush11(gpu: *mut c_void, pending: *mut i32) -> i32;
@@ -58,6 +100,10 @@ unsafe extern "C" {
 
 #[derive(Default)]
 pub(super) struct Graphics {
+    active: Option<swap::flight::Shared>,
+    /// Guest allocations of released objects. Only the dispatcher frees them.
+    trash: Vec<u64>,
+    submitter: Option<u32>,
     child_table: u64,
     metadata: BTreeMap<(u64, u128), Vec<u8>>,
     raw: *mut c_void,
@@ -92,6 +138,18 @@ impl Graphics {
         )?;
         self.submitted = false;
         Ok(())
+    }
+
+    fn clear_view11(&mut self, view: u64, rgba: [f32; 4]) -> Result<()> {
+        if view != self.view || self.material.extra_bound() {
+            return self.clear_attachment11(view, rgba);
+        }
+        self.material.invalidate_target_reads();
+        #[cfg(feature = "lab")]
+        if let Some(remote) = self.draw.remote.as_mut() {
+            return remote.clear(rgba);
+        }
+        check(unsafe { black_gpu_clear(self.raw, rgba.as_ptr()) }, "clear")
     }
 
     fn has_children(&self) -> bool {
@@ -136,11 +194,38 @@ fn words<const N: usize>(image: &Image, addr: u64) -> Result<[u32; N]> {
     }))
 }
 
+/// What a format can do as a depth texture, or as a view of one.
+fn depth_support(format: u32, raw: *mut c_void) -> u32 {
+    let Some(depth) = material::DepthFormat::any(format) else {
+        return 0;
+    };
+    if unsafe { black_gpu_depth_supported11(raw, depth.base) } == 0 {
+        return 0;
+    }
+    if format != depth.sampled {
+        return 0x20 | if format == depth.view { 0x10000 } else { 0 };
+    }
+    if unsafe { black_gpu_sampled_depth_supported11(raw, depth.base, 1, 1) } == 0 {
+        return 0;
+    }
+    let msaa = [2, 4, 8]
+        .into_iter()
+        .any(|n| depth_samples(depth.base, raw, n));
+    0x20 | 0x100 | 0x200 | 0x400 | if msaa { 0x400000 } else { 0 }
+}
+
+/// Whether depth textures of this format can have this many samples. R32 and
+/// R16 are also color formats, which cannot.
+fn depth_samples(format: u32, raw: *mut c_void, samples: u32) -> bool {
+    !matches!(format, 41 | 56)
+        && material::DepthFormat::any(format)
+            .is_some_and(|d| unsafe { black_gpu_depth_samples11(raw, d.base, samples) } != 0)
+}
+
 fn format_support(format: u32, raw: *mut c_void) -> u32 {
     let vertex = 0x1 | 0x2;
     let index = 0x1 | 0x4;
     let sample = 0x20 | 0x80 | 0x200 | 0x1000 | 0x20000;
-    let target = 0x4000;
     if raw.is_null() {
         return match format {
             2 => vertex,
@@ -153,41 +238,29 @@ fn format_support(format: u32, raw: *mut c_void) -> u32 {
     } else {
         0
     };
+    let color = unsafe { black_gpu_color_supported11(raw, format) };
+    let target = if color & 1 != 0 { 0x4000 } else { 0 } | if color & 2 != 0 { 0x8000 } else { 0 };
+    let depth = depth_support(format, raw);
     match format {
         6 => vertex,
         42 => index | vertex,
         57 => index,
-        19 | 20 if unsafe { black_gpu_depth_supported11(raw) } != 0 => {
-            0x20 | if format == 20 { 0x10000 } else { 0 }
-        }
-        21 if unsafe { black_gpu_sampled_depth_supported11(raw, 1, 1) } != 0 => {
-            let msaa = [2, 4, 8]
-                .into_iter()
-                .any(|n| unsafe { black_gpu_depth_samples11(raw, n) } != 0);
-            0x20 | 0x200 | if msaa { 0x400000 } else { 0 }
-        }
-        9 | 27 if unsafe { black_gpu_color_supported11(raw, format) } != 0 => 0x20,
-        10 if unsafe { black_gpu_color_supported11(raw, 10) } != 0 => {
-            vertex | sample | target | 0x8000
-        }
+        1 | 9 | 15 | 23 | 27 | 33 | 39 | 48 | 53 | 60 | 90 if color != 0 => 0x20 | depth,
         28 => {
             let storage = if unsafe { material::black_gpu_storage11(raw) } != 0 {
                 0x2000000
             } else {
                 0
             };
-            vertex | sample | target | 0x80000 | 0x40 | storage
+            vertex | sample | target | 0x4000 | 0x80000 | 0x40 | storage
         }
-        87 => sample | target,
+        87 => sample | target | 0x4000,
         _ => {
-            let mut flags = vertex;
+            let mut flags = vertex | depth;
             if unsafe { material::black_gpu_sample_layout(raw, format) }.bytes != 0 {
-                flags |= sample;
+                flags |= sample | target;
                 if format == 29 {
                     flags |= 0x40;
-                    if unsafe { black_gpu_color_supported11(raw, 29) } != 0 {
-                        flags |= target;
-                    }
                 }
             }
             flags
@@ -271,6 +344,74 @@ impl System {
     }
 
     pub(super) fn d3d11(&mut self, method: &str, cpu: &Cpu, image: &mut Image) -> Result<u64> {
+        self.reclaim11()?;
+        let start = self.gpu.chain.meter.start();
+        let mut result = Ok(0);
+        if self.skipped11.is_some() {
+            // Queued draws fail on their own, not through the call that flushes them.
+            result = self.join_graphics(false).map(|_| 0);
+            if result.is_ok() {
+                result = self.gpu.flush_draws().map(|_| 0);
+            }
+            result = self.survey11("queued draw", result);
+        }
+        if result.is_ok() {
+            result = self.dispatch11(method, cpu, image);
+            result = self.survey11(method, result);
+        }
+        if self.guest_debug && self.rejected11 != 0 && method.starts_with("Create") {
+            // A refused object is legal, but the program may go on without it.
+            if let Ok(code @ 0x8000_0000..=0xffff_ffff) = result {
+                self.rejected11 -= 1;
+                let view = method.ends_with("View");
+                let at = cpu.gpr[if view { 8 } else { 2 }];
+                let desc = words::<11>(image, at).unwrap_or_default();
+                let of = if view {
+                    self.gpu.material.about(cpu.gpr[2])
+                } else {
+                    String::new()
+                };
+                eprintln!("compat D3D11 rejected {method} code={code:#x} desc={desc:x?} {of}");
+            }
+        }
+        if method == "CreateBuffer" {
+            self.discard_geometry11(image.tid);
+        }
+        self.gpu.chain.meter.charge(start);
+        self.empty_trash11();
+        result
+    }
+
+    pub(super) fn empty_trash11(&mut self) {
+        for ptr in std::mem::take(&mut self.gpu.trash) {
+            self.free(ptr);
+        }
+    }
+
+    /// In a survey run, reports each cause of failure once and lets the program
+    /// go on without the call. The picture is then incomplete.
+    #[cold]
+    fn survey11(&mut self, method: &str, result: Result<u64>) -> Result<u64> {
+        let (Some(seen), Err(cause)) = (&mut self.skipped11, &result) else {
+            return result;
+        };
+        // Object ids differ between draws that fail alike.
+        let kind = cause.split(": [").next().unwrap_or_default();
+        if seen.len() < 64 && seen.insert(format!("{method} {kind}")) {
+            eprintln!("compat D3D11 skipped {method}: {cause}");
+        }
+        Ok(if method.starts_with("Create") {
+            dxgi::INVALID_ARG
+        } else {
+            0
+        })
+    }
+
+    fn dispatch11(&mut self, method: &str, cpu: &Cpu, image: &mut Image) -> Result<u64> {
+        self.join_graphics(false)?;
+        if self.gpu.flush_before(method, cpu) {
+            self.gpu.flush_draws()?;
+        }
         let [this, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         let sp = cpu.gpr[4];
         let raw = self.gpu.raw;
@@ -280,6 +421,11 @@ impl System {
         let remote = false;
         if method != "D3D11CreateDevice" && (raw.is_null() || this == 0) {
             return Err("missing D3D11 object".into());
+        }
+        if let Some(op) = Method::parse(method) {
+            self.gpu.submitter = Some(image.tid);
+            let parallel = self.dxgi.parallel;
+            return self.gpu.context_inner11(op, cpu, image, parallel);
         }
         if this == self.gpu.device
             && match method {
@@ -305,16 +451,11 @@ impl System {
                 "Map"
                     | "Unmap"
                     | "UpdateSubresource"
-                    | "Draw"
-                    | "DrawIndexed"
-                    | "DrawInstanced"
-                    | "DrawIndexedInstanced"
                     | "ClearRenderTargetView"
                     | "ClearDepthStencilView"
                     | "CreateBuffer"
                     | "CreateTexture2D"
                     | "CreateTexture3D"
-                    | "Dispatch"
                     | "CreateSamplerState"
             )
         {
@@ -360,11 +501,11 @@ impl System {
                 }
             }
             "ClearState" if this == self.gpu.context => {
-                self.clear_geometry()?;
-                self.clear_draw11()?;
-                self.clear_blend11()?;
-                self.clear_states11()?;
-                self.clear_material11()?;
+                self.gpu.clear_geometry()?;
+                self.gpu.clear_draw11()?;
+                self.gpu.clear_blend11()?;
+                self.gpu.clear_states11()?;
+                self.gpu.clear_material11()?;
             }
             "Flush" if this == self.gpu.context => {
                 #[cfg(feature = "lab")]
@@ -444,10 +585,10 @@ impl System {
                     *refs = refs.checked_sub(1).ok_or("D3D11 reference underflow")?;
                     let count = *refs;
                     if self.gpu.refs == [0; 2] {
-                        self.clear_draw11()?;
-                        self.clear_blend11()?;
-                        self.clear_states11()?;
-                        self.clear_material11()?;
+                        self.gpu.clear_draw11()?;
+                        self.gpu.clear_blend11()?;
+                        self.gpu.clear_states11()?;
+                        self.gpu.clear_material11()?;
                     }
                     return Ok(count as u64);
                 }
@@ -517,9 +658,7 @@ impl System {
                 let flags = format_support(fmt, raw);
                 let val = if multi {
                     u32::from(
-                        c as u32 == 1 && flags & 0x20 != 0
-                            || matches!(fmt, 19..=21)
-                                && unsafe { black_gpu_depth_samples11(raw, c as u32) } != 0,
+                        c as u32 == 1 && flags & 0x20 != 0 || depth_samples(fmt, raw, c as u32),
                     )
                 } else {
                     flags
@@ -632,7 +771,7 @@ impl System {
                     if remote && self.gpu.adapter != adapter {
                         return Ok(0x887a0004);
                     }
-                    self.clear_geometry()?;
+                    self.gpu.clear_geometry()?;
                     #[cfg(feature = "lab")]
                     let mut client = self.gpu.draw.remote.take();
                     #[cfg(feature = "lab")]
@@ -661,6 +800,7 @@ impl System {
                     }
                     self.free(self.gpu.device);
                     self.free(self.gpu.context);
+                    self.empty_trash11();
                     self.gpu = Graphics::default();
                     #[cfg(feature = "lab")]
                     {
@@ -787,10 +927,10 @@ impl System {
                     )?;
                     self.gpu.adapter = adapter;
                 } else {
-                    self.clear_draw11()?;
-                    self.clear_blend11()?;
-                    self.clear_states11()?;
-                    self.clear_material11()?;
+                    self.gpu.clear_draw11()?;
+                    self.gpu.clear_blend11()?;
+                    self.gpu.clear_states11()?;
+                    self.gpu.clear_material11()?;
                 }
                 self.gpu.refs = [u32::from(device != 0), u32::from(context != 0)];
                 self.gpu.flags = d as u32;
@@ -807,7 +947,7 @@ impl System {
             }
             "CreateBuffer" if this == self.gpu.device => {
                 let desc = words::<6>(image, b)?;
-                if desc[4] & 0x70 != 0 {
+                if desc[4] & 0x70 != 0 && desc[2] & 3 == 0 {
                     return self.create_shader_buffer11(image, desc, c, d);
                 }
                 if desc[2] == 4 {
@@ -834,17 +974,7 @@ impl System {
             "CreateShaderResourceView"
             | "CreateUnorderedAccessView"
             | "CreateTexture3D"
-            | "CSSetShaderResources"
-            | "CSSetUnorderedAccessViews"
-            | "CSSetSamplers"
-            | "CSSetConstantBuffers"
             | "CreateSamplerState"
-            | "VSSetShaderResources"
-            | "PSSetShaderResources"
-            | "VSSetConstantBuffers"
-            | "PSSetConstantBuffers"
-            | "VSSetSamplers"
-            | "PSSetSamplers"
             | "UpdateSubresource" => return self.material_call(method, cpu, image),
             "CreateTexture2D" if this == self.gpu.device => {
                 let [
@@ -921,7 +1051,7 @@ impl System {
             "ClearDepthStencilView" if this == self.gpu.context => {
                 let depth = f32::from_bits(cpu.ymm[3][0] as u32);
                 let stencil = image.read64(sp + 40)? as u8;
-                self.clear_depth11(b, c as u32, depth, stencil)?;
+                self.gpu.clear_depth11(b, c as u32, depth, stencil)?;
             }
             "CreateRenderTargetView" if this == self.gpu.device => {
                 if b == 0 {
@@ -934,17 +1064,7 @@ impl System {
             }
             "ClearRenderTargetView" if this == self.gpu.context && b != 0 => {
                 let rgba = words::<4>(image, c)?.map(f32::from_bits);
-                if b != self.gpu.view || self.gpu.material.extra_bound() {
-                    self.clear_attachment11(b, rgba)?;
-                    return Ok(0);
-                }
-                self.gpu.material.invalidate_target_reads();
-                #[cfg(feature = "lab")]
-                if let Some(remote) = self.gpu.draw.remote.as_mut() {
-                    remote.clear(rgba)?;
-                    return Ok(0);
-                }
-                check(unsafe { black_gpu_clear(raw, rgba.as_ptr()) }, "clear")?;
+                self.gpu.clear_view11(b, rgba)?;
             }
             "QueryInterface"
             | "AddRef"

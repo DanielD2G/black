@@ -4,6 +4,7 @@ use super::{Cpu, Image, System};
 mod backend;
 #[cfg(any(test, target_os = "android", black_mac_vulkan))]
 mod commands;
+mod loader;
 #[cfg(any(target_os = "android", black_mac_vulkan))]
 mod runtime;
 #[cfg(test)]
@@ -55,6 +56,8 @@ fn scope(name: &str) -> Option<Scope> {
         | "vkCreateDevice" => Scope::Instance,
         #[cfg(any(target_os = "android", black_mac_vulkan))]
         "vkGetDeviceProcAddr"
+        | "vkFlushMappedMemoryRanges"
+        | "vkInvalidateMappedMemoryRanges"
         | "vkDestroyDevice"
         | "vkGetDeviceQueue"
         | "vkQueueWaitIdle"
@@ -82,7 +85,7 @@ fn scope(name: &str) -> Option<Scope> {
 }
 
 pub(super) fn exports(op: &str) -> bool {
-    scope(op).is_some()
+    scope(op).is_some() || loader::lookup(op).is_some()
 }
 
 fn read(img: &Image, addr: u64, len: usize) -> Vk<&[u8]> {
@@ -240,6 +243,11 @@ impl System {
             #[cfg(not(any(target_os = "android", black_mac_vulkan)))]
             _ => Err(INCOMPATIBLE),
         };
+        // Keep the extra loader dispatch out of successful transfers.
+        let result = result.or_else(|error| match loader::lookup(op) {
+            Some(entry) => entry.call(self, cpu, img),
+            None => Err(error),
+        });
         result.err().unwrap_or(0) as u32 as u64
     }
 }

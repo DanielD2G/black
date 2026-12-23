@@ -19,11 +19,14 @@ pub(super) struct Samples {
     ranges: Vec<memory::StorageRange>,
     #[cfg(feature = "ssbo-dxil")]
     scatter: Vec<u32>,
+    residents: spirv::resident::Cache,
 }
+
+type IndexedRun = (*const State, [(u64, u64); 2]);
 
 pub(in crate::win::d3d12) struct Execution<'a> {
     pub(super) roots: &'a roots::Roots,
-    pub(super) image: &'a Image,
+    pub(super) image: &'a dyn Guest,
     pub(super) uploads: &'a Uploads,
     pub(super) items: &'a mut Vec<Bound12>,
     #[cfg(feature = "ssbo-dxil")]
@@ -32,14 +35,37 @@ pub(in crate::win::d3d12) struct Execution<'a> {
     pub(super) ranges: &'a mut Vec<memory::StorageRange>,
     #[cfg(feature = "ssbo-dxil")]
     pub(super) scatter: &'a mut Vec<u32>,
+    pub(super) scratch: spirv::Scratch,
+    pub(super) residents: &'a mut spirv::resident::Cache,
+    // An occlusion query is counting the samples of the next draw.
+    pub(in crate::win::d3d12) counting: bool,
     last: *const roots::Tables,
+    pub(super) indexed: Option<IndexedRun>,
 }
 
 impl Samples {
+    pub(super) fn begin(&mut self) {
+        self.residents.begin();
+    }
+
+    pub(super) fn forget(&mut self) {
+        self.residents.forget();
+    }
+
+    pub(super) fn look_ahead(
+        &mut self,
+        gpu: *mut c_void,
+        roots: &roots::Roots,
+        cx: &mut spirv::resident::Context<'_, '_>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        self.residents.look_ahead(gpu, roots, cx, stop)
+    }
+
     pub(super) fn prepare<'a>(
         &'a mut self,
         roots: &'a roots::Roots,
-        image: &'a Image,
+        image: &'a dyn Guest,
         uploads: &'a Uploads,
     ) -> Execution<'a> {
         Execution {
@@ -53,13 +79,17 @@ impl Samples {
             ranges: &mut self.ranges,
             #[cfg(feature = "ssbo-dxil")]
             scatter: &mut self.scatter,
+            scratch: Default::default(),
+            residents: &mut self.residents,
+            counting: false,
             last: std::ptr::null(),
+            indexed: None,
         }
     }
 }
 
 pub(in crate::win::d3d12) fn constant_data<'a>(
-    image: &'a Image,
+    image: &'a dyn Guest,
     uploads: &Uploads,
     address: u64,
     size: u32,
@@ -72,12 +102,11 @@ pub(in crate::win::d3d12) fn constant_data<'a>(
         .locate(address, u64::from(bytes), 256)
         .ok_or("D3D12 constant buffer requires a live upload range")?;
     let buffer = uploads.get(id)?;
-    let pos = image.offset(buffer.address + u64::from(offset), bytes as usize)?;
-    Ok(&image.mem[pos..pos + bytes as usize])
+    image.bytes(buffer.address + u64::from(offset), bytes as usize)
 }
 
 pub(in crate::win::d3d12) fn raw_data<'a>(
-    image: &'a Image,
+    image: &'a dyn Guest,
     uploads: &Uploads,
     view: roots::RawView,
     binding: &d3d11::Binding,
@@ -122,12 +151,16 @@ pub(in crate::win::d3d12) fn raw_data<'a>(
     {
         return Err("invalid D3D12 RAW SRV range".into());
     }
-    let p = image.offset(buffer.address + offset as u64, size)?;
-    Ok(&image.mem[p..p + size])
+    image.bytes(buffer.address + offset as u64, size)
 }
 
 impl Execution<'_> {
+    pub(in crate::win::d3d12) fn end_draw_run(&mut self) {
+        self.indexed = None;
+    }
+
     pub(in crate::win::d3d12) fn transition(&mut self) {
+        self.end_draw_run();
         self.last = std::ptr::null();
     }
 
@@ -139,7 +172,7 @@ impl Execution<'_> {
         &mut self,
         tables: Option<&roots::Tables>,
         bindings: &[d3d11::Binding],
-        surfaces: &BTreeMap<u64, surfaces::Surface>,
+        surfaces: &surfaces::Surfaces,
         target: *mut c_void,
     ) -> Result<&[Bound12]> {
         self.resolve_bound(tables, bindings, surfaces, target, None)
@@ -149,7 +182,7 @@ impl Execution<'_> {
         &mut self,
         tables: Option<&roots::Tables>,
         bindings: &[d3d11::Binding],
-        surfaces: &BTreeMap<u64, surfaces::Surface>,
+        surfaces: &surfaces::Surfaces,
         target: *mut c_void,
         mut buffer: Option<(u64, &Bound12)>,
     ) -> Result<&[Bound12]> {
@@ -196,6 +229,7 @@ impl Execution<'_> {
                         handle,
                         serial,
                         format,
+                        mapping,
                     } => {
                         let source = surfaces
                             .get(&handle)
@@ -204,10 +238,14 @@ impl Execution<'_> {
                             return Err("D3D12 shader texture dimension mismatch".into());
                         }
                         let pixel = binding.number >= d3d11::STAGE_SLOTS;
+                        let mut sampler = [0; 13];
+                        if mapping != roots::IDENTITY {
+                            sampler[0] = mapping;
+                        }
                         Bound12 {
                             resource: source.sampled(serial, format, pixel, target)?,
                             format,
-                            sampler: [0; 13],
+                            sampler,
                         }
                     }
                     roots::Sample::Raw(view) => {
@@ -266,6 +304,7 @@ fn raw_ranges_keep_descriptor_bounds_and_generation() {
     uploads.add(
         17,
         Buffer {
+            handle: 0,
             address: base,
             size: 64,
             srv_serial: Some(3),

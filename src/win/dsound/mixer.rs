@@ -1,5 +1,5 @@
 use super::*;
-use crate::win::audio::Devices;
+use crate::win::audio::{Devices, work};
 
 pub(super) fn gain(millibels: i32) -> f32 {
     if millibels <= -10000 {
@@ -37,6 +37,96 @@ fn mix_pcm16(src: &[u8], channels: usize, mut at: usize, dst: &mut [f32], gain: 
         }
         out = tail;
         at = 0;
+    }
+}
+
+type FilterState = (
+    std::sync::Arc<std::sync::Mutex<effects::Processor>>,
+    [u32; 5],
+);
+struct Mix {
+    format: Format,
+    ep: Endpoint,
+    gains: [f32; 2],
+    step: u32,
+    looping: bool,
+    filters: Vec<FilterState>,
+}
+
+impl Mix {
+    fn render<const EFFECTS: bool>(self, src: &[u8], mut phase: u64, dst: &mut [f32]) {
+        let Self {
+            format,
+            ep,
+            gains,
+            step,
+            looping,
+            filters,
+        } = self;
+        let frames = src.len() / format.stride as usize;
+        let limit = frames as u64 * ep.rate as u64;
+        let n = dst.len() / ep.channels;
+        if !EFFECTS
+            && ep.channels == 2
+            && format.channels <= 2
+            && format.bytes == 2
+            && step == ep.rate
+            && phase.is_multiple_of(u64::from(step))
+        {
+            mix_pcm16(
+                src,
+                format.channels,
+                (phase / u64::from(step)) as usize,
+                &mut dst[..2 * n],
+                gains,
+            );
+        } else {
+            let rate = u64::from(ep.rate);
+            let inv = 1. / ep.rate as f32;
+            let mut effects: Vec<_> = filters
+                .iter()
+                .map(|(processor, params)| {
+                    let mut effect = processor.lock().unwrap();
+                    effect.prepare(ep.rate, *params);
+                    effect
+                })
+                .collect();
+            for frame in dst.chunks_exact_mut(ep.channels).take(n) {
+                let index = (phase / rate) as usize;
+                let remainder = phase % rate;
+                let mut sample = format.frame(src, index);
+                if remainder != 0 {
+                    let next = if index + 1 < frames {
+                        format.frame(src, index + 1)
+                    } else if looping {
+                        format.frame(src, 0)
+                    } else {
+                        [0.; 2]
+                    };
+                    let t = remainder as f32 * inv;
+                    for i in 0..2 {
+                        sample[i] += (next[i] - sample[i]) * t
+                    }
+                }
+                if EFFECTS {
+                    for effect in &mut effects {
+                        effect.process(&mut sample, ep.rate)
+                    }
+                }
+                let l = sample[0] * gains[0];
+                let r = sample[1] * gains[1];
+                if ep.channels == 1 {
+                    frame[0] += (l + r) * 0.5
+                } else {
+                    frame[0] += l;
+                    frame[1] += r
+                }
+                phase += u64::from(step);
+                if looping && phase >= limit {
+                    phase %= limit
+                }
+            }
+        }
     }
 }
 
@@ -152,67 +242,45 @@ impl Buffer {
         } else {
             max.min((limit - phase).div_ceil(u64::from(step)) as usize)
         };
-        if (self.primary() && device.level != 4) || gains == [0.; 2] {
-            phase += n as u64 * u64::from(step);
-        } else if !EFFECTS
-            && ep.channels == 2
-            && self.format.channels <= 2
-            && self.format.bytes == 2
-            && step == ep.rate
-            && phase.is_multiple_of(u64::from(step))
-        {
-            mix_pcm16(
-                src,
-                self.format.channels,
-                (phase / u64::from(step)) as usize,
-                &mut dst[..2 * n],
+        if (!self.primary() || device.level == 4) && gains != [0.; 2] {
+            let job = Mix {
+                format: self.format,
+                ep,
                 gains,
-            );
-            phase += n as u64 * u64::from(step);
-        } else {
-            let rate = u64::from(ep.rate);
-            let inv = 1. / ep.rate as f32;
-            if EFFECTS {
-                for effect in &mut self.effects {
-                    effect.prepare(ep.rate)
-                }
-            }
-            for frame in dst.chunks_exact_mut(ep.channels).take(n) {
-                let index = (phase / rate) as usize;
-                let remainder = phase % rate;
-                let mut sample = self.format.frame(src, index);
-                if remainder != 0 {
-                    let next = if index + 1 < frames as usize {
-                        self.format.frame(src, index + 1)
-                    } else if self.looping {
-                        self.format.frame(src, 0)
-                    } else {
-                        [0.; 2]
-                    };
-                    let t = remainder as f32 * inv;
-                    for i in 0..2 {
-                        sample[i] += (next[i] - sample[i]) * t
-                    }
-                }
-                if EFFECTS {
-                    for effect in &mut self.effects {
-                        effect.process(&mut sample, ep.rate)
-                    }
-                }
-                let l = sample[0] * gains[0];
-                let r = sample[1] * gains[1];
-                if ep.channels == 1 {
-                    frame[0] += (l + r) * 0.5
+                step,
+                looping: self.looping,
+                filters: self
+                    .effects
+                    .iter()
+                    .map(effects::Filter::processor)
+                    .collect(),
+            };
+            if work::recording() {
+                let stride = self.format.stride as usize;
+                let rate = u64::from(ep.rate);
+                let start = (phase / rate) as usize;
+                let required = ((phase % rate + (n - 1) as u64 * step as u64) / rate) as usize + 2;
+                // Rotate the short source window so interpolation can cross a
+                // loop boundary without retaining the entire guest buffer.
+                let count = required.min(if self.looping {
+                    frames as usize
                 } else {
-                    frame[0] += l;
-                    frame[1] += r
-                }
-                phase += u64::from(step);
-                if self.looping && phase >= limit {
-                    phase %= limit
-                }
+                    frames as usize - start
+                });
+                let first = count.min(frames as usize - start);
+                let mut data = Vec::with_capacity(count * stride);
+                data.extend_from_slice(&src[start * stride..(start + first) * stride]);
+                data.extend_from_slice(&src[..(count - first) * stride]);
+                let offset = phase % rate;
+                work::push(move |mix| {
+                    let dst = work::span(mix, 0, n).as_flattened_mut();
+                    job.render::<EFFECTS>(&data, offset, &mut dst[..n * ep.channels])
+                });
+            } else {
+                job.render::<EFFECTS>(src, phase, &mut dst[..n * ep.channels]);
             }
         }
+        phase += n as u64 * u64::from(step);
         self.next = if self.looping { phase % limit } else { phase };
         if let Some(tail) = self.pending.back_mut()
             && tail.step == step

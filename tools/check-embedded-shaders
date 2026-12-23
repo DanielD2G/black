@@ -56,6 +56,9 @@ if [ "$api" = pair12 ] || [ "$api" = shader11 ] || [ "$api" = shader12 ]; then
     if [ "$experimental" = 1 ]; then
         build_checker --cfg 'feature="guarded-dxil"' --cfg 'feature="wave-dxil"' \
                       --cfg 'feature="typed-dxil"' --cfg 'feature="ssbo-dxil"'
+    elif [ "$api" != shader11 ] && [ "${BLACK_DXIL:-}" != black ] && [ "$(uname -sm)" = "Darwin arm64" ]; then
+        "$root/tools/build-tessellation" mac >&2
+        build_checker --cfg black_tessellation -L "$root/target/tessellation/mac" -l static=black_tess -l c++
     else
         build_checker
     fi

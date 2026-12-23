@@ -1,9 +1,11 @@
 use super::*;
+use crate::hash::Numbers;
 use std::{collections::HashMap, sync::Arc};
 
 const BLEND_STATE: u128 = 0x9acd010f64a0458f4159347d75b68faa;
 pub(crate) const DEFAULT_RT: [u32; 8] = [0, 2, 1, 1, 2, 1, 1, 15];
 pub(crate) const DEFAULT_FACTORS: [u32; 4] = [1f32.to_bits(); 4];
+pub(crate) type Targets = [[u32; 8]; 4];
 type Desc = [u32; 66];
 
 pub(super) fn valid_target(rt: [u32; 8]) -> bool {
@@ -70,10 +72,10 @@ struct State {
 
 pub(super) struct Blend {
     pub(super) table: u64,
-    objects: HashMap<u64, State>,
+    objects: Numbers<u64, State>,
     cache: HashMap<Arc<Desc>, u64>,
     bound: u64,
-    target: [u32; 8],
+    targets: Targets,
     factors: [u32; 4],
     mask: u32,
 }
@@ -82,10 +84,10 @@ impl Default for Blend {
     fn default() -> Self {
         Self {
             table: 0,
-            objects: HashMap::new(),
+            objects: Numbers::default(),
             cache: HashMap::new(),
             bound: 0,
-            target: DEFAULT_RT,
+            targets: [DEFAULT_RT; 4],
             factors: DEFAULT_FACTORS,
             mask: u32::MAX,
         }
@@ -101,29 +103,24 @@ impl Blend {
         self.objects.contains_key(&ptr)
     }
 
-    pub(super) fn check_outputs(&self, count: usize) -> Result<()> {
-        if count > 1 && self.bound != 0 {
-            let desc = &self.objects[&self.bound].desc;
-            if desc[1] != 0
-                && desc[10..2 + count * 8]
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .any(|rt| *rt != self.target)
-            {
-                return Err("independent D3D11 color blending".into());
-            }
+    /// Restricts every slot to the channels its shader output declares. A
+    /// shader leaves the other slots unmodified.
+    pub(super) fn masked(mut targets: Targets, shader: &[u32; 8]) -> Targets {
+        for (target, mask) in targets.iter_mut().zip(shader) {
+            target[7] &= mask;
         }
-        Ok(())
+        targets
     }
 
     #[inline]
-    pub(super) fn render(&self) -> ([u32; 8], [u32; 4]) {
-        let mut target = self.target;
+    pub(super) fn render(&self) -> (Targets, [u32; 4]) {
+        let mut targets = self.targets;
         if self.mask & 1 == 0 {
-            target[7] = 0;
+            for target in &mut targets {
+                target[7] = 0;
+            }
         }
-        (target, self.factors)
+        (targets, self.factors)
     }
 
     fn retain(&mut self, ptr: u64) -> Result<&State> {
@@ -136,6 +133,71 @@ impl Blend {
             .checked_add(1)
             .ok_or("D3D11 blend reference overflow")?;
         Ok(state)
+    }
+}
+
+impl Graphics {
+    pub(super) fn set_blend_state11(
+        &mut self,
+        ptr: u64,
+        factors: u64,
+        mask: u32,
+        img: &dyn d3d12::Guest,
+    ) -> Result<()> {
+        let factors = if factors == 0 {
+            DEFAULT_FACTORS
+        } else {
+            d3d12::words(img, factors)?
+        };
+        self.set_blend11(ptr, factors, mask)
+    }
+
+    fn release_blend11(&mut self, ptr: u64) -> Result<u64> {
+        let blend = &mut self.blend;
+        let state = blend
+            .objects
+            .get_mut(&ptr)
+            .ok_or("unknown D3D11 blend state")?;
+        if state.refs <= u32::from(ptr == blend.bound) {
+            return Err("D3D11 blend reference underflow".into());
+        }
+        state.refs -= 1;
+        if state.refs != 0 {
+            return Ok(u64::from(state.refs));
+        }
+        blend.cache.remove(&state.desc);
+        blend.objects.remove(&ptr);
+        self.metadata.retain(|&(key, _), _| key != ptr);
+        self.trash.push(ptr);
+        Ok(0)
+    }
+
+    fn set_blend11(&mut self, ptr: u64, factors: [u32; 4], mask: u32) -> Result<()> {
+        let blend = &mut self.blend;
+        let old = blend.bound;
+        if ptr != old {
+            blend.targets = if ptr == 0 {
+                [DEFAULT_RT; 4]
+            } else {
+                let desc = &blend.retain(ptr)?.desc;
+                // Without independent blending the first slot describes all of them.
+                std::array::from_fn(|i| {
+                    let first = if desc[1] != 0 { 2 + i * 8 } else { 2 };
+                    desc[first..first + 8].try_into().unwrap()
+                })
+            };
+            blend.bound = ptr;
+        }
+        blend.factors = factors;
+        blend.mask = mask;
+        if old != 0 && old != ptr {
+            self.release_blend11(old)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_blend11(&mut self) -> Result<()> {
+        self.set_blend11(0, DEFAULT_FACTORS, u32::MAX)
     }
 }
 
@@ -187,61 +249,13 @@ impl System {
         Ok(0)
     }
 
-    fn release_blend11(&mut self, ptr: u64) -> Result<u64> {
-        let blend = &mut self.gpu.blend;
-        let state = blend
-            .objects
-            .get_mut(&ptr)
-            .ok_or("unknown D3D11 blend state")?;
-        if state.refs <= u32::from(ptr == blend.bound) {
-            return Err("D3D11 blend reference underflow".into());
-        }
-        state.refs -= 1;
-        if state.refs != 0 {
-            return Ok(u64::from(state.refs));
-        }
-        blend.cache.remove(&state.desc);
-        blend.objects.remove(&ptr);
-        self.gpu.metadata.retain(|&(key, _), _| key != ptr);
-        self.free(ptr);
-        Ok(0)
-    }
-
-    fn set_blend11(&mut self, ptr: u64, factors: [u32; 4], mask: u32) -> Result<()> {
-        let blend = &mut self.gpu.blend;
-        let old = blend.bound;
-        if ptr != old {
-            blend.target = if ptr == 0 {
-                DEFAULT_RT
-            } else {
-                blend.retain(ptr)?.desc[2..10].try_into().unwrap()
-            };
-            blend.bound = ptr;
-        }
-        blend.factors = factors;
-        blend.mask = mask;
-        if old != 0 && old != ptr {
-            self.release_blend11(old)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn clear_blend11(&mut self) -> Result<()> {
-        self.set_blend11(0, DEFAULT_FACTORS, u32::MAX)
-    }
-
     pub(super) fn blend_call(&mut self, method: &str, cpu: &Cpu, img: &mut Image) -> Result<u64> {
         let [this, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         let blend = &mut self.gpu.blend;
         match method {
             "CreateBlendState" if this == self.gpu.device => return self.create_blend11(img, b, c),
             "OMSetBlendState" if this == self.gpu.context => {
-                let factors = if c == 0 {
-                    DEFAULT_FACTORS
-                } else {
-                    words(img, c)?
-                };
-                self.set_blend11(b, factors, d as u32)?;
+                self.gpu.set_blend_state11(b, c, d as u32, img)?;
             }
             "OMGetBlendState" if this == self.gpu.context => {
                 if c != 0 {
@@ -264,7 +278,7 @@ impl System {
                     .ok_or("unknown D3D11 blend state")?;
                 write_words(img, b, state.desc.as_ref())?;
             }
-            "Release" => return self.release_blend11(this),
+            "Release" => return self.gpu.release_blend11(this),
             "AddRef" => return Ok(u64::from(blend.retain(this)?.refs)),
             "QueryInterface" => {
                 if b == 0 || c == 0 {
@@ -387,7 +401,7 @@ mod tests {
             [2, ptr, factors, 0xfffe],
         )?;
         assert_eq!(call(&mut sys, &mut img, "Release", obj)?, 1);
-        assert_eq!(sys.gpu.blend.render().0[7], 0);
+        assert_eq!(sys.gpu.blend.render().0[0][7], 0);
         assert_eq!(sys.gpu.blend.render().1, color);
         write_words(&mut img, factors, &DEFAULT_FACTORS)?;
         call(
@@ -400,15 +414,15 @@ mod tests {
         assert_eq!(words::<4>(&img, factors)?, color);
         assert_eq!(words::<1>(&img, mask)?, [0xfffe]);
         call(&mut sys, &mut img, "OMSetBlendState", [2, ptr, 0, 1])?;
-        assert_eq!(sys.gpu.blend.render(), (ALPHA, DEFAULT_FACTORS));
+        assert_eq!(sys.gpu.blend.render(), ([ALPHA; 4], DEFAULT_FACTORS));
         assert_eq!(call(&mut sys, &mut img, "Release", obj)?, 1);
         call(&mut sys, &mut img, "OMGetBlendState", [2, 0, 0, 0])?;
         sys.gpu.metadata.insert((ptr, 1), vec![1]);
-        sys.clear_blend11()?;
+        sys.gpu.clear_blend11()?;
         assert!(sys.gpu.blend.cache.is_empty());
         assert!(!sys.gpu.blend.live());
         assert!(!sys.gpu.metadata.contains_key(&(ptr, 1)));
-        assert_eq!(sys.gpu.blend.render(), (DEFAULT_RT, DEFAULT_FACTORS));
+        assert_eq!(sys.gpu.blend.render(), ([DEFAULT_RT; 4], DEFAULT_FACTORS));
         call(&mut sys, &mut img, "OMGetBlendState", [2, out, 0, mask])?;
         assert_eq!(img.read64(out)?, 0);
         assert_eq!(words::<1>(&img, mask)?, [u32::MAX]);

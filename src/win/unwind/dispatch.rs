@@ -141,7 +141,7 @@ fn frame_plan(
     }
     let plan = eh4::parse(
         img,
-        base,
+        base..table.end,
         function,
         (pc - base).try_into().ok()?,
         descriptor,
@@ -323,14 +323,35 @@ impl System {
         None
     }
 
-    pub(crate) fn exception_plan(&self, img: &Image, cpu: &Cpu, mut pc: u64) -> Option<Transfer> {
-        let thrown = self.throw_record(img, cpu.gpr[9], true)?;
-        let top = img.read64(img.teb + 8).ok()?;
-        let low = img.read64(img.teb + 16).ok()?;
-        let sp = cpu.gpr[4].checked_add(8)?;
-        if !(low.checked_add(56)?..top).contains(&sp) || !sp.is_multiple_of(8) {
-            return None;
+    pub(crate) fn exception_plan(&self, img: &Image, cpu: &Cpu, pc: u64) -> Option<Transfer> {
+        match self.plan_catch(img, cpu, pc) {
+            Ok(plan) => Some(plan),
+            Err((reason, pc)) => {
+                if self.guest_debug {
+                    let site = self.fault_site(img, pc).unwrap_or_default();
+                    eprintln!("compat C++ no plan reason={reason:?} site={site}");
+                }
+                None
+            }
         }
+    }
+
+    fn plan_catch(
+        &self,
+        img: &Image,
+        cpu: &Cpu,
+        mut pc: u64,
+    ) -> std::result::Result<Transfer, (&'static str, u64)> {
+        let thrown = self
+            .throw_record(img, cpu.gpr[9], true)
+            .ok_or(("throw record", pc))?;
+        let limits = || {
+            let top = img.read64(img.teb + 8).ok()?;
+            let low = img.read64(img.teb + 16).ok()?;
+            let sp = cpu.gpr[4].checked_add(8)?;
+            ((low.checked_add(56)?..top).contains(&sp) && sp.is_multiple_of(8)).then_some((sp, top))
+        };
+        let (sp, top) = limits().ok_or(("stack limits", pc))?;
         let mut stack = Stack {
             sp,
             top,
@@ -341,47 +362,53 @@ impl System {
         let mut table = None;
         for _ in 0..128 {
             if pc == crate::pe::RETURN {
-                return None;
+                return Err(("host boundary", pc));
             }
-            img.code(pc).ok()?;
+            let fail = |reason| move || (reason, pc);
+            img.code(pc).map_err(|_| ("code address", pc))?;
             let entry = self.lookup_cached(img, pc, &mut table);
             if let Some((base, record)) = entry {
-                let table = table.as_ref()?;
+                let table = table.as_ref().ok_or_else(fail("dynamic function"))?;
                 if base != table.base
                     || record < table.records
                     || record >= table.records + table.count as u64 * FUNCTION_SIZE as u64
                 {
-                    return None;
+                    return Err(("function record", pc));
                 }
-                if let Some((frame, plan)) = frame_plan(img, table, &stack, record, pc)? {
+                if let Some((frame, plan)) =
+                    frame_plan(img, table, &stack, record, pc).ok_or_else(fail("frame handler"))?
+                {
                     let mut selected = None;
                     for catch in &plan.catches {
-                        if matches_type(img, &thrown, catch)? {
+                        if matches_type(img, &thrown, catch).ok_or_else(fail("catch type"))? {
                             if catch.object != 0 && catch.adjectives & 8 == 0 {
-                                return None;
+                                return Err(("catch by value", pc));
                             }
                             selected = Some(catch);
                             break;
                         }
                     }
                     if selected.is_none() && plan.noexcept {
-                        return None;
+                        return Err(("noexcept frame", pc));
                     }
                     let count = selected.map_or(plan.cleanups.len(), |c| c.cleanup_count);
-                    push_cleanups(&mut cleanups, plan.cleanups.get(..count)?, frame, top)?;
+                    plan.cleanups
+                        .get(..count)
+                        .and_then(|items| push_cleanups(&mut cleanups, items, frame, top))
+                        .ok_or_else(fail("cleanup object"))?;
                     if let Some(catch) = selected {
                         let dst = if catch.object == 0 {
                             None
                         } else {
-                            let addr = frame.checked_add(catch.object as u64)?;
-                            if addr.checked_add(8)? > top {
-                                return None;
-                            }
-                            img.writable(addr, 8).ok()?;
+                            let addr = frame
+                                .checked_add(catch.object as u64)
+                                .filter(|addr| addr.checked_add(8).is_some_and(|end| end <= top))
+                                .ok_or_else(fail("catch object"))?;
+                            img.writable(addr, 8).map_err(|_| ("catch object", pc))?;
                             Some(addr)
                         };
                         stack.regs[4] = stack.sp;
-                        return Some(Transfer {
+                        return Ok(Transfer {
                             cleanups,
                             callback: catch.callback,
                             continuations: catch.continuations,
@@ -395,9 +422,11 @@ impl System {
                     }
                 }
             }
-            pc = stack.caller(img, pc, entry, Some(&mut ymm))?;
+            pc = stack
+                .caller(img, pc, entry, Some(&mut ymm))
+                .ok_or_else(fail("caller frame"))?;
         }
-        None
+        Err(("depth", pc))
     }
 }
 

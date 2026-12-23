@@ -12,7 +12,7 @@ fn units(image: &Image, ptr: u64, wide: bool, limit: usize, out: &mut Vec<u16>) 
         );
     } else if limit > 0 {
         let p = image.offset(ptr, 2)?;
-        let bytes = &image.mem[p..image.mem.len().min(p + limit * 2)];
+        let bytes = &image.mem[p..image.mem.end(p).min(p + limit * 2)];
         let values = bytes.as_chunks::<2>().0;
         let len = values.iter().position(|x| *x == [0; 2]).unwrap_or(limit);
         image.offset(ptr, (len + usize::from(len < limit)) * 2)?;
@@ -192,12 +192,17 @@ pub(super) fn format(image: &mut Image, cpu: &Cpu, wide: bool, list: bool) -> Re
     result.push(0);
     if wide {
         let p = image.writable(cpu.gpr[1], result.len() * 2)?;
-        for (out, unit) in image.mem[p..].as_chunks_mut::<2>().0.iter_mut().zip(result) {
+        for (out, unit) in image.mem[p..p + result.len() * 2]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(result)
+        {
             *out = unit.to_le_bytes();
         }
     } else {
         let p = image.writable(cpu.gpr[1], result.len())?;
-        for (out, unit) in image.mem[p..].iter_mut().zip(result) {
+        for (out, unit) in image.mem[p..p + result.len()].iter_mut().zip(result) {
             *out = cp1252_encode(unit).unwrap_or(b'?');
         }
     }

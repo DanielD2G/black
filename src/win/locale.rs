@@ -1,38 +1,238 @@
 use super::*;
 
+/// The C runtime locales that Black offers: "C", and the user's language with
+/// one of the code pages that the conversion functions support.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Locale {
+    page: u32,
+}
+
+const CATEGORIES: [&str; 5] = [
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
+];
+const COLLATE: usize = 0;
+const CTYPE: usize = 1;
+const MONETARY: usize = 2;
+const NUMERIC: usize = 3;
+// Offsets inside the block that locale_field hands out.
+const NAMES: u64 = 192;
+const STRINGS: u64 = 256;
+const TYPES: u64 = 512;
+
+impl Locale {
+    fn parse(name: &str) -> Option<Self> {
+        if matches!(name, "" | "C" | "POSIX") {
+            return Some(Self::default());
+        }
+        let (language, page) = name.split_once('.').unwrap_or((name, "ACP"));
+        let user = ["", "English_United States", "English", "en-US", "en_US"];
+        if !user.iter().any(|v| v.eq_ignore_ascii_case(language)) {
+            return None;
+        }
+        let page = match page.to_ascii_uppercase().as_str() {
+            "ACP" | "1252" => 1252,
+            "OCP" | "437" => 437,
+            "UTF8" | "UTF-8" | "65001" => 65001,
+            _ => return None,
+        };
+        Some(Self { page })
+    }
+
+    fn name(self) -> String {
+        match self.page {
+            0 => "C".into(),
+            65001 => "English_United States.utf8".into(),
+            page => format!("English_United States.{page}"),
+        }
+    }
+}
+
+fn combined(all: &[Locale; 5]) -> String {
+    if all.iter().all(|v| *v == all[0]) {
+        return all[0].name();
+    }
+    let parts: Vec<_> = CATEGORIES
+        .iter()
+        .zip(all)
+        .map(|(key, v)| format!("{key}={}", v.name()))
+        .collect();
+    parts.join(";")
+}
+
+fn select(category: u32, name: &str, mut all: [Locale; 5]) -> Option<[Locale; 5]> {
+    if category != 0 {
+        *all.get_mut(category as usize - 1)? = Locale::parse(name)?;
+    } else if name.contains('=') {
+        for part in name.split(';') {
+            let (key, value) = part.split_once('=')?;
+            all[CATEGORIES.iter().position(|v| *v == key)?] = Locale::parse(value)?;
+        }
+    } else {
+        all = [Locale::parse(name)?; 5];
+    }
+    Some(all)
+}
+
 impl System {
+    pub(super) fn set_locale(
+        &mut self,
+        img: &mut Image,
+        category: u32,
+        name: u64,
+        wide: bool,
+    ) -> Result<u64> {
+        if category > 5 {
+            return Ok(0);
+        }
+        if name != 0 {
+            let name = string(img, name, wide)?;
+            let Some(next) = select(category, &name, self.locales) else {
+                return Ok(0);
+            };
+            if next != self.locales {
+                self.locales = next;
+                self.publish_locale(img)?;
+            }
+        }
+        let text = match category {
+            0 => combined(&self.locales),
+            n => self.locales[n as usize - 1].name(),
+        };
+        // Each category and character width keeps its own result.
+        const SLOT: u64 = 512;
+        if self.locale_text == 0 {
+            self.locale_text = self.alloc(img, 12 * SLOT)?;
+        }
+        let ptr = self.locale_text + (2 * u64::from(category) + u64::from(wide)) * SLOT;
+        paths::write(img, ptr, &text, wide, text.len())?;
+        Ok(ptr)
+    }
+
     pub(super) fn locale_field(&mut self, img: &mut Image, op: &str) -> Result<u64> {
         match op {
-            "___lc_codepage_func" | "___lc_collate_cp_func" => return Ok(0),
-            "___mb_cur_max_func" => return Ok(1),
+            "___lc_codepage_func" => return Ok(self.locales[CTYPE].page.into()),
+            "___lc_collate_cp_func" => return Ok(self.locales[COLLATE].page.into()),
+            "___mb_cur_max_func" => {
+                return Ok(if self.locales[CTYPE].page == 65001 {
+                    4
+                } else {
+                    1
+                });
+            }
             _ => (),
         }
         if self.locale_data == 0 {
-            let base = self.alloc(img, 1024)?;
-            let dot = base + 160;
-            let blank = dot + 2;
-            img.put64(dot, b'.' as u64)?;
-            for i in 0..10 {
-                img.put64(base + i * 8, if i == 0 { dot } else { blank })?;
-            }
-            for i in 0..8 {
-                img.put64(base + 88 + i * 8, if i == 0 { dot } else { blank })?;
-            }
-            let p = img.writable(base + 80, 8)?;
-            img.mem[p..p + 8].fill(if self.unsigned_locale { 255 } else { 127 });
-            let table = img.writable(base + 512, 512)?;
+            self.locale_data = self.alloc(img, 1024)?;
+            let table = img.writable(self.locale_data + TYPES, 512)?;
             for c in 0..=127u8 {
                 let flags = ctype::locale_flags(c);
                 let p = table + 2 * c as usize;
                 img.mem[p..p + 2].copy_from_slice(&flags.to_le_bytes());
             }
-            self.locale_data = base;
+            self.publish_locale(img)?;
         }
         Ok(self.locale_data
             + match op {
-                "__pctype_func" => 512,
-                "___lc_locale_name_func" => 192,
+                "__pctype_func" => TYPES,
+                "___lc_locale_name_func" => NAMES,
                 _ => 0,
             })
     }
+
+    /// Refresh the structures that the runtime exposes by pointer.
+    fn publish_locale(&mut self, img: &mut Image) -> Result<()> {
+        let base = self.locale_data;
+        if base == 0 {
+            return Ok(());
+        }
+        // Every string is wide and also reads as a narrow one: a single unit.
+        let mut at = base + STRINGS;
+        let mut put = |img: &mut Image, text: &str, wide: bool| -> Result<u64> {
+            let ptr = at;
+            paths::write(img, ptr, text, wide, text.len())?;
+            at += 16;
+            Ok(ptr)
+        };
+        let blank = put(img, "", true)?;
+        let dot = put(img, ".", true)?;
+        let comma = put(img, ",", true)?;
+        let minus = put(img, "-", true)?;
+        let dollar = put(img, "$", true)?;
+        let three = put(img, "\u{3}", true)?;
+        let code = put(img, "USD", false)?;
+        let wide_code = put(img, "USD", true)?;
+        let language = put(img, "en-US", true)?;
+        for (i, v) in self.locales.iter().enumerate() {
+            img.put64(
+                base + NAMES + 8 * (i as u64 + 1),
+                if v.page == 0 { 0 } else { language },
+            )?;
+        }
+        let numeric = self.locales[NUMERIC].page != 0;
+        let money = self.locales[MONETARY].page != 0;
+        let when = |on: bool, value: u64| if on { value } else { blank };
+        let lconv = [
+            dot,
+            when(numeric, comma),
+            when(numeric, three),
+            when(money, code),
+            when(money, dollar),
+            when(money, dot),
+            when(money, comma),
+            when(money, three),
+            blank,
+            when(money, minus),
+        ];
+        let wide = [
+            dot,
+            when(numeric, comma),
+            when(money, wide_code),
+            when(money, dollar),
+            when(money, dot),
+            when(money, comma),
+            blank,
+            when(money, minus),
+        ];
+        for (i, v) in lconv.iter().enumerate() {
+            img.put64(base + 8 * i as u64, *v)?;
+        }
+        for (i, v) in wide.iter().enumerate() {
+            img.put64(base + 88 + 8 * i as u64, *v)?;
+        }
+        let unset = if self.unsigned_locale { 255 } else { 127 };
+        let digits = if money {
+            [2, 2, 1, 0, 1, 0, 3, 0]
+        } else {
+            [unset; 8]
+        };
+        let p = img.writable(base + 80, 8)?;
+        img.mem[p..p + 8].copy_from_slice(&digits);
+        Ok(())
+    }
+}
+
+#[test]
+fn locale_names_select_code_pages_and_round_trip() {
+    let c = [Locale::default(); 5];
+    let page = |name| Locale::parse(name).map(|v| v.page);
+    assert_eq!(page(".OCP"), Some(437));
+    assert_eq!(page(".acp"), Some(1252));
+    assert_eq!(page(".UTF-8"), Some(65001));
+    assert_eq!(page("en-US"), Some(1252));
+    assert_eq!(page("English_United States.437"), Some(437));
+    assert_eq!(page("C"), Some(0));
+    for bad in [".932", "Klingon", "C.437x", "."] {
+        assert_eq!(page(bad), None, "{bad}");
+    }
+    let oem = select(0, ".OCP", c).unwrap();
+    assert_eq!(combined(&oem), "English_United States.437");
+    let mixed = select(2, ".utf8", c).unwrap();
+    let text = combined(&mixed);
+    assert!(text.starts_with("LC_COLLATE=C;LC_CTYPE=English_United States.utf8;"));
+    assert!(select(0, &text, oem).unwrap() == mixed);
+    assert!(select(0, "LC_CTYPE", c).is_none() && select(0, "X=C", c).is_none());
 }

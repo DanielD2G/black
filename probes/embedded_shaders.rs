@@ -1,6 +1,14 @@
 #[allow(dead_code)]
 #[path = "../src/win/d3d11/dxbc.rs"]
 mod dxbc;
+#[cfg(black_tessellation)]
+#[allow(dead_code)]
+#[path = "../src/dxil.rs"]
+mod dxil;
+#[cfg(black_tessellation)]
+#[path = "../src/dxil_spirv.rs"]
+#[allow(dead_code)]
+mod dxil_spirv;
 
 use dxbc::{Shader, Stage};
 use std::ffi::OsStr;
@@ -239,6 +247,13 @@ fn single_shader(validator: &OsStr, contents: &[u8], d3d11: bool) -> io::Result<
     let (bytes, version) = container(contents)
         .filter(|(blob, _)| blob.len() == contents.len() && blob.starts_with(b"DXBC"))
         .ok_or_else(|| io::Error::other("expected a single DXBC shader"))?;
+    #[cfg(black_tessellation)]
+    if !d3d11 && dxil::selected(bytes) {
+        let shader = dxil::compile(bytes, version >> 16).map_err(io::Error::other)?;
+        validate_target(validator, &shader.words, "vulkan1.1")?;
+        println!("DXIL {version:#x} validated words={}", shader.words.len());
+        return Ok(());
+    }
     let compile = |code: &[u8], stage| {
         if d3d11 {
             dxbc::compile(code, stage)
@@ -282,6 +297,22 @@ fn pair12(validator: &OsStr, contents: &[u8]) -> io::Result<()> {
     let (vs, ps) = contents.split_at(n);
     if read(ps, 0) != Some(ps.len()) {
         return Err(invalid());
+    }
+    #[cfg(black_tessellation)]
+    if dxil::selected(vs) && dxil::selected(ps) {
+        for (stage, code) in [(1, vs), (0, ps)] {
+            let mut shader = dxil::compile(code, stage).map_err(io::Error::other)?;
+            if stage == 0 {
+                dxil::link(vs, ps, &mut shader.words).map_err(io::Error::other)?;
+            }
+            validate_target(validator, &shader.words, "vulkan1.1")?;
+            println!(
+                "DXIL stage={stage} validated words={} bindings={}",
+                shader.words.len(),
+                shader.bindings.len()
+            );
+        }
+        return Ok(());
     }
     let vertex = dxbc::compile12(vs, Stage::Vertex);
     let pixel = dxbc::compile12(ps, Stage::Pixel);

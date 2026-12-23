@@ -2,12 +2,23 @@ mod parallel;
 mod pool;
 use super::*;
 use crate::win::sync::{self, Wait};
+pub(super) use parallel::Boundary;
 use std::collections::BTreeMap;
 
 pub(super) const SLICE: u64 = 8192;
 const HANDLE_BASE: u64 = 0x3000;
 
+#[derive(Default)]
 struct Context {
+    tier2: Option<Box<crate::jit2::flow::Flow>>,
+    table: Option<Box<Dispatch>>,
+    depth: u32,
+    teb: u64,
+    flight: Option<(u64, u64)>,
+    publisher: Option<Box<translation::Publisher>>,
+    ready: Option<u64>,
+    deadline: Option<std::time::Instant>,
+    yielded: bool,
     cpu: Box<Cpu>,
     tid: u32,
     ip: u64,
@@ -16,24 +27,42 @@ struct Context {
     new: bool,
     suspended: u8,
 }
+pub(super) struct Rotation {
+    cause: Switch,
+    wait: Option<Wait>,
+    pool: Option<u64>,
+    worker: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Scheduler {
+    pub(super) concurrent: bool,
+    pub(super) rotation: Option<Rotation>,
     parallel: parallel::Parallel,
+    nest: Option<parallel::Nested>,
+    launch: bool,
     queue: VecDeque<Context>,
     pools: pool::Pools,
     priorities: BTreeMap<u64, i32>,
     autoclose: std::collections::BTreeSet<u64>,
     last_user_status: u32,
     pub(super) created: u32,
+    /// The guest thread that serves the audio for all the others, if any.
+    pub(super) server: u32,
     pub(super) blocked: usize,
     pub(super) switches: u64,
     pub(super) until: u64,
 }
 impl Scheduler {
+    /// Whether a thread has to look after the audio.
+    pub(super) fn serves(&self, tid: u32) -> bool {
+        self.server == 0 || self.server == tid
+    }
+
     pub(super) fn tebs(&self) -> impl Iterator<Item = u64> + '_ {
         self.queue
             .iter()
-            .map(|context| context.cpu.teb)
+            .map(|context| context.teb)
             .chain(self.pools.tebs())
     }
     pub(super) fn notify_condition(&mut self, addr: u64, all: bool, by_address: bool, blocks: u64) {
@@ -52,6 +81,7 @@ impl Scheduler {
     }
     pub(super) fn new() -> Self {
         Self {
+            parallel: parallel::Parallel::new(),
             until: u64::MAX,
             priorities: BTreeMap::from([(HANDLE_BASE + 1, 0)]),
             ..Default::default()
@@ -59,6 +89,12 @@ impl Scheduler {
     }
 }
 impl Vm<'_> {
+    /// Compile as if another guest thread existed, without starting one.
+    #[cfg(test)]
+    pub(crate) fn pretend_threads(&mut self) {
+        self.scheduler.created = 1;
+    }
+
     pub(crate) fn finish_load_stats(&mut self) {
         if let Some(load) = self.sys.load.as_mut() {
             load.sample(
@@ -72,33 +108,27 @@ impl Vm<'_> {
     pub fn thread_counts(&self) -> (u32, u64) {
         (self.scheduler.created + 1, self.scheduler.switches)
     }
-    pub(super) fn spawn(&mut self, legacy: bool, caller: u64) -> Result<()> {
+    pub(super) fn spawn(&mut self, op: &str, caller: u64) -> Result<()> {
+        let legacy = op == "_beginthread";
         let sp = self.cpu.gpr[4];
-        let (flags, tid_out, start, argument) = if legacy {
-            (0, 0, self.cpu.gpr[1], self.cpu.gpr[8])
-        } else {
-            (
-                self.image.read64(sp + 40)? as u32,
-                self.image.read64(sp + 48)?,
-                self.cpu.gpr[8],
-                self.cpu.gpr[9],
-            )
+        let Some(args) = self.sys.thread_start(op, &self.cpu, &mut self.image)? else {
+            self.cpu.gpr[0] = if legacy { u64::MAX } else { 0 };
+            self.cpu.gpr[4] += 8;
+            return Ok(());
         };
-        if flags & !(4 | 0x10000) != 0 || self.cpu.gpr[2] > 8 << 20 {
-            return Err(format!("unsupported thread flags {flags:#x} or stack size"));
-        }
-        self.image.code(start)?;
-        let child = self.new_context(start, argument, self.cpu.gpr[2], tid_out, flags & 4 != 0)?;
+        let (flags, start, argument) = (args.flags, args.start, args.argument);
+        let child = self.new_context(start, argument, args.stack, args.tid, flags & 4 != 0)?;
         let tid = child.tid;
         let handle = HANDLE_BASE + tid as u64;
         self.scheduler.queue.push_back(child);
+        self.scheduler.launch = true;
         if legacy {
             self.scheduler.autoclose.insert(handle);
         }
         if let Some(history) = self.recent.as_mut() {
             history.spawn(tid, self.image.tid, caller, start, argument != 0);
         }
-        if flags & 4 == 0 {
+        if flags & 4 == 0 || !self.scheduler.parallel.disabled {
             self.scheduler.until = self.blocks;
         }
         self.cpu.gpr[0] = handle;
@@ -163,8 +193,22 @@ impl Vm<'_> {
         self.image.put64(cpu.gpr[4], RETURN)?;
         self.scheduler.priorities.insert(handle, 0);
         self.sys.sync.thread(handle);
+        // This is still the only guest thread. No other dispatch table can
+        // retain a relaxed link once the first peer is made runnable.
+        if self.scheduler.created == 0
+            && crate::tso::for_threads(false) != crate::tso::for_threads(true)
+        {
+            if let Some(flow) = &mut self.tier2 {
+                flow.set_tso(true);
+            }
+            self.table.clear_links();
+            self.cache.clear();
+            self.cache_slots = 0;
+            self.order.clear();
+        }
         self.scheduler.created += 1;
         Ok(Context {
+            teb: gs,
             cpu: Box::new(cpu),
             tid,
             ip: start,
@@ -172,6 +216,7 @@ impl Vm<'_> {
             apartment: None,
             new: true,
             suspended: u8::from(suspended),
+            ..Default::default()
         })
     }
     fn thread_argument(&mut self, rights: u32, failure: u32) -> Result<Option<u32>> {
@@ -207,9 +252,13 @@ impl Vm<'_> {
             self.image.mem[p..p + 4].copy_from_slice(&6u32.to_le_bytes());
             return Ok(());
         };
+        self.stop_thread(idx)?;
         if name == "TerminateThread" {
+            self.scheduler.parallel.retire(tid);
             let thread = self.scheduler.queue.remove(idx).unwrap();
-            if let Some(wait) = &thread.wait {
+            if let Some(wait) = &thread.wait
+                && thread.ready.is_none()
+            {
                 self.sys.sync.finish_wait(wait);
                 self.scheduler.blocked -= 1;
             }
@@ -233,7 +282,7 @@ impl Vm<'_> {
             return Ok(());
         }
         let ctx = &mut self.scheduler.queue[idx];
-        // A queued context is stable until the cooperative scheduler resumes it.
+        // The owner cannot re-enter until we release the world lock.
         let set = name == "SetThreadContext";
         if set && ctx.suspended == 0 {
             return Err("expected suspended guest thread for SetThreadContext".into());
@@ -308,6 +357,10 @@ impl Vm<'_> {
             return Ok(());
         };
         let active = tid == self.image.tid;
+        if suspend && let Some(idx) = self.scheduler.queue.iter().position(|ctx| ctx.tid == tid) {
+            self.stop_thread(idx)?;
+            self.sys.sync.suspend_interrupted(tid);
+        }
         let count = if active && !suspend {
             0
         } else if let Some(ctx) = self.scheduler.queue.iter_mut().find(|ctx| ctx.tid == tid) {
@@ -317,9 +370,16 @@ impl Vm<'_> {
                     return Err("suspend limit".into());
                 }
                 ctx.suspended += 1;
+                if let Some(w) = &ctx.wait {
+                    w.suspend();
+                }
             } else if old != 0 {
                 ctx.suspended -= 1;
                 if old == 1 {
+                    if let Some(w) = &ctx.wait {
+                        w.notify();
+                    }
+                    self.scheduler.parallel.wake_thread(tid);
                     self.scheduler.until = self.blocks;
                 }
             }
@@ -430,21 +490,43 @@ impl Vm<'_> {
         }
         let exit = cause == Switch::Exit;
         if self.depth != 0
+            && !exit
+            && let Some(nest) = self.scheduler.nest
+        {
+            let rotation = Rotation {
+                cause,
+                wait,
+                pool: None,
+                worker: false,
+            };
+            return nest.block(self, rotation).map(|()| false);
+        }
+        if self.depth != 0
             && (wait.as_ref().is_none_or(|w| w.until.is_none()) || !self.scheduler.queue.is_empty())
         {
-            return Err("blocking inside nested callback".into());
+            return Err(format!(
+                "blocking inside nested callback depth={} tid={} ip={:#x} timeout={} queued={}",
+                self.depth,
+                self.image.tid,
+                self.ip,
+                wait.as_ref().is_some_and(|w| w.until.is_some()),
+                self.scheduler.queue.len()
+            ));
         }
         let mut park = None;
         let worker = exit && self.scheduler.pools.is_worker(self.image.tid);
         if worker {
             match self.finish_callback(self.image.tid, self.ip != RETURN)? {
                 pool::Next::Run => return Ok(false),
+                pool::Next::Serve => return self.rotate(Some(Wait::voices()), Switch::Wait),
                 pool::Next::Park(id) => park = Some(id),
                 pool::Next::Retire => {}
             }
         }
         if exit && park.is_none() {
+            self.fls_callbacks(true)?;
             self.notify_tls(3)?;
+            self.sys.exit_fiber(&mut self.image)?;
             self.sys.windows.key_exit(self.image.tid);
             self.sys.exit_tls(self.image.teb);
             self.signal_thread_exit(self.image.tid, self.cpu.gpr[0] as u32);
@@ -457,6 +539,18 @@ impl Vm<'_> {
             self.ip = RETURN;
             return Ok(true);
         }
+        if self.depth == 0
+            && !self.scheduler.parallel.disabled
+            && (self.scheduler.concurrent || !self.scheduler.queue.is_empty())
+        {
+            self.scheduler.rotation = Some(Rotation {
+                cause,
+                wait,
+                pool: park,
+                worker,
+            });
+            return Ok(false);
+        }
         let index = 'select: loop {
             self.sys.poll_audio();
             if self.sys.wave_playing() {
@@ -465,6 +559,20 @@ impl Vm<'_> {
             let mut earliest = None;
             if !self.scheduler.pools.armed.is_empty() {
                 self.poll_callbacks(&mut earliest)?;
+                // An armed timer can create the first worker while the only
+                // user thread sleeps in the single-threaded dispatcher.
+                if self.depth == 0
+                    && !self.scheduler.parallel.disabled
+                    && !self.scheduler.queue.is_empty()
+                {
+                    self.scheduler.rotation = Some(Rotation {
+                        cause,
+                        wait,
+                        pool: park,
+                        worker,
+                    });
+                    return Ok(false);
+                }
             }
             let mut now = None;
             for (i, ctx) in self.scheduler.queue.iter_mut().enumerate() {
@@ -486,9 +594,6 @@ impl Vm<'_> {
             if let Some(pending) = wait.as_ref() {
                 let tid = self.image.tid;
                 if let Some(result) = self.sys.poll_wait(&mut self.image, tid, pending)? {
-                    if pending.touches_code(&self.image, self.cpu.watch_end) {
-                        self.clear_links(profile::Flush::Resume);
-                    }
                     self.cpu.gpr[0] = result;
                     if pending.alertable && result == sync::WAIT_IO_COMPLETION {
                         self.start_apc(pending.completion_removed())?;
@@ -552,14 +657,6 @@ impl Vm<'_> {
             }
         };
         let child = self.scheduler.queue.remove(index).unwrap();
-        // Acquiring a guest lock can write memory long after the caller entered its wait.
-        if child
-            .wait
-            .as_ref()
-            .is_some_and(|w| w.touches_code(&self.image, self.cpu.watch_end))
-        {
-            self.clear_links(profile::Flush::Resume);
-        }
         if wait.is_some() {
             self.scheduler.blocked += 1;
         }
@@ -573,12 +670,14 @@ impl Vm<'_> {
         }
         let current = Context {
             tid: self.image.tid,
+            teb: self.image.teb,
             ip: self.ip,
             wait,
             apartment: self.sys.apartment,
             cpu: std::mem::replace(&mut self.cpu, child.cpu),
             new: false,
             suspended: 0,
+            ..Default::default()
         };
         self.ip = child.ip;
         self.sys.apartment = child.apartment;
@@ -586,7 +685,6 @@ impl Vm<'_> {
         self.image.tid = child.tid;
         self.cpu.processor = u64::from(self.sys.sync.current_processor(child.tid));
         self.cpu.steps = current.cpu.steps;
-        self.cpu.watch_end = current.cpu.watch_end;
         if !exit {
             self.scheduler.queue.push_back(current)
         } else if let Some(id) = park {
@@ -687,6 +785,7 @@ fn wake_imports_respect_the_wait_key_order_and_deadlines() {
                     apartment: None,
                     new: false,
                     suspended: 0,
+                    ..Default::default()
                 });
                 v.scheduler.blocked += 1;
             }
@@ -742,6 +841,47 @@ mod killed {
         v.cpu.gpr[4] = v.image.stack;
         v.thread_context("TerminateThread").unwrap();
         assert_eq!(v.cpu.gpr[0], 1);
+    }
+
+    #[test]
+    fn address_registration_covers_early_broadcast_and_killed_first_waiter() {
+        let mut v = crate::tests::vm(&[0xc3]);
+        v.depth = 1;
+        let address = v.image.stack - 256;
+        v.image.put64(address, 0).unwrap();
+        for _ in 0..3 {
+            let child = waiter(&mut v, address);
+            let wait = child.wait.as_ref().unwrap();
+            wait.subscribe(&std::sync::Arc::default());
+            assert_eq!(v.sys.poll_wait(&mut v.image, child.tid, wait), Ok(None));
+            v.scheduler.queue.push_back(child);
+        }
+        let victim = v.scheduler.queue[0].tid;
+        let single = v.sys.sync.address_action(address, true, false).unwrap();
+        terminate(&mut v, victim);
+        assert_eq!(single.run(), Ok(0));
+        let notified = || {
+            v.scheduler
+                .queue
+                .iter()
+                .filter(|ctx| ctx.wait.as_ref().unwrap().notified())
+                .count()
+        };
+        assert_eq!(notified(), 1);
+        // Pause the late waiter after the first comparison, before it is
+        // indexed. The producer publishes and wakes before we let it park.
+        let late = waiter(&mut v, address);
+        v.image.put64(address, 1).unwrap();
+        v.sys.sync.index.wake_address(address, true);
+        assert!(
+            v.scheduler
+                .queue
+                .iter()
+                .all(|ctx| ctx.wait.as_ref().unwrap().notified())
+        );
+        let wait = late.wait.as_ref().unwrap();
+        wait.subscribe(&std::sync::Arc::default());
+        assert_eq!(v.sys.poll_wait(&mut v.image, late.tid, wait), Ok(Some(1)));
     }
 
     #[test]

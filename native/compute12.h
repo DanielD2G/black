@@ -10,6 +10,7 @@ static void compute_images12(Gpu *g, const DescriptorLayout *layout, const Bound
             continue;
         Surface12 *s = items[i].surface;
         Target *target = &s->target;
+        flush_tile_target(g, target);
         s->batch = g->batch;
         VkImageLayout next = VK_IMAGE_LAYOUT_GENERAL;
         if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
@@ -34,13 +35,17 @@ static void compute_images12(Gpu *g, const DescriptorLayout *layout, const Bound
         src |= image_stage(g, target->layout);
         ready[count++] = image_transition(target, next);
         target->layout = next;
+        move_image12(g, s);
     }
     if (clears) {
         VkClearColorValue zero = {0};
         vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 0, NULL, 0, NULL, clears, clear);
-        for (uint32_t i = 0; i < clears; ++i)
-            vkCmdClearColorImage(g->cmd, clear[i].image, clear[i].newLayout, &zero, 1, &rgba);
+        for (uint32_t i = 0; i < clears; ++i) {
+            VkImageSubresourceRange range = rgba;
+            range.baseArrayLayer = clear[i].subresourceRange.baseArrayLayer;
+            vkCmdClearColorImage(g->cmd, clear[i].image, clear[i].newLayout, &zero, 1, &range);
+        }
     }
     if (!count && !repeat_write)
         return;
@@ -85,7 +90,7 @@ static int buffer_set12(Gpu *g, DescriptorLayout *layout, const VkDescriptorBuff
                     *out = candidate;
                     return VK_SUCCESS;
                 }
-            } else if (!entry) {
+            } else if (!entry && !in_flight(g, candidate->batch)) {
                 entry = candidate;
                 saved = key;
             }
@@ -183,7 +188,7 @@ static int compute_buffers12(Gpu *g, uint32_t program, const uint32_t *words, si
         if (layout->bindings[i].descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
             continue;
         uint32_t id;
-        CHECK(uniform12(g, i, items[i].data, items[i].bytes, &id, &offsets[layout->dynamic_index[i]]));
+        CHECK(uniform12(g, i, items[i].data, items[i].bytes, 0, &id, &offsets[layout->dynamic_index[i]]));
         views[i] = (VkDescriptorBufferInfo){g->material->objects[id].uniform.buffer, 0, items[i].bytes};
     }
     Descriptors *entry;
@@ -301,21 +306,13 @@ int black_gpu_compute12(Gpu *g, uint32_t program, const uint32_t *words, size_t 
 }
 
 int black_gpu_clear_uav12(Gpu *g, Surface12 *s, const float *color, uint32_t mip) {
-    int chain = s && s->type == VK_IMAGE_TYPE_2D && s->target.levels > 1 && float_mips12(s->format12);
     if (!g || !s || !color || !(s->usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
-        !(s->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || s->layers != 1 || mip >= s->target.levels ||
-        (!chain && s->target.levels != 1) ||
-        (!chain && s->format != VK_FORMAT_R8G8B8A8_UNORM && s->format != VK_FORMAT_R16G16B16A16_SFLOAT &&
-         s->format != VK_FORMAT_R32G32B32A32_SFLOAT &&
-         !(s->type == VK_IMAGE_TYPE_3D &&
-           (s->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || s->format == VK_FORMAT_R16_SFLOAT ||
-            s->format == VK_FORMAT_R16G16_SFLOAT || s->format == VK_FORMAT_R32_SFLOAT ||
-            s->format == VK_FORMAT_R32G32_SFLOAT))))
+        !(s->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || s->layers != 1 || mip >= s->target.levels)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     CHECK(prepare_image(g, &s->target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
     VkClearColorValue value;
     memcpy(value.float32, color, sizeof(value.float32));
-    VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, 0, 1};
+    VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, s->target.slice, 1};
     vkCmdClearColorImage(g->cmd, s->target.image, s->target.layout, &value, 1, &range);
     s->missing_mips &= ~(1u << mip);
     s->batch = g->batch;

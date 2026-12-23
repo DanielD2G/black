@@ -61,7 +61,12 @@ impl Kernel {
                 (31, 0 | 128) => self.conditional(stream, depth + 1, &mut args, flags != 0)?,
                 (76, 0) => self.switch(stream, depth + 1, &mut args)?,
                 (164, 0) => self.image_store(&mut args)?,
-                (167 | 168, 0) => self.shared_access(op == 168, &mut args)?,
+                (33..=37 | 39..=40 | 42 | 79..=80 | 83..=85, 0) => {
+                    self.b.integer_math(op, &mut args, 0)?
+                }
+                (38 | 81, 0) => self.b.paired(op, &mut args, 0)?,
+                (41, 0) => self.b.arithmetic(op, &mut args, 0, false, dimension)?,
+                (165..=168, 0) => self.buffer_access(op, &mut args, dimension)?,
                 (190, 3) if depth == 0 && !self.divergent_exit => self.barrier(),
                 (
                     0..=1

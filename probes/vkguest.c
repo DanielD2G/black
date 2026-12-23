@@ -26,7 +26,10 @@ static uint32_t pattern(uint32_t i, uint32_t pass) {
 
 uint64_t entry(void) {
     HMODULE module = LoadLibraryA("vulkan-1.dll");
-    CHECK(module && !GetProcAddress(module, "vkCreateSwapchainKHR"));
+    CHECK(module && !GetProcAddress(module, "vkUnknownKHR"));
+    LOOKUP(vkCreateSwapchainKHR, GetProcAddress(module, "vkCreateSwapchainKHR"));
+    CHECK(vkCreateSwapchainKHR(NULL, NULL, NULL, NULL) == VK_ERROR_EXTENSION_NOT_PRESENT);
+    LOOKUP(vkCmdDraw, GetProcAddress(module, "vkCmdDraw"));
     LOOKUP(vkGetInstanceProcAddr, GetProcAddress(module, "vkGetInstanceProcAddr"));
     CHECK(!vkGetInstanceProcAddr(NULL, "vkEnumeratePhysicalDevices"));
     GLOBAL(vkEnumerateInstanceVersion);
@@ -113,6 +116,8 @@ uint64_t entry(void) {
     DEVICE(vkAllocateMemory);
     DEVICE(vkBindBufferMemory);
     DEVICE(vkMapMemory);
+    DEVICE(vkFlushMappedMemoryRanges);
+    DEVICE(vkInvalidateMappedMemoryRanges);
     DEVICE(vkUnmapMemory);
     DEVICE(vkFreeMemory);
     DEVICE(vkDestroyBuffer);
@@ -165,6 +170,17 @@ uint64_t entry(void) {
     CHECK(words[0] != words[1]);
     VkCommandPoolCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
+    VkMappedMemoryRange part = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = mem[0], .offset = 0, .size = 4};
+    words[0][0] = 0xaabbccdd;
+    OK(vkFlushMappedMemoryRanges(device, 1, &part));
+    words[0][0] = 0;
+    VkMappedMemoryRange ranges[2] = {part, part};
+    ranges[1].offset = UINT64_MAX;
+    CHECK(vkFlushMappedMemoryRanges(device, 2, ranges) != VK_SUCCESS);
+    CHECK(vkInvalidateMappedMemoryRanges(device, 2, ranges) != VK_SUCCESS && !words[0][0]);
+    OK(vkInvalidateMappedMemoryRanges(device, 1, &part));
+    CHECK(words[0][0] == 0xaabbccdd);
     VkCommandPool pool;
     OK(vkCreateCommandPool(device, &pi, NULL, &pool));
     VkCommandBufferAllocateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -175,6 +191,10 @@ uint64_t entry(void) {
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1, .pCommandBuffers = &cmd};
     CHECK(vkQueueSubmit(queue, 1, &submit, NULL) != VK_SUCCESS);
+    OK(vkBeginCommandBuffer(cmd, &begin));
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    CHECK(vkEndCommandBuffer(cmd) != VK_SUCCESS);
+    OK(vkResetCommandBuffer(cmd, 0));
     OK(vkBeginCommandBuffer(cmd, &begin));
     VkBufferCopy copy = {.srcOffset = 16, .dstOffset = 32, .size = WORDS * 4};
     vkCmdCopyBuffer(cmd, buffer[0], buffer[1], 1, &copy);

@@ -1,7 +1,7 @@
 use super::*;
 use crate::pe::IMPORTS;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) const FRONT: u64 = 0x180000000;
@@ -73,7 +73,11 @@ pub(super) struct Fixture(PathBuf);
 impl Fixture {
     pub(super) fn new(exe: &[u8], files: &[(&str, Vec<u8>)]) -> (Self, Vm<'static>) {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/dll-fixtures");
+        // android-unit runs the cross-compiled tests in a private temporary directory.
+        #[cfg(target_os = "android")]
+        let parent = std::env::current_dir().unwrap().join("dll-fixtures");
+        #[cfg(not(target_os = "android"))]
+        let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/dll-fixtures");
         fs::create_dir_all(&parent).unwrap();
         let root = parent.join(format!(
             "{}-{}",
@@ -105,7 +109,7 @@ impl Drop for Fixture {
 pub(super) fn argument(vm: &mut Vm, s: &str) -> u64 {
     let address = vm.image.stack - 512;
     let offset = vm.image.writable(address, s.len() + 1).unwrap();
-    text(&mut vm.image.mem, offset, s);
+    text(&mut vm.image.mem[offset..], 0, s);
     address
 }
 
@@ -183,7 +187,13 @@ fn attach_failure_retires_staged_libraries_and_does_not_return_an_address() {
     assert_eq!(load(&mut vm, "front.dll"), FRONT);
     assert_eq!(lookup(&mut vm, FRONT, "Probe"), 0);
     assert_eq!(vm.image.read64(vm.image.teb + 0x68).unwrap() as u32, 1114);
-    assert_eq!(vm.image.windows.len(), 1);
+    assert!(
+        vm.image
+            .windows
+            .iter()
+            .all(|w| (FRONT..FRONT + 8192).contains(&w.start))
+    );
+    assert!(vm.image.code(FRONT + VALUE).is_ok());
     assert!(vm.image.code(LEAF + VALUE).is_err());
     assert_eq!(lookup(&mut vm, FRONT, "Value"), FRONT + VALUE);
 }
@@ -265,15 +275,18 @@ fn cycles_do_not_publish_dependencies_or_patch_the_iat() {
         assert_eq!(lookup(&mut vm, FRONT, symbol), 0);
         assert_eq!(vm.image.read64(vm.image.teb + 0x68).unwrap() as u32, 127);
         assert_eq!(vm.sys.libraries.entries.len(), 1);
-        assert_eq!(vm.image.windows.len(), 1);
+        assert!(
+            vm.image
+                .windows
+                .iter()
+                .all(|w| (FRONT..FRONT + 8192).contains(&w.start))
+        );
+        assert!(vm.image.code(FRONT + VALUE).is_ok());
     }
     assert_eq!(lookup(&mut vm, FRONT, "Value"), FRONT + VALUE);
     let (_files, mut vm) = Fixture::new(&program(false), &files);
-    assert!(
-        vm.invoke(vm.image.entry)
-            .unwrap_err()
-            .contains("front.dll!Probe")
-    );
+    assert_eq!(vm.invoke(vm.image.entry), Ok(0));
+    assert_eq!(vm.image.read64(vm.image.teb + 0x68).unwrap() as u32, 127);
     assert!(vm.sys.libraries.entries.is_empty());
     assert_eq!(vm.image.read64(vm.image.base + IAT), Ok(IMPORTS));
 }
@@ -339,4 +352,18 @@ fn missing_malformed_and_unterminated_forwarders_fail_lookup() {
     put(&mut exe, 0x98 + 116, 0x58 + target.len() as u32);
     let (_files, mut vm) = Fixture::new(&exe, &[]);
     assert_eq!(lookup(&mut vm, 0, "Probe"), 0);
+}
+
+#[test]
+fn missing_guest_name_and_ordinal_do_not_install_an_unresolved_library() {
+    let mut exe = program(false);
+    text(&mut exe, 0x392, "Absent");
+    exe[0x338..0x340].copy_from_slice(&(1u64 << 63 | 99).to_le_bytes());
+    let (_files, mut vm) = Fixture::new(&exe, &[("front.dll", dll(FRONT, "kernel32.Absent"))]);
+    for ip in [IMPORTS, IMPORTS + 16] {
+        assert_eq!(vm.invoke(ip), Ok(0));
+        assert_eq!(vm.image.read64(vm.image.teb + 0x68).unwrap() as u32, 127);
+        assert!(vm.sys.libraries.entries.is_empty());
+        assert!(vm.sys.libraries.pending.is_none());
+    }
 }

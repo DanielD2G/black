@@ -72,6 +72,7 @@ fn redirect(dll: &str) -> Option<&'static str> {
         | "api-ms-win-core-file-ansi-l2-1-0.dll"
         | "api-ms-win-core-io-l1-1-0.dll"
         | "api-ms-win-core-io-l1-1-1.dll"
+        | "api-ms-win-core-job-l2-1-0.dll"
         | "api-ms-win-core-localization-ansi-l1-1-0.dll"
         | "api-ms-win-core-namedpipe-ansi-l1-1-0.dll"
         | "api-ms-win-core-processenvironment-ansi-l1-1-0.dll"
@@ -92,6 +93,7 @@ fn redirect(dll: &str) -> Option<&'static str> {
         | "api-ms-win-core-errorhandling-l1-1-3.dll"
         | "api-ms-win-core-fibers-l1-1-0.dll"
         | "api-ms-win-core-fibers-l1-1-1.dll"
+        | "api-ms-win-core-fibers-l1-1-2.dll"
         | "api-ms-win-core-file-l1-1-0.dll"
         | "api-ms-win-core-file-l1-2-0.dll"
         | "api-ms-win-core-file-l1-2-1.dll"
@@ -104,6 +106,7 @@ fn redirect(dll: &str) -> Option<&'static str> {
         | "api-ms-win-core-heap-l1-2-0.dll"
         | "api-ms-win-core-heap-l2-1-0.dll"
         | "api-ms-win-core-interlocked-l1-1-0.dll"
+        | "api-ms-win-core-job-l1-1-0.dll"
         | "api-ms-win-core-interlocked-l1-2-0.dll"
         | "api-ms-win-core-libraryloader-l1-1-0.dll"
         | "api-ms-win-core-libraryloader-l1-1-1.dll"
@@ -245,6 +248,7 @@ mod tests {
         let img = crate::tests::vm(&[0xc3]).image;
         let sys = System::new(&img);
         for (family, revision) in [
+            ("fibers-l1-1", 2),
             ("file-l1-2", 2),
             ("file-l2-1", 2),
             ("libraryloader-l1-2", 2),
@@ -284,7 +288,7 @@ mod tests {
             "ext-ms-win-advapi32-missing-l1-1-0.dll",
         ] {
             assert_eq!(super::api_set_host(name), name);
-            assert!(invoke(&format!("{name}!FlsAlloc")).is_err());
+            assert_eq!(invoke(&format!("{name}!FlsAlloc")), Ok(0));
         }
     }
 }

@@ -17,14 +17,13 @@ pub(super) struct Patch {
 }
 
 impl Tessellation {
-    pub fn parse(img: &Image, ptr: u64) -> Result<Box<Self>> {
+    pub fn parse(img: &dyn Guest, ptr: u64) -> Result<Box<Self>> {
         let read = |slot| {
             let size = img.read64(ptr + slot + 8)?;
             if !(32..=1 << 20).contains(&size) {
                 return Err("invalid D3D12 patch bytecode size".to_owned());
             }
-            let off = img.offset(img.read64(ptr + slot)?, size as usize)?;
-            Ok(&img.mem[off..off + size as usize])
+            img.bytes(img.read64(ptr + slot)?, size as usize)
         };
         let hull = read(56)?;
         let domain = read(40)?;

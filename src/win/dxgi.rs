@@ -1,3 +1,6 @@
+pub(super) mod jobs;
+pub(super) mod present;
+mod private;
 use super::*;
 use std::ffi::c_void;
 
@@ -18,6 +21,7 @@ const FACTORY3: u128 = 0xbd37b895aa47ca864c7dcd4625483823;
 const FACTORY4: u128 = 0x8a16e539ca210cbf464fef361bc6ea02;
 const FACTORY5: u128 = 0x8d83f875cd84fd874dcaee657632e1f5;
 const FACTORY6: u128 = 0x171d0a0a90773cb044a9ff09c1b6694f;
+const FACTORY7: u128 = 0xa820fb7a9aeec18444da76dba4966eed;
 const ADAPTER: u128 = 0xc04d53e8989714bd4ccf12ac2411e7e1;
 const ADAPTER1: u128 = 0x051a01796808fd914626383929038f61;
 const ADAPTER2: u128 = 0xb5ace5f85fe044864b84fa0e0aa1ae0a;
@@ -47,6 +51,7 @@ unsafe extern "C" {
     fn black_catalog_open(catalog: *mut *mut c_void, count: *mut u32) -> i32;
     fn black_catalog_release(catalog: *mut c_void);
     fn black_catalog_d3d12(catalog: *mut c_void, index: u32) -> u64;
+    fn black_catalog_memory(catalog: *mut c_void, index: u32, segment: u32, out: *mut u64);
     fn black_catalog_info(catalog: *mut c_void, index: u32) -> *const Info;
     fn black_gpu_create(
         out: *mut *mut c_void,
@@ -72,7 +77,14 @@ impl Kind {
                 (self, iid),
                 (
                     Factory,
-                    FACTORY | FACTORY1 | FACTORY2 | FACTORY3 | FACTORY4 | FACTORY5 | FACTORY6
+                    FACTORY
+                        | FACTORY1
+                        | FACTORY2
+                        | FACTORY3
+                        | FACTORY4
+                        | FACTORY5
+                        | FACTORY6
+                        | FACTORY7
                 ) | (Adapter, ADAPTER | ADAPTER1 | ADAPTER2 | ADAPTER3 | ADAPTER4)
                     | (
                         Output,
@@ -84,21 +96,33 @@ impl Kind {
     fn methods(self) -> (u64, &'static [(u64, &'static str)]) {
         match self {
             Factory => (
-                30,
+                32,
                 &[
                     (7, "EnumAdapters"),
                     (8, "MakeWindowAssociation"),
                     (9, "GetWindowAssociation"),
                     (10, "CreateSwapChain"),
+                    (11, "CreateSoftwareAdapter"),
                     (12, "EnumAdapters1"),
                     (13, "IsCurrent"),
                     (14, "IsWindowedStereoEnabled"),
                     (15, "CreateSwapChainForHwnd"),
+                    (16, "CreateSwapChainForCoreWindow"),
+                    (17, "GetSharedResourceAdapterLuid"),
+                    (18, "RegisterStereoStatusWindow"),
+                    (19, "RegisterStereoStatusEvent"),
+                    (20, "UnregisterStereoStatus"),
+                    (21, "RegisterOcclusionStatusWindow"),
+                    (22, "RegisterOcclusionStatusEvent"),
+                    (23, "UnregisterOcclusionStatus"),
+                    (24, "CreateSwapChainForComposition"),
                     (25, "GetCreationFlags"),
                     (26, "EnumAdapterByLuid"),
                     (27, "EnumWarpAdapter"),
                     (28, "CheckFeatureSupport"),
                     (29, "EnumAdapterByGpuPreference"),
+                    (30, "RegisterAdaptersChangedEvent"),
+                    (31, "UnregisterAdaptersChangedEvent"),
                 ],
             ),
             Adapter => (
@@ -109,7 +133,12 @@ impl Kind {
                     (9, "CheckInterfaceSupport"),
                     (10, "GetDesc1"),
                     (11, "GetDesc2"),
+                    (12, "RegisterHardwareContentProtectionTeardownStatusEvent"),
+                    (13, "UnregisterHardwareContentProtectionTeardownStatus"),
                     (14, "QueryVideoMemoryInfo"),
+                    (15, "SetVideoMemoryReservation"),
+                    (16, "RegisterVideoMemoryBudgetChangeNotificationEvent"),
+                    (17, "UnregisterVideoMemoryBudgetChangeNotification"),
                     (18, "GetDesc3"),
                 ],
             ),
@@ -119,20 +148,36 @@ impl Kind {
                     (7, "GetDevice"),
                     (8, "Present"),
                     (9, "GetBuffer"),
+                    (10, "SetFullscreenState"),
                     (11, "GetFullscreenState"),
                     (12, "GetDesc"),
+                    (13, "ResizeBuffers"),
+                    (14, "ResizeTarget"),
+                    (15, "GetContainingOutput"),
+                    (16, "GetFrameStatistics"),
                     (17, "GetLastPresentCount"),
                     (18, "GetDesc1"),
                     (19, "GetFullscreenDesc"),
                     (20, "GetHwnd"),
+                    (21, "GetCoreWindow"),
                     (22, "Present1"),
+                    (23, "IsTemporaryMonoSupported"),
+                    (24, "GetRestrictToOutput"),
+                    (25, "SetBackgroundColor"),
+                    (26, "GetBackgroundColor"),
+                    (27, "SetRotation"),
+                    (28, "GetRotation"),
+                    (29, "SetSourceSize"),
                     (30, "GetSourceSize"),
                     (31, "SetMaximumFrameLatency"),
                     (32, "GetMaximumFrameLatency"),
                     (33, "GetFrameLatencyWaitableObject"),
+                    (34, "SetMatrixTransform"),
+                    (35, "GetMatrixTransform"),
                     (36, "GetCurrentBackBufferIndex"),
                     (37, "CheckColorSpaceSupport"),
                     (38, "SetColorSpace1"),
+                    (39, "ResizeBuffers1"),
                     (40, "SetHDRMetaData"),
                 ],
             ),
@@ -141,10 +186,24 @@ impl Kind {
                 &[
                     (7, "GetDesc"),
                     (8, "GetDisplayModeList"),
+                    (9, "FindClosestMatchingMode"),
+                    (10, "WaitForVBlank"),
+                    (11, "TakeOwnership"),
+                    (12, "ReleaseOwnership"),
+                    (13, "GetGammaControlCapabilities"),
+                    (14, "SetGammaControl"),
+                    (15, "GetGammaControl"),
+                    (16, "SetDisplaySurface"),
+                    (17, "GetDisplaySurfaceData"),
+                    (18, "GetFrameStatistics"),
                     (19, "GetDisplayModeList1"),
+                    (20, "FindClosestMatchingMode1"),
+                    (21, "GetDisplaySurfaceData1"),
+                    (22, "DuplicateOutput"),
                     (23, "SupportsOverlays"),
                     (24, "CheckOverlaySupport"),
                     (25, "CheckOverlayColorSpaceSupport"),
+                    (26, "DuplicateOutput1"),
                     (27, "GetDesc1"),
                     (28, "CheckHardwareCompositionSupport"),
                 ],
@@ -159,13 +218,32 @@ struct Object {
     refs: u32,
 }
 
+/// Calls on factories and adapters that no device takes part in. Programs make
+/// them every frame, and they should not wait for one.
+fn deviceless(method: &str) -> bool {
+    matches!(
+        method,
+        "IsCurrent" | "QueryVideoMemoryInfo" | "SetVideoMemoryReservation"
+    )
+}
+
 #[derive(Default)]
 pub(super) struct Catalog {
+    pub(super) parallel: bool,
+    // The running thread keeps the world lock, so it must not wait for others.
+    pub(super) held: bool,
+    pub(super) gate: std::sync::Arc<crate::vm::gate::Gate>,
+    pub(super) devices: [jobs::Lane; 2],
+    pub(super) drafts: d3d12::Drafts,
     raw: *mut c_void,
     count: u32,
     shared_limit: u64,
     tables: [u64; 4],
     association: u64,
+    next_cookie: u32,
+    subscriptions: BTreeMap<u32, (usize, &'static str)>,
+    reservations: BTreeMap<(usize, u32), u64>,
+    private: BTreeMap<u64, BTreeMap<u128, private::Value>>,
     // Slot 0 holds the factory, 1 the virtual output, 2 the swap chain, then one object per adapter.
     objects: Vec<Object>,
 }
@@ -173,6 +251,29 @@ pub(super) struct Catalog {
 impl Drop for Catalog {
     fn drop(&mut self) {
         unsafe { black_catalog_release(self.raw) }
+    }
+}
+
+/// The share of system memory that an integrated adapter offers. Half of the
+/// physical memory, as on Windows, unless other programs already hold it.
+/// Graphics pages stay resident, so the program needs part of the rest.
+fn shared_memory((total, available): (u64, u64)) -> u64 {
+    let half = total / 2;
+    if available == 0 {
+        half
+    } else {
+        half.min(available / 8 * 5)
+    }
+}
+
+/// The budget falls below the usage when the system runs short of memory,
+/// which tells the program to release some.
+fn live_budget((total, available): (u64, u64), usage: u64) -> u64 {
+    let headroom = total / 16;
+    if available < headroom {
+        usage.saturating_sub(headroom - available)
+    } else {
+        usage.saturating_add(available - headroom)
     }
 }
 
@@ -184,7 +285,7 @@ impl Catalog {
                 return Err(format!("Vulkan adapter enumeration returned {rc}"));
             }
             // Vulkan can expose several heaps backed by the same physical RAM.
-            self.shared_limit = super::memory::physical_limit() / 2;
+            self.shared_limit = shared_memory(super::memory::host_memory());
             self.objects
                 .resize(self.count as usize + FIRST_ADAPTER, Object::default());
         }
@@ -209,6 +310,12 @@ impl Catalog {
             );
         }
         Ok(())
+    }
+    pub(super) fn swap_handle(&self) -> u64 {
+        self.objects
+            .get(2)
+            .filter(|o| o.refs > 0)
+            .map_or(0, |o| o.address)
     }
     fn lookup(&self, ptr: u64) -> Option<usize> {
         self.objects
@@ -281,6 +388,24 @@ impl Catalog {
         }
         self.objects[slot].refs = next;
         Ok(next as u64)
+    }
+    fn budget(&self, slot: usize, segment: u32) -> Result<(u64, u64)> {
+        let index = (slot - FIRST_ADAPTER) as u32;
+        let info =
+            unsafe { black_catalog_info(self.raw, index).as_ref() }.ok_or("invalid adapter")?;
+        let mut bytes = [0; 2];
+        unsafe { black_catalog_memory(self.raw, index, segment, bytes.as_mut_ptr()) };
+        let [mut budget, usage] = bytes;
+        if info.dedicated == 0 || segment != 0 {
+            budget = budget.min(self.shared_limit);
+            // Shared allocations compete for system RAM. Available memory
+            // excludes pages we already own, but DXGI budgets include them.
+            let host = super::memory::host_memory();
+            if host.1 != 0 {
+                budget = budget.min(live_budget(host, usage));
+            }
+        }
+        Ok((budget, usage))
     }
     fn describe(&self, image: &mut Image, slot: usize, out: u64, length: usize) -> Result<u64> {
         if out == 0 {
@@ -368,14 +493,18 @@ fn modes(
     }
     let p = image.writable(n, 4)?;
     let capacity = u32::from_le_bytes(image.mem[p..p + 4].try_into().unwrap());
-    let supported = matches!(format, 28 | 29);
-    put(&mut image.mem, p, u32::from(supported));
+    let supported = matches!(format, 28 | 29 | 87 | 91);
+    put(&mut image.mem[p..p + 4], 0, u32::from(supported));
     if out == 0 || !supported {
         return Ok(0);
     }
     if capacity == 0 {
         return Ok(MORE_DATA);
     }
+    write_mode(image, out, format, extended)
+}
+
+fn write_mode(image: &mut Image, out: u64, format: u32, extended: bool) -> Result<u64> {
     let bytes = descriptor(image, out, if extended { 32 } else { 28 })?;
     put(bytes, 0, DESKTOP_MODE.width);
     put(bytes, 4, DESKTOP_MODE.height);
@@ -418,15 +547,14 @@ impl System {
                 (0, "QueryInterface"),
                 (1, "AddRef"),
                 (2, "Release"),
+                (3, "SetPrivateData"),
+                (4, "SetPrivateDataInterface"),
+                (5, "GetPrivateData"),
                 (6, "GetParent"),
             ];
             let (slots, methods) = kind.methods();
             table = self.alloc(image, slots * 8)?;
             let module = self.module("dxgi.dll").ok_or("DXGI module missing")?;
-            let unused = self.resolve(image, module, "Unsupported".to_owned())?;
-            for slot in 0..slots {
-                image.put64(table + slot * 8, unused)?;
-            }
             for &(index, method) in common.iter().chain(methods) {
                 let address = self.resolve(image, module, method.to_owned())?;
                 image.put64(table + index * 8, address)?;
@@ -444,6 +572,18 @@ impl System {
     }
 
     pub(super) fn dxgi_call(&mut self, method: &str, cpu: &Cpu, image: &mut Image) -> Result<u64> {
+        if !deviceless(method) {
+            self.reclaim11()?;
+            self.reclaim12()?;
+            let twelve = self.swap_device12(method, cpu);
+            self.join_graphics(twelve)?;
+            if twelve && self.gpu12.stops(method, cpu) {
+                self.run_queue12(image)?;
+            }
+            if !twelve {
+                self.gpu.flush_draws()?;
+            }
+        }
         let [this, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         if matches!(method, "DXGIGetDebugInterface" | "DXGIGetDebugInterface1") {
             let (iid, out) = if method == "DXGIGetDebugInterface1" {
@@ -485,6 +625,9 @@ impl System {
         let slot = self.dxgi.lookup(this).ok_or("unknown DXGI object")?;
         let kind = Catalog::kind(slot);
         match (kind, method) {
+            (_, "GetPrivateData" | "SetPrivateData" | "SetPrivateDataInterface") => {
+                self.graphics_data(method, cpu, image)
+            }
             (_, "QueryInterface" | "GetParent") => {
                 if b == 0 || c == 0 {
                     return Ok(POINTER);
@@ -515,11 +658,23 @@ impl System {
             }
             (_, "AddRef" | "Release") => {
                 let refs = self.dxgi.reference(slot, method == "AddRef")?;
-                if refs == 0 && kind == Factory {
-                    self.dxgi.association = 0;
+                let mut next = Some(slot);
+                while let Some(index) = next {
+                    if self.dxgi.objects[index].refs != 0 {
+                        break;
+                    }
+                    self.clear_graphics_data(image, self.dxgi.objects[index].address)?;
+                    self.dxgi
+                        .subscriptions
+                        .retain(|_, (slot, _)| *slot != index);
+                    self.dxgi.reservations.retain(|(slot, _), _| *slot != index);
+                    if index == 0 {
+                        self.dxgi.association = 0;
+                    }
+                    next = Catalog::parent(index);
                 }
                 if refs == 0 && kind == Swap && self.gpu12.presenting12() {
-                    self.gpu12.release_swap12()?;
+                    self.release_swap12(image)?;
                 }
                 Ok(refs)
             }
@@ -567,6 +722,18 @@ impl System {
                 }
                 self.dxgi_object(image, 2, out)
             }
+            (Swap, "GetContainingOutput") => {
+                if b == 0 {
+                    return Ok(INVALID_CALL);
+                }
+                self.dxgi_object(image, 1, b)
+            }
+            (Swap, "GetFrameStatistics") | (Output, "GetFrameStatistics") => {
+                if b == 0 {
+                    return Ok(INVALID_CALL);
+                }
+                Ok(0x887a000b) // DXGI_ERROR_FRAME_STATISTICS_DISJOINT
+            }
             (Swap, _) if self.gpu12.presenting12() => self.swap_call12(method, cpu, image),
             (Factory, "CreateSwapChainForHwnd" | "CreateSwapChain") => {
                 let modern = method == "CreateSwapChainForHwnd";
@@ -603,7 +770,7 @@ impl System {
                 self.swap_buffer(image, d)
             }
             (Swap, "Present" | "Present1") => {
-                if b as u32 > 4 || c as u32 > 1 {
+                if !present::valid(b as u32, c as u32, self.gpu.chain_flags()) {
                     return Ok(INVALID_CALL);
                 }
                 if method == "Present1"
@@ -617,7 +784,7 @@ impl System {
                 if c as u32 == 1 {
                     Ok(0)
                 } else {
-                    self.swap_present()
+                    self.swap_present(b as u32, c as u32)
                 }
             }
             (
@@ -633,6 +800,87 @@ impl System {
                 | "GetLastPresentCount"
                 | "GetSourceSize",
             ) => self.swap_info11(image, method, b, c),
+            (
+                Factory,
+                "CreateSoftwareAdapter"
+                | "CreateSwapChainForCoreWindow"
+                | "CreateSwapChainForComposition"
+                | "GetSharedResourceAdapterLuid",
+            )
+            | (Output, "DuplicateOutput" | "DuplicateOutput1") => {
+                let out = match method {
+                    "CreateSwapChainForCoreWindow" | "DuplicateOutput1" => {
+                        image.read64(cpu.gpr[4] + 48)?
+                    }
+                    "CreateSwapChainForComposition" => image.read64(cpu.gpr[4] + 40)?,
+                    _ => c,
+                };
+                if out == 0 {
+                    return Ok(INVALID_CALL);
+                }
+                image.put64(out, 0)?;
+                Ok(UNSUPPORTED)
+            }
+            (
+                Factory,
+                "RegisterAdaptersChangedEvent"
+                | "RegisterStereoStatusWindow"
+                | "RegisterStereoStatusEvent"
+                | "RegisterOcclusionStatusWindow"
+                | "RegisterOcclusionStatusEvent",
+            )
+            | (
+                Adapter,
+                "RegisterVideoMemoryBudgetChangeNotificationEvent"
+                | "RegisterHardwareContentProtectionTeardownStatusEvent",
+            ) => {
+                let window = method.ends_with("Window");
+                let out = if window { d } else { c };
+                if out == 0
+                    || (window && !self.windows.is_window(b))
+                    || (!window && !self.sync.is_event(b))
+                {
+                    return Ok(INVALID_ARG);
+                }
+                let group = match method {
+                    "RegisterAdaptersChangedEvent" => "UnregisterAdaptersChangedEvent",
+                    "RegisterStereoStatusWindow" | "RegisterStereoStatusEvent" => {
+                        "UnregisterStereoStatus"
+                    }
+                    "RegisterOcclusionStatusWindow" | "RegisterOcclusionStatusEvent" => {
+                        "UnregisterOcclusionStatus"
+                    }
+                    "RegisterVideoMemoryBudgetChangeNotificationEvent" => {
+                        "UnregisterVideoMemoryBudgetChangeNotification"
+                    }
+                    _ => "UnregisterHardwareContentProtectionTeardownStatus",
+                };
+                let Some(cookie) = self.dxgi.next_cookie.checked_add(1) else {
+                    return Ok(0x8007000e);
+                };
+                put(descriptor(image, out, 4)?, 0, cookie);
+                self.dxgi.next_cookie = cookie;
+                self.dxgi.subscriptions.insert(cookie, (slot, group));
+                Ok(0)
+            }
+            (
+                Factory,
+                "UnregisterAdaptersChangedEvent"
+                | "UnregisterStereoStatus"
+                | "UnregisterOcclusionStatus",
+            )
+            | (
+                Adapter,
+                "UnregisterVideoMemoryBudgetChangeNotification"
+                | "UnregisterHardwareContentProtectionTeardownStatus",
+            ) => {
+                let cookie = b as u32;
+                if self.dxgi.subscriptions.get(&cookie) != Some(&(slot, method)) {
+                    return Ok(INVALID_ARG);
+                }
+                self.dxgi.subscriptions.remove(&cookie);
+                Ok(0)
+            }
             (Factory, "MakeWindowAssociation") => {
                 if c as u32 & !7 != 0 || (b != 0 && !self.windows.is_window(b)) {
                     return Ok(INVALID_CALL);
@@ -654,7 +902,7 @@ impl System {
                     return Ok(INVALID_ARG);
                 }
                 let p = image.writable(c, 4)?;
-                image.mem[p..p + 4].fill(0);
+                image.mem[p..p + 4].copy_from_slice(&u32::from(present::local()).to_le_bytes());
                 Ok(0)
             }
             (Factory, "EnumWarpAdapter") => {
@@ -696,25 +944,67 @@ impl System {
                     },
                 )
             }
-            (Adapter, "QueryVideoMemoryInfo") => {
-                if b as u32 != 0 || c as u32 > 1 || d == 0 {
+            (Adapter, "QueryVideoMemoryInfo" | "SetVideoMemoryReservation") => {
+                if b as u32 != 0 || c as u32 > 1 {
                     return Ok(INVALID_ARG);
                 }
-                let info = unsafe {
-                    black_catalog_info(self.dxgi.raw, (slot - FIRST_ADAPTER) as u32).as_ref()
+                let group = c as u32;
+                let (budget, usage) = self.dxgi.budget(slot, group)?;
+                if method == "SetVideoMemoryReservation" {
+                    if d > budget {
+                        return Ok(INVALID_ARG);
+                    }
+                    self.dxgi.reservations.insert((slot, group), d);
+                    self.glance.forget(glance::Ask::Budget);
+                    return Ok(0);
                 }
-                .ok_or("invalid adapter")?;
-                let shared = info.shared.min(self.dxgi.shared_limit);
-                let budget = match (info.dedicated, c as u32) {
-                    (0, 0) => shared,
-                    (0, _) => 0,
-                    (v, 0) => v,
-                    _ => shared,
-                };
+                if d == 0 {
+                    return Ok(INVALID_ARG);
+                }
+                let current = self
+                    .dxgi
+                    .reservations
+                    .get(&(slot, group))
+                    .copied()
+                    .unwrap_or_default();
                 let data = descriptor(image, d, 32)?;
                 data[..8].copy_from_slice(&budget.to_le_bytes());
+                data[8..16].copy_from_slice(&usage.to_le_bytes());
+                data[16..24].copy_from_slice(&budget.to_le_bytes());
+                data[24..32].copy_from_slice(&current.to_le_bytes());
                 Ok(0)
             }
+            (Output, "FindClosestMatchingMode" | "FindClosestMatchingMode1") => {
+                let extended = method.ends_with('1');
+                if b == 0 || c == 0 {
+                    return Ok(INVALID_CALL);
+                }
+                let [w, h, _, _, fmt, _, _] = d3d12::words::<7>(image, b)?;
+                if (w == 0) != (h == 0) || (fmt == 0 && d == 0) {
+                    return Ok(INVALID_CALL);
+                }
+                if extended && d3d12::words::<1>(image, b + 28)?[0] != 0 {
+                    return Ok(NOT_FOUND);
+                }
+                let format = match fmt {
+                    0 => 28,
+                    28 | 29 | 87 | 91 => fmt,
+                    _ => return Ok(NOT_FOUND),
+                };
+                write_mode(image, c, format, extended)
+            }
+            (Output, "ReleaseOwnership") => Ok(0),
+            (
+                Output,
+                "WaitForVBlank"
+                | "TakeOwnership"
+                | "GetGammaControlCapabilities"
+                | "SetGammaControl"
+                | "GetGammaControl"
+                | "SetDisplaySurface"
+                | "GetDisplaySurfaceData"
+                | "GetDisplaySurfaceData1",
+            ) => Ok(UNSUPPORTED),
             (Output, "GetDesc1") => self.dxgi.describe(image, slot, b, 152),
             (Output, "SupportsOverlays") => Ok(0),
             (
@@ -747,8 +1037,19 @@ impl System {
                     method == "GetDisplayModeList1",
                 )
             }
-            (Adapter, "CheckInterfaceSupport") | (_, "Unsupported") => Ok(UNSUPPORTED),
+            (Adapter, "CheckInterfaceSupport") | (Swap, _) | (_, "Unsupported") => Ok(UNSUPPORTED),
             _ => Err(format!("unsupported DXGI call {method}")),
         }
     }
+}
+
+#[test]
+fn shared_budget_leaves_room_for_the_system() {
+    const G: u64 = 1 << 30;
+    assert_eq!(shared_memory((16 * G, 0)), 8 * G);
+    assert_eq!(shared_memory((16 * G, 15 * G)), 8 * G);
+    assert_eq!(shared_memory((16 * G, 8 * G)), 5 * G);
+    assert_eq!(live_budget((16 * G, 3 * G), 2 * G), 4 * G);
+    assert_eq!(live_budget((16 * G, G / 2), 2 * G), 2 * G - G / 2);
+    assert_eq!(live_budget((16 * G, 0), G / 2), 0);
 }

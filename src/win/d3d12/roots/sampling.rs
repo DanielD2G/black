@@ -20,6 +20,7 @@ pub(in crate::win::d3d12) enum Sample<'a> {
         handle: u64,
         serial: u64,
         format: u32,
+        mapping: u32,
     },
     Storage {
         handle: u64,
@@ -37,9 +38,11 @@ pub(in crate::win::d3d12) enum Sample<'a> {
 }
 
 mod heap;
+pub(in crate::win::d3d12) mod spirv;
 
 #[derive(PartialEq)]
 enum Source {
+    Direct(usize),
     Heap(Box<heap::Access>),
     Table {
         slot: usize,
@@ -71,10 +74,10 @@ struct Plan {
 }
 
 #[derive(Clone, Default, PartialEq)]
-pub(in crate::win::d3d12) struct SamplingPlan(Option<Rc<Plan>>);
+pub(in crate::win::d3d12) struct SamplingPlan(Option<Arc<Plan>>);
 
 pub(in crate::win::d3d12) struct Tables {
-    plan: Rc<Plan>,
+    plan: Arc<Plan>,
     heaps: [HeapKey; 2],
     data: Box<[u32]>,
 }
@@ -194,30 +197,35 @@ impl InputSignature {
                 }
             }
         }
-        if ty == 3 {
-            let first = data[4] as usize / 4;
-            for s in data[first..first + data[3] as usize * 13]
-                .as_chunks::<13>()
-                .0
-            {
-                if s[10] == reg && s[11] == space && (s[12] == 0 || s[12] == stage) {
-                    let mut desc = [0; 13];
-                    desc[..7].copy_from_slice(&s[..7]);
-                    if s[7] == 2 {
-                        desc[7..10].fill(1f32.to_bits());
-                    }
-                    if s[7] != 0 {
-                        desc[10] = 1f32.to_bits();
-                    }
-                    desc[11..].copy_from_slice(&s[8..10]);
-                    sampler(&desc)?;
-                    return Ok(Source::Static(desc));
-                }
-            }
+        if ty == 3
+            && let Some(desc) = self.static_sampler(reg, space, stage)
+        {
+            sampler(&desc)?;
+            return Ok(Source::Static(desc));
         }
         Err(format!(
             "D3D12 shader binding {number} in space {space} missing from root signature"
         ))
+    }
+
+    fn static_sampler(&self, reg: u32, space: u32, stage: u32) -> Option<[u32; 13]> {
+        let data = &self.0.words;
+        let first = data[4] as usize / 4;
+        let s = data[first..first + 13 * data[3] as usize]
+            .as_chunks::<13>()
+            .0
+            .iter()
+            .find(|s| s[10] == reg && s[11] == space && (s[12] == 0 || s[12] == stage))?;
+        let mut desc = [0; 13];
+        desc[..7].copy_from_slice(&s[..7]);
+        if s[7] == 2 {
+            desc[7..10].fill(1f32.to_bits());
+        }
+        if s[7] != 0 {
+            desc[10] = 1f32.to_bits();
+        }
+        desc[11..].copy_from_slice(&s[8..10]);
+        Some(desc)
     }
 
     pub(in crate::win::d3d12) fn sampling(
@@ -250,11 +258,20 @@ impl InputSignature {
         point: BindPoint,
         inputs: impl Iterator<Item = Result<Source>>,
     ) -> Result<SamplingPlan> {
-        let mut sources = Vec::with_capacity(inputs.size_hint().0.min(64));
+        self.collect_sources(point, inputs, 64)
+    }
+
+    fn collect_sources(
+        &self,
+        point: BindPoint,
+        inputs: impl Iterator<Item = Result<Source>>,
+        limit: usize,
+    ) -> Result<SamplingPlan> {
+        let mut sources = Vec::with_capacity(inputs.size_hint().0.min(limit));
         let mut slots = 0;
         let mut words = 0;
         for input in inputs {
-            if sources.len() >= 64 {
+            if sources.len() >= limit {
                 return Err("too many D3D12 shader bindings".into());
             }
             let source = input?;
@@ -267,12 +284,12 @@ impl InputSignature {
                     slots |= 1 << slot;
                     words += count.next_multiple_of(4);
                 }
-                Source::Heap(_) | Source::Static(_) => {}
+                Source::Direct(_) | Source::Heap(_) | Source::Static(_) => {}
             }
             sources.push(source);
         }
         Ok(SamplingPlan((!sources.is_empty()).then(|| {
-            Rc::new(Plan {
+            Arc::new(Plan {
                 sources: sources.into_boxed_slice(),
                 slots,
                 words,
@@ -282,9 +299,17 @@ impl InputSignature {
     }
 }
 
+// Keep a small set of table snapshots per command list. These are root
+// addresses only. Descriptor contents are still read at execution time.
+#[derive(Default)]
+pub(super) struct TableCache {
+    current: Option<Arc<Tables>>,
+    single: [Option<(u64, Arc<Tables>)>; 16],
+}
+
 impl Bound {
     pub(super) fn invalidate(&mut self, slot: usize) {
-        let cache = self.samples.get_mut();
+        let cache = &mut self.samples.current;
         if cache
             .as_ref()
             .is_some_and(|t| t.plan.slots & (1 << slot) != 0)
@@ -295,6 +320,31 @@ impl Bound {
 }
 
 impl Roots {
+    #[inline]
+    pub(in crate::win::d3d12) fn bind_table(
+        &mut self,
+        stage: usize,
+        slot: usize,
+        value: u64,
+    ) -> Result<()> {
+        let Some(Parameter::Table { heap, span, .. }) = self.bound[stage]
+            .as_ref()
+            .and_then(|bound| bound.layout.parameters.get(slot))
+        else {
+            return Err("Missing D3D12 root signature or invalid parameter index".into());
+        };
+        let h = self.live_heap(self.heaps[*heap as usize], *heap)?;
+        if value & GPU == 0 || !h.range(value ^ GPU, *span) {
+            return Err("D3D12 GPU descriptor table out of range".into());
+        }
+        let bound = self.bound[stage].as_mut().unwrap();
+        if bound.values[slot] != value {
+            bound.values[slot] = value;
+            bound.invalidate(slot);
+        }
+        Ok(())
+    }
+
     pub(super) fn live_heap(&self, key: HeapKey, kind: u32) -> Result<ShaderHeap> {
         let heap = self.heap(key.handle)?;
         if heap.serial != key.serial || !heap.visible || heap.kind != kind {
@@ -303,7 +353,10 @@ impl Roots {
         Ok(heap)
     }
 
-    pub(in crate::win::d3d12) fn tables(&self, plan: &SamplingPlan) -> Result<Option<Rc<Tables>>> {
+    pub(in crate::win::d3d12) fn tables(
+        &mut self,
+        plan: &SamplingPlan,
+    ) -> Result<Option<Arc<Tables>>> {
         let Some(plan) = &plan.0 else {
             return Ok(None);
         };
@@ -313,12 +366,39 @@ impl Roots {
                 BindPoint::Draw => "missing D3D12 graphics root signature",
                 BindPoint::Dispatch => "missing D3D12 compute root signature",
             })?;
-        let mut cache = bound.samples.borrow_mut();
-        if let Some(cached) = cache.as_ref()
-            && Rc::ptr_eq(&cached.plan, plan)
+        let cache = &bound.samples;
+        if let Some(cached) = cache.current.as_ref()
+            && Arc::ptr_eq(&cached.plan, plan)
         {
-            return Ok(Some(Rc::clone(cached)));
+            return Ok(Some(Arc::clone(cached)));
         }
+        let single = if plan.slots.is_power_of_two() {
+            let slot = plan.slots.trailing_zeros() as usize;
+            if matches!(
+                bound.layout.parameters.get(slot),
+                Some(Parameter::Table { .. })
+            ) {
+                let value = bound.values[slot];
+                let i = ((value / STRIDE) as usize) & 15;
+                if let Some((old, entry)) = &cache.single[i]
+                    && *old == value
+                    && Arc::ptr_eq(&entry.plan, plan)
+                {
+                    let tables = Arc::clone(entry);
+                    self.bound[plan.point as usize]
+                        .as_mut()
+                        .unwrap()
+                        .samples
+                        .current = Some(Arc::clone(&tables));
+                    return Ok(Some(tables));
+                }
+                Some((i, value))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut heaps = [HeapKey::default(); 2];
         let mut live = [None; 2];
         let mut data = Vec::with_capacity(plan.words);
@@ -365,6 +445,11 @@ impl Roots {
                     data.resize(end, 0);
                     continue;
                 }
+                Source::Direct(i) => {
+                    heaps[i] = self.heaps[i];
+                    live[i] = Some(self.live_heap(heaps[i], i as u32)?);
+                    continue;
+                }
                 Source::Heap(ref access) => {
                     let i = access.kind();
                     heaps[i] = self.heaps[i];
@@ -377,12 +462,16 @@ impl Roots {
             };
             data.extend([addr as u32, (addr >> 32) as u32]);
         }
-        let tables = Rc::new(Tables {
-            plan: Rc::clone(plan),
+        let tables = Arc::new(Tables {
+            plan: Arc::clone(plan),
             heaps,
             data: data.into_boxed_slice(),
         });
-        *cache = Some(Rc::clone(&tables));
+        let cache = &mut self.bound[plan.point as usize].as_mut().unwrap().samples;
+        if let Some((i, value)) = single {
+            cache.single[i] = Some((value, Arc::clone(&tables)));
+        }
+        cache.current = Some(Arc::clone(&tables));
         Ok(Some(tables))
     }
 }
@@ -393,36 +482,35 @@ pub(in crate::win::d3d12) struct ClearView {
     addr: u64,
     key: surfaces::Reference,
     levels: u32,
+    volume_mip: u32,
     pub(in crate::win::d3d12) desc: [u32; 4],
 }
 
-fn check_uav(img: &Image, addr: u64, resource: u64, serial: u64, levels: u32) -> Result<[u32; 4]> {
+fn check_uav(
+    img: &dyn Guest,
+    addr: u64,
+    resource: u64,
+    serial: u64,
+    levels: u32,
+) -> Result<[u32; 4]> {
     let data = words::<16>(img, addr)?;
-    if data[0] != 2
-        || !(matches!(data[4], RGBA8 | 10 | RGBA32_FLOAT)
-            || data[5] == 8 && surfaces::float_volume(data[4])
-            || data[5] == 4
-                && levels > 1
-                && data[6] < levels
-                && surfaces::float_mip_format(data[4]))
-        || img.read64(addr + 8)? != resource
-        || img.read64(addr + 56)? != serial
-    {
-        return Err("D3D12 UAV clear descriptor mismatch".into());
+    if data[0] != 2 || img.read64(addr + 8)? != resource || img.read64(addr + 56)? != serial {
+        return Err(format!(
+            "D3D12 UAV clear descriptor mismatch: resource={resource:x} serial={serial:x} found={data:x?}"
+        ));
     }
     match data[4..10] {
-        [format, 8, 0, 0, count, _] if surfaces::float_volume(format) => Ok([format, 8, 0, count]),
-        [format, 4, mip, 0, ..] if surfaces::float_mip_format(format) => Ok([format, 4, mip, 1]),
-        [format, 4, 0, 0, ..] => Ok([format, 4, 0, 1]),
-        [format, 5, 0, first, count, 0] => Ok([format, 5, first, count]),
-        _ => Err("invalid D3D12 UAV clear view".into()),
+        [format, 8, mip, first, count, _] if mip < levels => Ok([format, 8, first, count]),
+        [format, 4, mip, 0, ..] if mip < levels => Ok([format, 4, mip, 1]),
+        [format, 5, mip, first, count, 0] if mip < levels => Ok([format, 5, first, count]),
+        _ => Err(format!("invalid D3D12 UAV clear view {data:x?}")),
     }
 }
 
 impl Roots {
     pub(in crate::win::d3d12) fn clear_view(
         &self,
-        img: &Image,
+        img: &dyn Guest,
         gpu: u64,
         cpu: u64,
         key: surfaces::Reference,
@@ -440,6 +528,11 @@ impl Roots {
             addr,
             key,
             levels,
+            volume_mip: if matches!(desc[1], 5 | 8) {
+                words::<1>(img, cpu + 24)?[0]
+            } else {
+                0
+            },
             desc,
         })
     }
@@ -447,10 +540,14 @@ impl Roots {
 
 impl ClearView {
     pub(in crate::win::d3d12) fn mip(&self) -> u32 {
-        if self.desc[1] == 4 { self.desc[2] } else { 0 }
+        if self.desc[1] == 4 {
+            self.desc[2]
+        } else {
+            self.volume_mip
+        }
     }
 
-    pub(in crate::win::d3d12) fn validate(&self, roots: &Roots, img: &Image) -> Result<()> {
+    pub(in crate::win::d3d12) fn validate(&self, roots: &Roots, img: &dyn Guest) -> Result<()> {
         roots.live_heap(self.heap, 0)?;
         if check_uav(
             img,
@@ -459,6 +556,8 @@ impl ClearView {
             self.key.serial,
             self.levels,
         )? != self.desc
+            || matches!(self.desc[1], 5 | 8)
+                && words::<1>(img, self.addr + 24)?[0] != self.volume_mip
         {
             return Err("D3D12 UAV clear descriptor mismatch".into());
         }
@@ -466,11 +565,11 @@ impl ClearView {
     }
 }
 
-fn read_sample(img: &Image, addr: u64, ty: u32) -> Result<Sample<'static>> {
+fn read_sample(img: &dyn Guest, addr: u64, ty: u32) -> Result<Sample<'static>> {
     read_typed_sample(img, addr, ty, false)
 }
 
-fn read_typed_sample(img: &Image, addr: u64, ty: u32, uint4: bool) -> Result<Sample<'static>> {
+fn read_typed_sample(img: &dyn Guest, addr: u64, ty: u32, uint4: bool) -> Result<Sample<'static>> {
     let data = words::<16>(img, addr)?;
     if uint4 && (ty, data[0], data[4], data[5]) != (0, 1, RGBA32_UINT, 4) {
         return Err("expected D3D12 Texture2D<uint4> SRV".into());
@@ -517,7 +616,7 @@ fn read_typed_sample(img: &Image, addr: u64, ty: u32, uint4: bool) -> Result<Sam
                     (0, 4..=2048, 0) if stride.is_multiple_of(4) => stride,
                     _ => return Err("invalid D3D12 buffer SRV format or stride".into()),
                 };
-                if handle == 0 || serial == 0 || data[6] != 5768 || data[10] == 0 {
+                if handle == 0 || serial == 0 || data[6] != IDENTITY || data[10] == 0 {
                     return Err("invalid D3D12 buffer SRV".into());
                 }
                 return Ok(Sample::Raw(RawView::Table {
@@ -537,16 +636,19 @@ fn read_typed_sample(img: &Image, addr: u64, ty: u32, uint4: bool) -> Result<Sam
                 || !uint4 && !super::super::layout::sampled_view(format)
                 || !matches!(
                     data[5..12],
-                    [4, 5768, _, 0, 1 | u32::MAX, 0, 0] | [2 | 8, 5768, _, 0, 1 | u32::MAX, 0, _]
+                    [4, _, _, 0, 1 | u32::MAX, 0, 0] | [2 | 8, _, _, 0, 1 | u32::MAX, 0, _]
                 )
+                || data[6] >> 12 != 1
+                || (0..4).any(|i| (data[6] >> (3 * i)) & 7 > 5)
             {
-                return Err("invalid D3D12 texture shader resource".into());
+                return Err(format!("invalid D3D12 texture shader resource {data:x?}"));
             }
             Ok(Sample::Image {
                 dimension: data[5],
                 handle,
                 serial,
                 format,
+                mapping: data[6],
             })
         }
         (2, 3) => {
@@ -578,7 +680,7 @@ fn take_address(words: &mut &[u32]) -> u64 {
 }
 
 impl Source {
-    fn sample<'a>(&self, img: &Image, data: &mut &'a [u32]) -> Result<Sample<'a>> {
+    fn sample<'a>(&self, img: &dyn Guest, data: &mut &'a [u32]) -> Result<Sample<'a>> {
         Ok(match *self {
             Source::Table { ty, .. } => read_sample(img, take_address(data), ty)?,
             Source::Raw(_) => Sample::Raw(RawView::Address(take_address(data))),
@@ -592,7 +694,7 @@ impl Source {
                 Sample::Constants(values)
             }
             Source::Static(desc) => Sample::Sampler(desc),
-            Source::Heap(_) => return Err("recursive D3D12 heap index".into()),
+            Source::Direct(_) | Source::Heap(_) => return Err("recursive D3D12 heap index".into()),
         })
     }
 }
@@ -602,7 +704,7 @@ impl Tables {
     fn resolve<'a>(
         &'a self,
         roots: &Roots,
-        img: &Image,
+        img: &dyn Guest,
         bind: impl FnMut(usize, Sample<'a>) -> Result<()>,
     ) -> Result<()> {
         self.resolve_uploads(roots, img, &Uploads::default(), bind)
@@ -611,7 +713,7 @@ impl Tables {
     pub(in crate::win::d3d12) fn resolve_uploads<'a>(
         &'a self,
         roots: &Roots,
-        img: &Image,
+        img: &dyn Guest,
         uploads: &Uploads,
         mut bind: impl FnMut(usize, Sample<'a>) -> Result<()>,
     ) -> Result<()> {

@@ -42,6 +42,7 @@ fn focused_coverage_bounds_calls_invalid_paths_and_large_functions() {
 #[ignore = "requires a local PE file"]
 fn measure() {
     let mut e = Emit::default();
+    let tier2 = std::env::var("BLACK_TIER2").as_deref() == Ok("eager");
     let sites: Vec<u64> = std::env::var("BLACK_COVERAGE_AT")
         .unwrap_or_default()
         .split_whitespace()
@@ -119,13 +120,16 @@ fn measure() {
                 e.dispatch = false;
                 e.wrote = false;
                 e.words.clear();
-                e.cold.clear();
-                e.misses.clear();
+                e.faults.clear();
                 e.flag_words = None;
                 e.nzcv = None;
                 e.forwarded = None;
                 total += 1;
-                let result = if string_store(i) || crate::vm::strings::compare(i) {
+                let result = if tier2 {
+                    crate::jit2::supports(i)
+                        .then_some(false)
+                        .ok_or_else(|| "tier 1".into())
+                } else if string_store(i) || crate::vm::strings::compare(i) {
                     Err("string dispatcher".into())
                 } else {
                     let start = (i.ip() - image.base) as usize;
@@ -171,7 +175,7 @@ fn measure() {
         println!(
             "file={} emit={ok}/{total} ranges={all}/{functions} invalid={invalid} gaps={:?}",
             path.display(),
-            &gaps[..gaps.len().min(10)]
+            &gaps[..gaps.len().min(if tier2 { 20 } else { 10 })]
         );
         for line in details {
             println!("{line}");

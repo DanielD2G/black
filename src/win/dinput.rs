@@ -330,6 +330,10 @@ impl System {
             return self.di_create(img, d, wide, Creation::Direct);
         }
         let op = op.strip_prefix("DI::").ok_or(UNSUPPORTED)?;
+        #[cfg(target_os = "android")]
+        if matches!(op, "Poll" | "GetDeviceState" | "Acquire" | "EnumDevices") {
+            self.poll_local_pad();
+        }
         let base = a & !8;
         let wide = a != base;
         let obj = self.input.direct.objects.get_mut(&base).ok_or(POINTER)?;

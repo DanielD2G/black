@@ -31,19 +31,16 @@ fn split_forward(target: &str) -> Option<(String, String)> {
     Some((dll, symbol))
 }
 
-fn bind_slot(
-    mem: &mut [u8],
+pub(super) fn bind_slot(
+    mem: &mut crate::pe::arena::Arena,
     iat: &[usize],
-    redirects: &mut Vec<u64>,
+    redirects: &mut super::Redirects,
     index: usize,
     target: u64,
 ) -> Result<()> {
     let slot = *iat.get(index).ok_or("missing DLL import slot")?;
     // Guest code may already have copied the unresolved IAT pointer to a register.
-    if redirects.len() <= index {
-        redirects.resize(iat.len(), 0);
-    }
-    redirects[index] = target;
+    redirects.bind(iat.len(), index, target);
     mem[slot..slot + 8].copy_from_slice(&target.to_le_bytes());
     Ok(())
 }
@@ -161,7 +158,7 @@ impl System {
                     {
                         return Ok(None);
                     }
-                    let address = self.resolve(image, handle, pair.1)?;
+                    let address = self.public_proc(image, handle, pair.1)?;
                     return Ok((address != 0).then_some((address, dependencies)));
                 }
             } else {
@@ -171,18 +168,19 @@ impl System {
         }
     }
 
-    fn forward_library(
+    pub(super) fn forward_library(
         &mut self,
         image: &Image,
         staged: &mut Vec<Load>,
         dll: &str,
     ) -> Result<Option<usize>> {
-        if let Some(index) = staged.iter().position(|l| l.name == dll) {
+        let Some((name, path)) = local_name(dll) else {
+            return Ok(None);
+        };
+        if let Some(index) = staged.iter().position(|l| l.name == name) {
             return Ok(Some(index));
         }
-        if let Some((name, path)) = local_name(dll)
-            && self.prepare_library(image, staged, name, path)?
-        {
+        if self.prepare_library(image, staged, name, path)? {
             return Ok(Some(staged.len() - 1));
         }
         Ok(None)

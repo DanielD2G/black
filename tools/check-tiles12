@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Check D3D12 attachment operations and pixels on ARM64 Mac, one switch at a time.
+
+Build with tools/build-probe tiles12-copy tiles12-stencil tiles12-scope tiles12-resolve tiles12-read tiles12-read-lab.
+Set BLACK_VULKAN_LEGACY=1 to exercise VkRenderPass instead of dynamic rendering.
+"""
+
+import argparse
+import os
+from pathlib import Path
+import runpy
+import statistics
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = ROOT / "target"
+PROBES = runpy.run_path(str(ROOT / "tools/probe-suite.py"))["PROBES"]
+RETURNS = {k: v for group in PROBES.values() for k, v in group.items() if k.startswith("tiles12-")}
+FIELDS = ("passes", "reopens", "loads", "clears", "stores", "resolves")
+# The last counter includes transfer resolves. Check in-pass resolves separately.
+CASES = {
+    "copy": ("COPY", (2, 2, 2, 2, 4, 0), (1, 0, 0, 2, 2, 0)),
+    "stencil": ("DEPTH", (2, 2, 2, 2, 4, 0), (2, 2, 1, 3, 3, 0)),
+    "scope": ("SCOPE", (4, 5, 4, 4, 8, 0), (3, 2, 2, 4, 5, 0)),
+    "resolve": ("RESOLVE", (2, 2, 2, 2, 5, 3), (2, 2, 2, 2, 6, 3)),
+    "read": ("READ", None, None),  # Same eight frames with per-pixel readback instead of Present.
+    "read-lab": ("READ", (3, 1, 2, 1, 3, 0), (2, 0, 0, 2, 2, 0)),
+}
+
+
+def rows(log, tag):
+    prefix = f"compat {tag} "
+    return [{k: int(v) for k, v in (item.split("=") for item in line.split()[2:])}
+            for line in log.splitlines() if line.startswith(prefix)]
+
+
+def run(black, case, enabled):
+    name = "tiles12-" + case
+    flag, off, on = CASES[case]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_") or k.startswith("BLACK_VULKAN_")}
+    env.update(BLACK_GPU_STATS="1", BLACK_OFFSCREEN="1", BLACK_LOAD_STATS="1")
+    env[f"BLACK_TILE_{flag}12"] = str(enabled)
+    proc = subprocess.run([black, TARGET / f"{name}.exe"], cwd=ROOT, env=env,
+                          capture_output=True, text=True, timeout=60)
+    log = proc.stderr + proc.stdout
+    if (proc.returncode or f"returned {RETURNS[name]}" not in proc.stdout.splitlines()
+            or any(t in log for t in ("VUID-", "Validation Error", "Validation Warning"))):
+        raise SystemExit(log + f"{name} failed")
+    if not off:
+        return [], None
+    frames = rows(log, "gpu_time")
+    passes = rows(log, "gpu_pass")
+    if len(frames) != (8 if case == "read-lab" else 1) or len(passes) != sum(f["passes"] for f in frames):
+        raise SystemExit(log + f"Missing frame or pass reports for {name}")
+    # A transient depth view is optional. With the original view the
+    # second pass reopens both attachments, keeping three distinct targets.
+    if case == "scope" and enabled and frames[0]["targets"] == 3:
+        on = (3, 3, 2, 4, 5, 0)
+    for i, f in enumerate(frames, 1):
+        expected = on if enabled else off
+        # Once the legacy framebuffer is cached the original clear opens its own pass.
+        if i > 1 and not enabled and env.get("BLACK_VULKAN_LEGACY") == "1":
+            expected = (4, 2, 2, 2, 4, 0)
+        ops = tuple(f[k] for k in FIELDS)
+        group = [p for p in passes if p["frame"] == i]
+        inline = sum(p["resolves"] for p in group)
+        if (f["frame"] != i or not f["valid"] or f["dropped"] or ops != expected
+                or len(group) != expected[0] or inline != (1 + enabled if case == "resolve" else 0)):
+            raise SystemExit(log + f"{name} enabled={enabled} expected {FIELDS}={expected}")
+    return [f["gpu_ns"] for f in frames], tuple(frames[0][k] for k in FIELDS)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--black", type=Path, default=TARGET / "mac/release/black")
+    parser.add_argument("--pairs", type=int, default=1)
+    args = parser.parse_args()
+    if args.pairs < 1:
+        parser.error("--pairs must be positive")
+    print("first frame", *FIELDS, "in_pass_resolves")
+    for case, (flag, _, _) in CASES.items():
+        first = [[], []]
+        warm = [[], []]
+        observed = [None, None]
+        for i in range(args.pairs):
+            for enabled in (i % 2, 1 - i % 2):
+                times, observed[enabled] = run(args.black.resolve(), case, enabled)
+                if times:
+                    first[enabled].append(times[0])
+                    warm[enabled].extend(times[1:])
+        for enabled, ops in enumerate(observed):
+            print(f"tiles12-{case} BLACK_TILE_{flag}12={enabled} returned={RETURNS['tiles12-' + case]}", end="")
+            if ops:
+                print(" ops=", (*ops, 1 + enabled if case == "resolve" else 0),
+                      f"first_gpu_ns={statistics.median(first[enabled])}", end="")
+            if warm[enabled]:
+                print(f" warm_gpu_ns={statistics.median(warm[enabled])}", end="")
+            print()
+
+
+if __name__ == "__main__":
+    main()

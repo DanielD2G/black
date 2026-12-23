@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Paired Mac non-regression gate against the same runtime with tier two disabled.
+
+Only measurements of prebuilt binaries taken under quiet decide performance.
+Pass their raw reports via --quiet-results. A regression requires BOTH a median
+paired time ratio > 1.03 and a 95% interval entirely above 1.00. The 200-entry
+limit and correctness checks are unconditional, including exploratory runs.
+"""
+import argparse
+import json
+import os
+from math import comb
+from pathlib import Path
+from statistics import median
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+SUITES = {
+    "core": [],
+    "gpu": ["--gpu"],
+    "msaa": ["--gpu", "msaa"],
+    "draw": ["--draw12"],
+    "mixed": ["--draw12", "--mixed-pages"],
+    "locks": ["--locks"],
+    "contention": ["--contention"],
+}
+
+
+def times(group, report):
+    # Use time per unit of work, so smaller always wins. The graphics
+    # benchmarks also verify the captured pixels before accepting a sample.
+    if group in ("draw", "mixed"):
+        return {group: 1000 / report["fps"]}
+    if group == "locks":
+        return {"locks/" + k: median(v["black_ns"]) for k, v in report.items()}
+    rows = report["workloads"]
+    if group == "contention":
+        return {f"{name}/{case}": row["black"][case + "_ns"]
+                for name, row in rows.items() for case in ("solo", "mixed")}
+    key = "black_ns" if group == "core" else "frame_ms"
+    return {k: v[key] for k, v in rows.items()}
+
+
+def paired_times(group, samples):
+    labels = None
+    paired = []
+    for pair in samples:
+        costs = []
+        for report in pair:
+            signature = {k: v.get("hash", v.get("exe_sha256"))
+                         for k, v in report.get("workloads", {}).items()}
+            if labels is not None and signature != labels:
+                raise ValueError(f"{group} workload or checksum changed")
+            labels = signature
+            costs.append(times(group, report))
+        default, baseline = costs
+        if not default or default.keys() != baseline.keys():
+            raise ValueError(f"{group} incomplete results")
+        paired.append({k: default[k] / baseline[k] for k in default})
+    return {k: [p[k] for p in paired] for k in paired[0]}
+
+
+def compare(group, samples):
+    return {k: median(xs) for k, xs in paired_times(group, samples).items()}
+
+
+def interval(ratios):
+    # Exact two-sided sign interval for the population median. One pair
+    # supplies one observation, even if the sampler batched many frames.
+    values = sorted(ratios)
+    n = len(values)
+    if n < 6:
+        raise ValueError("a finite 95% sign interval requires at least six pairs")
+    tail = rank = 0
+    while 40 * (tail + comb(n, rank)) <= 2**n:
+        tail += comb(n, rank)
+        rank += 1
+    return values[rank - 1], values[-rank]
+
+
+def regression(ratios):
+    return median(ratios) > 1.03 and interval(ratios)[0] > 1.0
+
+
+def peak_entries(report):
+    warm = report["transitions"][report["warmup"]:]
+    if len(warm) != report["frames"]:
+        raise ValueError("missing steady-state draw12 counters")
+    return max(row["n1"] + row["n2"] for row in warm)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pairs", type=int, default=7)
+    parser.add_argument("--black", type=Path, help="already built release Vulkan runtime")
+    parser.add_argument("--save", type=Path, help="save raw bench-core reports here")
+    parser.add_argument("--quiet-results", type=Path,
+                        help="evaluate prebuilt quiet runs in --save format without running builds")
+    args = parser.parse_args()
+    if args.quiet_results and (args.save or args.black or args.pairs < 6):
+        parser.error("--quiet-results needs at least six pairs and excludes --save and --black")
+    if not args.quiet_results:
+        print("Exploratory timings only. Use --quiet-results for the performance gate.")
+    if args.pairs < 1:
+        parser.error("positive number of pairs required")
+    if args.save:
+        args.save.mkdir(parents=True, exist_ok=True)
+    if not args.quiet_results and not args.black:
+        subprocess.run(["tools/mac-build"], cwd=ROOT, check=True)
+        args.black = ROOT / "target/mac/release/black"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+    failures = []
+    for group, flags in SUITES.items():
+        cmd = ["tools/bench-core", "--json", *flags]
+        if group != "core" and not args.quiet_results:
+            cmd.extend(["--black", str(args.black.resolve())])
+            if "--draw12" not in flags:
+                cmd.extend(["--pairs", "1"])
+            else:
+                cmd.append("--stats")
+        samples = []
+        for i in range(args.pairs):
+            pair = [None, None]
+            for side in (i % 2, 1 - i % 2):
+                tag = "tier1" if side else "default"
+                filename = f"{group}-{i}-{tag}.json"
+                if args.quiet_results:
+                    raw = (args.quiet_results / filename).read_bytes()
+                else:
+                    mode = dict(env, BLACK_TIER2="0") if side else env
+                    raw = subprocess.check_output(cmd, cwd=ROOT, env=mode)
+                    if args.save:
+                        (args.save / filename).write_bytes(raw)
+                pair[side] = json.loads(raw)
+            samples.append(pair)
+        if group in ("draw", "mixed"):
+            peak = max(peak_entries(default) for default, _ in samples)
+            print(f"{group:28} peak entries/frame {peak}", flush=True)
+            if peak > 200:
+                failures.append(group + "/entries")
+        for name, ratios in paired_times(group, samples).items():
+            band = ""
+            if args.quiet_results:
+                lo, hi = interval(ratios)
+                band = f"  95% [{lo:.5f}, {hi:.5f}]"
+            print(f"{name:28} default/tier1 time {median(ratios):.5f}{band}", flush=True)
+            if args.quiet_results and regression(ratios):
+                failures.append(name)
+    if failures:
+        raise SystemExit("Regressions: " + ", ".join(failures))
+
+
+if __name__ == "__main__":
+    main()

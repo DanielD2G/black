@@ -91,7 +91,7 @@ impl Emit {
         for half in 0..size as u32 / 16 {
             self.vload(i, rhs - 1, 0, half, size)?;
             if i.op_kind(rhs) == Op::Memory {
-                self.emit(0x3dc001a1 | (half << 10));
+                self.load_half(size, half, 1);
             } else {
                 self.vload(i, rhs, 1, half, size)?;
             }

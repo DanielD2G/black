@@ -93,7 +93,7 @@ fn crt_directories_respect_the_current_directory_and_quota() {
     assert_eq!(g.call("_wrmdir", &[dot]), FAILED);
     assert_eq!(get32(&g.image, errno), Ok(13));
     for i in g.sys.directories.len()..1024 {
-        g.sys.directories.insert(format!(r"c:\d{i}"));
+        std::sync::Arc::make_mut(&mut g.sys.directories).insert(format!(r"c:\d{i}"));
     }
     assert_eq!(g.call("_wmkdir", &[next]), FAILED);
     assert_eq!(get32(&g.image, errno), Ok(28));

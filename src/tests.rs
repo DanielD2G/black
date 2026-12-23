@@ -144,7 +144,12 @@ fn div_and_multiply() {
 
 #[test]
 fn traps_are_precise() {
-    for addr in [0, BASE - 1, BASE + 8192 + (16 << 20) - 7, u64::MAX] {
+    for addr in [
+        0,
+        BASE - 1,
+        BASE + (8192u64 + (16 << 20)).next_multiple_of(crate::pe::arena::page_size() as u64) - 7,
+        u64::MAX,
+    ] {
         let mut v = vm(&[0x90, 0x48, 0x8b, 0x03, 0xc3]);
         v.cpu.gpr[3] = addr;
         assert!(v.run().unwrap_err().contains("memory access"));
@@ -219,13 +224,19 @@ fn published_continuations_recheck_guest_bytes() {
     for code in [patched_by_call, patched_by_stos] {
         let run = |pack| {
             let mut v = vm(code);
+            v.tier2 = None; // Baseline batches publish a speculative continuation.
             v.pages.pack = pack;
             v.cpu.gpr[7] = v.image.entry + 10;
             assert_eq!(v.run(), Ok(23));
             v
         };
         let (single, batch) = (run(false), run(true));
-        assert_eq!(batch.compiled, single.compiled + 1);
+        // Dynamic REP is now emitted together with its continuation. Its
+        // slow exit must still discard those stale instructions after STOS.
+        assert_eq!(
+            batch.compiled,
+            single.compiled + u64::from(code == patched_by_call)
+        );
         assert_eq!(batch.blocks, single.blocks);
         assert_eq!(batch.cpu, single.cpu);
         assert_eq!(batch.image.mem, single.image.mem);
@@ -248,93 +259,91 @@ fn self_modifying_code_retranslates() {
     assert_eq!(v.run(), Ok(2))
 }
 
-#[test]
-fn sparse_guard_rechecks_mapping_after_collision_and_removal() {
-    let mut v = vm(&[0x90, 0x48, 0x8b, 0x03, 0xc3]);
-    let offset = v.image.mem.len();
-    let start = 0x6f40_0000_0000;
-    v.image.mem.resize(offset + 257 * 4096, 0);
-    let window = |i: usize| crate::pe::Window {
-        start: start + i as u64 * 65536,
-        size: 4096,
-        offset: offset + i * 4096,
-        protection: 4,
-    };
-    v.image.windows.push(window(0));
-    v.image.put64(start, 17).unwrap();
-    v.cpu.gpr[3] = start;
-    assert_eq!(v.run(), Ok(17));
-    v.image.windows.extend((1..256).map(window));
-    v.image.windows.push(crate::pe::Window {
-        start: start + 4096,
-        protection: 2,
-        ..window(256)
+pub(crate) fn map(image: &mut Image, start: u64, size: u64, protection: u64) -> usize {
+    let offset = image.mem.offset(start);
+    image.protect_pages(start, start + size, protection);
+    image.windows.push(crate::pe::Window {
+        start,
+        size,
+        offset,
+        protection,
     });
-    v.image.windows[0].offset = offset + 4096;
-    v.image.windows[1].offset = offset;
-    v.image.put64(start, 42).unwrap();
-    assert_eq!(v.run(), Ok(42));
-    v.image.windows.remove(0);
-    assert!(v.run().unwrap_err().contains("memory access"));
-    assert_eq!(v.cpu.fault, start);
-    assert_eq!(v.cpu.completed, 1);
-    assert_eq!(v.compiled, 1);
+    offset
 }
 
 #[test]
-fn sparse_guard_checks_width_and_permissions_on_every_access() {
+fn sparse_page_rechecks_mapping_after_replacement_and_removal() {
+    let mut v = vm(&[0x90, 0x48, 0x8b, 0x03, 0xc3]);
+    let start = 0x6_4000_0000;
+    map(&mut v.image, start, 4096, 4);
+    v.image.put64(start, 17).unwrap();
+    v.cpu.gpr[3] = start;
+    assert_eq!(v.run(), Ok(17));
+    for i in 1..257 {
+        map(&mut v.image, start + i * 65536, 4096, 4);
+    }
+    v.image.unmap_pages(start, 4096);
+    v.image.windows.remove(0);
+    map(&mut v.image, start, 4096, 4);
+    assert_eq!(v.image.read64(start), Ok(0));
+    v.image.put64(start, 42).unwrap();
+    assert_eq!(v.run(), Ok(42));
+    v.image.unmap_pages(start, 4096);
+    v.image.windows.pop();
+    assert!(v.run().unwrap_err().contains("memory access"));
+    assert_eq!(v.cpu.fault, start);
+    assert_eq!(v.cpu.completed, 1);
+    // A signal retry can compile the faulting instruction in tier one.
+    assert_eq!(
+        v.compiled,
+        1 + u64::from(v.tier2.as_ref().is_some_and(|flow| flow.is_eager()))
+    );
+}
+
+#[test]
+fn sparse_page_checks_width_and_permissions_on_every_access() {
     for protection in [1, 2, 4, 0x20, 0x40] {
         for write in [false, true] {
             let mut v = vm(&[0x48, if write { 0x89 } else { 0x8b }, 0x03, 0xc3]);
-            let offset = v.image.mem.len();
-            let page = 0x6f40_0010_0000;
-            v.image.mem.resize(offset + 3 * 4096, 0);
-            v.image.windows.push(crate::pe::Window {
-                start: page - 4096,
-                size: 8192,
-                offset,
-                protection: 4,
-            });
-            v.image.windows.push(crate::pe::Window {
-                start: page + 4096,
-                size: 4096,
-                offset: offset + 8192,
-                protection: 4,
-            });
+            let end = 0x6_4010_0000;
+            map(&mut v.image, end - 8192, 8192, 4);
             v.cpu.gpr[0] = 17;
-            v.cpu.gpr[3] = page - 4;
+            v.cpu.gpr[3] = end - 4096 - 4;
             assert!(v.run().is_ok());
             v.image.windows[0].protection = protection;
+            v.image.protect_pages(end - 8192, end, protection);
             v.cpu.gpr[0] = 42;
-            v.cpu.gpr[3] = page + 4088;
+            v.cpu.gpr[3] = end - 8;
             let ok = protection != 1 && (!write || matches!(protection, 4 | 0x40));
             assert_eq!(v.run().is_ok(), ok);
-            assert_eq!(v.image.mem[offset + 8184], if ok && write { 42 } else { 0 });
             if ok {
                 v.cpu.gpr[3] += 1;
                 assert!(v.run().unwrap_err().contains("memory access"));
             }
             assert_eq!(v.cpu.fault, v.cpu.gpr[3]);
-            assert_eq!(v.compiled, 1 + u64::from(write && protection == 0x40));
+            v.image.protect_pages(end - 8192, end, 4);
+            assert_eq!(
+                v.image.mem[v.image.mem.offset(end - 8)],
+                if ok && write { 42 } else { 0 }
+            );
+            // A signal retry can compile the faulting instruction in tier one.
+            assert_eq!(
+                v.compiled,
+                1 + u64::from(v.tier2.as_ref().is_some_and(|flow| flow.is_eager()))
+            );
         }
     }
 }
 
 #[test]
-fn overlapping_file_windows_keep_the_first_complete_range() {
+fn adjacent_file_views_read_contiguous_bytes() {
     let mut v = vm(&[0x48, 0x8b, 0x03, 0xc3]);
-    let offset = v.image.mem.len();
-    let start = 0x6f40_0000_0000;
+    let start = 0x6_4000_0000;
     for n in 0..2 {
-        v.image.mem.resize(offset + (n + 1) * 8192, 10 + n as u8);
-        v.image.windows.push(crate::pe::Window {
-            start: start + n as u64 * 4096,
-            size: 8192,
-            offset: offset + n * 8192,
-            protection: 2,
-        });
+        let p = map(&mut v.image, start + n * 4096, 4096, 2);
+        v.image.mem[p..p + 4096].fill(10 + n as u8);
     }
-    for addr in [start + 4096, start + 8192 - 4] {
+    for addr in [start + 4096, start + 4096 - 4] {
         v.cpu.gpr[3] = addr;
         assert_eq!(v.run(), v.image.read64(addr));
     }
@@ -344,14 +353,7 @@ fn overlapping_file_windows_keep_the_first_complete_range() {
 fn sparse_window_bounds_and_permissions() {
     for (prot, ok) in [(4, true), (2, false), (0x20, false)] {
         let mut v = vm(&[0x48, 0x89, 0x03, 0x48, 0x8b, 0x03, 0xc3]);
-        let offset = v.image.mem.len();
-        v.image.mem.resize(offset + 4096, 0);
-        v.image.windows.push(crate::pe::Window {
-            start: 0x180000000,
-            size: 4096,
-            offset,
-            protection: prot,
-        });
+        map(&mut v.image, 0x180000000, 4096, prot);
         v.cpu.gpr[3] = 0x180000000;
         v.cpu.gpr[0] = 0x1234;
         if ok {

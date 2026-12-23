@@ -18,6 +18,11 @@ macro_rules! contracts {
 }
 
 contracts! {
+    "combase.dll" {
+        RoSetErrorReportingFlags =>
+            "api-ms-win-core-winrt-error-l1-1-0.dll"
+            | "api-ms-win-core-winrt-error-l1-1-1.dll";
+    }
     "kernelbase.dll" {
         FreeConsole => "api-ms-win-core-console-l1-2-0.dll";
         SetConsoleTitleW => "api-ms-win-core-console-l2-2-0.dll";
@@ -31,9 +36,6 @@ contracts! {
         GlobalAlloc => "api-ms-win-core-misc-l1-1-0.dll";
         CreatePipe => "api-ms-win-core-namedpipe-l1-2-0.dll";
         K32GetModuleBaseNameW => "api-ms-win-core-psapi-obsolete-l1-1-0.dll";
-        RoSetErrorReportingFlags =>
-            "api-ms-win-core-winrt-error-l1-1-0.dll"
-            | "api-ms-win-core-winrt-error-l1-1-1.dll";
         GetCurrentProcessId => "api-ms-win-downlevel-kernel32-l1-1-0.dll";
     }
     "kernel32.dll" {

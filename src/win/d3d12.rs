@@ -1,13 +1,39 @@
+mod arrive;
+mod batch;
+pub(crate) const VERTEX_SLOTS: usize = d3d11::STREAMS;
+mod batch_args;
+pub(crate) use batch::{Packet, Writer};
+mod recorder;
+pub(crate) use batch_args::{Outputs, TextureCopy};
+pub(crate) use recorder::Recorder;
+mod bundle;
+mod commands;
+mod convert;
+mod defer;
+mod device;
+pub(crate) mod directory;
 mod features;
 mod fence;
+mod flight;
+pub(crate) use flight::{Flight, Operation as DeviceOp};
+pub(crate) use indirect::Call as IndirectCall;
+pub(crate) use query::Call as QueryCall;
+mod guest;
+pub(super) use guest::Guest;
 mod indirect;
-mod layout;
+mod jobs;
+use jobs::Submit;
+pub(crate) mod layout;
 mod memory;
 mod pipeline;
 #[cfg(feature = "lab")]
 pub(super) use pipeline::lab;
 mod query;
+mod queue;
+mod regions;
 mod roots;
+pub(super) use roots::Drafts;
+mod stats;
 mod surfaces;
 mod swap;
 use super::*;
@@ -16,9 +42,12 @@ use std::ffi::c_void;
 unsafe extern "C" {
     fn black_gpu_destroy(gpu: *mut c_void);
     fn black_gpu_target(gpu: *mut c_void, width: u32, height: u32) -> i32;
+    fn black_gpu_release_upload12(gpu: *mut c_void, id: u32);
+    #[cfg(feature = "lab")]
     fn black_gpu_buffer_release(gpu: *mut c_void, id: u32);
     fn black_gpu_clear(gpu: *mut c_void, rgba: *const f32) -> i32;
     fn black_gpu_global_uav12(gpu: *mut c_void) -> i32;
+    fn black_resident_barrier12(gpu: *mut c_void, writes: i32, reads: i32) -> i32;
     fn black_gpu_submit12(gpu: *mut c_void, target: i32) -> i32;
     fn black_gpu_tick_hz11(gpu: *mut c_void) -> u64;
     fn black_gpu_device_status(gpu: *mut c_void) -> i32;
@@ -68,6 +97,102 @@ enum Kind {
 }
 use Kind::*;
 
+// Keep the COM table and the decoded recording operations in lockstep.
+macro_rules! list_methods {
+    ($($slot:literal => $method:ident),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u8)]
+        pub(crate) enum Method { $($method = $slot),* }
+
+        impl Method {
+            const TABLE: &'static [(u64, &'static str)] = &[$(($slot, stringify!($method))),*];
+
+            pub(crate) fn parse(name: &str) -> Option<Self> {
+                match name {
+                    $(stringify!($method) => Some(Self::$method),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+list_methods! {
+    8 => ListType,
+    9 => Close,
+    10 => ResetList,
+    11 => ClearState,
+    12 => DrawInstanced,
+    13 => DrawIndexedInstanced,
+    14 => Dispatch,
+    15 => CopyBufferRegion,
+    16 => CopyTextureRegion,
+    17 => CopyResource,
+    18 => CopyTiles,
+    19 => ResolveSubresource,
+    20 => IASetPrimitiveTopology,
+    21 => RSSetViewports,
+    22 => RSSetScissorRects,
+    23 => OMSetBlendFactor,
+    24 => OMSetStencilRef,
+    25 => SetPipelineState,
+    26 => ResourceBarrier,
+    27 => ExecuteBundle,
+    28 => SetDescriptorHeaps,
+    29 => SetComputeRootSignature,
+    30 => SetGraphicsRootSignature,
+    31 => SetComputeRootDescriptorTable,
+    32 => SetGraphicsRootDescriptorTable,
+    33 => SetComputeRoot32BitConstant,
+    34 => SetGraphicsRoot32BitConstant,
+    35 => SetComputeRoot32BitConstants,
+    36 => SetGraphicsRoot32BitConstants,
+    37 => SetComputeRootConstantBufferView,
+    38 => SetGraphicsRootConstantBufferView,
+    39 => SetComputeRootShaderResourceView,
+    40 => SetGraphicsRootShaderResourceView,
+    41 => SetComputeRootUnorderedAccessView,
+    42 => SetGraphicsRootUnorderedAccessView,
+    43 => IASetIndexBuffer,
+    44 => IASetVertexBuffers,
+    45 => SOSetTargets,
+    46 => OMSetRenderTargets,
+    47 => ClearDepthStencilView,
+    48 => ClearRenderTargetView,
+    49 => ClearUnorderedAccessViewUint,
+    50 => ClearUnorderedAccessViewFloat,
+    51 => DiscardResource,
+    52 => BeginQuery,
+    53 => EndQuery,
+    54 => ResolveQueryData,
+    55 => SetPredication,
+    56 => SetMarker,
+    57 => BeginEvent,
+    58 => EndEvent,
+    59 => ExecuteIndirect,
+    60 => AtomicCopyBufferUINT,
+    61 => AtomicCopyBufferUINT64,
+    62 => OMSetDepthBounds,
+    63 => SetSamplePositions,
+    64 => ResolveSubresourceRegion,
+    65 => SetViewInstanceMask,
+    66 => WriteBufferImmediate,
+    67 => SetProtectedResourceSession,
+    68 => BeginRenderPass,
+    69 => EndRenderPass,
+    70 => InitializeMetaCommand,
+    71 => ExecuteMetaCommand,
+    72 => BuildRaytracingAccelerationStructure,
+    73 => EmitRaytracingAccelerationStructurePostbuildInfo,
+    74 => CopyRaytracingAccelerationStructure,
+    75 => SetPipelineState1,
+    76 => DispatchRays,
+    77 => RSSetShadingRate,
+    78 => RSSetShadingRateImage,
+    79 => DispatchMesh,
+    80 => Barrier,
+}
+
 impl Kind {
     fn iid(self) -> u128 {
         match self {
@@ -92,7 +217,17 @@ impl Kind {
                         | 0x282ad7f9c64f5091412cff1738c3e585
                         | 0x3d6b0122bdc7c89a4e38b84c6fda83a7
                         | 0x7448dc505b64cf984541d3a98754318e
+                        | 0xea44eeea7264f587474c402455050859
+                        | 0x800f37a98956cf964cfae548c3827890
+                        | 0xc1e2e4cd0c16e39047698b61dd171223
                 ))
+            || (self == MemoryHeap && id == 0x6dbf7158dfd6939649e32168572f7389)
+            || (matches!(self, Resource | Target)
+                && matches!(
+                    id,
+                    0x196eb16bca3eb388416144309d5e227a | 0x95a40464d7e95aa44aebea85be36ec3b
+                ))
+            || (self == Fence && id == 0x4a0eddf4b4b5dba84ca0e22b433685fe)
             || (self == Device
                 && matches!(
                     id,
@@ -101,6 +236,11 @@ impl Kind {
                         | 0x98aac4451310c59343922bad81dadc15
                         | 0xe5a25a31983063a446f9a9eee865df17
                         | 0x5db91a190743588f4b802fea8b4f173b
+                        | 0xdca627075a02af894a1740e4c70b221b
+                        | 0x8b35b94660ddd18b4b9b68a15c014b53
+                        | 0xf301b7c7b2b15ca74f7ef9449218e6bb
+                        | 0x3cd8a1cfc2eb9ebc4f60f0324c80e962
+                        | 0x3160c089aba72bb049f9aa66517f8718
                 ))
     }
     fn supports(self, id: u128) -> bool {
@@ -118,9 +258,6 @@ impl Kind {
     fn methods(self) -> &'static [(u64, &'static str)] {
         match self {
             Device => &[
-                (3, "GetPrivateData"),
-                (4, "SetPrivateData"),
-                (5, "SetPrivateDataInterface"),
                 (7, "GetNodeCount"),
                 (8, "CreateCommandQueue"),
                 (9, "CreateCommandAllocator"),
@@ -179,96 +316,59 @@ impl Kind {
                 (62, "CreateStateObject"),
                 (63, "GetRaytracingAccelerationStructurePrebuildInfo"),
                 (64, "CheckDriverMatchingIdentifier"),
+                (65, "SetBackgroundProcessingMode"),
+                (66, "AddToStateObject"),
+                (67, "CreateProtectedResourceSession1"),
+                (68, "GetResourceAllocationInfo2"),
+                (69, "CreateCommittedResource2"),
+                (70, "CreatePlacedResource1"),
+                (71, "CreateSamplerFeedbackUnorderedAccessView"),
+                (72, "GetCopyableFootprints1"),
+                (73, "CreateShaderCacheSession"),
+                (74, "ShaderCacheControl"),
+                (75, "CreateCommandQueue1"),
+                (76, "CreateCommittedResource3"),
+                (77, "CreatePlacedResource2"),
+                (78, "CreateReservedResource2"),
             ],
             Queue => &[
+                (8, "UpdateTileMappings"),
+                (9, "CopyTileMappings"),
                 (10, "ExecuteCommandLists"),
+                (11, "SetMarker"),
+                (12, "BeginEvent"),
+                (13, "EndEvent"),
                 (14, "QueueSignal"),
                 (15, "QueueWait"),
                 (16, "GetTimestampFrequency"),
+                (17, "GetClockCalibration"),
                 (18, "QueueDesc"),
             ],
             Allocator => &[(8, "ResetAllocator")],
-            List => &[
-                (8, "ListType"),
-                (9, "Close"),
-                (10, "ResetList"),
-                (12, "DrawInstanced"),
-                (13, "DrawIndexedInstanced"),
-                (14, "Dispatch"),
-                (15, "CopyBufferRegion"),
-                (16, "CopyTextureRegion"),
-                (17, "CopyResource"),
-                (19, "ResolveSubresource"),
-                (20, "IASetPrimitiveTopology"),
-                (21, "RSSetViewports"),
-                (22, "RSSetScissorRects"),
-                (24, "OMSetStencilRef"),
-                (25, "SetPipelineState"),
-                (26, "ResourceBarrier"),
-                (28, "SetDescriptorHeaps"),
-                (29, "SetComputeRootSignature"),
-                (30, "SetGraphicsRootSignature"),
-                (31, "SetComputeRootDescriptorTable"),
-                (32, "SetGraphicsRootDescriptorTable"),
-                (33, "SetComputeRoot32BitConstant"),
-                (34, "SetGraphicsRoot32BitConstant"),
-                (35, "SetComputeRoot32BitConstants"),
-                (36, "SetGraphicsRoot32BitConstants"),
-                (37, "SetComputeRootConstantBufferView"),
-                (38, "SetGraphicsRootConstantBufferView"),
-                (39, "SetComputeRootShaderResourceView"),
-                (40, "SetGraphicsRootShaderResourceView"),
-                (41, "SetComputeRootUnorderedAccessView"),
-                (42, "SetGraphicsRootUnorderedAccessView"),
-                (43, "IASetIndexBuffer"),
-                (44, "IASetVertexBuffers"),
-                (46, "OMSetRenderTargets"),
-                (47, "ClearDepthStencilView"),
-                (48, "ClearRenderTargetView"),
-                (50, "ClearUnorderedAccessViewFloat"),
-                (52, "BeginQuery"),
-                (53, "EndQuery"),
-                (54, "ResolveQueryData"),
-                (59, "ExecuteIndirect"),
-                (60, "AtomicCopyBufferUINT"),
-                (61, "AtomicCopyBufferUINT64"),
-                (62, "OMSetDepthBounds"),
-                (63, "SetSamplePositions"),
-                (64, "ResolveSubresourceRegion"),
-                (65, "SetViewInstanceMask"),
-                (66, "WriteBufferImmediate"),
-                (67, "SetProtectedResourceSession"),
-                (68, "BeginRenderPass"),
-                (69, "EndRenderPass"),
-                (70, "InitializeMetaCommand"),
-                (71, "ExecuteMetaCommand"),
-                (72, "BuildRaytracingAccelerationStructure"),
-                (73, "EmitRaytracingAccelerationStructurePostbuildInfo"),
-                (74, "CopyRaytracingAccelerationStructure"),
-                (75, "SetPipelineState1"),
-                (76, "DispatchRays"),
+            List => Method::TABLE,
+            Heap => &[
+                (8, "GetDesc"),
+                (9, "GetCPUDescriptorHandleForHeapStart"),
+                (10, "GetGPUDescriptorHandleForHeapStart"),
             ],
-            Heap => &[(9, "GetCPUDescriptorHandleForHeapStart")],
             Fence => &[
                 (8, "GetCompletedValue"),
                 (9, "SetEventOnCompletion"),
                 (10, "FenceSignal"),
+                (11, "GetCreationFlags"),
             ],
-            Target => &[
-                (7, "GetDevice"),
-                (8, "Map"),
-                (9, "Unmap"),
-                (10, "GetDesc"),
-                (11, "GetGPUVirtualAddress"),
-            ],
-            MemoryHeap => &[(8, "GetDesc")],
+            MemoryHeap => &[(8, "GetDesc"), (9, "GetProtectedResourceSession")],
             Indirect | QueryHeap => &[],
-            Resource => &[
+            Target | Resource => &[
                 (8, "Map"),
                 (9, "Unmap"),
                 (10, "GetDesc"),
                 (11, "GetGPUVirtualAddress"),
+                (12, "WriteToSubresource"),
+                (13, "ReadFromSubresource"),
                 (14, "GetHeapProperties"),
+                (15, "GetProtectedResourceSession"),
+                (16, "GetDesc1"),
             ],
         }
     }
@@ -278,6 +378,9 @@ const OBJECT_METHODS: &[(u64, &str)] = &[
     (0, "QueryInterface"),
     (1, "AddRef"),
     (2, "Release"),
+    (3, "GetPrivateData"),
+    (4, "SetPrivateData"),
+    (5, "SetPrivateDataInterface"),
     (6, "SetName"),
 ];
 
@@ -358,15 +461,52 @@ enum Command {
     Draw(pipeline::Call),
     Dispatch(pipeline::Dispatch),
     GlobalUav,
+    Alias(Box<[Option<surfaces::Reference>; 2]>),
+    Predicate(Option<(memory::UploadSlice, bool)>),
     Clear([f32; 4]),
+    Rects(surfaces::ClearRects),
     Barrier { before: u32, after: u32 },
     Query(query::Operation),
+    Region(Box<regions::Region>),
+    Tiles(Box<memory::TileCopy>),
+    Indirect(Box<indirect::Batch>),
     Memory(memory::Operation),
     Surface(surfaces::Operation),
     Resolve(surfaces::Resolve),
 }
 
+impl Command {
+    fn name(&self) -> &'static str {
+        use surfaces::Action;
+        match self {
+            Command::Draw(_) => "step-draw",
+            Command::Dispatch(_) => "step-dispatch",
+            Command::GlobalUav => "step-uav",
+            Command::Alias(_) => "step-alias",
+            Command::Predicate(_) => "step-predicate",
+            Command::Clear(_) | Command::Rects(_) => "step-clear",
+            Command::Barrier { .. } => "step-barrier",
+            Command::Query(_) => "step-query",
+            Command::Region(_) => "step-region",
+            Command::Tiles(_) => "step-tilecopy",
+            Command::Indirect(_) => "step-indirect",
+            Command::Memory(_) => "step-memory",
+            Command::Resolve(_) => "step-resolve",
+            Command::Surface(op) => match &op.action {
+                Action::Draw(_) => "step-surface-draw",
+                Action::Clear(..) | Action::ClearDepth(..) => "step-surface-clear",
+                Action::ClearUav(..) => "step-clear-uav",
+                Action::Transition(..) => "step-transition",
+                Action::CopyImage { .. } => "step-copy-image",
+                Action::Transfer(_) => "step-transfer",
+                _ => "step-surface",
+            },
+        }
+    }
+}
+
 struct Buffer {
+    handle: u64,
     address: u64,
     size: usize,
     srv_serial: Option<u64>,
@@ -375,21 +515,24 @@ struct Buffer {
 #[derive(Default)]
 struct Uploads {
     slots: Vec<Option<Buffer>>,
-    handles: BTreeMap<u64, u32>,
-    addresses: BTreeMap<u64, u32>,
+    handles: crate::hash::Numbers<u64, u32>,
+    // Sorted. Every draw searches it, few calls change it.
+    addresses: Vec<(u64, u32)>,
     free: Vec<u32>,
     mapped: u32,
 }
 
 impl Uploads {
-    fn add(&mut self, handle: u64, buffer: Buffer, gpu: u64) {
+    fn add(&mut self, handle: u64, buffer: Buffer, gpu: u64) -> u32 {
         let id = self.free.pop().unwrap_or_else(|| {
             self.slots.push(None);
             self.slots.len() as u32
         });
         self.handles.insert(handle, id);
-        self.addresses.insert(gpu, id);
+        let at = self.addresses.partition_point(|&a| a < (gpu, id));
+        self.addresses.insert(at, (gpu, id));
         self.slots[id as usize - 1] = Some(buffer);
+        id
     }
     fn get(&self, id: u32) -> Result<&Buffer> {
         self.slots
@@ -398,26 +541,53 @@ impl Uploads {
             .ok_or_else(|| "released D3D12 upload buffer".into())
     }
     fn locate(&self, addr: u64, len: u64, align: u64) -> Option<(u32, u32)> {
-        let (&base, &id) = self.addresses.range(..=addr).next_back()?;
-        let off = addr - base;
-        let size = self.get(id).ok()?.size as u64;
-        (addr.is_multiple_of(align) && off <= size && len <= size - off).then_some((id, off as u32))
+        if !addr.is_multiple_of(align) {
+            return None;
+        }
+        let start = addr.saturating_sub(64 << 20);
+        let end = self.addresses.partition_point(|&(base, _)| base <= addr);
+        self.addresses[..end]
+            .iter()
+            .rev()
+            .take_while(|a| a.0 >= start)
+            .find_map(|&(base, id)| {
+                let off = addr - base;
+                let size = self.get(id).ok()?.size as u64;
+                (off <= size && len <= size - off).then_some((id, off as u32))
+            })
     }
 }
 #[derive(Default)]
 pub(crate) struct Graphics {
+    active: Option<flight::Shared>,
+    active_copies: Option<std::sync::Arc<roots::Copies>>,
+    submitter: Option<u32>,
+    order: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    // The value of `order` before the last look for published lists.
+    drained: u64,
+    directory: std::sync::Arc<directory::Directory>,
+    gate: std::sync::Arc<recorder::Gate>,
+    submission: std::sync::Arc<defer::Busy>,
+    groups: jobs::Groups,
+    // Here while the device is with the program, see `queue`.
+    home: Option<flight::Shared>,
+    queue: queue::Queue,
+    // What went wrong where nobody could be told.
+    failure: Option<String>,
     raw: *mut c_void,
     objects: [Object; Resource as usize + 1],
     names: BTreeMap<u64, String>,
     texture: Texture,
     state: u32,
+    removed: bool,
     memory: memory::Memory,
-    surfaces: BTreeMap<u64, surfaces::Surface>,
+    surfaces: surfaces::Surfaces,
     surface_usage: surfaces::Usage,
     uploads: Uploads,
     roots: roots::Roots,
     pipeline: pipeline::Pipeline,
     capabilities: features::Caps,
+    kit: std::sync::Arc<roots::Kit>,
     sample_queries: Vec<([u32; 4], u32)>,
     swap: swap::Chain,
     current: u64,
@@ -426,29 +596,49 @@ pub(crate) struct Graphics {
     queues: BTreeMap<u64, (Object, [u32; 4])>,
     allocators: BTreeMap<u64, Pool>,
     lists: BTreeMap<u64, CommandList>,
+    known: std::sync::Arc<recorder::Known>,
+    converter: std::sync::Arc<convert::Converter>,
     recorded_target: u64,
     commands: Vec<Command>,
     recording: bool,
     pending: bool,
+    // Recorded lists that the device has not received yet.
+    open: bool,
     buffer_only: bool,
     fences: BTreeMap<u64, Timeline>,
+    // Events that the device sets on its own, and marks for those it will reach.
+    expected: usize,
+    marks: Vec<arrive::Mark>,
     signatures: BTreeMap<u64, indirect::Signature>,
     queries: query::Queries,
     tables: [u64; Resource as usize + 1],
 }
 
+#[derive(Default)]
 struct Pool {
     kind: u32,
     refs: u32,
     generation: u64,
+    // The list that records into it as far as the device knows. Threads that
+    // record have the program's view in `bin`.
     writer: u64,
+    bin: std::sync::Arc<recorder::Bin>,
 }
 #[derive(Default)]
 struct CommandList {
+    slot: std::sync::Arc<recorder::Slot>,
+    discards: Vec<(usize, u64)>,
+    bundle: Vec<Packet>,
+    invalid: bool,
+    occlusion: Option<query::Scope>,
     kind: u32,
     refs: u32,
     allocator: u64,
     generation: u64,
+    // A closed list that is not submitted and has no commands yet.
+    draft: Option<std::sync::Arc<convert::Draft>>,
+    // Set while the closed list's commands belong to its submissions.
+    submitted: Option<queue::Shared>,
     pipeline: pipeline::Recording,
     roots: roots::Bindings,
     commands: Vec<Command>,
@@ -456,6 +646,16 @@ struct CommandList {
     #[cfg(feature = "lab")]
     storage: bool,
     recording: bool,
+}
+
+/// How far a command list has run on the device.
+#[derive(Default)]
+struct Place {
+    next: usize,
+    submitted: bool,
+    // A predicate suppresses the commands that follow.
+    skip: bool,
+    ahead: Option<pipeline::PassAhead>,
 }
 
 #[derive(Clone, Copy)]
@@ -480,16 +680,21 @@ impl ResourceArgs {
     }
 }
 struct Timeline {
+    flags: u32,
     refs: u32,
     completed: u64,
     queued: Option<u64>,
+    progress: std::sync::Arc<directory::Progress>,
     events: Vec<fence::Notification>,
 }
 
 impl Drop for Graphics {
     fn drop(&mut self) {
+        self.memory.drain_prepared(self.raw);
         self.queries.clear();
         if !self.raw.is_null() {
+            self.gate.close();
+            self.converter.close();
             unsafe { black_gpu_destroy(self.raw) }
         }
     }
@@ -503,10 +708,10 @@ fn vk(code: i32, op: &str) -> Result<()> {
     }
 }
 
-pub(super) fn words<const N: usize>(image: &Image, addr: u64) -> Result<[u32; N]> {
-    let p = image.offset(addr, N * 4)?;
+pub(super) fn words<const N: usize>(image: &dyn Guest, addr: u64) -> Result<[u32; N]> {
+    let data = image.bytes(addr, N * 4)?;
     Ok(std::array::from_fn(|i| {
-        u32::from_le_bytes(image.mem[p + i * 4..p + i * 4 + 4].try_into().unwrap())
+        u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap())
     }))
 }
 
@@ -540,68 +745,166 @@ impl Graphics {
         std::mem::swap(&mut self.recording, &mut entry.recording);
     }
 
+    // A list owns its recorded batch and bindings until Close. Swapping
+    // selects the caller's list without waiting on the submission device.
+    pub(in crate::win) fn list_call(&self, ptr: u64) -> bool {
+        ptr != 0 && (ptr == self.current || self.lists.contains_key(&ptr))
+    }
+
+    fn record_dispatch(&mut self, groups: [u32; 3]) -> Result<()> {
+        if self.lists[&self.current].kind == 3 {
+            return Err("D3D12 dispatch on copy list".into());
+        }
+        if let Some(dispatch) = self.pipeline.dispatch(&mut self.roots, groups)? {
+            self.keep_dispatch(dispatch)?;
+        }
+        Ok(())
+    }
+
+    fn keep_dispatch(&mut self, dispatch: pipeline::Dispatch) -> Result<()> {
+        #[cfg(feature = "lab")]
+        if dispatch.storage() {
+            self.lists.get_mut(&self.current).unwrap().storage = true;
+        }
+        self.record(Command::Dispatch(dispatch))
+    }
+
+    fn record_query(&mut self, call: &query::Call) -> Result<()> {
+        let list = self.lists.get_mut(&self.current).unwrap();
+        let op = self.queries.command(call, &self.memory, list)?;
+        self.record(Command::Query(op))
+    }
+
     pub(crate) fn record_command(
         &mut self,
-        method: &str,
+        method: Method,
         cpu: &Cpu,
         image: &Image,
     ) -> Result<bool> {
-        if !self.is(List, cpu.gpr[1]) {
+        if self.active.is_some() {
+            return Ok(false);
+        }
+        self.adopt(cpu.gpr[1])?;
+        let start = self.swap.meter.start();
+        let result = self.record_inner(method, cpu, image).or_else(|cause| {
+            imports::skip(&format!("D3D12 {method:?}"), cause)?;
+            Ok(true)
+        });
+        self.swap.meter.charge(start);
+        self.show(cpu.gpr[1]);
+        result
+    }
+
+    fn record_inner(&mut self, method: Method, cpu: &Cpu, image: &Image) -> Result<bool> {
+        if cpu.gpr[1] != self.current {
+            if !self.lists.contains_key(&cpu.gpr[1]) {
+                return Ok(false);
+            }
+            self.select_list(cpu.gpr[1]);
+        } else if self.current == 0 {
             return Ok(false);
         }
         let [b, c, d] = [cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
+        if self.recording
+            && self.lists.get(&self.current).is_some_and(|l| l.kind == 1)
+            && self.bundle_command(method, cpu, image)?
+        {
+            return Ok(true);
+        }
         match method {
-            "BeginQuery" | "EndQuery" | "ResolveQueryData" => {
+            // The corresponding creation calls and feature tiers reject these
+            // objects. List methods return void, so report invalid use at Close.
+            Method::InitializeMetaCommand
+            | Method::ExecuteMetaCommand
+            | Method::BuildRaytracingAccelerationStructure
+            | Method::EmitRaytracingAccelerationStructurePostbuildInfo
+            | Method::CopyRaytracingAccelerationStructure
+            | Method::SetPipelineState1
+            | Method::DispatchRays
+                if self.recording =>
+            {
+                self.lists.get_mut(&self.current).unwrap().invalid = true;
+            }
+            Method::SetPredication if self.recording => self.predicate(b, c, d as u32)?,
+            // A region can leave other tiles live. Only optimize whole attachments.
+            Method::DiscardResource
+                if self.recording
+                    && (self.surfaces.contains_key(&b)
+                        || self.is(Resource, b)
+                        || self.is(Target, b)) =>
+            {
+                if c == 0 && !self.in_pass() && !self.is(Resource, b) {
+                    let hints = &mut self.lists.get_mut(&self.current).unwrap().discards;
+                    if hints.len() < 65536 {
+                        hints.push((self.commands.len(), b));
+                    }
+                }
+            }
+            // These optional operations are stubs in vkd3d-proton's command.c.
+            Method::AtomicCopyBufferUINT
+            | Method::AtomicCopyBufferUINT64
+            | Method::SetSamplePositions
+                if self.recording => {}
+            // No advertised PSO enables depth bounds, VRS, mesh or stream output.
+            Method::OMSetDepthBounds if self.recording => {}
+            Method::ExecuteBundle if self.recording => self.execute_bundle(b)?,
+            Method::BeginQuery | Method::EndQuery | Method::ResolveQueryData => {
                 if !self.recording || self.current != cpu.gpr[1] {
                     return Err("invalid D3D12 query recording state".into());
                 }
-                let op = self.queries.command(method, image, cpu, &self.memory)?;
-                if self.lists.get(&self.current).is_none_or(|l| l.kind == 3) {
-                    return Err("unsupported D3D12 timestamp on copy list".into());
-                }
-                self.record(Command::Query(op))?;
+                self.record_query(&query::Call::load(method, image, cpu)?)?;
             }
-            "SetSamplePositions" if self.recording && b as u32 == 0 && c as u32 == 0 => {}
-            "SetProtectedResourceSession" if self.recording && b == 0 => {}
-            "SetViewInstanceMask" if self.recording && b as u32 == 1 => {}
-            "WriteBufferImmediate" if self.recording => self.write_immediate(image, cpu)?,
-            "BeginRenderPass" if self.recording => self.begin_render_pass(image, cpu)?,
-            "EndRenderPass" if self.recording => self.end_render_pass()?,
-            "SetPipelineState"
-            | "IASetPrimitiveTopology"
-            | "IASetIndexBuffer"
-            | "IASetVertexBuffers"
-            | "RSSetViewports"
-            | "RSSetScissorRects"
-            | "OMSetRenderTargets"
-            | "OMSetStencilRef"
-            | "DrawInstanced"
-            | "DrawIndexedInstanced"
-            | "ExecuteIndirect"
+            Method::SetMarker | Method::BeginEvent | Method::EndEvent if self.recording => {}
+            Method::ClearState if self.recording && !self.in_pass() => {
+                self.pipeline.clear_state(&self.roots, b)?;
+                self.roots.reset();
+            }
+            Method::RSSetShadingRate
+                if self.recording
+                    && b as u32 == 0
+                    && (c == 0 || words::<2>(image, c)? == [0; 2]) => {}
+            Method::RSSetShadingRateImage if self.recording && b == 0 => {}
+            Method::DispatchMesh if self.recording && [b, c, d].iter().any(|&n| n as u32 == 0) => {}
+            Method::Barrier if self.recording && b as u32 == 0 => {}
+            Method::SOSetTargets if self.recording && c as u32 == 0 => {}
+            Method::SetProtectedResourceSession if self.recording && b == 0 => {}
+            Method::SetViewInstanceMask if self.recording && b as u32 == 1 => {}
+            Method::WriteBufferImmediate if self.recording => self.write_immediate(image, cpu)?,
+            Method::BeginRenderPass if self.recording => self.begin_render_pass(image, cpu)?,
+            Method::EndRenderPass if self.recording => self.end_render_pass()?,
+            Method::SetPipelineState
+            | Method::IASetPrimitiveTopology
+            | Method::IASetIndexBuffer
+            | Method::IASetVertexBuffers
+            | Method::RSSetViewports
+            | Method::RSSetScissorRects
+            | Method::OMSetRenderTargets
+            | Method::OMSetStencilRef
+            | Method::OMSetBlendFactor
+            | Method::DrawInstanced
+            | Method::DrawIndexedInstanced
                 if self.recording =>
             {
                 self.graphics_command(image, cpu, method)?;
             }
-            "Dispatch" if self.recording => {
-                if self.lists[&self.current].kind == 3 {
-                    return Err("D3D12 dispatch on copy list".into());
-                }
-                if let Some(dispatch) = self
-                    .pipeline
-                    .dispatch(&self.roots, [b as u32, c as u32, d as u32])?
-                {
-                    #[cfg(feature = "lab")]
-                    if dispatch.storage() {
-                        self.lists.get_mut(&self.current).unwrap().storage = true;
-                    }
-                    self.record(Command::Dispatch(dispatch))?;
-                }
+            Method::ExecuteIndirect if self.recording => {
+                self.record_indirect(indirect::Call::load(image, cpu)?)?
             }
-            "ClearUnorderedAccessViewFloat" if self.recording => self.clear_uav(image, cpu)?,
-            "ClearDepthStencilView" if self.recording => {
-                if !(1..=3).contains(&(c as u32)) || image.read64(cpu.gpr[4] + 48)? as u32 != 0 {
-                    return Err("unsupported D3D12 depth clear flags or rectangles".into());
-                }
+            Method::Dispatch if self.recording => {
+                self.record_dispatch([b as u32, c as u32, d as u32])?
+            }
+            Method::ClearUnorderedAccessViewFloat | Method::ClearUnorderedAccessViewUint
+                if self.recording =>
+            {
+                let integer = method == Method::ClearUnorderedAccessViewUint;
+                self.clear_uav(image, cpu, integer)?
+            }
+            Method::ClearDepthStencilView if self.recording => {
+                let rects = surfaces::ClearRects::read(
+                    image,
+                    image.read64(cpu.gpr[4] + 48)? as u32,
+                    cpu.gpr[4] + 56,
+                )?;
                 let depth = f32::from_bits(cpu.ymm[3][0] as u32);
                 let (view, layers) = self.depth_range(image, b)?;
                 let stencil = if c & 2 == 0 {
@@ -609,41 +912,36 @@ impl Graphics {
                 } else {
                     image.read64(cpu.gpr[4] + 40)? as u8
                 };
-                for index in layers {
-                    let id = self.surfaces[&view.key.handle].layer_handle(index)?;
-                    let action = view.clear(c as u32, depth, stencil)?;
-                    self.record(self.surfaces[&id].operation(action))?;
-                }
+                self.record_depth_clear((view, layers), c as u32, depth, stencil, rects)?;
             }
-            "ClearRenderTargetView" if d as u32 == 0 => {
-                let ptr = self.roots.rtv(b)?;
-                let resource = image.read64(ptr)?;
-                let color = words::<4>(image, c)?.map(f32::from_bits);
-                if let Some(surface) = self.surfaces.get(&resource) {
-                    let (format, layers) = surface.rtv_layers(image, ptr)?;
-                    for layer in layers {
-                        let id = self.surfaces[&resource].layer_handle(layer)?;
-                        self.record(
-                            self.surfaces[&id].operation(surfaces::Action::Clear(format, color)),
-                        )?;
-                    }
-                } else if self.is(Target, resource) {
-                    self.record(Command::Clear(color))?;
-                } else {
-                    return Err("inactive D3D12 clear target".into());
-                }
+            Method::ClearRenderTargetView if self.recording => {
+                let rects = surfaces::ClearRects::read(image, d as u32, cpu.gpr[4] + 40)?;
+                let view = batch_args::View::load(image, b)?;
+                self.clear_color(view, words::<4>(image, c)?.map(f32::from_bits), rects)?;
             }
-            "ResourceBarrier" => self.transition(image, b as u32, c)?,
-            "CopyTextureRegion" => self.copy(image, cpu)?,
-            "ResolveSubresource" if self.recording => self.resolve_subresource(image, cpu)?,
-            "CopyBufferRegion" | "CopyResource" => {
-                let op = self.memory.copy(image, cpu, method == "CopyResource")?;
+            Method::ResourceBarrier => self.transition(image, b as u32, c)?,
+            Method::CopyTiles if self.recording => self.copy_tiles(image, cpu)?,
+            Method::CopyTextureRegion => self.copy(image, cpu)?,
+            Method::ResolveSubresource | Method::ResolveSubresourceRegion if self.recording => {
+                self.resolve_subresource(image, cpu, method == Method::ResolveSubresourceRegion)?
+            }
+            Method::CopyBufferRegion if image.read64(cpu.gpr[4] + 48)? == 0 && self.recording => {}
+            Method::CopyResource if self.surfaces.contains_key(&b) => {
+                self.copy_resource_images(c, b)?
+            }
+            Method::CopyBufferRegion | Method::CopyResource => {
+                let op = self
+                    .memory
+                    .copy(image, cpu, method == Method::CopyResource)?;
                 self.record(Command::Memory(op))?;
             }
-            "SetDescriptorHeaps" => self.bind_root(image, cpu, method)?,
-            _ if method.starts_with("SetGraphicsRoot") || method.starts_with("SetComputeRoot") => {
-                self.bind_root(image, cpu, method)?;
+            Method::SetDescriptorHeaps => {
+                if !self.recording {
+                    return Err("D3D12 root binding on closed list".into());
+                }
+                self.roots.set_heaps(image, b as u32, c)?;
             }
+            _ if method.root().is_some() => self.bind_from_image(image, cpu, method)?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -667,7 +965,12 @@ impl Graphics {
         }
         self.pipeline.reset(&self.roots, pso)?;
         self.recorded_target = 0;
-        self.commands.clear();
+        let list = self.lists.get_mut(&self.current).unwrap();
+        list.draft = None;
+        if let Some(spare) = list.submitted.take().and_then(queue::reuse) {
+            self.commands = spare;
+        }
+        self.converter.clear(&mut self.commands);
         self.roots.reset();
         self.recording = true;
         pool.writer = self.current;
@@ -676,6 +979,14 @@ impl Graphics {
         {
             list.storage = false;
         }
+        list.discards.clear();
+        list.invalid = false;
+        list.bundle.clear();
+        if list.kind == 1 && pso != 0 {
+            list.bundle
+                .push(Packet::State(Method::SetPipelineState, pso));
+        }
+        list.occlusion = None;
         list.allocator = allocator;
         list.generation = pool.generation;
         Ok(())
@@ -716,8 +1027,18 @@ impl Graphics {
         }
         if matches!(
             &op,
-            Command::Surface(_) | Command::Dispatch(_) | Command::GlobalUav | Command::Query(_)
-        ) || matches!(&op, Command::Memory(m) if !m.texture())
+            Command::Surface(_)
+                | Command::Dispatch(_)
+                | Command::GlobalUav
+                | Command::Alias(_)
+                | Command::Query(_)
+                | Command::Tiles(_)
+                | Command::Predicate(_)
+        ) || matches!(&op, Command::Rects(r) if r.target.is_some())
+            || matches!(&op, Command::Indirect(batch) if !batch.primary)
+            || matches!(&op, Command::Region(region) if !region.primary())
+            || matches!(&op, Command::Draw(call) if call.attachmentless())
+            || matches!(&op, Command::Memory(m) if !m.texture())
             || matches!(&op, Command::Resolve(r) if r.dst.is_some())
         {
             self.commands.push(op);
@@ -735,56 +1056,87 @@ impl Graphics {
         if count > 1024 {
             return Err("too many D3D12 resource barriers".into());
         }
-        image.offset(ptr, count as usize * 32)?;
-        for i in 0..count {
-            let addr = ptr + u64::from(i) * 32;
-            let [layer, before, after] = words(image, addr + 16)?;
-            let handle = image.read64(addr + 8)?;
-            let kind = image.read64(addr)?;
-            if kind == 2 && handle == 0 && self.lists[&self.current].kind != 3 {
-                self.record(Command::GlobalUav)?;
-                continue;
-            }
-            if let Some(surface) = self.surfaces.get(&handle) {
-                if kind == 2 && surface.layers > 1 {
-                    if surface.desc[12] & 4 == 0 || self.lists[&self.current].kind == 3 {
-                        return Err("invalid D3D12 array UAV barrier".into());
-                    }
-                    self.record(Command::GlobalUav)?;
-                } else if surface.layers == 1 {
-                    self.record(surface.barrier(kind, layer, before, after)?)?;
-                } else {
-                    let range = if layer == u32::MAX {
-                        0..surface.layers
-                    } else {
-                        layer..layer + 1
-                    };
-                    for index in range {
-                        let id = self.surfaces[&handle].layer_handle(index)?;
-                        self.record(self.surfaces[&id].barrier(kind, 0, before, after)?)?;
-                    }
-                }
-                continue;
-            }
-            if kind == 0 && matches!(layer, 0 | u32::MAX) && self.is(Resource, handle) {
-                let op = self.memory.transition(handle, before, after)?;
-                self.record(Command::Memory(op))?;
-                continue;
-            }
-            if kind != 0
-                || !self.is(Target, handle)
-                || !matches!(layer, 0 | u32::MAX)
-                || !self.allowed_state(before)
-                || !self.allowed_state(after)
-                || (!self.texture.render_target
-                    && (before == RENDER_TARGET || after == RENDER_TARGET))
-                || before == after
-            {
-                return Err("unsupported D3D12 resource barrier".into());
-            }
-            self.record(Command::Barrier { before, after })?;
+        let start = image.offset(ptr, count as usize * 32)?;
+        for data in image.mem[start..start + count as usize * 32]
+            .as_chunks::<32>()
+            .0
+        {
+            let kind = u64::from_le_bytes(data[..8].try_into().unwrap());
+            let handle = u64::from_le_bytes(data[8..16].try_into().unwrap());
+            let layer = u32::from_le_bytes(data[16..20].try_into().unwrap());
+            let before = u32::from_le_bytes(data[20..24].try_into().unwrap());
+            let after = u32::from_le_bytes(data[24..28].try_into().unwrap());
+            self.barrier(kind, handle, [layer, before, after])?;
         }
         Ok(())
+    }
+
+    fn barrier(&mut self, kind: u64, handle: u64, [layer, before, after]: [u32; 3]) -> Result<()> {
+        if kind == 1 {
+            let next = u64::from(layer) | (u64::from(before) << 32);
+            for id in [handle, next] {
+                if id != 0 && !self.surfaces.contains_key(&id) && !self.memory.owns(Resource, id) {
+                    return Err("unknown D3D12 aliasing resource".into());
+                }
+            }
+            return self.alias_barrier(handle, next);
+        }
+        // The type fills the low word and the flags the high one. A split barrier
+        // takes effect at its end.
+        const BEGIN_ONLY: u64 = 1 << 32;
+        const END_ONLY: u64 = 2 << 32;
+        if kind == BEGIN_ONLY {
+            return Ok(());
+        }
+        let kind = kind & !END_ONLY;
+        if kind == 2 && handle == 0 && self.lists[&self.current].kind != 3 {
+            self.record(Command::GlobalUav)?;
+            return Ok(());
+        }
+        if let Some(surface) = self.surfaces.get(&handle) {
+            if kind == 2 && surface.layers > 1 {
+                if surface.desc[12] & 4 == 0 || self.lists[&self.current].kind == 3 {
+                    return Err("invalid D3D12 array UAV barrier".into());
+                }
+                self.record(Command::GlobalUav)?;
+            } else if surface.layers == 1 {
+                self.record(surface.barrier(kind, layer, before, after)?)?;
+            } else {
+                let range = if layer == u32::MAX {
+                    0..surface.layers
+                } else {
+                    layer..layer + 1
+                };
+                for index in range {
+                    let id = self.surfaces[&handle].layer_handle(index)?;
+                    self.record(self.surfaces[&id].barrier(kind, 0, before, after)?)?;
+                }
+            }
+            return Ok(());
+        }
+        if kind == 2 && self.is(Resource, handle) && self.memory.owns(Resource, handle) {
+            return self.record(Command::GlobalUav);
+        }
+        if kind == 0 && matches!(layer, 0 | u32::MAX) && self.is(Resource, handle) {
+            if let Some(op) = self.memory.transition(handle, before, after)? {
+                self.record(Command::Memory(op))?;
+            }
+            return Ok(());
+        }
+        if kind != 0
+            || !self.is(Target, handle)
+            || !matches!(layer, 0 | u32::MAX)
+            || !self.allowed_state(before)
+            || !self.allowed_state(after)
+            || (!self.texture.render_target && (before == RENDER_TARGET || after == RENDER_TARGET))
+            || before == after
+        {
+            return Err(format!(
+                "unsupported D3D12 resource barrier kind={kind:#x} subresource={layer} {before:#x} to {after:#x} buffer={}",
+                self.is(Resource, handle)
+            ));
+        }
+        self.record(Command::Barrier { before, after })
     }
     fn copy(&mut self, image: &Image, cpu: &Cpu) -> Result<()> {
         let dst = cpu.gpr[2];
@@ -798,16 +1150,19 @@ impl Graphics {
                 ptr => Some(words(image, ptr).map_err(|_| "invalid D3D12 source box")?),
             },
         };
-        let location = |addr| -> Result<_> {
-            let [lo, hi, kind, _, index] =
-                words(image, addr).map_err(|_| "invalid D3D12 copy location")?;
-            if hi >> 31 != 0 {
-                return Err("invalid D3D12 copy resource".into());
-            }
-            Ok((u64::from(lo) | (u64::from(hi) << 32), kind, index))
-        };
-        let (source, sk, from) = location(src)?;
-        let (dest, dk, to) = location(dst)?;
+        self.copy_texture(TextureCopy {
+            src: batch_args::Location::load(image, src)?,
+            dst: batch_args::Location::load(image, dst)?,
+            region,
+        })
+    }
+
+    fn copy_texture(&mut self, TextureCopy { src, dst, region }: TextureCopy) -> Result<()> {
+        let (source, sk, from) = (src.handle, src.kind, src.data[0]);
+        let (dest, dk, to) = (dst.handle, dst.kind, dst.data[0]);
+        if source >> 63 != 0 || dest >> 63 != 0 {
+            return Err("invalid D3D12 copy resource".into());
+        }
         let surface = |handle, index| -> Result<_> {
             match self.surfaces.get(&handle) {
                 Some(s) if s.layers > 1 => Ok((self.surfaces.get(&s.layer_handle(index)?), 0)),
@@ -825,8 +1180,9 @@ impl Graphics {
                         b.is_some()
                     ));
                 };
-                return self.record(a.copy_into(from, b, to, region)?);
+                return self.record(Self::image_region(a, from, b, to, region)?);
             }
+            (1, 1) => return self.copy_footprints((source, src.data), (dest, dst.data), region),
             (1, 0) => (src, source, dest, to, true),
             (0, 1) => (dst, dest, source, from, false),
             _ => {
@@ -841,11 +1197,11 @@ impl Graphics {
                 "invalid D3D12 copy resources upload={upload} sub={mip}"
             ));
         }
-        let [lo, hi, format, width, height, depth, pitch] = words(image, placed + 16)?;
+        let [lo, hi, format, width, height, depth, pitch] = placed.data;
         let offset = u64::from(lo) | (u64::from(hi) << 32);
         // Render-only BGRA swap chains use logical color channels on the RGBA Android surface.
         let compatible = if let Some(s) = surface {
-            (if s.desc[0] == 4 { s.desc[7] & 65535 } else { 1 }) == depth
+            s.copy_extent(mip).is_some_and(|extent| extent[2] == depth)
                 && s.transfer(format, width, height, mip)
         } else {
             mip == 0
@@ -855,24 +1211,30 @@ impl Graphics {
                 && width == self.texture.width
                 && height == self.texture.height
         };
-        if !compatible || !pitch.is_multiple_of(256) || !offset.is_multiple_of(512) {
+        let extent = surface.and_then(|s| s.copy_extent(mip)).unwrap_or([
+            self.texture.width,
+            self.texture.height,
+            1,
+        ]);
+        if !compatible
+            || surface.is_some_and(|s| s.raw.is_null() && self.memory.paged_image(s.key.handle))
+            || self.memory.default_buffer(buffer)
+            || !(region.full(extent) || upload && region.full([width, height, depth]))
+        {
+            let footprint = regions::Footprint::parse(placed.data)?;
+            let op = self.buffer_region(surface, mip, buffer, footprint, region, upload)?;
+            return self.record(op);
+        }
+        if !pitch.is_multiple_of(256) || !offset.is_multiple_of(512) {
             return Err(format!(
                 "invalid D3D12 placed footprint format={format} size={width}x{height}x{depth} pitch={pitch} aligned={} sub={mip} upload={upload}",
                 offset.is_multiple_of(512)
             ));
         }
-        if region.bounds.is_some() || region.dst != [0; 3] {
-            if surface.is_some_and(|s| s.desc[8] == 40) {
-                return Err("D3D12 depth copies require a whole subresource".into());
-            }
-            let extent = surface
-                .and_then(|s| s.copy_extent(mip))
-                .unwrap_or([width, height, depth]);
-            if !region.full(extent) && !(upload && region.full([width, height, depth])) {
-                return Err(format!(
-                    "unsupported D3D12 buffer-image region format={format} size={extent:?} sub={mip} upload={upload} {region:?}"
-                ));
-            }
+        if (region.bounds.is_some() || region.dst != [0; 3])
+            && surface.is_some_and(|s| s.desc[8] == 40)
+        {
+            return Err("D3D12 depth copies require a whole subresource".into());
         }
         let op = self.memory.texture_copy(
             buffer,
@@ -889,19 +1251,87 @@ impl Graphics {
             self.record(Command::Memory(op))
         }
     }
-    fn execute(&mut self, image: &Image) -> Result<()> {
+    fn record_depth_clear(
+        &mut self,
+        (view, layers): (surfaces::DepthView, std::ops::Range<u32>),
+        flags: u32,
+        depth: f32,
+        stencil: u8,
+        rects: std::sync::Arc<[[u32; 4]]>,
+    ) -> Result<()> {
+        for index in layers {
+            let id = self.surfaces[&view.key.handle].layer_handle(index)?;
+            let action = view.clear(flags, depth, stencil)?;
+            if rects.is_empty() {
+                self.record(self.surfaces[&id].operation(action))?;
+            } else {
+                self.record(Command::Rects(surfaces::ClearRects {
+                    target: Some(self.surfaces[&id].key),
+                    format: view.format,
+                    flags,
+                    value: [depth, f32::from(stencil), 0., 0.],
+                    rects: rects.clone(),
+                }))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_color(
+        &mut self,
+        view: batch_args::View,
+        color: [f32; 4],
+        rects: std::sync::Arc<[[u32; 4]]>,
+    ) -> Result<()> {
+        self.roots.rtv(view.handle)?;
+        let resource = view.resource;
+        if let Some(surface) = self.surfaces.get(&resource) {
+            let (format, layers) = surface.color_descriptor(view)?;
+            for layer in layers {
+                let id = self.surfaces[&resource].layer_handle(layer)?;
+                let s = &self.surfaces[&id];
+                self.record(if rects.is_empty() {
+                    s.operation(surfaces::Action::Clear(format, color))
+                } else {
+                    Command::Rects(surfaces::ClearRects {
+                        target: Some(s.key),
+                        format,
+                        flags: 0,
+                        value: color,
+                        rects: rects.clone(),
+                    })
+                })?;
+            }
+        } else if self.is(Target, resource) {
+            self.record(if rects.is_empty() {
+                Command::Clear(color)
+            } else {
+                Command::Rects(surfaces::ClearRects {
+                    target: None,
+                    format: self.swap.format(),
+                    flags: 0,
+                    value: color,
+                    rects,
+                })
+            })?;
+        } else {
+            return Err("inactive D3D12 clear target".into());
+        }
+        Ok(())
+    }
+    fn execute(&mut self, image: &dyn Guest) -> Result<Submit> {
+        self.recall_commands()?;
         let list = &self.lists[&self.current];
         let allocator = list.allocator;
-        if self.recording
-            || self
-                .allocators
-                .get(&allocator)
-                .is_none_or(|pool| pool.generation != list.generation)
-        {
-            return Err("stale or open D3D12 command list".into());
+        let pool = self.allocators.get(&allocator).map(|p| p.generation);
+        if self.recording || list.invalid || pool != Some(list.generation) {
+            return Err(format!(
+                "stale or open D3D12 command list open={} invalid={} generation={} allocator={pool:?}",
+                self.recording, list.invalid, list.generation
+            ));
         }
         if self.commands.is_empty() {
-            return Ok(());
+            return Ok(Submit::Empty);
         }
         let target = self.target();
         #[cfg(feature = "lab")]
@@ -912,7 +1342,11 @@ impl Graphics {
         {
             return Err("invalid D3D12 execution state".into());
         }
-        self.complete(true)?;
+        let mut timings = stats::Timings::start();
+        self.prepare_frame()?;
+        if let Some(t) = &mut timings {
+            t.completed();
+        }
         #[cfg(not(feature = "apk"))]
         self.swap.record_capture(&self.commands);
         #[cfg(feature = "lab")]
@@ -922,7 +1356,7 @@ impl Graphics {
             self.pending = remote.execute(
                 &mut self.pipeline,
                 lab::Resources {
-                    image,
+                    image: image.image()?,
                     display: [self.texture.width, self.texture.height],
                     memory: &mut self.memory,
                     uploads: &self.uploads,
@@ -936,23 +1370,181 @@ impl Graphics {
             self.state = PRESENT;
             if self.pending {
                 self.pending_allocator = allocator;
+                self.submission.add(allocator);
             }
-            return Ok(());
+            return Ok(if self.pending {
+                Submit::Remote
+            } else {
+                Submit::Empty
+            });
         }
-        if !self.pipeline.empty() {
-            self.pipeline.upload(self.raw, image, &self.uploads)?;
+        let mut commands = std::mem::take(&mut self.commands);
+        let moves = pipeline::gather(&mut commands, &self.surfaces, &self.roots, image);
+        let result = self.execute_timed(image, &commands, timings.as_mut());
+        moves.undo(&mut commands);
+        self.commands = commands;
+        let submitted = result?;
+        if let Some(t) = timings {
+            t.report(self);
         }
-        let mut submitted = false;
+        Ok(self.executed(allocator, rendering, submitted))
+    }
+
+    /// What a list that just ran needs to reach the device.
+    fn executed(&mut self, allocator: u64, rendering: bool, submitted: bool) -> Submit {
+        let op = if rendering && self.presenting12() && self.state == PRESENT {
+            Submit::Swap
+        } else if submitted {
+            self.buffer_only = !rendering && (self.buffer_only || !self.open);
+            Submit::Queue(rendering)
+        } else {
+            return Submit::Empty;
+        };
+        // A local group becomes pending once all its lists have been recorded.
+        self.pending_allocator = allocator;
+        self.submission.add(allocator);
+        op
+    }
+    fn execute_batch(&mut self, image: &dyn Guest, commands: &[Command]) -> Result<bool> {
+        self.execute_timed(image, commands, None)
+    }
+    fn execute_timed(
+        &mut self,
+        image: &dyn Guest,
+        commands: &[Command],
+        timings: Option<&mut stats::Timings>,
+    ) -> Result<bool> {
+        let mut place = Place::default();
+        self.execute_until(image, commands, &mut place, timings, &|| false)?;
+        Ok(place.submitted)
+    }
+    /// Runs commands from `place` on, until the end or until `stop` asks for the
+    /// device between two of them. Returns whether it reached the end.
+    fn execute_until(
+        &mut self,
+        image: &dyn Guest,
+        commands: &[Command],
+        place: &mut Place,
+        mut timings: Option<&mut stats::Timings>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        loop {
+            match self.execute_from(image, commands, place, timings.take(), stop) {
+                // A survey names the failed command and goes on with the next one.
+                Err(cause) if place.next != 0 => imports::skip("D3D12 execution", cause)?,
+                result => return result,
+            }
+        }
+    }
+    fn execute_from(
+        &mut self,
+        image: &dyn Guest,
+        commands: &[Command],
+        place: &mut Place,
+        timings: Option<&mut stats::Timings>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        let Place {
+            next,
+            submitted,
+            skip,
+            ahead,
+        } = place;
+        let mut steps = crate::timeline::Steps::new();
+        if ahead.is_none() {
+            steps.next("step-upload", 0);
+            if !self.pipeline.empty() {
+                self.pipeline
+                    .upload(self.raw, image, &self.uploads, commands)?;
+            }
+            if let Some(t) = timings {
+                t.uploaded();
+            }
+            steps.next("step-tiles", 0);
+            *submitted = self.sync_tiles12(false)?;
+            steps.next("step-begin", 0);
+            // Buffers decay between lists, which also makes earlier heap writes visible.
+            self.pipeline.begin();
+            vk(
+                unsafe { black_resident_barrier12(self.raw, 1, 1) },
+                "heap write barrier",
+            )?;
+        }
+        let ahead = ahead.get_or_insert_with(|| pipeline::PassAhead::new(self.raw, commands));
         let mut samples = self.pipeline.prepare(&self.roots, image, &self.uploads);
-        for cmd in &self.commands {
+        for (at, cmd) in commands.iter().enumerate().skip(*next) {
+            if stop() {
+                return Ok(false);
+            }
+            *next = at + 1;
+            steps.next(cmd.name(), at as u64);
+            ahead.before(commands, at, &self.surfaces);
+            samples.counting = self.queries.running();
+            if samples.counting && !*skip {
+                self.queries.before_draw(cmd)?;
+            }
+            let draws = matches!(
+                cmd,
+                Command::Draw(_)
+                    | Command::Surface(surfaces::Operation {
+                        action: surfaces::Action::Draw(_),
+                        ..
+                    })
+            );
+            if !draws {
+                samples.end_draw_run();
+            }
+            if cmd.suppressed(*skip) {
+                continue;
+            }
+            if cmd.orders() {
+                vk(
+                    unsafe {
+                        black_resident_barrier12(
+                            self.raw,
+                            i32::from(cmd.ends_writes()),
+                            i32::from(cmd.ends_reads()),
+                        )
+                    },
+                    "heap write barrier",
+                )?;
+            }
+            let prepared;
+            let cmd = if let Command::Indirect(batch) = cmd {
+                prepared = batch.prepare(self.raw, &mut self.memory, image)?;
+                prepared.as_ref().map_or(cmd, |gpu| gpu.command)
+            } else {
+                cmd
+            };
             match *cmd {
+                Command::Predicate(ref predicate) => {
+                    // EQUAL_ZERO suppresses the command when all 64 bits are zero.
+                    // Snapshot at SetPredication, including earlier GPU writes.
+                    *skip = if let Some((slice, invert)) = predicate {
+                        let split = self.queries.running() && slice.local(&self.memory);
+                        if split {
+                            self.queries.pause()?;
+                        }
+                        let data = slice.arguments(self.raw, &mut self.memory, image)?;
+                        *submitted |= matches!(data, std::borrow::Cow::Owned(_));
+                        samples.transition();
+                        data.iter().all(|&v| v == 0) ^ *invert
+                    } else {
+                        false
+                    };
+                }
                 Command::Barrier { before, after } if self.state == before => self.state = after,
+                Command::Alias(ref keys) => {
+                    self.switch_alias(keys)?;
+                    samples = self.pipeline.prepare(&self.roots, image, &self.uploads);
+                    *submitted = true;
+                }
                 Command::GlobalUav => {
                     vk(
                         unsafe { black_gpu_global_uav12(self.raw) },
                         "global UAV barrier",
                     )?;
-                    submitted = true;
+                    *submitted = true;
                 }
                 Command::Dispatch(ref dispatch) => {
                     dispatch.execute(
@@ -961,12 +1553,11 @@ impl Graphics {
                         #[cfg(feature = "lab")]
                         self.swap.remote.as_deref_mut(),
                         &mut samples,
-                        #[cfg(feature = "ssbo-dxil")]
                         &mut self.memory,
                     )?;
-                    submitted = true;
+                    *submitted = true;
                 }
-                Command::Draw(ref call) if self.state == RENDER_TARGET => {
+                Command::Draw(ref call) if call.attachmentless() || self.state == RENDER_TARGET => {
                     call.execute(
                         self.raw,
                         &mut self.memory,
@@ -974,21 +1565,39 @@ impl Graphics {
                         &self.surfaces,
                         &mut samples,
                     )?;
-                    submitted = true;
+                    *submitted = true;
+                }
+                Command::Rects(ref r) => {
+                    r.execute(self.raw, &self.surfaces, self.state)?;
+                    *submitted = true;
                 }
                 Command::Clear(ref color) if self.state == RENDER_TARGET => {
                     vk(
                         unsafe { black_gpu_clear(self.raw, color.as_ptr()) },
                         "clear",
                     )?;
-                    submitted = true;
+                    *submitted = true;
+                }
+                Command::Tiles(ref tiles) => {
+                    self.execute_tiles(tiles, image)?;
+                    samples = self.pipeline.prepare(&self.roots, image, &self.uploads);
+                    *submitted = true;
+                }
+                Command::Region(ref region) => {
+                    region.execute(self, image)?;
+                    samples = self.pipeline.prepare(&self.roots, image, &self.uploads);
+                    *submitted = true;
+                }
+                Command::Indirect(ref batch) => {
+                    *submitted |= self.execute_indirect(batch, image)?;
+                    samples = self.pipeline.prepare(&self.roots, image, &self.uploads);
                 }
                 Command::Query(ref op) => {
-                    self.queries.execute(op, &mut self.memory)?;
-                    submitted = true;
+                    *submitted |= self.queries.execute(op, &mut self.memory)?;
+                    samples.transition();
                 }
                 Command::Memory(ref op) => {
-                    submitted |= self.memory.execute(
+                    *submitted |= self.memory.execute(
                         self.raw,
                         image,
                         op,
@@ -999,10 +1608,10 @@ impl Graphics {
                 Command::Resolve(ref op) => {
                     op.execute(self.raw, &self.surfaces, self.state)?;
                     samples.transition();
-                    submitted = true;
+                    *submitted = true;
                 }
                 Command::Surface(ref op) => {
-                    submitted |= op.execute(
+                    *submitted |= op.execute(
                         self.raw,
                         image,
                         &mut self.surfaces,
@@ -1012,25 +1621,40 @@ impl Graphics {
                 }
                 _ => return Err("D3D12 resource state mismatch".into()),
             }
+            // The device may need what is recorded before this list ends.
+            let left = commands.len() - *next;
+            if *submitted
+                && (!draws || crate::trial::on(crate::trial::PARTS))
+                && left != 0
+                && !self.queries.running()
+                && self.queue.cuts(self.raw, left)
+            {
+                self.cut_list(left)?;
+                self.pipeline.begin();
+                samples = self.pipeline.prepare(&self.roots, image, &self.uploads);
+            }
         }
-        if rendering && self.presenting12() && self.state == PRESENT {
-            self.swap.submit(self.raw)?;
-            self.pending = true;
-        } else if submitted {
-            vk(
-                unsafe { black_gpu_submit12(self.raw, i32::from(rendering)) },
-                "submit",
-            )?;
-            self.buffer_only = !rendering;
-            self.pending = true;
+        if *submitted {
+            self.sync_tiles12(true)?;
         }
-        if self.pending {
-            self.pending_allocator = allocator;
-        }
-        Ok(())
+        Ok(true)
     }
     fn complete(&mut self, wait: bool) -> Result<()> {
+        if self.queue.interrupted() {
+            // This batch still gets the rest of a list.
+            self.queue.wants_flush();
+            return if wait {
+                Err("D3D12 wait inside a submission".into())
+            } else {
+                Ok(())
+            };
+        }
         if self.pending {
+            self.flush_open()?;
+            self.retire_prior(wait)?;
+            if !wait && self.groups.prior.active() {
+                return Ok(());
+            }
             let code = if self.buffer_only {
                 unsafe { black_gpu_complete(self.raw, i32::from(wait)) }
             } else {
@@ -1040,16 +1664,10 @@ impl Graphics {
                 return Ok(());
             }
             vk(code, "fence")?;
-            self.pending = false;
-            self.buffer_only = false;
-            self.pending_allocator = 0;
-            for f in self.fences.values_mut() {
-                if let Some(value) = f.queued.take() {
-                    f.completed = value
-                }
-            }
+            self.retire_submission();
+            return Ok(());
         }
-        Ok(())
+        self.retire_prior(wait)
     }
 }
 
@@ -1061,7 +1679,7 @@ impl System {
 
     fn child12(&mut self, image: &mut Image, kind: Kind, iid: u64, out: u64) -> Result<u64> {
         let p = image.offset(iid, 16)?;
-        if !kind.interface(u128::from_le_bytes(
+        if !kind.supports(u128::from_le_bytes(
             image.mem[p..p + 16].try_into().unwrap(),
         )) {
             return Err(format!("unsupported D3D12 {kind:?} IID"));
@@ -1073,6 +1691,7 @@ impl System {
             self.gpu12.objects[kind as usize] = Object::default();
         }
         let addr = self.alloc(image, 8)?;
+        self.gpu12.directory.forget(addr);
         image.put64(addr, self.gpu12.tables[kind as usize])?;
         image.put64(out, addr)?;
         Ok(addr)
@@ -1080,7 +1699,7 @@ impl System {
     fn create12(&mut self, image: &mut Image, kind: Kind, iid: u64, out: u64) -> Result<()> {
         let p = image.offset(iid, 16)?;
         let requested = u128::from_le_bytes(image.mem[p..p + 16].try_into().unwrap());
-        if !kind.interface(requested) || self.gpu12.objects[kind as usize].address != 0 {
+        if !kind.supports(requested) || self.gpu12.objects[kind as usize].address != 0 {
             return Err(format!(
                 "unsupported D3D12 {kind:?} interface or count ({requested:032x})"
             ));
@@ -1088,20 +1707,23 @@ impl System {
         let obj = self.object12(image, kind)?;
         image.put64(out, obj.address)?;
         self.gpu12.objects[kind as usize] = obj;
+        if kind == Target {
+            self.gpu12.announce();
+        }
         Ok(())
     }
     fn object12(&mut self, image: &mut Image, kind: Kind) -> Result<Object> {
         let methods = kind.methods();
         let count = match kind {
-            Device => 65,
+            Device => 79,
             Queue => 19,
             Allocator => 9,
-            List => 77,
+            List => 81,
             Heap => 11,
-            Fence => 11,
-            MemoryHeap => 9,
+            Fence => 12,
+            MemoryHeap => 10,
             Indirect | QueryHeap => 8,
-            Target | Resource => 15,
+            Target | Resource => 17,
         };
         let ptr = self.alloc(image, (count + 1) * 8)?;
         image.put64(ptr, ptr + 8)?;
@@ -1124,17 +1746,21 @@ impl System {
         })
     }
     fn resource12(&mut self, image: &mut Image, cpu: &Cpu, extended: bool) -> Result<u64> {
-        let args @ ResourceArgs {
+        let args = ResourceArgs::read(image, cpu, extended)?;
+        if extended && image.read64(cpu.gpr[4] + 56)? != 0 {
+            return device::reject(image, args.out, 0x887a0004);
+        }
+        self.committed12(image, cpu, args)
+    }
+    fn committed12(&mut self, image: &mut Image, cpu: &Cpu, args: ResourceArgs) -> Result<u64> {
+        let ResourceArgs {
             state,
             clear,
             iid,
             out,
-        } = ResourceArgs::read(image, cpu, extended)?;
-        if extended && image.read64(cpu.gpr[4] + 56)? != 0 {
-            if out != 0 {
-                image.put64(out, 0)?;
-            }
-            return Ok(0x887a0004);
+        } = args;
+        if cpu.gpr[2] == 0 || cpu.gpr[9] == 0 {
+            return device::reject(image, out, dxgi::INVALID_ARG);
         }
         let desc = words::<13>(image, cpu.gpr[9])?;
         if self.graphics_log != 0 {
@@ -1157,12 +1783,25 @@ impl System {
             return Ok(result);
         }
         let [heap, page, pool, creation, visible] = words(image, cpu.gpr[2])?;
-        if cpu.gpr[8] as u32 != 0 || page != 0 || pool != 0 || creation > 1 || visible > 1 {
-            return Err("unsupported D3D12 heap properties".into());
+        let heap_flags = cpu.gpr[8] as u32;
+        if heap != 1
+            || heap_flags & !0x1000 != 0
+            || page != 0
+            || pool != 0
+            || creation > 1
+            || visible > 1
+        {
+            if out != 0 {
+                image.put64(out, 0)?;
+            }
+            return Ok(0x80070057);
         }
         if heap == 1
             && (self.gpu12.presenting12()
                 || self.gpu12.objects[Target as usize].address != 0
+                || heap_flags != 0
+                || out == 0
+                || Texture::parse(&desc).is_err()
                 || desc[0] != 3
                 || desc[7] != 0x10001
                 || desc[8] != RGBA8
@@ -1175,43 +1814,112 @@ impl System {
                 args,
                 desc,
                 [heap, page, pool, creation, visible],
+                heap_flags,
                 None,
             );
         }
-        match (heap, state) {
-            (1, RENDER_TARGET | COPY_SOURCE | COPY_DEST) => {
-                let size = Texture::parse(&desc)?;
-                if !size.render_target && (clear != 0 || state == RENDER_TARGET) {
-                    return Err("D3D12 texture lacks render target flag".into());
-                }
-                if clear != 0 && words::<1>(image, clear)? != [RGBA8] {
-                    return Err("D3D12 clear format mismatch".into());
-                }
-                self.create12(image, Target, iid, out)?;
-                vk(
-                    unsafe { black_gpu_target(self.gpu12.raw, size.width, size.height) },
-                    "render target",
-                )?;
-                self.gpu12.texture = size;
-                self.gpu12.state = state;
-            }
-            _ => {
-                return Err(format!(
-                    "unsupported D3D12 committed resource heap={heap} state={state:x} {desc:x?}"
-                ));
-            }
+        if iid == 0 || !Target.supports(dxgi::guid(image, iid)?) {
+            return device::reject(image, out, 0x80004002);
         }
+        if clear != 0 && words::<1>(image, clear)? != [RGBA8] {
+            return device::reject(image, out, dxgi::INVALID_ARG);
+        }
+        let size = Texture::parse(&desc)?;
+        let refs = self.gpu12.objects[Device as usize]
+            .refs
+            .checked_add(1)
+            .ok_or("D3D12 target device reference overflow")?;
+        self.create12(image, Target, iid, out)?;
+        vk(
+            unsafe { black_gpu_target(self.gpu12.raw, size.width, size.height) },
+            "render target",
+        )?;
+        self.gpu12.objects[Device as usize].refs = refs;
+        self.gpu12.texture = size;
+        self.gpu12.state = state;
         Ok(0)
     }
     pub(super) fn d3d12(&mut self, method: &str, cpu: &Cpu, image: &mut Image) -> Result<u64> {
-        self.dispatch12(method, cpu, image).inspect_err(|_| {
+        self.reclaim12()?;
+        let start = self.gpu12.swap.meter.start();
+        let creation = stats::creation(method);
+        let result = self.call12(method, cpu, image);
+        if let Some(at) = creation {
+            stats::created(&self.gpu12, at, method, &result);
+        }
+        self.gpu12
+            .memory
+            .discard_prepared(self.gpu12.raw, image.tid);
+        self.gpu12.swap.meter.charge(start);
+        result
+    }
+
+    fn call12(&mut self, method: &str, cpu: &Cpu, image: &mut Image) -> Result<u64> {
+        if matches!(method, "AddRef" | "Release") {
+            for _ in 0..self.gpu12.directory.referred(cpu.gpr[1]) {
+                self.dispatch12("AddRef", cpu, image)?;
+            }
+        }
+        if !self.gpu12.list_call(cpu.gpr[1]) && self.gpu12.stops(method, cpu) {
+            self.join_graphics(true)?;
+            self.run_queue12(image)?;
+        }
+        if !self.gpu12.list_call(cpu.gpr[1])
+            || !matches!(method, "Close" | "ResetList" | "ListType")
+        {
+            self.join_graphics(true)?;
+            while let Some(id) = self.gpu12.queue.spent() {
+                let mut end = Cpu::default();
+                end.gpr[1] = id;
+                self.answer12("Release", &end, image)?;
+            }
+        }
+        if self.gpu12.puts_off(method, cpu.gpr[1]) {
+            self.gpu12.directory.disown(cpu.gpr[1]);
+            return Ok(0);
+        }
+        self.answer12(method, cpu, image)
+    }
+
+    fn answer12(&mut self, method: &str, cpu: &Cpu, image: &mut Image) -> Result<u64> {
+        let this = cpu.gpr[1];
+        let records = Method::parse(method).is_some();
+        // The program may have closed lists that nobody has taken yet.
+        self.gpu12.drain_closed()?;
+        if records {
+            self.gpu12.adopt(this)?;
+        } else if method == "Release" && self.gpu12.ends(this) {
+            self.gpu12.adopt_all(this)?;
+        }
+        let result = self.dispatch12(method, cpu, image).inspect_err(|_| {
             if self.guest_debug
                 && self.gpu12.is(Device, cpu.gpr[1])
                 && let Some(slot) = device_slot(method)
             {
                 eprintln!("compat D3D12 Device slot={slot} method={method}");
             }
-        })
+        })?;
+        let g = &mut self.gpu12;
+        if records {
+            g.show(this);
+        }
+        let settled = g.settled();
+        g.memory.publish_readbacks(g.raw, image, settled)?;
+        self.attend12(image)?;
+        self.gpu12
+            .publish_answer(method, cpu.gpr[1], cpu.gpr[2], image);
+        if matches!(method, "AddRef" | "Release") {
+            self.gpu12.publish_references(cpu.gpr[1], result);
+        }
+        if method == "Release" && result == 0 {
+            self.gpu12.directory.forget(cpu.gpr[1]);
+            self.clear_graphics_data(image, cpu.gpr[1])?;
+            let device = self.gpu12.objects[Device as usize];
+            if device.refs == 0 && device.address != 0 && device.address != cpu.gpr[1] {
+                self.clear_graphics_data(image, device.address)?;
+            }
+        }
+        Ok(result)
     }
 
     fn dispatch12(&mut self, method: &str, cpu: &Cpu, image: &mut Image) -> Result<u64> {
@@ -1219,8 +1927,26 @@ impl System {
         if object != self.gpu12.current && self.gpu12.lists.contains_key(&object) {
             self.gpu12.select_list(object);
         }
-        if self.gpu12.record_command(method, cpu, image)? {
+        if let Some(op) = Method::parse(method)
+            && self.gpu12.record_inner(op, cpu, image)?
+        {
             return Ok(0);
+        }
+        match method {
+            "SetName" | "GetPrivateData" | "SetPrivateData" | "SetPrivateDataInterface" => {
+                return self.graphics_data(method, cpu, image);
+            }
+            "GetProtectedResourceSession" => return device::reject(image, cpu.gpr[8], 0x80004001),
+            // Only default-heap textures and buffers exist. Neither permits CPU texture transfers.
+            "WriteToSubresource" | "ReadFromSubresource" => return Ok(dxgi::INVALID_ARG),
+            "GetDesc1" => {
+                let dst = cpu.gpr[2];
+                image.writable(dst, 64)?;
+                self.dispatch12("GetDesc", cpu, image)?;
+                swap::write(image, dst + 52, &[0; 3])?;
+                return Ok(dst);
+            }
+            _ => {}
         }
         if object >> 63 == 0
             && object != self.gpu12.current
@@ -1235,6 +1961,8 @@ impl System {
             method,
             "D3D12SerializeRootSignature"
                 | "D3D12SerializeVersionedRootSignature"
+                | "CreatePipelineLibrary"
+                | "CreatePipelineState"
                 | "CreateGraphicsPipelineState"
                 | "CreateComputePipelineState"
                 | "CreateRootSignature"
@@ -1254,8 +1982,13 @@ impl System {
                 | "Release"
                 | "GetBufferPointer"
                 | "GetBufferSize"
+                | "StorePipeline"
+                | "LoadGraphicsPipeline"
+                | "LoadComputePipeline"
+                | "GetSerializedSize"
+                | "Serialize"
+                | "LoadPipeline"
                 | "GetCachedBlob"
-                | "SetName"
                 | "GetDevice"
                 | "GetDesc"
                 | "GetCPUDescriptorHandleForHeapStart"
@@ -1293,7 +2026,7 @@ impl System {
                     obj.refs = obj.refs.checked_add(1).ok_or("D3D12 reference overflow")?;
                 } else {
                     image.put64(c, this)?;
-                    self.d3d12("AddRef", cpu, image)?;
+                    self.call12("AddRef", cpu, image)?;
                 }
             }
             "CheckFeatureSupport" if g.is(Device, this) => {
@@ -1320,6 +2053,9 @@ impl System {
                 return Ok(result);
             }
             "GetDeviceRemovedReason" if g.is(Device, this) => {
+                if g.removed {
+                    return Ok(0x887a0005);
+                }
                 return Ok(match unsafe { black_gpu_device_status(g.raw) } {
                     0 | 1 => 0,
                     -4 => 0x887a0005,
@@ -1335,9 +2071,14 @@ impl System {
                 return self.create_signature12(image, cpu);
             }
             "CreateCommandQueue" if g.is(Device, this) => {
-                let desc = words::<4>(image, b)?;
-                if !matches!(desc, [0 | 2 | 3, 0 | 100, 0 | 1, 0 | 1]) {
-                    return Err(format!("unsupported D3D12 queue {desc:x?}"));
+                let desc = if b == 0 {
+                    [u32::MAX; 4]
+                } else {
+                    words::<4>(image, b)?
+                };
+                let valid = matches!(desc, [0 | 2 | 3, 0 | 100, 0 | 1, 0 | 1]);
+                if let Some(hr) = Queue.validate_child(image, c, d, valid)? {
+                    return Ok(hr);
                 }
                 if self.graphics_log != 0 {
                     self.graphics_log -= 1;
@@ -1346,10 +2087,19 @@ impl System {
                         desc[0], desc[1], desc[2]
                     );
                 }
-                let address = self.child12(image, Queue, c, d)?;
+                let address = self.command_child(image, Queue, c, d)?;
+                self.gpu12.submitter.get_or_insert(image.tid);
                 self.gpu12
                     .queues
                     .insert(address, (Object { address, refs: 1 }, desc));
+            }
+            "SetMarker" | "BeginEvent" | "EndEvent" if g.is(Queue, this) => {}
+            "GetClockCalibration" if g.is(Queue, this) => {
+                return Ok(if b == 0 || c == 0 {
+                    dxgi::INVALID_ARG
+                } else {
+                    0x887a0004
+                });
             }
             "GetTimestampFrequency" if g.is(Queue, this) => {
                 if b == 0 {
@@ -1370,6 +2120,10 @@ impl System {
             "QueueWait" if g.is(Queue, this) && g.fences.contains_key(&b) => {
                 if g.fences[&b].completed < c {
                     if g.fences[&b].queued.is_some_and(|v| v >= c) {
+                        // All logical queues submit to the same ordered VkQueue.
+                        if g.local_lists() {
+                            return Ok(0);
+                        }
                         g.complete(true)?;
                     }
                     if g.fences[&b].completed < c {
@@ -1389,13 +2143,16 @@ impl System {
                 let refs = obj.refs;
                 if refs == 0 {
                     g.queues.remove(&this);
-                    g.names.remove(&this);
-                    self.free(this);
+                    self.release_command_child(this)?;
                 }
                 return Ok(refs.into());
             }
-            "CreateCommandAllocator" if g.is(Device, this) && matches!(b as u32, 0 | 2 | 3) => {
-                let a = self.child12(image, Allocator, c, d)?;
+            "CreateCommandAllocator" if g.is(Device, this) => {
+                let valid = b as u32 <= 3;
+                if let Some(hr) = Allocator.validate_child(image, c, d, valid)? {
+                    return Ok(hr);
+                }
+                let a = self.command_child(image, Allocator, c, d)?;
                 let g = &mut self.gpu12;
                 g.serial += 1;
                 g.allocators.insert(
@@ -1404,9 +2161,10 @@ impl System {
                         kind: b as u32,
                         refs: 1,
                         generation: g.serial,
-                        writer: 0,
+                        ..Default::default()
                     },
                 );
+                g.announce();
             }
             "EnumerateMetaCommands" if g.is(Device, this) => {
                 if b == 0 {
@@ -1417,22 +2175,11 @@ impl System {
             "CreateCommandList1" if g.is(Device, this) => {
                 let iid = image.read64(sp + 40)?;
                 let out = image.read64(sp + 48)?;
-                if out != 0 {
-                    image.put64(out, 0)?;
+                let valid = b as u32 <= 1 && c as u32 <= 3 && d as u32 == 0;
+                if let Some(hr) = List.validate_child(image, iid, out, valid)? {
+                    return Ok(hr);
                 }
-                if b as u32 > 1 || !matches!(c as u32, 0 | 2 | 3) || d as u32 != 0 || iid == 0 {
-                    return Ok(dxgi::INVALID_ARG);
-                }
-                let p = image.offset(iid, 16)?;
-                if !List.interface(u128::from_le_bytes(
-                    image.mem[p..p + 16].try_into().unwrap(),
-                )) {
-                    return Ok(0x80004002);
-                }
-                if out == 0 {
-                    return Ok(1);
-                }
-                let addr = self.child12(image, List, iid, out)?;
+                let addr = self.command_child(image, List, iid, out)?;
                 self.gpu12.lists.insert(
                     addr,
                     CommandList {
@@ -1441,14 +2188,21 @@ impl System {
                         ..Default::default()
                     },
                 );
+                self.gpu12.announce();
             }
-            "CreateCommandList" if g.is(Device, this) && b as u32 <= 1 && g.is(Allocator, d) => {
-                if g.allocators[&d].writer != 0 || g.allocators[&d].kind != c as u32 {
-                    return Ok(dxgi::INVALID_ARG);
-                }
+            "CreateCommandList" if g.is(Device, this) => {
                 let pso = image.read64(sp + 40)?;
-                let addr =
-                    self.child12(image, List, image.read64(sp + 48)?, image.read64(sp + 56)?)?;
+                let iid = image.read64(sp + 48)?;
+                let out = image.read64(sp + 56)?;
+                let valid = b as u32 <= 1
+                    && g.allocators
+                        .get(&d)
+                        .is_some_and(|a| a.free() && a.kind == c as u32)
+                    && (pso == 0 || g.roots.pipeline(pso).is_ok());
+                if let Some(hr) = List.validate_child(image, iid, out, valid)? {
+                    return Ok(hr);
+                }
+                let addr = self.command_child(image, List, iid, out)?;
                 let g = &mut self.gpu12;
                 g.lists.insert(
                     addr,
@@ -1458,27 +2212,43 @@ impl System {
                         ..Default::default()
                     },
                 );
+                g.announce();
+                g.settle_pool(d)?;
                 g.select_list(addr);
                 g.reset_list(d, pso)?;
+                g.show(addr);
             }
             "CreateDepthStencilView" if g.is(Device, this) => {
                 let handle = g.roots.dsv(d)?;
                 g.surfaces
                     .get(&b)
                     .ok_or("missing D3D12 depth texture")?
-                    .dsv(image, c, handle)?;
+                    .dsv(g.raw, image, c, handle)?;
+                g.learn_output(image, b, directory::Use::Depth, c, handle)?;
             }
             "CreateRenderTargetView" if g.is(Device, this) && g.surfaces.contains_key(&b) => {
                 let handle = g.roots.rtv(d)?;
                 let resource = &g.surfaces[&b];
                 if resource.layers > 1 {
-                    let view = if c == 0 {
-                        [0, 5, 0, 0, resource.layers, 0]
+                    let (fmt, layer, count) = if c == 0 {
+                        (0, 0, resource.layers)
                     } else {
-                        words(image, c)?
-                    };
-                    let [fmt, 5, 0, layer, count, 0] = view else {
-                        return Err("invalid D3D12 array RTV".into());
+                        match words::<6>(image, c)? {
+                            [fmt, 4, 0, 0, ..] if resource.desc[9] == 1 => (fmt, 0, 1),
+                            [fmt, 5, 0, layer, count, 0] if resource.desc[9] == 1 => {
+                                (fmt, layer, count)
+                            }
+                            [fmt, 6, ..] if resource.desc[9] > 1 => (fmt, 0, 1),
+                            [fmt, 7, layer, count, ..] if resource.desc[9] > 1 => {
+                                (fmt, layer, count)
+                            }
+                            view => {
+                                return Err(format!(
+                                    "invalid D3D12 array RTV {view:x?} desc={:?} layers={}",
+                                    resource.desc, resource.layers
+                                ));
+                            }
+                        }
                     };
                     let id = resource.layer_handle(layer)?;
                     let count = if count == u32::MAX {
@@ -1501,6 +2271,7 @@ impl System {
                 } else {
                     resource.rtv(g.raw, image, c, handle)?;
                 }
+                g.learn_output(image, b, directory::Use::Color, c, handle)?;
             }
             "CreateRenderTargetView"
                 if g.is(Device, this)
@@ -1518,8 +2289,29 @@ impl System {
                 g.roots.rtv(d)?;
                 image.put64(d, b)?;
             }
-            "GetResourceAllocationInfo" | "GetResourceAllocationInfo1" if g.is(Device, this) => {
-                return layout::allocation_info(image, cpu, method.ends_with('1'));
+            "GetResourceAllocationInfo"
+            | "GetResourceAllocationInfo1"
+            | "GetResourceAllocationInfo2"
+                if g.is(Device, this) =>
+            {
+                return layout::allocation_info(image, cpu, method, g.raw);
+            }
+            "CreateReservedResource" | "CreateReservedResource1" if g.is(Device, this) => {
+                let extra = if method.ends_with('1') { 8 } else { 0 };
+                let args = ResourceArgs {
+                    state: c as u32,
+                    clear: d,
+                    iid: image.read64(sp + 40 + extra)?,
+                    out: image.read64(sp + 48 + extra)?,
+                };
+                if extra != 0 && image.read64(sp + 40)? != 0 {
+                    return device::reject(image, args.out, 0x887a0004);
+                }
+                return self.reserved12(image, cpu, words(image, b)?, args);
+            }
+            "GetResourceTiling" if g.is(Device, this) => return g.tiling12(image, cpu),
+            "UpdateTileMappings" | "CopyTileMappings" if g.is(Queue, this) => {
+                return self.tile_mappings12(image, cpu, method == "CopyTileMappings");
             }
             "CreateHeap1" if g.is(Device, this) && c == 0 => {
                 return self.heap12(image, b, d, image.read64(sp + 40)?);
@@ -1528,91 +2320,63 @@ impl System {
             "CreateQueryHeap" if g.is(Device, this) => {
                 return self.create_query_heap12(image, b, c, d);
             }
-            "CreatePlacedResource" if g.is(Device, this) => {
-                return self.placed12(image, cpu);
+            "CreatePlacedResource" | "CreatePlacedResource1" if g.is(Device, this) => {
+                return self.placed12(image, cpu, ResourceArgs::read(image, cpu, false)?);
             }
-            "CreateCommittedResource" | "CreateCommittedResource1" if g.is(Device, this) => {
-                return self.resource12(image, cpu, method.ends_with('1'));
+            "CreateCommittedResource" | "CreateCommittedResource1" | "CreateCommittedResource2"
+                if g.is(Device, this) =>
+            {
+                return self.resource12(image, cpu, method != "CreateCommittedResource");
             }
-            "GetCopyableFootprints" if g.is(Device, this) => layout::footprints(image, cpu)?,
-            "CreateFence" if g.is(Device, this) && c as u32 == 0 => {
+            "GetCopyableFootprints" | "GetCopyableFootprints1" if g.is(Device, this) => {
+                layout::footprints(image, cpu)?
+            }
+            "CreateFence" if g.is(Device, this) => {
                 let out = image.read64(sp + 40)?;
-                let p = image.offset(d, 16)?;
-                if out != 0 {
-                    image.put64(out, 0)?
+                let flags = c as u32;
+                if let Some(hr) = Fence.validate_child(image, d, out, flags & !7 == 0)? {
+                    return Ok(hr);
                 }
-                if u128::from_le_bytes(image.mem[p..p + 16].try_into().unwrap()) != Fence.iid() {
-                    return Ok(0x80004002);
-                }
-                if out == 0 {
-                    return Ok(1);
+                if flags & 3 != 0 {
+                    return Ok(0x887a0004);
                 }
                 if g.fences.len() >= 4096 {
                     return Ok(0x8007000e);
                 }
-                let addr = self.child12(image, Fence, d, out)?;
+                let addr = self.command_child(image, Fence, d, out)?;
                 self.gpu12.fences.insert(
                     addr,
                     Timeline {
+                        flags,
                         refs: 1,
                         completed: b,
                         queued: None,
+                        progress: Default::default(),
                         events: Vec::new(),
                     },
                 );
+                self.gpu12.enroll_fence(addr);
             }
             "ListType" if g.is(List, this) => return Ok(g.lists[&this].kind.into()),
-            "Close" if g.is(List, this) && g.in_pass() => return Ok(dxgi::INVALID_ARG),
+            "Close" if g.is(List, this) && (g.in_pass() || g.lists[&this].occlusion.is_some()) => {
+                return Ok(dxgi::INVALID_ARG);
+            }
             "Close" if g.is(List, this) && !g.recording => return Ok(0x80004005),
             "Close" if g.is(List, this) && g.recording => {
-                let alloc = g.lists[&this].allocator;
-                let pool = g
-                    .allocators
-                    .get_mut(&alloc)
-                    .ok_or("released D3D12 allocator")?;
-                if pool.writer != this {
-                    return Err("stale D3D12 allocator".into());
+                g.close_recording(this)?;
+                if g.lists[&this].invalid {
+                    return Ok(dxgi::INVALID_ARG);
                 }
-                pool.writer = 0;
-                g.recording = false;
             }
+            "ExecuteCommandLists" if g.is(Queue, this) && b as u32 == 0 => {}
             "ExecuteCommandLists" if g.is(Queue, this) && (1..=4096).contains(&(b as u32)) => {
-                image.offset(c, b as u32 as usize * 8)?;
-                for i in 0..b as u32 {
-                    let l = image.read64(c + u64::from(i) * 8)?;
-                    if g.lists
-                        .get(&l)
-                        .is_none_or(|entry| entry.kind != g.queues[&this].1[0])
-                    {
-                        return Err("unknown D3D12 command list".into());
-                    }
-                    g.select_list(l);
-                    if let Some(load) = &mut self.load {
-                        let draws = g
-                            .commands
-                            .iter()
-                            .filter(|cmd| match cmd {
-                                Command::Draw(_) => true,
-                                Command::Surface(op) => {
-                                    matches!(op.action, surfaces::Action::Draw(_))
-                                }
-                                _ => false,
-                            })
-                            .count();
-                        let start = load::frame::Stamp::now();
-                        g.execute(image)?;
-                        load.frame12.execute(start, g.commands.len(), draws);
-                    } else {
-                        g.execute(image)?;
-                    }
-                }
-                g.memory.decay();
-                g.surface_usage
-                    .finish(&mut g.surfaces, g.queues[&this].1[0] == 3);
+                self.execute_lists12(image, this, b as u32, c, false)?;
             }
             "QueueSignal" if g.is(Queue, this) && g.fences.contains_key(&b) => {
-                if !g.pending || !g.fences.get_mut(&b).unwrap().defer(c) {
+                if !g.queue_signal(b, c) {
                     g.complete(true)?;
+                    let settled = g.settled();
+                    g.memory.publish_readbacks(g.raw, image, settled)?;
                     g.fences.get_mut(&b).unwrap().publish(c, &mut self.sync);
                 }
             }
@@ -1629,8 +2393,17 @@ impl System {
                 if c != 0 && !self.sync.is_event(c) {
                     return Ok(dxgi::INVALID_ARG);
                 }
-                if g.fences[&this].completed < b && g.fences[&this].queued.is_some() {
-                    g.complete(true)?;
+                // The event wakes a thread that may read them at once.
+                let settled = g.settled();
+                g.memory.publish_readbacks(g.raw, image, settled)?;
+                if c != 0 && self.arrives12() {
+                    return self.expect12(this, b, c);
+                }
+                let g = &mut self.gpu12;
+                if g.fences[&this].completed < b && g.fences[&this].queued.is_some_and(|v| v >= b) {
+                    g.wait_value(this, b)?;
+                    let settled = g.settled();
+                    g.memory.publish_readbacks(g.raw, image, settled)?;
                 }
                 let f = g.fences.get_mut(&this).unwrap();
                 if f.completed >= b {
@@ -1641,9 +2414,10 @@ impl System {
                     return Ok(0x8007000e);
                 }
             }
+            "GetCreationFlags" if g.is(Fence, this) => return Ok(g.fences[&this].flags.into()),
             "GetCompletedValue" if g.fences.contains_key(&this) => {
                 if g.fences[&this].queued.is_some() {
-                    g.complete(false)?
+                    g.poll_fence(this)?;
                 }
                 return Ok(g.fences[&this].completed);
             }
@@ -1662,9 +2436,12 @@ impl System {
                 };
                 f.refs = refs;
                 if refs == 0 {
-                    g.fences.remove(&this);
-                    g.names.remove(&this);
-                    self.free(this);
+                    if let Some(fence) = g.fences.remove(&this) {
+                        g.forget_events(&fence);
+                    }
+                    // Another fence can take the address.
+                    g.groups.prior.forget(this);
+                    self.release_command_child(this)?;
                 }
                 return Ok(refs as u64);
             }
@@ -1674,27 +2451,43 @@ impl System {
                 return self.memory_call12(method, cpu, image);
             }
             "ResetAllocator" if g.is(Allocator, this) => {
-                if g.pending_allocator == this {
-                    g.complete(false)?;
-                    if g.pending {
-                        return Err("D3D12 allocator is in use".into());
+                if g.groups.prior.holds(this) {
+                    g.retire_prior(false)?;
+                    if g.groups.prior.holds(this) {
+                        return Ok(0x80004005);
                     }
                 }
-                let pool = g.allocators.get_mut(&this).unwrap();
-                if pool.writer != 0 {
+                if g.pending_allocator == this || g.groups.uses_allocator(this) {
+                    g.complete(false)?;
+                    if g.pending {
+                        return Ok(0x80004005);
+                    }
+                }
+                if !g.allocators[&this].free() {
                     return Ok(0x80004005);
                 }
+                g.settle_pool(this)?;
                 g.serial += 1;
-                pool.generation = g.serial;
+                g.allocators.get_mut(&this).unwrap().generation = g.serial;
             }
-            "ResetList" if g.is(List, this) && g.is(Allocator, b) && !g.recording => {
-                if g.allocators[&b].writer != 0 || g.allocators[&b].kind != g.lists[&this].kind {
+            "ResetList" if g.is(List, this) => {
+                if g.recording {
+                    return Ok(0x80004005);
+                }
+                if !g.is(Allocator, b) {
                     return Ok(dxgi::INVALID_ARG);
                 }
+                if !g.allocators[&b].free() || g.allocators[&b].kind != g.lists[&this].kind {
+                    return Ok(dxgi::INVALID_ARG);
+                }
+                g.settle_pool(b)?;
                 g.reset_list(b, c)?;
             }
             "AddRef" | "Release" if g.is(List, this) || g.is(Allocator, this) => {
                 let is_list = g.is(List, this);
+                if method == "Release" && is_list && g.lists[&this].refs == 1 {
+                    g.adopt(this)?;
+                }
                 let r = if is_list {
                     &mut g.lists.get_mut(&this).unwrap().refs
                 } else {
@@ -1710,35 +2503,22 @@ impl System {
                     if is_list {
                         g.select_list(0);
                         let old = g.lists.remove(&this).unwrap();
+                        old.slot.retire(this);
                         if let Some(pool) = g.allocators.get_mut(&old.allocator)
                             && pool.writer == this
                         {
                             pool.writer = 0
                         }
                     } else {
-                        g.allocators.remove(&this);
+                        g.allocators.remove(&this).unwrap().bin.retire();
                     }
-                    g.names.remove(&this);
-                    self.free(this);
+                    g.announce();
+                    self.release_command_child(this)?;
                 }
                 return Ok(u64::from(refs));
             }
-            "SetName"
-                if g.fences.contains_key(&this)
-                    || g.is(Indirect, this)
-                    || g.is(QueryHeap, this)
-                    || g.is(Queue, this)
-                    || g.is(Resource, this)
-                    || g.is(MemoryHeap, this)
-                    || g.is(Allocator, this)
-                    || g.is(List, this)
-                    || g.objects.iter().any(|o| o.address == this && o.refs > 0) =>
-            {
-                if b == 0 {
-                    g.names.remove(&this);
-                } else {
-                    g.names.insert(this, string(image, b, true)?);
-                }
+            "GetDesc" | "GetHeapProperties" | "Map" | "Unmap" if g.is(Target, this) => {
+                return g.target_info12(method, cpu, image);
             }
             "AddRef" | "Release" => {
                 let obj = g
@@ -1751,19 +2531,28 @@ impl System {
                 } else {
                     obj.refs - 1
                 };
-                if obj.refs == 0 {
+                let refs = obj.refs;
+                if refs == 0 {
                     g.names.remove(&this);
                     g.memory.priorities.remove(&this);
+                    if this == g.objects[Target as usize].address
+                        && g.objects[Device as usize].address != 0
+                    {
+                        let device = &mut g.objects[Device as usize];
+                        device.refs = device
+                            .refs
+                            .checked_sub(1)
+                            .ok_or("D3D12 target device reference underflow")?;
+                    }
                 }
-                return Ok(obj.refs as u64);
+                return Ok(refs as u64);
             }
             _ => {
-                if g.is(Device, this)
-                    && let Some(slot) = device_slot(method)
-                {
-                    return Err(format!(
-                        "unsupported D3D12 Device slot={slot} method={method} or invalid arguments"
-                    ));
+                if g.is(Device, this) {
+                    return self.device_method12(method, cpu, image);
+                }
+                if let Some(err) = g.command_error(this, method) {
+                    return Err(err);
                 }
                 return Err(format!(
                     "unsupported D3D12 call {method} or invalid arguments on {:?}",

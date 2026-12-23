@@ -200,3 +200,25 @@ fn unsupported_streams_do_not_open_audio() {
     assert!(g.sys.audio.streams.is_empty());
     assert_eq!(g.sys.audio.active, 0);
 }
+
+#[test]
+fn callback_wakes_the_native_event_wait_without_a_dispatcher_tick() {
+    use std::sync::Arc;
+    let mut guest = Guest::new();
+    let handle = guest.invoke("kernel32.dll", "CreateEventA", &[0, 0, 0, 0]);
+    let ring = Arc::new(ring::Ring::new(1024, 2, 48000));
+    assert!(ring.listen(guest.sys.sync.output_signal(handle).unwrap()));
+    let mut state = crate::win::sync::NativeWait::default();
+    state.prepare(&guest.sys, guest.image.tid);
+    let mut cpu = Cpu::default();
+    cpu.gpr[1] = handle;
+    cpu.gpr[2] = 2000;
+    std::thread::scope(|s| {
+        let output = ring.clone();
+        s.spawn(move || output.fill(&mut [std::mem::MaybeUninit::uninit(); 960]));
+        assert_eq!(state.single(&cpu, false), Some(0));
+    });
+    cpu.gpr[2] = 0;
+    assert_eq!(state.single(&cpu, false), Some(258));
+    ring.disconnect();
+}

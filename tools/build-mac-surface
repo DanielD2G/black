@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p target
+exec clang -Wall -Wextra -Werror -O2 tools/mac-surface.c -framework IOSurface -framework CoreFoundation -o target/mac-surface

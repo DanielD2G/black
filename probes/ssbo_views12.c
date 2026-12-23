@@ -6,6 +6,8 @@
 
 #ifdef BLACK_REMOTE_BLIT
 #include <dxgi1_5.h>
+#endif
+#if defined(BLACK_REMOTE_BLIT) || defined(BLACK_SSBO_SUITE)
 #include "lab12.h"
 #else
 #include "cs_views.h"
@@ -13,9 +15,22 @@
 #include "compute12_submit.h"
 
 enum { SOURCE, RECORDS, TILES, LABELS, INDICES, COLORS, RESULTS, SLOTS };
-enum { THREADS = 64, FIRST = 64, WORDS = 8192, BYTES = 4 * WORDS, TOTAL = SLOTS * BYTES };
+enum { THREADS = 64, WORDS = 8192, BYTES = 4 * WORDS, TOTAL = SLOTS * BYTES };
 static const UINT width[SLOTS] = {49, 29, 20, 1, 1, 29, 20};
+// Direct3D 12 starts a structured view at any element, a raw one at any 16
+// bytes and a root one at any word. No device alignment is part of the API.
+#ifdef BLACK_SSBO_SKEW
+static const UINT first[SLOTS] = {1, 3, 1, 5, BLACK_SSBO_SKEW, 2, 3};
+#else
+static const UINT first[SLOTS] = {64, 64, 64, 64, 64, 64, 64};
+#endif
+// The resource of a root constant buffer may end inside the block that the
+// shader declares. What lies past the end reads as zero.
+#ifdef BLACK_SSBO_SHORT
+static const UINT config[4] = {0x12003400, 19, 0, 0};
+#else
 static const UINT config[4] = {0x12003400, 19, 29, 43};
+#endif
 static const UINT keys[4] = {0x13579bdf, 0x2468ace0, 0xabcd, 0x76543210};
 static ID3D12Resource *buffers[SLOTS], *upload, *readback;
 
@@ -34,13 +49,13 @@ static UINT input(UINT slot, UINT row, UINT col) {
 
 static UINT initial(UINT slot, UINT word) {
     UINT w = width[slot], row = word / w;
-    if (slot < COLORS && row >= FIRST && row < FIRST + THREADS)
-        return input(slot, row - FIRST, word % w);
+    if (slot < COLORS && row >= first[slot] && row < first[slot] + THREADS)
+        return input(slot, row - first[slot], word % w);
     return 0xdead0000u ^ (slot * WORDS + word);
 }
 
 static UINT expected(UINT slot, UINT word) {
-    UINT w = width[slot], i = word / w - FIRST, col = word % w;
+    UINT w = width[slot], i = word / w - first[slot], col = word % w;
     if (i < THREADS) {
         UINT j = source_index(i);
         if (slot == COLORS) {
@@ -93,7 +108,7 @@ static void view(UINT i, D3D12_CPU_DESCRIPTOR_HANDLE handle) {
             .Format = i == INDICES ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_UNKNOWN,
             .ViewDimension = D3D12_SRV_DIMENSION_BUFFER,
             .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            .Buffer = {.FirstElement = FIRST, .NumElements = THREADS,
+            .Buffer = {.FirstElement = first[i], .NumElements = THREADS,
                 .StructureByteStride = i == INDICES ? 0 : width[i] * 4,
                 .Flags = i == INDICES ? D3D12_BUFFER_SRV_FLAG_RAW : 0}};
 #ifdef BLACK_SSBO_BAD_STRIDE
@@ -104,7 +119,7 @@ static void view(UINT i, D3D12_CPU_DESCRIPTOR_HANDLE handle) {
     } else {
         const D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {
             .Format = DXGI_FORMAT_UNKNOWN, .ViewDimension = D3D12_UAV_DIMENSION_BUFFER,
-            .Buffer = {.FirstElement = FIRST, .NumElements = THREADS, .StructureByteStride = width[i] * 4}};
+            .Buffer = {.FirstElement = first[i], .NumElements = THREADS, .StructureByteStride = width[i] * 4}};
         ID3D12Device_CreateUnorderedAccessView(dev, buffers[i], NULL, &uav, handle);
     }
 }
@@ -137,16 +152,32 @@ uint64_t entry(void) {
         handle.ptr += step;
     }
     const D3D12_DESCRIPTOR_RANGE ranges[] = {
+#ifdef BLACK_SSBO_ROOT
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, SOURCE},
+#else
         {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, SOURCE},
+#endif
         {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 1, INDICES},
+#ifdef BLACK_SSBO_ROOT
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, RESULTS},
+#else
         {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, COLORS},
+#endif
     };
     const D3D12_ROOT_PARAMETER params[] = {
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {3, ranges}},
+#ifdef BLACK_SSBO_SHORT
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV, .Descriptor = {14, 0}},
+#else
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {14, 0, 4}},
+#endif
         {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .Constants = {0, 0, 4}},
+#ifdef BLACK_SSBO_ROOT
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV, .Descriptor = {3, 0}},
+        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV, .Descriptor = {0, 0}},
+#endif
     };
-    const D3D12_ROOT_SIGNATURE_DESC sig = {.NumParameters = 3, .pParameters = params};
+    const D3D12_ROOT_SIGNATURE_DESC sig = {.NumParameters = sizeof(params) / sizeof(*params), .pParameters = params};
     ID3DBlob *blob;
     ID3D12RootSignature *root;
     if (FAILED(D3D12SerializeRootSignature(&sig, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL)) ||
@@ -180,7 +211,33 @@ uint64_t entry(void) {
     ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1, &heap);
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heap);
     ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, 0, gpu);
+#ifdef BLACK_SSBO_SHORT
+    const D3D12_HEAP_PROPERTIES shared = {.Type = D3D12_HEAP_TYPE_UPLOAD};
+    const D3D12_RESOURCE_DESC tail = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 256 + 8,
+        .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
+        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    ID3D12Resource *constants;
+    if (FAILED(ID3D12Device_CreateCommittedResource(dev, &shared, 0, &tail, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                    NULL, &IID_ID3D12Resource, (void **)&constants)) ||
+        FAILED(ID3D12Resource_Map(constants, 0, NULL, &mapped)))
+        return 8;
+    ((UINT *)mapped)[64] = config[0];
+    ((UINT *)mapped)[65] = config[1];
+    ID3D12GraphicsCommandList_SetComputeRootConstantBufferView(list, 1,
+        ID3D12Resource_GetGPUVirtualAddress(constants) + 256);
+#else
     ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(list, 1, 4, config, 0);
+#endif
+#ifdef BLACK_SSBO_ROOT
+#ifdef BLACK_SSBO_UPLOAD
+    const D3D12_GPU_VIRTUAL_ADDRESS labels = ID3D12Resource_GetGPUVirtualAddress(upload) + LABELS * BYTES;
+#else
+    const D3D12_GPU_VIRTUAL_ADDRESS labels = ID3D12Resource_GetGPUVirtualAddress(buffers[LABELS]);
+#endif
+    ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(list, 3, labels + first[LABELS] * 4);
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(list, 4,
+        ID3D12Resource_GetGPUVirtualAddress(buffers[COLORS]) + first[COLORS] * width[COLORS] * 4);
+#endif
     ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(list, 2, 4, keys, 0);
     ID3D12GraphicsCommandList_Dispatch(list, THREADS / 32, 1, 1);
     const D3D12_RESOURCE_BARRIER sync = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {NULL}};

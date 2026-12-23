@@ -26,7 +26,7 @@ fn output_values(image: &mut Image, values: [(u64, u64); 3]) -> Result<u64> {
     Ok(1)
 }
 
-impl Files {
+impl Local {
     pub(super) fn checked_path(
         &self,
         image: &Image,
@@ -38,11 +38,26 @@ impl Files {
         if name.is_empty() || path.contains(['*', '?', '"', '<', '>', '|']) {
             return Err(123);
         }
+        self.note(&name);
         Ok(path)
     }
 
     pub(in crate::win) fn times(&self, path: &str, modified: u64) -> [u64; 3] {
-        self.times.get(path).copied().unwrap_or([0, 0, modified])
+        let set = self.times.get(path).copied();
+        let real = match self.files.get(path) {
+            Some(file) => [file.created, file.modified, file.modified],
+            None => match self.stored_time(path) {
+                Some(time) => [time; 3],
+                None => return set.unwrap_or([0, 0, modified]),
+            },
+        };
+        // The times that a program sets last until it writes again.
+        let [created, accessed, _] = set.unwrap_or_default();
+        [
+            if created != 0 { created } else { real[0] },
+            if accessed != 0 { accessed } else { real[1] },
+            real[2],
+        ]
     }
 
     pub(super) fn file_time(&mut self, image: &mut Image, cpu: &Cpu, set: bool) -> Result<u64> {
@@ -68,7 +83,14 @@ impl Files {
             }
         }
         if times != [0; 3] {
-            self.times.insert(h.path.clone(), times);
+            let path = h.path.clone();
+            if let Some(file) = self.files.get_mut(&path)
+                && file.modified != times[2]
+            {
+                file.modified = times[2];
+                self.keep_again(&path);
+            }
+            self.times.insert(path, times);
         }
         Ok(1)
     }
@@ -87,9 +109,11 @@ impl Files {
             self.times.insert(to.clone(), times);
         }
         let data = self.files.remove(from).unwrap();
-        if let Some(old) = self.files.insert(to, data) {
+        self.forget(from);
+        if let Some(old) = self.files.insert(to.clone(), data) {
             self.bytes -= old.len();
         }
+        self.keep_again(&to);
     }
 }
 
@@ -118,14 +142,13 @@ impl System {
                 Err(e) => return failure(image, io_error(&e), 0),
             }
         }
-        let remaining = (MAX_TEMP - self.files.bytes) as u64;
+        let (size, remaining) = self
+            .files
+            .storage()
+            .unwrap_or((MAX_TEMP as u64, (MAX_TEMP - self.files.bytes) as u64));
         output_values(
             image,
-            [
-                (total, MAX_TEMP as u64),
-                (free, remaining),
-                (avail, remaining),
-            ],
+            [(total, size), (free, remaining), (avail, remaining)],
         )
     }
 
@@ -184,7 +207,7 @@ impl System {
                 let Ok(path) = self.files.path(&name) else {
                     return failure(image, 123, 0);
                 };
-                match self.input(&path) {
+                match self.look(&path) {
                     Ok(_) => {
                         number = number.wrapping_add(1).max(1);
                         continue;
@@ -192,7 +215,7 @@ impl System {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                     Err(e) => return failure(image, io_error(&e), 0),
                 }
-                if self.files.files.len() >= MAX_TEMP_FILES {
+                if !self.files.room(0) {
                     return failure(image, 4, 0);
                 }
                 Some(path)
@@ -203,7 +226,9 @@ impl System {
                 return failure(image, 998, 0);
             }
             if let Some(path) = path {
-                self.files.files.insert(path, Vec::new());
+                self.files.note(&name);
+                self.files.files.insert(path.clone(), Vec::new().into());
+                self.files.keep(&path, false);
                 self.files.last_temp = number;
             }
             return Ok(number.into());
@@ -222,7 +247,7 @@ impl System {
             Err(e) => return failure(image, e, 0),
         };
         if !self.directories.contains(&path) {
-            let code = match self.input(&path) {
+            let code = match self.look(&path) {
                 Ok(data) if data.directory() => 5,
                 Ok(_) => 267,
                 Err(e)
@@ -266,10 +291,12 @@ impl System {
                 .range(prefix.clone()..)
                 .next()
                 .is_some_and(|(p, _)| p.starts_with(&prefix))
+            || self.files.unopened().any(|(p, ..)| p.starts_with(&prefix))
         {
             return failure(image, 145, 0);
         }
-        self.directories.remove(&path);
+        std::sync::Arc::make_mut(&mut self.directories).remove(&path);
+        self.files.keep_folder(&path, false);
         self.files.attributes.remove(&path);
         self.files.indices.remove(&path);
         self.files.times.remove(&path);
@@ -284,7 +311,7 @@ impl System {
         backup: bool,
     ) -> std::result::Result<String, u32> {
         let path = self.files.checked_path(image, ptr, wide)?;
-        match self.input(&path) {
+        match self.claim(&path) {
             Ok(Data::Temp(_)) => {
                 if self.files.read_only(&path) {
                     return Err(5);

@@ -37,7 +37,10 @@ static D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {
     .SampleDesc = {1, 0}};
 typedef struct {
     float vertex[4][8];
-#ifdef BLACK_IA_R32
+#ifdef BLACK_HIDDEN_VERTEX
+    float hidden[8]; // After the end of the view.
+    uint16_t index[8];
+#elif defined(BLACK_IA_R32)
     uint32_t index[4];
 #else
     uint16_t index[4];
@@ -51,7 +54,12 @@ static const Geometry geometry = {
             {0.75f, 0.75f, 0, 1, 0, 1, 0, 1},
             {0, -0.75f, 0, 1, 0, 0, 1, 1},
         },
+#ifdef BLACK_HIDDEN_VERTEX
+    .hidden = {0, -0.9f, 0, 1, 1, 1, 1, 1},
+    .index = {0, 2, 3, 4, 2, 3, 5},
+#else
     .index = {0, 2, 3, 4},
+#endif
 };
 
 static inline void transition(ID3D12GraphicsCommandList *list, ID3D12Resource *resource,

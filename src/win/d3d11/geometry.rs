@@ -1,9 +1,12 @@
 use super::*;
-use std::collections::HashMap;
+use crate::hash::Numbers;
 
 #[cfg(feature = "lab")]
 pub(super) mod display;
 const MAX_BYTES: u32 = 64 << 20;
+/// Shader resource and unordered access.
+const SHADERS: u32 = 0x88;
+const RAW: u32 = 0x20;
 
 unsafe extern "C" {
     pub(super) fn black_gpu_buffer_create(
@@ -20,7 +23,16 @@ unsafe extern "C" {
         src: *const u8,
         size: u32,
     ) -> i32;
+    fn black_gpu_buffer_written11(gpu: *mut c_void, id: u32, guest: *const u8, discard: i32)
+    -> i32;
     fn black_gpu_buffer_release(gpu: *mut c_void, id: u32);
+    fn black_gpu_geometry_view11(
+        gpu: *mut c_void,
+        id: u32,
+        buffer: u32,
+        offset: u32,
+        size: u32,
+    ) -> i32;
 }
 
 pub(in crate::win) const STREAMS: usize = 16;
@@ -50,7 +62,8 @@ struct Buffer {
     refs: u32,
     mapping: u64,
     mapped: bool,
-    previous: Vec<u8>,
+    discard: bool,
+    previous: Vec<u8>, // Only the display lab looks for what changed.
 }
 
 fn changed_span(previous: &[u8], bytes: &[u8]) -> std::ops::Range<usize> {
@@ -95,7 +108,8 @@ impl Buffer {
 pub(super) struct Geometry {
     #[cfg(feature = "lab")]
     ids: display::Ids,
-    buffers: HashMap<u64, Buffer>,
+    buffers: Numbers<u64, Buffer>,
+    prepared: Numbers<u32, ([u32; 6], u32)>,
     vertices: [u64; STREAMS],
     indices: u64,
     pub streams: [Stream; STREAMS],
@@ -105,13 +119,155 @@ pub(super) struct Geometry {
     pub strides_dirty: bool,
 }
 
+fn geometry_args<'a>(img: &'a dyn d3d12::Guest, cpu: &Cpu) -> Result<([u32; 6], &'a [u8])> {
+    let [b, c, d] = [cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
+    let desc = d3d12::words(img, b)?;
+    // Shaders reach vertices and indices through raw views only. The element
+    // size matters to structured buffers and is otherwise free.
+    let [size, usage, bind, access, misc, _] = desc;
+    let shared = bind & SHADERS != 0;
+    if bind & 3 == 0
+        || bind & !(3 | SHADERS) != 0
+        || misc != if shared { RAW } else { 0 }
+        || shared && ((usage, access) != (0, 0) || !size.is_multiple_of(4))
+    {
+        return Err(format!("D3D11 geometry description {desc:x?}"));
+    }
+    if !(1..=MAX_BYTES).contains(&size)
+        || !matches!((usage, access), (0 | 1, 0) | (2, 0x10000))
+        || (usage == 1 && c == 0)
+        || d == 0
+    {
+        return Err("D3D11 geometry size or usage".into());
+    }
+    let initial = if c == 0 {
+        &[][..]
+    } else {
+        let data = img.read64(c)?;
+        if data == 0 {
+            return Err("D3D11 missing geometry data".into());
+        }
+        img.bytes(data, size as usize)?
+    };
+    Ok((desc, initial))
+}
+
 impl Geometry {
     pub(super) fn live(&self) -> bool {
         self.buffers.values().any(|b| b.refs != 0)
     }
 
+    fn bind_vertices(&mut self, cpu: &Cpu, img: &dyn d3d12::Guest) -> Result<()> {
+        let [start, count] = [cpu.gpr[2], cpu.gpr[8]].map(|v| v as u32 as usize);
+        let [sp, d] = [cpu.gpr[4], cpu.gpr[9]];
+        let strides = img.read64(sp.checked_add(40).ok_or("D3D11 vertex stack overflow")?)?;
+        let offsets = img.read64(sp.checked_add(48).ok_or("D3D11 vertex stack overflow")?)?;
+        if count > 0 {
+            img.bytes(d, count * 8)?;
+            img.bytes(strides, count * 4)?;
+            img.bytes(offsets, count * 4)?;
+        }
+
+        let mut next = [(0, Stream::default()); STREAMS];
+        for (i, entry) in next[..count].iter_mut().enumerate() {
+            let pointer = img.read64(d + i as u64 * 8)?;
+            let stream = if pointer == 0 {
+                Stream::default()
+            } else {
+                let buffer = self.get(pointer)?;
+                let [stride] = d3d12::words(img, strides + i as u64 * 4)?;
+                let [offset] = d3d12::words(img, offsets + i as u64 * 4)?;
+                if buffer.bind & 1 == 0
+                    || !offset.is_multiple_of(4)
+                    || offset >= buffer.size
+                    || !stride.is_multiple_of(4)
+                    || stride > 2048
+                {
+                    return Err(format!(
+                        "D3D11 vertex stream slot={} bind={:#x} size={} offset={offset} stride={stride}",
+                        start + i,
+                        buffer.bind,
+                        buffer.size
+                    ));
+                }
+                Stream {
+                    id: buffer.id,
+                    offset,
+                    stride,
+                }
+            };
+            *entry = (pointer, stream);
+        }
+        for (i, &(pointer, stream)) in next[..count].iter().enumerate() {
+            let slot = start + i;
+            self.strides_dirty |= self.streams[slot].stride != stream.stride;
+            self.streams[slot] = stream;
+            self.vertices[slot] = pointer;
+        }
+        Ok(())
+    }
+
+    fn bind_index(&mut self, cpu: &Cpu) -> Result<()> {
+        let [b, c, d] = [cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
+        self.index = if b == 0 {
+            Index::default()
+        } else {
+            let buffer = self.get(b)?;
+            let format = c as u32;
+            let width = match format {
+                57 => 2,
+                42 => 4,
+                _ => return Err("D3D11 index format".into()),
+            };
+            let offset = d as u32;
+            if buffer.bind & 2 == 0 || !offset.is_multiple_of(width) || offset >= buffer.size {
+                return Err("D3D11 index buffer bounds or alignment".into());
+            }
+            Index {
+                id: buffer.id,
+                offset,
+                format,
+                base: 0,
+            }
+        };
+        self.indices = b;
+        Ok(())
+    }
+
     pub(super) fn contains(&self, ptr: u64) -> bool {
         self.buffers.contains_key(&ptr)
+    }
+
+    pub(super) fn mapped_buffer(&self, ptr: u64) -> bool {
+        self.mapped != 0 && self.buffers.get(&ptr).is_some_and(|b| b.mapped)
+    }
+
+    /// Maps a dynamic buffer that already has guest memory. `None` leaves
+    /// every other case, and every error, to the dispatcher.
+    pub(super) fn remap11(
+        &mut self,
+        ptr: u64,
+        mode: u32,
+        img: &dyn d3d12::Guest,
+        remote: bool,
+    ) -> Option<(u64, u32)> {
+        let buffer = self
+            .buffers
+            .get_mut(&ptr)
+            .filter(|b| b.usage == 2 && !b.mapped && b.mapping != 0)?;
+        match mode {
+            4 => buffer.previous.clear(),
+            2 | 5 if remote && buffer.previous.is_empty() => {
+                let data = img.bytes(buffer.mapping, buffer.size as usize).ok()?;
+                buffer.previous.extend_from_slice(data);
+            }
+            2 | 5 => {}
+            _ => return None,
+        }
+        buffer.mapped = true;
+        buffer.discard = mode == 4;
+        self.mapped += 1;
+        Some((buffer.mapping, buffer.size))
     }
     fn get(&self, ptr: u64) -> Result<&Buffer> {
         self.buffers
@@ -135,9 +291,162 @@ impl Geometry {
     }
 }
 
-impl System {
+impl Geometry {
+    pub(super) fn retain(&mut self, ptr: u64) -> Result<()> {
+        let buffer = self
+            .buffers
+            .get_mut(&ptr)
+            .ok_or("unknown D3D11 geometry buffer")?;
+        buffer.refs = buffer
+            .refs
+            .checked_add(1)
+            .ok_or("D3D11 geometry reference count")?;
+        Ok(())
+    }
+
+    /// Creates material `id` as a raw view of `count` words from `first`.
+    /// Returns whether the description fits the buffer.
+    pub(super) fn view(
+        &self,
+        raw: *mut c_void,
+        ptr: u64,
+        id: Option<u32>,
+        unordered: bool,
+        [first, count]: [u32; 2],
+    ) -> Result<bool> {
+        let buffer = self.get(ptr)?;
+        let words = buffer.size / 4;
+        if buffer.bind & (if unordered { 0x80 } else { 8 }) == 0
+            || first >= words
+            || !(1..=words - first).contains(&count)
+        {
+            return Ok(false);
+        }
+        if let Some(id) = id {
+            check(
+                unsafe { black_gpu_geometry_view11(raw, id, buffer.id, first * 4, count * 4) },
+                "geometry shader view",
+            )?;
+        }
+        Ok(true)
+    }
+}
+
+impl Graphics {
+    /// Another process owns the buffers.
+    pub(super) fn remote_geometry(&self) -> bool {
+        #[cfg(feature = "lab")]
+        return self.draw.remote.is_some();
+        #[cfg(not(feature = "lab"))]
+        false
+    }
+
+    pub(super) fn set_vertices11(&mut self, cpu: &Cpu, img: &dyn d3d12::Guest) -> Result<()> {
+        let [start, count] = [cpu.gpr[2], cpu.gpr[8]].map(|v| v as u32 as usize);
+        if start + count > STREAMS {
+            return Err("D3D11 vertex stream range".into());
+        }
+        let old = self.geometry.vertices;
+        self.geometry.bind_vertices(cpu, img)?;
+        for &ptr in &old[start..start + count] {
+            self.collect_geometry(ptr)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_indices11(&mut self, cpu: &Cpu) -> Result<()> {
+        let old = self.geometry.indices;
+        self.geometry.bind_index(cpu)?;
+        self.collect_geometry(old)
+    }
+
+    pub(super) fn unmap_geometry11(&mut self, ptr: u64, img: &dyn d3d12::Guest) -> Result<()> {
+        let remote = self.remote_geometry();
+        let geo = &mut self.geometry;
+        let buffer = geo
+            .buffers
+            .get_mut(&ptr)
+            .filter(|x| x.mapped)
+            .ok_or("D3D11 geometry buffer not mapped")?;
+        let data = img.bytes(buffer.mapping, buffer.size as usize)?;
+        let span = if remote {
+            changed_span(&buffer.previous, data)
+        } else {
+            0..0
+        };
+        if !remote {
+            // The buffer goes before its mapping, which never moves.
+            let discard = i32::from(buffer.discard);
+            check(
+                unsafe { black_gpu_buffer_written11(self.raw, buffer.id, data.as_ptr(), discard) },
+                "geometry mapping",
+            )?;
+        } else if !span.is_empty() {
+            buffer.update(
+                self.raw,
+                #[cfg(feature = "lab")]
+                self.draw.remote.as_deref_mut(),
+                span.start as u32,
+                &data[span.clone()],
+            )?;
+            if !buffer.previous.is_empty() {
+                buffer.previous[span.clone()].copy_from_slice(&data[span]);
+            }
+        }
+        buffer.mapped = false;
+        geo.mapped -= 1;
+        Ok(())
+    }
+
+    fn collect_geometry(&mut self, ptr: u64) -> Result<()> {
+        let geo = &mut self.geometry;
+        if ptr == 0
+            || geo.indices == ptr
+            || geo.vertices.contains(&ptr)
+            || !geo.buffers.get(&ptr).is_some_and(|b| b.refs == 0)
+        {
+            return Ok(());
+        }
+        let buffer = geo.buffers.remove(&ptr).unwrap();
+        #[cfg(feature = "lab")]
+        let local = if let Some(client) = self.draw.remote.as_mut() {
+            geo.ids.release(client, buffer.id)?;
+            false
+        } else {
+            true
+        };
+        #[cfg(not(feature = "lab"))]
+        let local = true;
+        if local && !self.raw.is_null() {
+            unsafe { black_gpu_buffer_release(self.raw, buffer.id) }
+        }
+        if buffer.mapping != 0 {
+            self.trash.push(buffer.mapping);
+        }
+        self.trash.push(ptr);
+        Ok(())
+    }
+
+    /// Drops the reference that a view held.
+    pub(super) fn release_geometry11(&mut self, ptr: u64) -> Result<()> {
+        let buffer = self
+            .geometry
+            .buffers
+            .get_mut(&ptr)
+            .ok_or("unknown D3D11 geometry buffer")?;
+        buffer.refs = buffer
+            .refs
+            .checked_sub(1)
+            .ok_or("D3D11 geometry reference count")?;
+        self.collect_geometry(ptr)?;
+        if !self.geometry.contains(ptr) {
+            self.metadata.retain(|&(key, _), _| key != ptr);
+        }
+        Ok(())
+    }
+
     pub(super) fn clear_geometry(&mut self) -> Result<()> {
-        let geo = &mut self.gpu.geometry;
+        let geo = &mut self.geometry;
         let indices = std::mem::take(&mut geo.indices);
         let vertices = std::mem::take(&mut geo.vertices);
         geo.index = Index::default();
@@ -151,34 +460,59 @@ impl System {
         }
         Ok(())
     }
+}
 
-    fn collect_geometry(&mut self, ptr: u64) -> Result<()> {
-        let geo = &mut self.gpu.geometry;
-        if ptr == 0
-            || geo.indices == ptr
-            || geo.vertices.contains(&ptr)
-            || !geo.buffers.get(&ptr).is_some_and(|b| b.refs == 0)
-        {
-            return Ok(());
+impl System {
+    pub(in crate::win) fn create_geometry_job11(
+        &mut self,
+        cpu: &Cpu,
+        img: &Image,
+    ) -> Option<dxgi::jobs::Job> {
+        let g = &self.gpu;
+        let tid = img.tid;
+        if g.raw.is_null() || cpu.gpr[1] != g.device || g.geometry.prepared.contains_key(&tid) {
+            return None;
         }
-        let buffer = geo.buffers.remove(&ptr).unwrap();
         #[cfg(feature = "lab")]
-        let local = if let Some(client) = self.gpu.draw.remote.as_mut() {
-            geo.ids.release(client, buffer.id)?;
-            false
-        } else {
-            true
-        };
-        #[cfg(not(feature = "lab"))]
-        let local = true;
-        if local && !self.gpu.raw.is_null() {
-            unsafe { black_gpu_buffer_release(self.gpu.raw, buffer.id) }
+        if g.draw.remote.is_some() {
+            return None;
         }
-        if buffer.mapping != 0 {
-            self.free(buffer.mapping);
+        // The dispatcher may remap the source while this device job runs.
+        let (desc, initial) = geometry_args(img, cpu).ok()?;
+        let initial = initial.to_vec();
+        let gpu = dxgi::jobs::Backend(g.raw);
+        let submitted = g.submitted;
+        Some(self.dxgi.devices[0].start(false, move || {
+            let status = if submitted {
+                unsafe { black_gpu_resume11(gpu.raw(), 0) }
+            } else {
+                0
+            };
+            let mut id = 0;
+            let src = if initial.is_empty() {
+                std::ptr::null()
+            } else {
+                initial.as_ptr()
+            };
+            let result = check(status, "resume").and_then(|_| {
+                check(
+                    unsafe { black_gpu_buffer_create(gpu.raw(), desc[2], desc[0], src, &mut id) },
+                    "geometry buffer",
+                )
+            });
+            move |sys: &mut System| {
+                result?;
+                sys.gpu.submitted = false;
+                sys.gpu.geometry.prepared.insert(tid, (desc, id));
+                Ok(())
+            }
+        }))
+    }
+
+    pub(super) fn discard_geometry11(&mut self, tid: u32) {
+        if let Some((_, id)) = self.gpu.geometry.prepared.remove(&tid) {
+            unsafe { black_gpu_buffer_release(self.gpu.raw, id) };
         }
-        self.free(ptr);
-        Ok(())
     }
 
     pub(super) fn geometry_call(
@@ -194,30 +528,22 @@ impl System {
         let geo = &mut self.gpu.geometry;
         match method {
             "CreateBuffer" if this == self.gpu.device => {
-                let desc = words(img, b)?;
-                let [size, usage, bind @ 1..=3, access, 0, 0] = desc else {
-                    return Err(format!("D3D11 geometry description {desc:x?}"));
-                };
-                if !(1..=MAX_BYTES).contains(&size)
-                    || !matches!((usage, access), (0 | 1, 0) | (2, 0x10000))
-                    || (usage == 1 && c == 0)
-                    || d == 0
-                {
-                    return Err("D3D11 geometry size or usage".into());
-                }
-                let initial = if c == 0 {
-                    &[][..]
-                } else {
-                    let data = img.read64(c)?;
-                    if data == 0 {
-                        return Err("D3D11 missing geometry data".into());
+                let (desc, initial) = geometry_args(img, cpu)?;
+                let [size, usage, bind, ..] = desc;
+                let mut id = if let Some((expected, id)) = geo.prepared.remove(&img.tid) {
+                    if desc != expected {
+                        unsafe { black_gpu_buffer_release(raw, id) };
+                        return Err("D3D11 geometry changed during creation".into());
                     }
-                    let start = img.offset(data, size as usize)?;
-                    &img.mem[start..start + size as usize]
+                    id
+                } else {
+                    0
                 };
-                let mut id = 0;
                 #[cfg(feature = "lab")]
                 if let Some(client) = self.gpu.draw.remote.as_mut() {
+                    if bind & SHADERS != 0 {
+                        return Err("shader views of D3D11 geometry on the display lab".into());
+                    }
                     id = geo.ids.create(client, bind, usage, size, initial)?;
                 }
                 if id == 0 {
@@ -251,89 +577,17 @@ impl System {
                         refs: 1,
                         mapping,
                         mapped: false,
+                        discard: false,
                         previous: Vec::new(),
                     },
                 );
                 img.put64(d, ptr)?;
             }
             "IASetVertexBuffers" if ctx => {
-                let start = b as u32 as usize;
-                let count = c as u32 as usize;
-                if start + count > STREAMS {
-                    return Err("D3D11 vertex stream range".into());
-                }
-                let strides = img.read64(sp + 40)?;
-                let offsets = img.read64(sp + 48)?;
-                if count > 0 {
-                    img.offset(d, count * 8)?;
-                    img.offset(strides, count * 4)?;
-                    img.offset(offsets, count * 4)?;
-                }
-                let old = geo.vertices;
-                for i in 0..count {
-                    let pointer = img.read64(d + i as u64 * 8)?;
-                    let stream = if pointer == 0 {
-                        Stream::default()
-                    } else {
-                        let buffer = geo.get(pointer)?;
-                        let [stride] = words(img, strides + i as u64 * 4)?;
-                        let [offset] = words(img, offsets + i as u64 * 4)?;
-                        if buffer.bind & 1 == 0
-                            || !offset.is_multiple_of(4)
-                            || offset >= buffer.size
-                            || !stride.is_multiple_of(4)
-                            || stride > 2048
-                        {
-                            return Err(format!(
-                                "D3D11 vertex stream slot={} bind={:#x} size={} offset={offset} stride={stride}",
-                                start + i,
-                                buffer.bind,
-                                buffer.size
-                            ));
-                        }
-                        Stream {
-                            id: buffer.id,
-                            offset,
-                            stride,
-                        }
-                    };
-                    let slot = start + i;
-                    geo.strides_dirty |= geo.streams[slot].stride != stream.stride;
-                    geo.streams[slot] = stream;
-                    geo.vertices[slot] = pointer;
-                }
-                for &ptr in &old[start..start + count] {
-                    self.collect_geometry(ptr)?;
-                }
+                self.gpu.set_vertices11(cpu, img)?;
             }
             "IASetIndexBuffer" if ctx => {
-                let old = geo.indices;
-                geo.index = if b == 0 {
-                    Index::default()
-                } else {
-                    let buffer = geo.get(b)?;
-                    let format = c as u32;
-                    let width = match format {
-                        57 => 2,
-                        42 => 4,
-                        _ => return Err("D3D11 index format".into()),
-                    };
-                    let offset = d as u32;
-                    if buffer.bind & 2 == 0
-                        || !offset.is_multiple_of(width)
-                        || offset >= buffer.size
-                    {
-                        return Err("D3D11 index buffer bounds or alignment".into());
-                    }
-                    Index {
-                        id: buffer.id,
-                        offset,
-                        format,
-                        base: 0,
-                    }
-                };
-                geo.indices = b;
-                self.collect_geometry(old)?;
+                self.gpu.set_indices11(cpu)?;
             }
             "UpdateSubresource" if ctx && c as u32 == 0 => {
                 let buffer = geo.get(b)?;
@@ -394,11 +648,13 @@ impl System {
                 } else {
                     address
                 };
+                let remote = self.gpu.remote_geometry();
                 let geo = &mut self.gpu.geometry;
                 let slot = geo.buffers.get_mut(&b).unwrap();
                 if mode == 4 {
                     slot.previous.clear();
-                } else if !first
+                } else if remote
+                    && !first
                     && slot.previous.is_empty()
                     && slot.previous.try_reserve_exact(size as usize).is_ok()
                 {
@@ -415,33 +671,13 @@ impl System {
                 }
                 slot.mapping = address;
                 slot.mapped = true;
+                slot.discard = mode == 4;
                 geo.mapped += 1;
                 img.put64(out, address)?;
                 img.put64(out + 8, size as u64 * 0x100000001)?;
             }
             "Unmap" if ctx && c as u32 == 0 => {
-                let buffer = geo
-                    .buffers
-                    .get_mut(&b)
-                    .filter(|x| x.mapped)
-                    .ok_or("D3D11 geometry buffer not mapped")?;
-                let pos = img.offset(buffer.mapping, buffer.size as usize)?;
-                let data = &img.mem[pos..pos + buffer.size as usize];
-                let span = changed_span(&buffer.previous, data);
-                if !span.is_empty() {
-                    buffer.update(
-                        raw,
-                        #[cfg(feature = "lab")]
-                        self.gpu.draw.remote.as_deref_mut(),
-                        span.start as u32,
-                        &data[span.clone()],
-                    )?;
-                    if !buffer.previous.is_empty() {
-                        buffer.previous[span.clone()].copy_from_slice(&data[span]);
-                    }
-                }
-                buffer.mapped = false;
-                geo.mapped -= 1;
+                self.gpu.unmap_geometry11(b, img)?;
             }
             "AddRef" | "Release" => {
                 let buffer = geo.buffers.get_mut(&this).ok_or("D3D11 geometry object")?;
@@ -458,7 +694,7 @@ impl System {
                     + u64::from(geo.indices == this)
                     + geo.vertices.iter().filter(|&&p| p == this).count() as u64;
                 if refs == 0 {
-                    self.collect_geometry(this)?;
+                    self.gpu.collect_geometry(this)?;
                 }
                 return Ok(refs);
             }

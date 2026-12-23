@@ -1,5 +1,11 @@
 use super::*;
 
+/// Every image, by handle. Each command looks up several.
+pub(super) type Surfaces = crate::hash::Numbers<u64, Surface>;
+mod attachments;
+pub(super) use attachments::Attachments;
+mod views;
+
 const INVALID: u64 = 0x80070057;
 const NO_INTERFACE: u64 = 0x80004002;
 pub(super) const UAV: u32 = 8;
@@ -25,6 +31,7 @@ unsafe extern "C" {
         depth: f32,
         stencil: u32,
     ) -> i32;
+    #[cfg(feature = "lab")]
     pub(super) fn black_msaa_create12(
         gpu: *mut c_void,
         w: u32,
@@ -34,11 +41,20 @@ unsafe extern "C" {
         samples: u32,
         out: *mut *mut c_void,
     ) -> i32;
+    #[cfg(feature = "lab")]
     pub(super) fn black_surface_resolve12(
         gpu: *mut c_void,
         dst: *mut c_void,
         src: *mut c_void,
         format: u32,
+    ) -> i32;
+    fn black_resolve_subresource12(
+        gpu: *mut c_void,
+        dst: *mut c_void,
+        src: *mut c_void,
+        format: u32,
+        subresource: u32,
+        area: *const u32,
     ) -> i32;
     pub(super) fn black_surface_copy12(
         gpu: *mut c_void,
@@ -47,73 +63,33 @@ unsafe extern "C" {
         src: *mut c_void,
         from: u32,
     ) -> i32;
-    fn black_color_array_supported12(
-        g: *mut c_void,
-        width: u32,
-        height: u32,
-        layers: u32,
-        format: u32,
-        flags: u32,
-    ) -> u32;
-    fn black_d32_array_supported12(g: *mut c_void, width: u32, height: u32, layers: u32) -> u32;
-    fn black_array_create12(
-        g: *mut c_void,
-        w: u32,
-        h: u32,
-        levels: u32,
-        layers: u32,
-        format: u32,
-        flags: u32,
-        out: *mut *mut c_void,
-    ) -> i32;
-    fn black_float_mips_supported12(
+    // Creates one image and returns a surface for each of its layers.
+    fn black_image_slices12(
         gpu: *mut c_void,
-        width: u32,
-        height: u32,
-        levels: u32,
-        format: u32,
-        flags: u32,
-    ) -> u32;
-    fn black_mip_create12(
-        g: *mut c_void,
-        w: u32,
-        h: u32,
-        mips: u32,
-        format: u32,
-        flags: u32,
+        desc: *const u32,
+        count: u32,
         out: *mut *mut c_void,
     ) -> i32;
-    fn black_volume_check12(
-        gpu: *mut c_void,
-        width: u32,
-        height: u32,
-        depth: u32,
-        format: u32,
-        flags: u32,
-    ) -> i32;
-    fn black_volume_create12(
-        g: *mut c_void,
-        w: u32,
-        h: u32,
-        d: u32,
-        format: u32,
-        flags: u32,
-        out: *mut *mut c_void,
-    ) -> i32;
-    fn black_surface_create12(
-        g: *mut c_void,
-        w: u32,
-        h: u32,
-        format: u32,
-        flags: u32,
-        out: *mut *mut c_void,
-    ) -> i32;
+    fn black_image_create12(gpu: *mut c_void, desc: *const u32, out: *mut *mut c_void) -> i32;
+    fn black_surface_hide12(raw: *mut c_void, surface: *mut c_void, hidden: i32);
     pub(super) fn black_gpu_clear_uav12(
         g: *mut c_void,
         s: *mut c_void,
         color: *const f32,
         mip: u32,
     ) -> i32;
+    fn black_clear_volume12(
+        g: *mut c_void,
+        s: *mut c_void,
+        color: *const f32,
+        first: u32,
+        count: u32,
+        mip: u32,
+        rects: *const [u32; 4],
+        num_rects: u32,
+    ) -> i32;
+    fn black_surface_retain12(s: *mut c_void);
+    fn black_surface_read12(g: *mut c_void, s: *mut c_void, rendered: i32) -> i32;
     fn black_surface_release12(g: *mut c_void, s: *mut c_void);
     fn black_surface_view12(g: *mut c_void, s: *mut c_void, format: u32) -> i32;
     pub(super) fn black_surface_clear12(
@@ -145,8 +121,16 @@ pub(super) enum Action {
     ClearDepth(u32, f32, u8),
     ClearUav(roots::ClearView, [f32; 4], Box<[[u32; 4]]>),
     Transition(u32, u32),
+    /// The state that some of the subresources take.
+    Partial(u32),
+    /// Followed by draws that read the image inside a pass already open.
+    Settle(u32, u32),
     Uav,
-    CopyImage { src: Reference, from: u32, to: u32 },
+    CopyImage {
+        src: Reference,
+        from: u32,
+        to: u32,
+    },
     Transfer(memory::Operation),
 }
 
@@ -158,13 +142,15 @@ pub(super) struct Operation {
 pub(super) struct Resolve {
     pub(super) src: Reference,
     pub(super) dst: Option<Reference>,
+    pub(super) subresource: u32,
+    pub(super) area: [u32; 6],
     pub(super) format: u32,
 }
 
 impl Resolve {
     pub(super) fn validate<'a>(
         &self,
-        surfaces: &'a BTreeMap<u64, Surface>,
+        surfaces: &'a Surfaces,
         target_state: u32,
     ) -> Result<(&'a Surface, Option<&'a Surface>)> {
         let lookup = |key: Reference| {
@@ -184,7 +170,7 @@ impl Resolve {
     pub(super) fn execute(
         &self,
         raw: *mut c_void,
-        surfaces: &BTreeMap<u64, Surface>,
+        surfaces: &Surfaces,
         target_state: u32,
     ) -> Result<()> {
         let (src, dst) = self.validate(surfaces, target_state)?;
@@ -200,41 +186,97 @@ impl Resolve {
         }
         let out = dst.map_or(std::ptr::null_mut(), |d| d.raw);
         vk(
-            unsafe { black_surface_resolve12(raw, out, src.raw, self.format) },
+            unsafe {
+                black_resolve_subresource12(
+                    raw,
+                    out,
+                    src.raw,
+                    self.format,
+                    self.subresource,
+                    self.area.as_ptr(),
+                )
+            },
             "multisample resolve",
         )
     }
 }
 
 impl Graphics {
-    pub(super) fn resolve_subresource(&mut self, img: &Image, cpu: &Cpu) -> Result<()> {
+    pub(super) fn resolve_subresource(
+        &mut self,
+        img: &Image,
+        cpu: &Cpu,
+        region: bool,
+    ) -> Result<()> {
         let sp = cpu.gpr[4].checked_add(40).ok_or("D3D12 resolve stack")?;
-        let [src_subresource, _, format] = words(img, sp)?;
+        let (source, src_subresource, format, rect, x, y) = if region {
+            let [y, _, lo, hi, sub, _, rlo, rhi, format, _, mode] = words(img, sp)?;
+            if mode != 3 {
+                return Err("D3D12 resolve requires average mode".into());
+            }
+            (
+                u64::from(lo) | u64::from(hi) << 32,
+                sub,
+                format,
+                u64::from(rlo) | u64::from(rhi) << 32,
+                cpu.gpr[9] as u32,
+                y,
+            )
+        } else {
+            let [sub, _, format] = words(img, sp)?;
+            (cpu.gpr[9], sub, format, 0, 0, 0)
+        };
         let target = cpu.gpr[2];
-        if self.lists[&self.current].kind != 0
-            || self.in_pass()
-            || cpu.gpr[8] as u32 != 0
-            || src_subresource != 0
-        {
+        let mut subresource = cpu.gpr[8] as u32;
+        if self.lists[&self.current].kind != 0 || self.in_pass() {
             return Err("unsupported D3D12 resolve parameters".into());
         }
         let src = self
             .surfaces
-            .get(&cpu.gpr[9])
+            .get(&source)
             .ok_or("unknown D3D12 resolve source")?;
-        if !src.resolve_format(4, format) {
+        let src = &self.surfaces[&src.layer_handle(src_subresource)?];
+        if src.desc[9] <= 1 || !src.resolve_format(src.desc[9], format) {
             return Err("invalid D3D12 multisample resolve source".into());
         }
         let size = (src.desc[4], src.desc[6]);
+        let [l, t, r, b] = if rect == 0 {
+            [0, 0, size.0, size.1]
+        } else {
+            words(img, rect)?
+        };
+        if l >= r || t >= b || r > size.0 || b > size.1 {
+            return Err("invalid D3D12 resolve rectangle".into());
+        }
+        let area = [l, t, x, y, r - l, b - t];
+        let fits = |w, h| {
+            if region {
+                x <= w && y <= h && r - l <= w - x && b - t <= h - y
+            } else {
+                (w, h) == size
+            }
+        };
         let dst = if let Some(dst) = self.surfaces.get(&target) {
-            if !dst.resolve_format(1, format) || (dst.desc[4], dst.desc[6]) != size {
+            let dst = if dst.layers > 1 {
+                let slice = &self.surfaces[&dst.layer_handle(subresource)?];
+                subresource = 0;
+                slice
+            } else {
+                dst
+            };
+            if !dst.resolve_format(1, format)
+                || !dst
+                    .copy_extent(subresource)
+                    .is_some_and(|[w, h, d]| d == 1 && fits(w, h))
+            {
                 return Err("invalid D3D12 resolve destination".into());
             }
             Some(dst.key)
         } else if self.is(Target, target)
+            && subresource == 0
             && matches!(format, RGBA8 | BGRA8)
             && self.swap.format() == format
-            && (self.texture.width, self.texture.height) == size
+            && fits(self.texture.width, self.texture.height)
         {
             None
         } else {
@@ -243,6 +285,8 @@ impl Graphics {
         self.record(Command::Resolve(Resolve {
             src: src.key,
             dst,
+            area,
+            subresource,
             format,
         }))
     }
@@ -252,39 +296,82 @@ pub(super) struct Surface {
     pub(super) key: Reference,
     #[cfg(feature = "lab")]
     pub(super) snapshot: Option<Box<lab::Snapshot>>,
-    raw: *mut c_void,
+    pub(super) raw: *mut c_void,
     refs: u32,
     // Attachment slices have independent handles. Sampled arrays keep the layer count in desc.
     pub(super) layers: u32,
     pub(super) desc: [u32; 13],
     heap: [u32; 5],
-    placement: Option<(u64, u64)>,
+    heap_flags: u32,
+    pub(super) placement: Option<(u64, u64)>,
     pub(super) state: u32,
     // None until first use in this submission. Zero denotes an explicit state.
     promoted: std::cell::Cell<Option<u32>>,
     usage: Usage,
 }
 
-fn accepts(desc: u32, view: u32) -> bool {
-    match desc {
-        9 => view == 10,
-        19 => view == 20,
-        27 => matches!(view, 28 | 29),
-        90 => matches!(view, 87 | 91),
-        39 => matches!(view, 40 | 41),
-        _ => match layout::sample_family(desc) {
-            Some((base, _)) if desc == base => {
-                view != base && layout::sample_family(view).is_some_and(|(other, _)| other == base)
-            }
-            _ => desc == view,
-        },
+pub(super) fn family(format: u32) -> u32 {
+    match format {
+        1..=4 => 1,
+        5..=8 => 5,
+        9..=14 => 9,
+        15..=18 => 15,
+        19..=22 => 19,
+        23..=25 => 23,
+        27..=32 => 27,
+        33..=38 => 33,
+        39..=43 => 39,
+        44..=47 => 44,
+        48..=52 => 48,
+        53..=59 => 53,
+        60..=64 => 60,
+        87 | 90 | 91 => 90,
+        88 | 92 | 93 => 92,
+        _ => layout::sample_family(format).map_or(format, |(base, _)| base),
     }
+}
+
+fn typeless(format: u32) -> bool {
+    matches!(
+        format,
+        1 | 5
+            | 9
+            | 15
+            | 19
+            | 23
+            | 27
+            | 33
+            | 39
+            | 44
+            | 48
+            | 53
+            | 60
+            | 70
+            | 73
+            | 76
+            | 79
+            | 82
+            | 90
+            | 92
+            | 94
+            | 97
+    )
+}
+
+fn accepts(desc: u32, view: u32) -> bool {
+    !typeless(view) && (desc == view || typeless(desc) && family(view) == desc)
+}
+
+fn color_view(desc: u32, view: u32) -> bool {
+    accepts(desc, view) && !matches!(view, 19..=22 | 40 | 44..=47 | 55)
 }
 
 fn depth_format(resource: u32) -> Option<u32> {
     match resource {
         19 | 20 => Some(20),
         39 | 40 => Some(40),
+        44 | 45 => Some(45),
+        53 | 55 => Some(55),
         _ => None,
     }
 }
@@ -306,10 +393,12 @@ pub(super) fn volume_format(format: u32) -> Option<(u32, u32)> {
     }
 }
 
+#[cfg(feature = "lab")]
 pub(super) fn float_volume(format: u32) -> bool {
     matches!(volume_format(format), Some((0, _)))
 }
 
+#[cfg(any(test, feature = "lab"))]
 pub(super) fn volume_family(format: u32, w: u32, h: u32, levels: u32, flags: u32) -> Option<u32> {
     // Keep the same per-image texel budget as a 4096 by 4096 surface.
     if !(1..=2048).contains(&w)
@@ -360,107 +449,98 @@ fn storage_texture_desc(desc: &[u32; 13]) -> bool {
         && desc[12] == ALLOW_UAV
 }
 
-fn rgba_storage_target(desc: &[u32; 13]) -> bool {
-    desc[0] == 3
-        && desc[7] == 0x10001
-        && matches!(desc[8], 10 | RGBA32_FLOAT)
-        && desc[9] == 1
-        && desc[12] == ALLOW_RTV | ALLOW_UAV
-}
-
-fn rgba_target_array(desc: &[u32; 13]) -> bool {
-    desc[0] == 3
-        && (0x10002..=0x10800).contains(&desc[7])
-        && matches!(desc[8], 10 | RGBA32_FLOAT)
-        && desc[9] == 1
-        && matches!(desc[12], 1 | 5)
-}
-
-fn storage_texture_uav(desc: &[u32; 13], view: [u32; 10]) -> bool {
-    let layers = desc[7] & 65535;
-    if !(storage_texture_desc(desc)
-        || float_mips(desc) && desc[12] == ALLOW_UAV
-        || rgba_storage_target(desc)
-        || rgba_target_array(desc) && desc[12] & ALLOW_UAV != 0)
-        || (view[0] != 0 || desc[8] == 39) && view[0] != mip_format(desc)
-        || view[2] >= desc[7] >> 16
-    {
+#[cfg(test)]
+fn storage_texture_uav(desc: &[u32; 13], mut view: [u32; 10]) -> bool {
+    if layout::texture_mips(desc).is_none() {
         return false;
     }
-    match view {
-        [_, 4, _, 0, ..] => layers == 1,
-        [_, 5, _, first, count, 0, ..] => {
-            first < layers && count != 0 && (count == u32::MAX || count <= layers - first)
-        }
-        _ => false,
+    let mut surface = test_texture(desc[12], UAV);
+    surface.desc = *desc;
+    if view[0] == 0 {
+        view[0] = desc[8];
     }
-}
-
-fn array_view(desc: &[u32; 13], layers: u32, view: [u32; 10]) -> bool {
-    let dimension = view[1];
-    let [start_mip, count_mips, first, count, a, b] = view[4..].try_into().unwrap();
-    let levels = desc[7] >> 16;
-    if start_mip >= levels
-        || count_mips == 0
-        || (count_mips != u32::MAX && count_mips > levels - start_mip)
-    {
-        return false;
-    }
-    match dimension {
-        5 => {
-            a == 0
-                && b == 0
-                && first < layers
-                && count != 0
-                && (count == u32::MAX || count <= layers - first)
-        }
-        9 => desc[4] == desc[6] && layers >= 6 && first == 0,
-        10 => {
-            desc[4] == desc[6]
-                && a == 0
-                && first.is_multiple_of(6)
-                && first < layers
-                && count != 0
-                && count <= (layers - first) / 6
-        }
-        _ => false,
-    }
-}
-
-fn valid_srv_dimension(dim: u32, view: [u32; 10]) -> bool {
-    matches!(
-        (dim, view),
-        (2, [_, 2, _, _, 0, 1 | u32::MAX, 0, ..])
-            | (
-                3,
-                [_, 4, _, _, 0, 1 | u32::MAX, 0, ..]
-                    | [_, 5, _, _, 0, 1 | u32::MAX, 0, 1 | u32::MAX, 0, _]
-            )
-            | (4, [_, 8, _, _, 0, 1 | u32::MAX, 0, ..])
-    )
+    surface.shader_range(&view, true).is_some()
 }
 
 fn resolve_view(resource: u32) -> Option<u32> {
     match resource {
+        1 | 2 => Some(2),
         9 | 10 => Some(10),
+        15 | 16 => Some(16),
+        23 | 24 => Some(24),
+        33 | 34 => Some(34),
+        39 | 41 => Some(41),
+        48 | 49 => Some(49),
+        53 | 54 => Some(54),
+        60 | 61 => Some(61),
+        11 | 26 | 29 | 35 | 56 | 91 => Some(resource),
         27 | RGBA8 => Some(RGBA8),
         90 | BGRA8 => Some(BGRA8),
         _ => None,
     }
 }
 
-fn valid_texture_state(desc: &[u32; 13], state: u32) -> bool {
-    if desc[9] == 4 {
-        return if desc[12] & ALLOW_DEPTH != 0 {
-            matches!(state, 0 | DEPTH_READ | DEPTH_WRITE)
-        } else {
-            matches!(state, 0 | RENDER_TARGET | RESOLVE_SOURCE)
+// An integer clear stores raw bits, but Vulkan converts the clear value to the
+// format of the image. Return the color that produces the same bits.
+fn clear_bits(image: u32, words: [u32; 4]) -> [f32; 4] {
+    let unorm = |bits: [u32; 4]| {
+        std::array::from_fn(|i| {
+            let max = (1u32 << bits[i]) - 1;
+            (words[i] & max) as f32 / max as f32
+        })
+    };
+    let half = |v: u32| {
+        let (e, m) = ((v >> 10) & 31, (v & 1023) as f32 / 1024.);
+        let magnitude = match e {
+            0 => m * 2f32.powi(-14),
+            31 if m == 0. => f32::INFINITY,
+            31 => f32::NAN,
+            _ => (1. + m) * 2f32.powi(e as i32 - 15),
         };
+        if v & 0x8000 != 0 {
+            -magnitude
+        } else {
+            magnitude
+        }
+    };
+    match resolve_view(image) {
+        Some(RGBA8 | BGRA8 | 49 | 61) => unorm([8; 4]),
+        Some(24) => unorm([10, 10, 10, 2]),
+        Some(11 | 35 | 56) => unorm([16; 4]),
+        Some(10 | 34 | 54) => words.map(half),
+        Some(26) => [
+            half((words[0] & 2047) << 4),
+            half((words[1] & 2047) << 4),
+            half((words[2] & 1023) << 5),
+            1.,
+        ],
+        _ => words.map(f32::from_bits),
+    }
+}
+
+#[test]
+fn integer_clears_keep_their_bits_on_float_and_normalized_images() {
+    assert_eq!(clear_bits(28, [255, 0, 51, 0x1ff]), [1., 0., 0.2, 1.]);
+    assert_eq!(
+        clear_bits(10, [0x3c00, 0xc000, 0, 0x3800]),
+        [1., -2., 0., 0.5]
+    );
+    assert_eq!(clear_bits(26, [0x3c0, 0x400, 0x1e0, 7]), [1., 2., 1., 1.]);
+    assert_eq!(clear_bits(41, [7, 0, 0, 0])[0].to_bits(), 7);
+    assert_eq!(clear_bits(42, [u32::MAX; 4])[3].to_bits(), u32::MAX);
+}
+
+fn valid_texture_state(desc: &[u32; 13], state: u32) -> bool {
+    if state == RESOLVE_SOURCE {
+        return desc[9] > 1 && desc[12] & ALLOW_DEPTH == 0;
     }
     if state == RESOLVE_DEST {
-        return desc[0] == 3 && desc[7] == 0x10001 && resolve_view(desc[8]).is_some();
+        return desc[9] == 1
+            && desc[0] == 3
+            && desc[12] & ALLOW_DEPTH == 0
+            && resolve_view(desc[8]).is_some();
     }
-    if desc[8] == 40 && desc[12] & ALLOW_DEPTH != 0 {
+    if desc[12] & ALLOW_DEPTH != 0 {
         if state == COPY_DEST {
             return true;
         }
@@ -469,6 +549,11 @@ fn valid_texture_state(desc: &[u32; 13], state: u32) -> bool {
         }
     }
     valid_state(desc[12], state)
+}
+
+/// COMMON decays to any read. Other states name how shaders may use the image.
+fn shader_state(state: u32) -> bool {
+    state == 0 || state & (UAV | 0x20 | 0x40 | 0x80) != 0
 }
 
 fn valid_state(flags: u32, state: u32) -> bool {
@@ -484,21 +569,20 @@ fn valid_state(flags: u32, state: u32) -> bool {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct DepthView {
     pub(super) key: Reference,
     pub(super) format: u32,
     pub(super) samples: u32,
+    pub(super) layers: u32,
     pub(super) read_only: bool,
     pub(super) stencil_read_only: bool,
 }
 
 impl Graphics {
-    pub(super) fn depth_view(&self, img: &Image, handle: u64) -> Result<DepthView> {
-        let (mut view, range) = self.depth_range(img, handle)?;
-        if range.len() != 1 {
-            return Err("unsupported D3D12 layered depth draw".into());
-        }
+    pub(super) fn depth_view(&self, descriptor: batch_args::View) -> Result<DepthView> {
+        self.roots.dsv(descriptor.handle)?;
+        let (mut view, range) = self.depth_descriptor(descriptor)?;
         let layer = self.surfaces[&view.key.handle].layer_handle(range.start)?;
         view.key = self.surfaces[&layer].key;
         Ok(view)
@@ -510,12 +594,18 @@ impl Graphics {
         handle: u64,
     ) -> Result<(DepthView, std::ops::Range<u32>)> {
         let ptr = self.roots.dsv(handle)?;
+        self.depth_descriptor(batch_args::View::load(img, ptr)?)
+    }
+    pub(super) fn depth_descriptor(
+        &self,
+        descriptor: batch_args::View,
+    ) -> Result<(DepthView, std::ops::Range<u32>)> {
         let key = Reference {
-            handle: img.read64(ptr)?,
-            serial: img.read64(ptr + 8)?,
+            handle: descriptor.resource,
+            serial: descriptor.serial,
         };
-        let [format, flags, first, count] = words(img, ptr + 16)?;
-        if !matches!((format, flags), (40, 0..=1) | (20, 0..=3)) {
+        let [format, flags, first, count] = descriptor.fields;
+        if !matches!((format, flags), (40 | 55, 0..=1) | (20 | 45, 0..=3)) {
             return Err("invalid D3D12 depth descriptor".into());
         }
         let surface = self
@@ -533,6 +623,7 @@ impl Graphics {
                 key,
                 format,
                 samples: surface.desc[9],
+                layers: range.len() as u32,
                 read_only: flags & 1 != 0,
                 stencil_read_only: flags & 2 != 0,
             },
@@ -545,7 +636,7 @@ impl DepthView {
     pub(super) fn clear(self, flags: u32, depth: f32, stencil: u8) -> Result<Action> {
         if !(1..=3).contains(&flags)
             || (flags & 1 != 0 && (self.read_only || !(0.0..=1.0).contains(&depth)))
-            || (flags & 2 != 0 && (self.format != 20 || self.stencil_read_only))
+            || (flags & 2 != 0 && (!matches!(self.format, 20 | 45) || self.stencil_read_only))
         {
             return Err("invalid D3D12 depth clear".into());
         }
@@ -558,14 +649,17 @@ impl DepthView {
 
     pub(super) fn resolve_draw(
         &self,
-        surfaces: &BTreeMap<u64, Surface>,
+        surfaces: &Surfaces,
         mode: u32,
         stencil_write: bool,
     ) -> Result<*mut c_void> {
         if !stencil_write {
             return self.resolve(surfaces, mode);
         }
-        if self.format != 20 || self.stencil_read_only || (self.read_only && mode & 16 != 0) {
+        if !matches!(self.format, 20 | 45)
+            || self.stencil_read_only
+            || (self.read_only && mode & 16 != 0)
+        {
             return Err("D3D12 read-only stencil or depth view".into());
         }
         Self {
@@ -575,21 +669,17 @@ impl DepthView {
         .resolve(surfaces, mode)
     }
 
-    pub(super) fn resolve(
-        &self,
-        surfaces: &BTreeMap<u64, Surface>,
-        mode: u32,
-    ) -> Result<*mut c_void> {
+    pub(super) fn resolve(&self, surfaces: &Surfaces, mode: u32) -> Result<*mut c_void> {
         let s = surfaces
             .get(&self.key.handle)
             .filter(|s| s.key == self.key)
             .ok_or("expired D3D12 depth surface")?;
         if self.read_only {
-            if mode & 16 != 0 || s.state & DEPTH_READ == 0 {
-                return Err("D3D12 read-only depth state mismatch".into());
+            if mode & 16 != 0 {
+                return Err("D3D12 depth write through a read-only view".into());
             }
-        } else if s.state != DEPTH_WRITE {
-            return Err("D3D12 writable depth state mismatch".into());
+        } else if s.desc[12] & ALLOW_DEPTH == 0 {
+            return Err("D3D12 depth view of a color surface".into());
         }
         Ok(s.raw)
     }
@@ -599,7 +689,7 @@ impl DepthView {
 pub(super) struct Usage(std::rc::Rc<std::cell::RefCell<Vec<Reference>>>);
 
 impl Usage {
-    pub(super) fn finish(&self, surfaces: &mut BTreeMap<u64, Surface>, copy_queue: bool) {
+    pub(super) fn finish(&self, surfaces: &mut Surfaces, copy_queue: bool) {
         for key in self.0.borrow_mut().drain(..) {
             if let Some(surface) = surfaces.get_mut(&key.handle).filter(|s| s.key == key) {
                 surface.decay(copy_queue);
@@ -623,7 +713,7 @@ impl Surface {
 
     fn resolve_format(&self, count: u32, format: u32) -> bool {
         self.desc[0] == 3
-            && self.desc[7] == 0x10001
+            && self.desc[12] & ALLOW_DEPTH == 0
             && self.desc[9] == count
             && resolve_view(self.desc[8]) == Some(format)
     }
@@ -637,16 +727,22 @@ impl Surface {
             && valid_texture_state(&self.desc, state)
     }
 
+    pub(super) fn references(&self) -> u32 {
+        self.refs
+    }
+
     fn track(&self, state: u32) {
         if self.promoted.replace(Some(state)).is_none() {
             self.usage.0.borrow_mut().push(self.key);
         }
     }
 
+    // Windows runs a command whose resource is in another state. The Vulkan
+    // layout and dependency follow each use, so only the resource flags matter.
     fn access(&self, required: u32) -> bool {
         if self.state != 0 {
             if self.state & required != required {
-                return false;
+                return valid_texture_state(&self.desc, required);
             }
             if self.desc[12] & SIMULTANEOUS != 0 || matches!(required, COPY_SOURCE | COPY_DEST) {
                 self.track(0);
@@ -655,7 +751,7 @@ impl Surface {
         }
         let current = self.promoted.get().unwrap_or(0);
         if !self.promotable(current | required) {
-            return false;
+            return valid_texture_state(&self.desc, required);
         }
         self.track(current | required);
         true
@@ -669,7 +765,20 @@ impl Surface {
         self.copy_access(required, *mip)
     }
 
-    fn copy_access(&self, required: u32, mip: u32) -> Result<u32> {
+    pub(super) fn region_target(&self, mip: u32, state: u32) -> Result<*mut c_void> {
+        self.copy_access(state, mip)?;
+        if self.raw.is_null() && self.heap[0] == 0 {
+            return Err("paged D3D12 texture requires a resident image".into());
+        }
+        if state == COPY_DEST {
+            return self.draw_target();
+        }
+        #[cfg(feature = "lab")]
+        self.require_local()?;
+        Ok(self.raw)
+    }
+
+    pub(super) fn copy_access(&self, required: u32, mip: u32) -> Result<u32> {
         if !self.access(required) {
             return Err(format!(
                 "D3D12 texture copy state explicit={:#x} promoted={:#x} required={required:#x} format={} flags={:#x} mip={mip}",
@@ -679,12 +788,17 @@ impl Surface {
                 self.desc[12]
             ));
         }
-        Ok(self.state | self.promoted.get().unwrap_or(0))
+        Ok(required)
+    }
+
+    /// Tells the heaps that name this image whether shaders may use it now.
+    pub(super) fn show(&self, raw: *mut c_void) {
+        unsafe { black_surface_hide12(raw, self.raw, i32::from(!shader_state(self.state))) };
     }
 
     pub(super) fn transition(&mut self, before: u32, after: u32) -> bool {
-        let current = self.state | self.promoted.get().unwrap_or(0);
-        if current != before && !(current == 0 && self.promotable(before)) {
+        // Windows does not compare StateBefore with the tracked state.
+        if !valid_texture_state(&self.desc, before) {
             return false;
         }
         self.track(0);
@@ -719,57 +833,15 @@ impl Surface {
         })
     }
 
-    pub(super) fn dsv(&self, img: &mut Image, desc: u64, ptr: u64) -> Result<()> {
-        let view = if desc == 0 {
-            let dim = if self.desc[9] == 4 {
-                5
-            } else if self.layers > 1 {
-                4
-            } else {
-                3
-            };
-            [self.desc[8], dim, 0, 0]
-        } else {
-            words(img, desc)?
-        };
-        let [format, dimension, flags, mip] = view;
-        let [first, count] = match (self.desc[9], dimension, mip, self.layers) {
-            (1, 3, 0, 1) | (4, 5, _, 1) => [0, 1],
-            (1, 4, 0, _) if desc == 0 => [0, self.layers],
-            (1, 4, 0, _) => words(img, desc + 16)?,
-            _ => return Err(format!("unsupported D3D12 depth view {view:x?}")),
-        };
-        let range = self.depth_layers(first, count)?;
-        let format = if format == 0 { self.desc[8] } else { format };
-        if !matches!((format, flags), (40, 0..=1) | (20, 0..=3)) {
-            return Err(format!("unsupported D3D12 depth view {view:x?}"));
-        }
-        if self.desc[12] & ALLOW_DEPTH == 0 || depth_format(self.desc[8]) != Some(format) {
-            return Err("D3D12 surface lacks depth support".into());
-        }
-        img.put64(ptr, self.key.handle)?;
-        img.put64(ptr + 8, self.key.serial)?;
-        put32(img, ptr + 16, format)?;
-        put32(img, ptr + 20, flags)?;
-        put32(img, ptr + 24, range.start)?;
-        put32(img, ptr + 28, range.end - range.start)
-    }
-
-    fn hdr_volume(&self) -> bool {
-        self.desc[0] == 4 && float_volume(self.desc[8]) && self.desc[12] == ALLOW_UAV
-    }
-
     pub(super) fn check_clear_target(&self, format: u32) -> Result<()> {
-        if format == RGBA8 {
-            return self.check_storage(self.key.serial, format);
-        }
-        if self.state != UAV
-            || !(self.hdr_volume()
-                || rgba_storage_target(&self.desc)
-                || float_mips(&self.desc) && self.desc[12] == ALLOW_UAV)
-            || mip_format(&self.desc) != format
+        if self.desc[12] & ALLOW_UAV == 0
+            || self.desc[9] != 1
+            || !accepts(self.desc[8], format) && mip_format(&self.desc) != format
         {
-            return Err("invalid D3D12 floating-point UAV clear target or state".into());
+            return Err(format!(
+                "invalid D3D12 UAV clear target view={format} desc={:?}",
+                self.desc
+            ));
         }
         Ok(())
     }
@@ -791,28 +863,11 @@ impl Surface {
         if !supported {
             return Err("invalid D3D12 UAV view".into());
         }
-        if self.state != UAV {
-            return Err("D3D12 UAV state mismatch".into());
-        }
         Ok(())
     }
 
     fn allocate_image(gpu: *mut c_void, desc: &[u32; 13], out: &mut *mut c_void) -> i32 {
-        let [w, h, levels, format] = [desc[4], desc[6], desc[7], desc[8]];
-        let flags = desc[12] & !SIMULTANEOUS;
-        unsafe {
-            if desc[9] == 4 {
-                black_msaa_create12(gpu, w, h, format, flags, 4, out)
-            } else if desc[0] == 4 {
-                black_volume_create12(gpu, w, h, levels & 65535, format, flags, out)
-            } else if (desc[0] == 3 && levels & 65535 > 1) || storage_texture_desc(desc) {
-                black_array_create12(gpu, w, h, levels >> 16, levels & 65535, format, flags, out)
-            } else if levels >> 16 > 1 {
-                black_mip_create12(gpu, w, h, levels >> 16, mip_format(desc), flags, out)
-            } else {
-                black_surface_create12(gpu, w, h, format, flags, out)
-            }
-        }
+        unsafe { black_image_create12(gpu, desc.as_ptr(), out) }
     }
 
     #[cfg(feature = "lab")]
@@ -840,6 +895,9 @@ impl Surface {
     }
 
     pub(super) fn draw_target(&self) -> Result<*mut c_void> {
+        if self.raw.is_null() && self.heap[0] == 0 {
+            return Err("paged D3D12 texture requires a resident image".into());
+        }
         #[cfg(feature = "lab")]
         self.require_local()?;
         #[cfg(feature = "lab")]
@@ -892,6 +950,8 @@ impl Surface {
         if self.desc[9] != 1
             || self.desc[12] & DENY_SRV != 0
             || !accepts(mip_format(&self.desc), format)
+            // The legacy sampler only indexes the two canonical views of a family.
+            || self.desc[8] == 9 && format != 10
             || format == RGBA32_FLOAT && storage_texture_desc(&self.desc)
             || !(layout::sampled_view(format)
                 || format == RGBA32_UINT
@@ -909,17 +969,48 @@ impl Surface {
     }
 
     pub(super) fn image_layers(&self) -> u32 {
-        if self.desc[0] == 3 {
+        if self.desc[0] != 4 {
             self.desc[7] & 65535
         } else {
             1
         }
     }
+    pub(super) fn planes(&self) -> u32 {
+        1 + u32::from(matches!(self.desc[8], 19 | 20 | 44 | 45))
+    }
+
+    /// The texel size of a subresource when a copy can reinterpret it as a depth or
+    /// stencil plane. Direct3D 12 only allows that between a plane and a color image.
+    fn plane_bytes(&self, index: u32) -> Option<u32> {
+        let plane = (self.desc[7] >> 16) * self.image_layers();
+        match self.desc[8] {
+            19 | 20 | 44 | 45 if index >= plane => Some(1),
+            19 | 20 | 39 | 40 | 44 | 45 => Some(4),
+            53 | 55 => Some(2),
+            70..=84 | 94..=99 => None,
+            format => layout::packed_rows(format, 1, 1).map(|(bytes, _)| bytes),
+        }
+    }
+
+    /// The size of a subresource for a copy between images, where the depth and
+    /// stencil planes follow every mip and layer.
+    pub(super) fn image_extent(&self, index: u32) -> Option<[u32; 3]> {
+        let plane = (self.desc[7] >> 16) * self.image_layers();
+        if self.planes() == 1 || self.desc[9] != 1 {
+            return self.copy_extent(index);
+        }
+        (index < plane * 2).then(|| {
+            let mip = index % plane % (self.desc[7] >> 16);
+            [self.desc[4], self.desc[6], 1].map(|n| (n >> mip).max(1))
+        })
+    }
+
     pub(super) fn copy_extent(&self, index: u32) -> Option<[u32; 3]> {
         let levels = self.desc[7] >> 16;
         if index >= levels * self.image_layers()
             || self.desc[9] != 1
-            || matches!(mip_format(&self.desc), 19 | 20 | 39)
+            || matches!(self.desc[8], 19..=22 | 44..=47)
+            || self.desc[12] & ALLOW_DEPTH != 0 && self.desc[8] != 40
         {
             return None;
         }
@@ -942,24 +1033,15 @@ impl Surface {
         to: u32,
         region: CopyRegion,
     ) -> Result<Command> {
-        fn family(fmt: u32) -> u32 {
-            match fmt {
-                2..=4 => 1,
-                9..=11 => 9,
-                27..=29 => 27,
-                53 | 54 | 56 => 53,
-                60..=62 => 60,
-                87 | 90 | 91 => 90,
-                _ => layout::sample_family(fmt).map_or(fmt, |(base, _)| base),
-            }
-        }
-        let a = self.copy_extent(from);
-        let b = dst.copy_extent(to);
-        if self.key == dst.key
+        let a = self.image_extent(from);
+        let b = dst.image_extent(to);
+        if self.key == dst.key && from == to
             || self.desc[0] != dst.desc[0]
             || family(mip_format(&self.desc)) != family(mip_format(&dst.desc))
+                && !self
+                    .plane_bytes(from)
+                    .is_some_and(|n| dst.plane_bytes(to) == Some(n))
             || a != b
-            || (self.desc[8] == 40 && region.bounds.is_some())
             || !a.is_some_and(|extent| region.full(extent))
         {
             return Err(format!(
@@ -1019,14 +1101,24 @@ impl Surface {
                     && self.desc[7] >> 16 == 1
                     && self.image_layers() == 1
                     && !matches!(self.desc[8], 19 | 20)))
-                && before != after
                 && valid_texture_state(&self.desc, before)
                 && valid_texture_state(&self.desc, after) =>
             {
                 Action::Transition(before, after)
             }
+            0 if layer < (self.desc[7] >> 16) * self.image_layers() * 2
+                && valid_texture_state(&self.desc, before)
+                && valid_texture_state(&self.desc, after) =>
+            {
+                Action::Partial(after)
+            }
             2 if flags & ALLOW_UAV != 0 => Action::Uav,
-            _ => return Err("invalid D3D12 color surface barrier".into()),
+            _ => {
+                return Err(format!(
+                    "invalid D3D12 color surface barrier kind={kind:#x} subresource={layer} {before:#x} to {after:#x} desc={:?}",
+                    self.desc
+                ));
+            }
         };
         Ok(self.operation(action))
     }
@@ -1035,7 +1127,7 @@ impl Surface {
             return Err("D3D12 typeless Texture1D requires an explicit typed view".into());
         }
         let format = if format == 0 { self.desc[8] } else { format };
-        if !accepts(mip_format(&self.desc), format) {
+        if !color_view(self.desc[8], format) {
             return Err(format!(
                 "incompatible D3D12 surface format {} and view {format}",
                 self.desc[8]
@@ -1051,23 +1143,6 @@ impl Surface {
         )?;
         Ok(format)
     }
-    pub fn rtv(&self, raw: *mut c_void, img: &mut Image, desc: u64, handle: u64) -> Result<()> {
-        let fmt = if desc == 0 {
-            0
-        } else {
-            let view = words::<6>(img, desc)?;
-            if !matches!(
-                (self.desc[0], self.desc[9], view),
-                (2, 1, [_, 2, 0, ..])
-                    | (3, 1, [_, 4, 0, 0, ..] | [_, 5, 0, 0, 1 | u32::MAX, 0])
-                    | (3, 4, [_, 6, ..] | [_, 7, 0, 1 | u32::MAX, ..])
-            ) {
-                return Err(format!("unsupported D3D12 surface RTV {view:x?}"));
-            }
-            view[0]
-        };
-        self.write_rtv(raw, img, fmt, handle)
-    }
     pub(super) fn write_rtv(
         &self,
         raw: *mut c_void,
@@ -1078,7 +1153,7 @@ impl Surface {
         if self.desc[12] & ALLOW_RTV == 0 {
             return Err("D3D12 surface lacks render-target support".into());
         }
-        if self.desc[9] == 4 && fmt != 0 && resolve_view(self.desc[8]) != Some(fmt) {
+        if self.desc[9] > 1 && fmt != 0 && resolve_view(self.desc[8]) != Some(fmt) {
             return Err("unsupported D3D12 multisample RTV format".into());
         }
         let format = self.view(raw, fmt)?;
@@ -1086,130 +1161,37 @@ impl Surface {
         img.put64(handle + 8, self.key.serial)?;
         put32(img, handle + 16, format)?;
         put32(img, handle + 20, 0)?;
-        put32(img, handle + 24, 1)
+        put32(img, handle + 24, 1)?;
+        put32(img, handle + 28, 0)
     }
+    #[cfg(test)]
     pub fn rtv_format(&self, img: &Image, ptr: u64) -> Result<u32> {
-        let (format, layers) = self.rtv_layers(img, ptr)?;
+        self.color_format(batch_args::View::load(img, ptr)?)
+    }
+    #[cfg(test)]
+    pub(super) fn color_format(&self, view: batch_args::View) -> Result<u32> {
+        let (format, layers) = self.color_descriptor(view)?;
         if layers != (0..1) {
             return Err("unsupported D3D12 layered RTV draw".into());
         }
         Ok(format)
     }
-    pub(super) fn rtv_layers(&self, img: &Image, ptr: u64) -> Result<(u32, std::ops::Range<u32>)> {
-        let [format, first, count] = words(img, ptr + 16)?;
+    pub(super) fn color_descriptor(
+        &self,
+        view: batch_args::View,
+    ) -> Result<(u32, std::ops::Range<u32>)> {
+        let [format, first, count, mip] = view.fields;
         if self.desc[12] & ALLOW_RTV == 0
-            || img.read64(ptr + 8)? != self.key.serial
+            || view.serial != self.key.serial
             || first >= self.layers
             || count == 0
             || count > self.layers - first
-            || self.desc[9] == 4 && resolve_view(self.desc[8]) != Some(format)
+            || mip != 0
             || !accepts(self.desc[8], format)
         {
             return Err("invalid or expired D3D12 surface RTV".into());
         }
         Ok((format, first..first + count))
-    }
-    pub fn shader_descriptor(
-        &self,
-        raw: *mut c_void,
-        img: &Image,
-        desc: u64,
-        uav: bool,
-        encoded: &mut [u8],
-    ) -> Result<()> {
-        if self.desc[9] != 1 {
-            return Err("unsupported D3D12 multisample shader view".into());
-        }
-        let layers = self.layers.max(self.image_layers());
-        let mut view = if desc != 0 {
-            words::<10>(img, desc)?
-        } else if !uav && layers > 1 {
-            [0, 5, 5768, 0, 0, self.desc[7] >> 16, 0, layers, 0, 0]
-        } else if uav && layers > 1 {
-            [0, 5, 0, 0, layers, 0, 0, 0, 0, 0]
-        } else if uav && self.desc[0] == 4 {
-            [0, 8, 0, 0, self.desc[7] & 65535, 0, 0, 0, 0, 0]
-        } else if uav {
-            [0, 4, 0, 0, 0, 0, 0, 0, 0, 0]
-        } else {
-            [
-                0,
-                match self.desc[0] {
-                    2 => 2,
-                    4 => 8,
-                    _ => 4,
-                },
-                5768,
-                0,
-                0,
-                self.desc[7] >> 16,
-                0,
-                0,
-                0,
-                0,
-            ]
-        };
-        if self.desc[12] & ALLOW_DEPTH != 0
-            && (self.desc[8] != 39 || view[0] != 41 || uav || self.desc[12] & DENY_SRV != 0)
-        {
-            return Err(format!(
-                "invalid D3D12 depth shader view format={} flags={} uav={uav} view={view:x?}",
-                self.desc[8], self.desc[12]
-            ));
-        }
-        if !uav && layers == 1 && self.desc[7] >> 16 > 1 {
-            if !matches!((self.desc[0], view[1]), (2, 2) | (3, 4))
-                || (view[5] != self.desc[7] >> 16 && view[5] != u32::MAX)
-                || (view[1] == 4 && view[7] != 0)
-            {
-                return Err(format!("unsupported D3D12 partial mip view {view:x?}"));
-            }
-            view[5] = u32::MAX;
-        }
-        let valid = if uav {
-            self.desc[12] & ALLOW_UAV != 0
-                && !matches!(view[0], 29 | 91)
-                && match (self.desc[0], view) {
-                    (3, _)
-                        if features::array_storage_bit(self.desc[8]) != 0
-                            || float_mips(&self.desc) =>
-                    {
-                        let mut desc = self.desc;
-                        desc[7] = (desc[7] & 0xffff0000) | layers;
-                        storage_texture_uav(&desc, view)
-                    }
-                    (3, [_, 4, 0, 0, ..] | [_, 5, 0, 0, 1 | u32::MAX, 0, ..]) => true,
-                    (4, [format, 8, 0, 0, depth, ..])
-                        if matches!(format, 0 | 61) || float_volume(format) =>
-                    {
-                        depth == u32::MAX || depth == self.desc[7] & 65535
-                    }
-                    _ => false,
-                }
-        } else {
-            self.desc[12] & DENY_SRV == 0
-                && view[2] & 0x1000 != 0
-                && (0..4).all(|i| ((view[2] >> (i * 3)) & 7) <= 5)
-                && if layers > 1 {
-                    array_view(&self.desc, layers, view)
-                } else {
-                    valid_srv_dimension(self.desc[0], view)
-                }
-        };
-        if !valid {
-            return Err(format!("unsupported D3D12 surface descriptor {view:x?}"));
-        }
-        if uav && self.desc[0] == 4 {
-            view[4] = self.desc[7] & 65535;
-        }
-        view[0] = self.view(raw, view[0])?;
-        encoded[0] = if uav { 2 } else { 1 };
-        encoded[8..16].copy_from_slice(&self.key.handle.to_le_bytes());
-        for (out, word) in encoded[16..56].as_chunks_mut::<4>().0.iter_mut().zip(view) {
-            out.copy_from_slice(&word.to_le_bytes());
-        }
-        encoded[56..64].copy_from_slice(&self.key.serial.to_le_bytes());
-        Ok(())
     }
 }
 
@@ -1244,17 +1226,25 @@ fn overwritten_clear(
 }
 
 impl Graphics {
-    pub(super) fn clear_uav(&mut self, img: &Image, cpu: &Cpu) -> Result<()> {
+    pub(super) fn clear_uav(&mut self, img: &Image, cpu: &Cpu, integer: bool) -> Result<()> {
         if self.lists[&self.current].kind == 3 {
             return Err("D3D12 UAV clear on copy list".into());
         }
         let [gpu, host, resource] = [cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
+        if self.memory.owns(Resource, resource) {
+            return self.clear_buffer(img, cpu, words(img, img.read64(cpu.gpr[4] + 40)?)?);
+        }
         let surface = self
             .surfaces
             .get(&resource)
             .ok_or("unknown D3D12 UAV clear resource")?;
         let sp = cpu.gpr[4];
-        let color = words::<4>(img, img.read64(sp + 40)?)?.map(f32::from_bits);
+        let color = words::<4>(img, img.read64(sp + 40)?)?;
+        let color = if integer {
+            clear_bits(surface.desc[8], color)
+        } else {
+            color.map(f32::from_bits)
+        };
         let view = self
             .roots
             .clear_view(img, gpu, host, surface.key, surface.desc[7] >> 16)?;
@@ -1262,18 +1252,18 @@ impl Graphics {
         let layers = surface.layers;
         let mip = view.mip();
         let first = if dim == 4 { 0 } else { first };
-        if mip >= surface.desc[7] >> 16 || (mip > 0 && !float_mips(&surface.desc)) {
+        if mip >= surface.desc[7] >> 16 {
             return Err("invalid D3D12 UAV clear mip".into());
         }
-        let n = if dim == 8 {
-            let depth = surface.desc[7] & 65535;
-            if !surface.hdr_volume() || first != 0 || (n != depth && n != u32::MAX) {
+        let (first, n) = if dim == 8 {
+            let depth = ((surface.desc[7] & 65535) >> mip).max(1);
+            if surface.desc[0] != 4 || first >= depth || n == 0 || n > depth - first {
                 return Err("invalid D3D12 volume UAV clear range".into());
             }
-            // All W slices belong to one subresource and one image.
-            1
+            // The view retains FirstWSlice and WSize. One command covers the entire range.
+            (0, 1)
         } else {
-            n
+            (first, n)
         };
         if first >= layers
             || n == 0
@@ -1281,12 +1271,11 @@ impl Graphics {
             || (dim == 4 && layers != 1)
             || !accepts(surface.desc[8], format)
             || surface.desc[12] & ALLOW_UAV == 0
-            || !(format == RGBA8
-                || dim == 8
-                || rgba_storage_target(&surface.desc)
-                || dim == 4 && float_mips(&surface.desc))
         {
-            return Err("invalid D3D12 UAV clear subresources".into());
+            return Err(format!(
+                "invalid D3D12 UAV clear subresources view={:?} desc={:?}",
+                view.desc, surface.desc
+            ));
         }
         let end = if n == u32::MAX { layers } else { first + n };
         let count = img.read64(sp + 48)? as u32;
@@ -1323,7 +1312,7 @@ impl Graphics {
                 return Ok(());
             }
         }
-        if format != RGBA8 && !rects.is_empty() {
+        if format != RGBA8 && dim != 8 && !rects.is_empty() {
             return Err("unsupported D3D12 floating-point UAV clear rectangles".into());
         }
         let mut rects = rects.into_boxed_slice();
@@ -1333,6 +1322,16 @@ impl Graphics {
             let n = overwritten_clear(&self.commands, target.key, &view, &rects);
             if n != 0 {
                 self.commands.truncate(self.commands.len() - n);
+                // A coalesced clear can remove the boundary of a lifetime hint.
+                if let Some(list) = self.lists.get_mut(&self.current) {
+                    while list
+                        .discards
+                        .last()
+                        .is_some_and(|&(at, _)| at > self.commands.len())
+                    {
+                        list.discards.pop();
+                    }
+                }
             }
             let area = if layer + 1 == end {
                 std::mem::take(&mut rects)
@@ -1348,7 +1347,7 @@ impl Graphics {
 impl Operation {
     pub(super) fn copy_pair<'a>(
         &self,
-        surfaces: &'a BTreeMap<u64, Surface>,
+        surfaces: &'a Surfaces,
     ) -> Result<(&'a Surface, &'a Surface, u32, u32)> {
         let Action::CopyImage { src, from, to } = self.action else {
             return Err("invalid D3D12 image copy command".into());
@@ -1369,7 +1368,7 @@ impl Operation {
     pub(super) fn copy_images(
         &self,
         gpu: Option<*mut c_void>,
-        surfaces: &mut BTreeMap<u64, Surface>,
+        surfaces: &mut Surfaces,
     ) -> Result<()> {
         let (src, dst, from, to) = self.copy_pair(surfaces)?;
         if let Some(raw) = gpu {
@@ -1406,8 +1405,8 @@ impl Operation {
     pub fn execute(
         &self,
         raw: *mut c_void,
-        img: &Image,
-        surfaces: &mut BTreeMap<u64, Surface>,
+        img: &dyn Guest,
+        surfaces: &mut Surfaces,
         memory: &mut memory::Memory,
         samples: &mut pipeline::Execution<'_>,
     ) -> Result<bool> {
@@ -1420,16 +1419,35 @@ impl Operation {
             .filter(|s| s.key.serial == self.key.serial)
             .ok_or("expired D3D12 color surface")?;
         match &self.action {
-            Action::Transition(before, after) if s.transition(*before, *after) => {
+            Action::Transition(before, after) | Action::Settle(before, after)
+                if s.transition(*before, *after) =>
+            {
+                static EARLY_READ: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+                    std::env::var("BLACK_TILE_READ12").as_deref() == Ok("1")
+                });
+                if matches!(*after, 0x40 | 0x80 | 0xc0)
+                    && (*before == COPY_DEST
+                        || (*before == RENDER_TARGET
+                            && (*EARLY_READ || matches!(self.action, Action::Settle(..)))))
+                {
+                    vk(
+                        unsafe {
+                            black_surface_read12(raw, s.raw, i32::from(*before == RENDER_TARGET))
+                        },
+                        "transition texture to shader read",
+                    )?;
+                }
+                s.show(raw);
                 samples.transition();
                 return Ok(false);
             }
             Action::Draw(call)
-                if s.state == RENDER_TARGET || (s.state == DEPTH_WRITE && call.depth_only()) =>
+                if s.desc[12] & ALLOW_RTV != 0
+                    || (s.desc[12] & ALLOW_DEPTH != 0 && call.depth_only()) =>
             {
                 call.execute(raw, memory, s.draw_target()?, surfaces, samples)?;
             }
-            Action::ClearDepth(flags, value, stencil) if s.state == DEPTH_WRITE => {
+            Action::ClearDepth(flags, value, stencil) if s.desc[12] & ALLOW_DEPTH != 0 => {
                 #[cfg(feature = "lab")]
                 if let Some(snapshot) = &s.snapshot {
                     snapshot.invalidate();
@@ -1447,7 +1465,7 @@ impl Operation {
                     "clear depth surface",
                 )?;
             }
-            Action::Clear(format, color) if s.state == RENDER_TARGET => {
+            Action::Clear(format, color) if s.desc[12] & ALLOW_RTV != 0 => {
                 #[cfg(feature = "lab")]
                 s.allocate_local(raw)?;
                 #[cfg(feature = "lab")]
@@ -1463,7 +1481,23 @@ impl Operation {
                 samples.check_clear(view)?;
                 s.check_clear_target(view.desc[0])?;
                 let dest = s.draw_target()?;
-                if rects.is_empty() {
+                if view.desc[1] == 8 {
+                    vk(
+                        unsafe {
+                            black_clear_volume12(
+                                raw,
+                                dest,
+                                color.as_ptr(),
+                                view.desc[2],
+                                view.desc[3],
+                                view.mip(),
+                                rects.as_ptr(),
+                                rects.len() as u32,
+                            )
+                        },
+                        "clear volume UAV",
+                    )?;
+                } else if rects.is_empty() {
                     vk(
                         unsafe { black_gpu_clear_uav12(raw, dest, color.as_ptr(), view.mip()) },
                         "clear UAV",
@@ -1512,7 +1546,16 @@ impl Operation {
                 return Ok(copied);
             }
             // The next access to this image emits its Vulkan dependency, including GENERAL to GENERAL.
-            Action::Uav if s.state == UAV => return Ok(false),
+            Action::Uav if s.desc[12] & ALLOW_UAV != 0 => return Ok(false),
+            // The native image tracks every mip, so a partial transition only ends cached bindings.
+            // Shaders may read some of it again, whatever the rest is doing.
+            Action::Partial(after) => {
+                if shader_state(*after) {
+                    unsafe { black_surface_hide12(raw, s.raw, 0) };
+                }
+                samples.transition();
+                return Ok(false);
+            }
             _ => return Err("D3D12 color surface state mismatch".into()),
         }
         Ok(true)
@@ -1554,249 +1597,88 @@ impl System {
         }: ResourceArgs,
         mut desc: [u32; 13],
         heap: [u32; 5],
+        heap_flags: u32,
         placement: Option<(u64, u64)>,
     ) -> Result<u64> {
         if out != 0 {
             img.put64(out, 0)?;
         }
+        let Some(mips) = layout::texture_mips(&desc) else {
+            return Ok(INVALID);
+        };
         let [
-            dim @ 2..=4,
+            dim,
             _,
-            alignment @ (0 | 4096 | 65536 | 4194304),
-            0,
-            w @ 1..=4096,
-            0,
-            h @ 1..=4096,
+            _,
+            _,
+            w,
+            _,
+            h,
             levels,
             format,
             samples,
-            quality,
-            0,
+            _,
+            tiling,
             flags,
-        ] = desc
-        else {
-            return Err(format!("unsupported D3D12 color surface {desc:x?}"));
-        };
-        if quality != 0 || samples == 0 || samples == 1 && alignment == 4194304 {
+        ] = desc;
+        let slices = levels & 65535;
+        desc[7] = (mips << 16) | slices;
+        if tiling != 0 && !(tiling == 2 && heap[0] == 0)
+            || flags & !(ALLOW_RTV | ALLOW_DEPTH | ALLOW_UAV | DENY_SRV | SIMULTANEOUS) != 0
+        {
+            return Ok(0x887a0004);
+        }
+        let depth = flags & ALLOW_DEPTH != 0;
+        if !valid_texture_state(&desc, state)
+            || depth
+                && (dim == 4
+                    || flags & (ALLOW_UAV | SIMULTANEOUS) != 0
+                    || depth_format(format).is_none())
+            || !depth && matches!(format, 20 | 40 | 45 | 55)
+            || matches!(format, 21 | 22 | 46 | 47)
+            || flags & ALLOW_UAV != 0 && matches!(format, 29 | 91 | 93)
+        {
             return Ok(INVALID);
         }
-        if samples != 1 {
-            if samples != 4 || !self.gpu12.capabilities.msaa4(format) {
-                return Ok(0x887a0004);
-            }
-            if dim != 3
-                || levels != 0x10001
-                || !matches!(
-                    (format, flags),
-                    (9 | 10 | 27 | RGBA8 | 90 | BGRA8, ALLOW_RTV) | (39 | 40, 2 | 10)
-                )
-                || layout::allocation(&desc).is_none()
-                || clear != 0 && !matches!(words::<1>(img, clear)?[0], 10 | RGBA8 | BGRA8 | 40)
+        if clear != 0 {
+            let [view] = words::<1>(img, clear)?;
+            if depth && depth_format(format) != Some(view)
+                || !depth && (flags & ALLOW_RTV == 0 || !color_view(format, view))
             {
                 return Ok(INVALID);
             }
         }
-        let volume = dim == 4;
-        let storage_texture = storage_texture_desc(&desc);
-        let slices = levels & 65535;
-        let mut mips = levels >> 16;
-        if dim == 2 {
-            if h != 1 || slices == 0 || mips > w.ilog2() + 1 {
-                return Ok(INVALID);
-            }
-            // Each Texture1D mip is backed by a single row in a Vulkan 2D image.
-            if slices != 1
-                || (flags & ALLOW_RTV != 0 && mips != 1 && !(mips == 0 && w == 1))
-                || !matches!(format, 27..=29 | 87 | 90 | 91)
-                || flags & !(ALLOW_RTV | DENY_SRV) != 0
-            {
-                return Ok(0x887a0004);
-            }
-        }
-        if volume {
-            let bit = volume_family(format, w, h, levels, flags)
-                .ok_or_else(|| format!("unsupported D3D12 volume {desc:x?}"))?;
-            if !self.gpu12.capabilities.supports_volume(bit)
-                || unsafe { black_volume_check12(self.gpu12.raw, w, h, slices, format, flags) } != 0
-            {
-                return Ok(0x887a0004);
-            }
-        } else {
-            let max = w.max(h).ilog2() + 1;
-            if slices == 0 || mips > max {
-                return Err(format!("unsupported D3D12 color surface {desc:x?}"));
-            }
-            if mips == 0 {
-                mips = max;
-                desc[7] = (max << 16) | slices;
-            }
-            let format = mip_format(&desc);
-            if float_mips(&desc) && (flags == ALLOW_UAV || matches!(format, R32_FLOAT | RG32_FLOAT))
-            {
-                if unsafe {
-                    black_float_mips_supported12(self.gpu12.raw, w, h, mips, format, flags)
-                } == 0
-                {
-                    return Ok(0x887a0004);
-                }
-            } else if mips > 1
-                && !storage_texture
-                && (flags & !DENY_SRV != 0 || depth_format(format).is_some())
-            {
-                return Err(format!("unsupported D3D12 mip surface {desc:x?}"));
-            }
-        }
-        let sampled_array = storage_texture
-            || dim == 3
-                && slices > 1
-                && samples == 1
-                && flags == 0
-                && matches!(format, 70..=84 | 94..=99);
-        let array_target = rgba_target_array(&desc);
-        let storage_target = rgba_storage_target(&desc) || array_target && flags & ALLOW_UAV != 0;
-        if (storage_texture || storage_target && format == 10)
-            && !self.gpu12.capabilities.array_storage(format)
-        {
-            return Ok(0x887a0004);
-        }
-        if sampled_array
-            && layout::allocation(&desc).is_none_or(|(bytes, _)| bytes > 256 * 1024 * 1024)
-        {
-            return Ok(0x887a0004);
-        }
-        let layers = if dim == 3 && !sampled_array {
+        // Single-mip attachment slices have independent render state in the
+        // existing draw path. Keep cube faces, mip chains and sampled arrays together.
+        let cube = samples == 1
+            && w == h
+            && slices.is_multiple_of(6)
+            && flags & DENY_SRV == 0
+            && typeless(format);
+        let paged = heap[0] == 0 && layout::allocation(&desc).is_some_and(|(n, _)| n > 1 << 30);
+        let layers = if dim == 3 && mips == 1 && flags & 3 != 0 && !cube && !paged {
+            desc[7] = 0x10001;
             slices
         } else {
             1
         };
-        if layers > 1 {
-            let color = flags == ALLOW_RTV
-                && matches!(
-                    format, 9..=11 | 24 | 26..=29 | 34 | 48 | 49 | 53 | 54 | 56 | 60 | 61 | 87 | 90 | 91
-                );
-            let depth = format == 40 && matches!(flags, 2 | 10);
-            if layers > 2048
-                || mips != 1
-                || samples != 1
-                || !(color || depth || array_target)
-                || layout::allocation(&desc).is_none_or(|(bytes, _)| bytes > 256 * 1024 * 1024)
-            {
-                return Err(format!("unsupported D3D12 texture array {desc:x?}"));
-            }
-            if array_target
-                && unsafe {
-                    black_color_array_supported12(self.gpu12.raw, w, h, layers, format, flags)
-                } == 0
-            {
-                return Ok(0x887a0004);
-            }
-            desc[7] = 0x10001;
-        }
-        let simultaneous = flags & SIMULTANEOUS != 0;
-        if simultaneous && (dim != 3 || flags & !(SIMULTANEOUS | DENY_SRV) != 0) {
-            return Ok(INVALID);
-        }
-        // Queue ordering is handled at ExecuteCommandLists. Vulkan uses a single queue.
-        let flags = flags & !SIMULTANEOUS;
-        let format = mip_format(&desc);
-        let rgba16 = matches!(format, 9 | 10);
-        let depth = depth_format(format);
-        let sampled = layout::sample_family(format).is_some();
-        let float32 = matches!(format, RGBA32_FLOAT | RG32_FLOAT | R32_FLOAT) && !storage_texture;
-        if float32 && !volume && !float_mips(&desc) && (dim != 3 || desc[7] != 0x10001) {
-            return Ok(0x887a0004);
-        }
-        if !rgba16
-            && !storage_texture
-            && !float32
-            && depth.is_none()
-            && !sampled
-            && !matches!(
-                format,
-                R8_UINT | R16_UNORM | RGBA16_UNORM | R10G10B10A2_UNORM | 26..=29 | 87 | 90 | 91
-            )
-        {
-            return Err(format!("unsupported D3D12 color surface {desc:x?}"));
-        }
-        let writable_sampled = !volume
-            && matches!(
-                format,
-                RG8_TYPELESS
-                    | RG8_UNORM
-                    | RG16_FLOAT
-                    | RG16_UNORM
-                    | R16_TYPELESS
-                    | R16_FLOAT
-                    | 60
-                    | 61
-            )
-            && matches!(flags, 1 | 4 | 5);
-        if (sampled && !volume && !writable_sampled && flags & !DENY_SRV != 0)
-            || (alignment == 4096 && layout::allocation(&desc).is_none())
-        {
-            return Ok(INVALID);
-        }
-        if let Some(dsv) = depth {
-            if !matches!(flags, 2 | 10)
-                || !valid_texture_state(&desc, state)
-                || (clear != 0 && words::<1>(img, clear)? != [dsv])
-            {
-                return Ok(INVALID);
-            }
-            if format == 40
-                && samples == 1
-                && unsafe { black_d32_array_supported12(self.gpu12.raw, w, h, layers) } == 0
-            {
-                return Ok(0x887a0004);
-            }
-            if dsv == 20 && !self.gpu12.capabilities.d32s8() {
-                return Ok(0x887a0004);
-            }
-        } else if flags & !(ALLOW_RTV | ALLOW_UAV | DENY_SRV) != 0
-            || !valid_texture_state(&desc, state)
-            || (!(volume || storage_texture || storage_target)
-                && flags & ALLOW_UAV != 0
-                && matches!(format, 9 | 10 | 29 | 91))
-            || (clear != 0
-                && (flags & ALLOW_RTV == 0 || !accepts(format, words::<1>(img, clear)?[0])))
-        {
-            return Ok(INVALID);
-        }
-        if (matches!(
-            format,
-            R10G10B10A2_UNORM
-                | R11G11B10_FLOAT
-                | R16_TYPELESS
-                | R16_FLOAT
-                | R16_UNORM
-                | RGBA16_UNORM
-                | R8_UINT
-        ) || writable_sampled
-            || float32)
-            && !volume
-            && !self.gpu12.capabilities.color_usage(format, flags)
-        {
-            return Ok(0x887a0004);
-        }
-        if rgba16
-            && !volume
-            && !self.gpu12.capabilities.rgba16(
-                flags & ALLOW_RTV != 0,
-                samples == 1 && flags & DENY_SRV == 0,
-                false,
-            )
-        {
-            return Ok(0x887a0004);
-        }
         if iid == 0 {
             return Ok(NO_INTERFACE);
         }
         let p = img.offset(iid, 16)?;
-        if u128::from_le_bytes(img.mem[p..p + 16].try_into().unwrap()) != Resource.iid() {
+        if !Resource.supports(u128::from_le_bytes(img.mem[p..p + 16].try_into().unwrap())) {
             return Ok(NO_INTERFACE);
         }
         if out == 0 {
-            return Ok(1);
+            return Ok(
+                match unsafe {
+                    black_image_create12(self.gpu12.raw, desc.as_ptr(), std::ptr::null_mut())
+                } {
+                    0 => 1,
+                    -8 | -11 => 0x887a0004,
+                    _ => INVALID,
+                },
+            );
         }
         #[cfg(feature = "lab")]
         let external = self.gpu12.swap.remote.is_some();
@@ -1807,10 +1689,38 @@ impl System {
             first: std::ptr::null_mut(),
             extra: Vec::new(),
         };
-        if !external {
+        desc[1] = 0;
+        if !external && !paged {
+            // Identical placements share Vulkan layout, contents and lifetime. Other
+            // placements exchange packed bytes at the guest aliasing barrier.
+            let alias = placement.and_then(|(heap, offset)| {
+                let g = &self.gpu12;
+                g.memory
+                    .textures
+                    .range((heap, offset, 0)..=(heap, offset, u64::MAX))
+                    .map(|&(_, _, handle)| &g.surfaces[&handle])
+                    .find(|s| s.layers == layers && s.desc == desc && !s.raw.is_null())
+            });
+            let mut shared = vec![std::ptr::null_mut(); layers as usize];
+            let mut rc = 0;
+            if layers > 1 && alias.is_none() {
+                // Slices of one image can be drawn one by one and sampled as an array.
+                rc = unsafe {
+                    black_image_slices12(self.gpu12.raw, desc.as_ptr(), layers, shared.as_mut_ptr())
+                };
+            }
             for slice in 0..layers {
-                let mut raw = std::ptr::null_mut();
-                let rc = Surface::allocate_image(self.gpu12.raw, &desc, &mut raw);
+                let mut raw = shared[(layers - 1 - slice) as usize];
+                let rc = if rc != 0 || !raw.is_null() {
+                    rc
+                } else if let Some(s) = alias {
+                    // PendingImages pops siblings before the first image.
+                    raw = self.gpu12.surfaces[&s.layer_handle(layers - 1 - slice)?].raw;
+                    unsafe { black_surface_retain12(raw) };
+                    0
+                } else {
+                    Surface::allocate_image(self.gpu12.raw, &desc, &mut raw)
+                };
                 if rc != 0 {
                     return match rc {
                         -1 | -2 => Ok(0x8007000e),
@@ -1832,7 +1742,6 @@ impl System {
             .refs
             .checked_add(1)
             .ok_or("D3D12 device reference overflow")?;
-        desc[1] = 0;
         for layer in 0..layers {
             g.serial += 1;
             let key = Reference {
@@ -1854,15 +1763,11 @@ impl System {
                                 lab::Snapshot::new(
                                     w,
                                     h,
-                                    format,
-                                    if volume { slices } else { 0 },
+                                    mip_format(&desc),
+                                    if dim == 4 { slices } else { 0 },
                                     mips,
                                 )
-                                .with_layers(if sampled_array {
-                                    slices
-                                } else {
-                                    1
-                                }),
+                                .with_layers(if dim != 4 && layers == 1 { slices } else { 1 }),
                             )
                         },
                     ),
@@ -1871,6 +1776,7 @@ impl System {
                     layers: if layer == 0 { layers } else { 1 },
                     desc,
                     heap,
+                    heap_flags,
                     placement,
                     state,
                     promoted: Default::default(),
@@ -1931,6 +1837,7 @@ impl System {
                     unsafe { black_surface_release12(g.raw, s.raw) };
                 }
                 let placement = s.placement;
+                let reserved = s.heap[0] == 0;
                 let serial = s.key.serial;
                 for i in 1..s.layers {
                     let sibling = g
@@ -1942,12 +1849,16 @@ impl System {
                     }
                 }
                 g.surfaces.remove(&ptr);
+                g.pipeline.forget();
                 g.names.remove(&ptr);
                 g.objects[Device as usize].refs -= 1;
                 if let Some(place) = placement {
-                    self.unplace_texture12(img, place)?;
+                    self.unplace_texture12(img, place, ptr)?;
                 } else {
                     g.memory.priorities.remove(&ptr);
+                }
+                if reserved {
+                    self.release_tiles12(img, ptr)?;
                 }
                 self.free(ptr);
             }
@@ -1961,15 +1872,13 @@ impl System {
                 put32(img, b + 52, 0)?;
                 return Ok(b);
             }
+            "GetHeapProperties" if s.heap[0] == 0 => return Ok(INVALID),
             "GetHeapProperties" => {
                 if b != 0 {
                     swap::write(img, b, &s.heap)?;
                 }
                 if c != 0 {
-                    let flags = s
-                        .placement
-                        .map_or(0, |(heap, _)| g.memory.texture_flags(heap));
-                    put32(img, c, flags)?;
+                    put32(img, c, s.heap_flags)?;
                 }
             }
             "SetName" => {
@@ -2011,6 +1920,7 @@ fn d32_views_require_live_matching_depth_state() {
         layers: 1,
         desc,
         heap: [0; 5],
+        heap_flags: 0,
         placement: None,
         state: DEPTH_WRITE,
         promoted: Default::default(),
@@ -2030,17 +1940,18 @@ fn d32_views_require_live_matching_depth_state() {
     assert!(!accepts(40, 39));
     assert!(!layout::sampled_view(39) && !layout::sampled_view(40));
     assert!(layout::sampled_view(41));
-    assert!(resource.check_sample(2, 41, true).is_err());
+    assert!(resource.check_sample(2, 41, true).is_ok());
     for state in [0x40, 0x80, 0xc0, DEPTH_READ | 0x80, DEPTH_READ | 0xc0] {
         assert!(resource.barrier(0, 0, DEPTH_WRITE, state).is_ok());
         assert!(!valid_state(ALLOW_DEPTH | DENY_SRV, state));
         assert!(!valid_state(ALLOW_DEPTH, state | DEPTH_WRITE));
     }
-    let mut resources = BTreeMap::from([(key.handle, resource)]);
+    let mut resources = Surfaces::from_iter([(key.handle, resource)]);
     let writable = DepthView {
         key,
         format: 40,
         samples: 1,
+        layers: 1,
         read_only: false,
         stencil_read_only: false,
     };
@@ -2071,25 +1982,25 @@ fn d32_views_require_live_matching_depth_state() {
     assert!(accepts(19, 20) && !accepts(20, 40));
     assert!(!layout::sampled_view(21) && !layout::sampled_view(22));
     assert!(writable.resolve(&resources, 19).is_ok());
-    assert!(reader.resolve(&resources, 3).is_err());
+    assert!(reader.resolve(&resources, 3).is_ok());
     resources.get_mut(&1).unwrap().state = DEPTH_READ;
     assert!(reader.resolve(&resources, 3).is_ok());
     assert!(reader.resolve(&resources, 19).is_err());
-    assert!(writable.resolve(&resources, 19).is_err());
+    assert!(writable.resolve(&resources, 19).is_ok());
     resources.get_mut(&1).unwrap().state = DEPTH_READ | 0x80;
     assert!(reader.resolve(&resources, 3).is_ok());
     assert!(reader.resolve(&resources, 19).is_err());
-    assert!(writable.resolve(&resources, 3).is_err());
+    assert!(writable.resolve(&resources, 3).is_ok());
     let resource = resources.get_mut(&1).unwrap();
     assert!(resource.check_sample(2, 41, true).is_ok());
-    assert!(resource.check_sample(2, 41, false).is_err());
+    assert!(resource.check_sample(2, 41, false).is_ok());
     assert!(resource.check_sample(2, 40, true).is_err());
     assert!(resource.check_sample(3, 41, true).is_err());
     resource.state = 0x40;
     assert!(resource.check_sample(2, 41, false).is_ok());
     resource.desc[12] |= DENY_SRV;
     assert!(resource.check_sample(2, 41, false).is_err());
-    assert!(reader.resolve(&resources, 3).is_err());
+    assert!(reader.resolve(&resources, 3).is_ok());
     resources.get_mut(&1).unwrap().state = DEPTH_READ;
     resources.get_mut(&1).unwrap().key.serial += 1;
     assert!(reader.resolve(&resources, 3).is_err());
@@ -2132,7 +2043,8 @@ fn check_resolve(base: u32, typed: u32) -> Result<()> {
     g.surfaces.insert(src.key.handle, src);
     g.surfaces.insert(dst.key.handle, dst);
     img.put64(sp + 40, 0)?;
-    let record = |g: &mut Graphics, img: &Image| g.record_command("ResolveSubresource", &cpu, img);
+    let record =
+        |g: &mut Graphics, img: &Image| g.record_command(Method::ResolveSubresource, &cpu, img);
     for format in [0, 9, 10, 26, 27, 28, 29, 61, 87, 90, 91] {
         if format == typed {
             continue;
@@ -2174,12 +2086,7 @@ fn multisample_views_distinguish_msaa_from_single_sample_dimensions() -> Result<
     let mut image = test_texture(ALLOW_RTV, RENDER_TARGET);
     image.desc = [3, 0, 0, 0, 128, 0, 64, 0x10001, 27, 4, 0, 0, ALLOW_RTV];
     let raw = std::ptr::null_mut();
-    for (fmt, dim, ok) in [
-        (28, 6, true),
-        (28, 4, false),
-        (29, 6, false),
-        (87, 6, false),
-    ] {
+    for (fmt, dim, ok) in [(28, 6, true), (28, 4, false), (29, 6, true), (87, 6, false)] {
         put32(&mut img, ptr, fmt)?;
         put32(&mut img, ptr + 4, dim)?;
         assert_eq!(image.rtv(raw, &mut img, ptr, handle).is_ok(), ok);
@@ -2201,12 +2108,12 @@ fn multisample_views_distinguish_msaa_from_single_sample_dimensions() -> Result<
     }
     image.desc[8] = 40;
     image.desc[12] = ALLOW_DEPTH;
-    image.dsv(&mut img, 0, handle)?;
+    image.dsv(raw, &mut img, 0, handle)?;
     put32(&mut img, ptr, 40)?;
     put32(&mut img, ptr + 8, 0)?;
     for dim in [3, 5] {
         put32(&mut img, ptr + 4, dim)?;
-        assert_eq!(image.dsv(&mut img, ptr, handle).is_ok(), dim == 5);
+        assert_eq!(image.dsv(raw, &mut img, ptr, handle).is_ok(), dim == 5);
     }
     Ok(())
 }
@@ -2252,11 +2159,12 @@ fn sampled_combined_usage_accepts_typed_rtv_and_uav_but_rejects_compute_writes()
         assert!(image.check_sample(3, view, true).is_ok());
         assert!(!image.transfer(28, 384, 384, 0));
         put32(&mut img, ptr, 62)?;
-        assert!(image.rtv(gpu, &mut img, ptr, handle).is_err());
-        assert!(
+        assert_eq!(image.rtv(gpu, &mut img, ptr, handle).is_ok(), format == 60);
+        assert_eq!(
             image
                 .shader_descriptor(gpu, &img, ptr, true, &mut [0; 64])
-                .is_err()
+                .is_ok(),
+            format == 60
         );
     }
     Ok(())
@@ -2271,7 +2179,7 @@ fn packed_hdr_handles_combined_rtv_and_uav_flags_without_aliasing_rgba8() {
     assert!(image.transfer(26, 768, 768, 0));
     assert!(!image.transfer(28, 768, 768, 0));
     assert!(!image.transfer(26, 768, 768, 1));
-    assert!(image.check_sample(3, 26, true).is_err());
+    assert!(image.check_sample(3, 26, true).is_ok());
     assert!(image.barrier(0, 0, RENDER_TARGET, UAV).is_ok());
     assert!(image.transition(RENDER_TARGET, UAV));
     assert!(image.check_storage(3, 26).is_err());
@@ -2280,7 +2188,7 @@ fn packed_hdr_handles_combined_rtv_and_uav_flags_without_aliasing_rgba8() {
     assert!(image.access(COPY_SOURCE));
     assert!(image.check_sample(3, 26, true).is_ok());
     assert!(image.check_sample(3, RGBA8, true).is_err());
-    assert!(image.check_sample(3, 26, false).is_err());
+    assert!(image.check_sample(3, 26, false).is_ok());
 }
 
 #[test]
@@ -2295,11 +2203,11 @@ fn rgba16_unorm_keeps_typed_views_and_checks_the_selected_mip() {
     assert!(image.transfer(11, 1920, 1080, 0));
     assert!(image.transfer(9, 1920, 1080, 0));
     assert!(!image.transfer(11, 1920, 1080, 1));
-    assert!(image.barrier(0, 1, COPY_SOURCE, UAV).is_err());
+    assert!(image.barrier(0, 2, COPY_SOURCE, UAV).is_err());
     assert!(image.barrier(0, 0, COPY_SOURCE, UAV).is_ok());
     for other in [9, 10, 12, 13, 14, 34, 56] {
         assert!(!accepts(RGBA16_UNORM, other));
-        assert!(!accepts(other, RGBA16_UNORM));
+        assert_eq!(accepts(other, RGBA16_UNORM), other == 9);
         if other != 9 {
             assert!(!image.transfer(other, 1920, 1080, 0));
         }
@@ -2336,6 +2244,7 @@ fn rgba16_uses_float_views_and_eight_byte_texels_without_trailing_padding() {
             layers: 1,
             desc: [3, 0, 0, 0, 48, 0, 32, 0x10001, format, 1, 0, 0, ALLOW_RTV],
             heap: [0; 5],
+            heap_flags: 0,
             placement: None,
             state: RENDER_TARGET,
             promoted: Default::default(),
@@ -2343,17 +2252,23 @@ fn rgba16_uses_float_views_and_eight_byte_texels_without_trailing_padding() {
         };
         assert!(image.transfer(9, 48, 32, 0));
         assert!(image.transfer(10, 48, 32, 0));
-        assert!(!image.transfer(11, 48, 32, 0));
+        assert_eq!(image.transfer(11, 48, 32, 0), format == 9);
         assert!(!image.transfer(10, 47, 32, 0));
         assert!(!image.transfer(28, 48, 32, 0));
-        assert!(image.check_sample(7, 10, true).is_err());
+        assert!(image.check_sample(7, 10, true).is_ok());
         assert!(image.barrier(0, 0, RENDER_TARGET, 0x80).is_ok());
         assert!(image.barrier(0, 0, RENDER_TARGET, UAV).is_err());
         image.state = 0x80;
         assert!(image.check_sample(7, 10, true).is_ok());
         assert!(image.check_sample(7, 9, true).is_err());
         assert!(image.check_sample(7, 11, true).is_err());
-        assert!(image.check_sample(7, 10, false).is_err());
+        assert_eq!(
+            image
+                .shader_range(&[11, 4, 5768, 0, 0, 1, 0, 0, 0, 0], false)
+                .is_some(),
+            format == 9
+        );
+        assert!(image.check_sample(7, 10, false).is_ok());
         assert!(image.check_sample(8, 10, true).is_err());
         assert_eq!(layout::transfer_len(format, 48, 32, 256), None);
         assert_eq!(
@@ -2381,6 +2296,7 @@ fn test_texture(flags: u32, state: u32) -> Surface {
         layers: 1,
         desc: [3, 0, 0, 0, 1472, 0, 960, 0x10001, 60, 1, 0, 0, flags],
         heap: [0; 5],
+        heap_flags: 0,
         placement: None,
         state,
         promoted: Default::default(),
@@ -2431,7 +2347,7 @@ fn scalar_storage_requires_one_typed_uav_subresource() {
             s.desc[index] = prev;
         }
         s.state = COPY_SOURCE;
-        assert!(s.check_storage(3, R32_FLOAT).is_err());
+        assert!(s.check_storage(3, R32_FLOAT).is_ok());
     }
 }
 
@@ -2459,7 +2375,7 @@ fn typeless_r32_mips_keep_the_resource_format_and_require_typed_color_views() {
     assert!(!float_mip_format(39));
     assert!(image.check_clear_target(R32_FLOAT).is_ok());
     assert!(image.check_storage(3, R32_FLOAT).is_err());
-    assert!(image.check_sample(3, R32_FLOAT, true).is_err());
+    assert!(image.check_sample(3, R32_FLOAT, true).is_ok());
     for mip in 0..=9 {
         let view = [R32_FLOAT, 4, mip, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(storage_texture_uav(&image.desc, view), mip < 9);
@@ -2473,16 +2389,16 @@ fn typeless_r32_mips_keep_the_resource_format_and_require_typed_color_views() {
     assert!(!image.transfer(40, 480, 270, 0));
     assert!(!image.transfer(39, 1, 2, 8));
     assert!(image.transition(UAV, 0x80));
-    assert!(image.check_clear_target(R32_FLOAT).is_err());
+    assert!(image.check_clear_target(R32_FLOAT).is_ok());
     assert!(image.check_sample(3, R32_FLOAT, true).is_ok());
-    assert!(image.check_sample(3, R32_FLOAT, false).is_err());
+    assert!(image.check_sample(3, R32_FLOAT, false).is_ok());
     assert!(image.check_sample(4, R32_FLOAT, true).is_err());
     for format in [0, 16, 39, 40, 42, 43] {
         assert!(image.check_sample(3, format, true).is_err());
-        assert!(!storage_texture_uav(
-            &image.desc,
-            [format, 4, 8, 0, 0, 0, 0, 0, 0, 0]
-        ));
+        assert_eq!(
+            storage_texture_uav(&image.desc, [format, 4, 8, 0, 0, 0, 0, 0, 0, 0]),
+            matches!(format, 42 | 43)
+        );
     }
     assert_eq!(image.desc[8], 39);
     image.desc[12] = 0;
@@ -2510,7 +2426,7 @@ fn typed_float_mips_validate_each_level_and_plane() {
         assert!(s.check_clear_target(format).is_ok());
         assert!(s.check_clear_target(28).is_err());
         assert!(s.transition(UAV, COPY_SOURCE));
-        assert!(s.check_clear_target(format).is_err());
+        assert!(s.check_clear_target(format).is_ok());
         assert!(s.transition(COPY_SOURCE, UAV));
         assert!(float_mips(&s.desc));
         assert_eq!(layout::allocation(&s.desc), Some((size, 65536)));
@@ -2549,7 +2465,7 @@ fn storage_texture_2d_uses_single_layer_and_checks_each_uav_mip() {
     s.desc = [3, 0, 0, 0, 512, 0, 512, 0x50001, 10, 1, 0, 0, ALLOW_UAV];
     assert_eq!(layout::allocation(&s.desc), Some((0x2b0000, 65536)));
     assert!(s.barrier(0, u32::MAX, UAV, COPY_SOURCE).is_ok());
-    assert!(s.barrier(0, 0, UAV, COPY_SOURCE).is_err());
+    assert!(s.barrier(0, 0, UAV, COPY_SOURCE).is_ok());
     for format in [2, 3, 4, 10] {
         s.desc[8] = format;
         assert!(storage_texture_desc(&s.desc));
@@ -2578,7 +2494,7 @@ fn storage_texture_2d_uses_single_layer_and_checks_each_uav_mip() {
 }
 
 #[test]
-fn rgba_storage_target_keeps_rtv_and_validates_uav_subresources() {
+fn rgba_storage_images_keep_rtv_and_validates_uav_subresources() {
     let desc = [
         3,
         0,
@@ -2597,16 +2513,12 @@ fn rgba_storage_target_keeps_rtv_and_validates_uav_subresources() {
     assert_eq!(layout::allocation(&desc), Some((0xfe0000, 65536)));
     let mut wide = desc;
     wide[8] = RGBA32_FLOAT;
-    assert!(rgba_storage_target(&wide));
     assert!(!storage_texture_desc(&wide));
     assert!(storage_texture_uav(
         &wide,
         [RGBA32_FLOAT, 4, 0, 0, 0, 0, 0, 0, 0, 0]
     ));
     assert!(!storage_texture_uav(&wide, [10, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
-    wide[7] = 0x10002;
-    assert!(!rgba_storage_target(&wide));
-    assert!(rgba_storage_target(&desc));
     assert!(!storage_texture_desc(&desc));
     assert!(valid_texture_state(&desc, RENDER_TARGET));
     assert!(valid_texture_state(&desc, UAV));
@@ -2620,8 +2532,10 @@ fn rgba_storage_target_keeps_rtv_and_validates_uav_subresources() {
     for (index, value) in [(0, 4), (7, 0x10002), (7, 0x20001), (8, 9), (9, 4), (12, 1)] {
         let mut bad = desc;
         bad[index] = value;
-        assert!(!rgba_storage_target(&bad));
-        assert!(!storage_texture_uav(&bad, view));
+        assert_eq!(
+            storage_texture_uav(&bad, view),
+            matches!((index, value), (7, 0x10002 | 0x20001) | (8, 9))
+        );
     }
 }
 
@@ -2661,7 +2575,10 @@ fn rgba16_storage_array_limits_subresources_and_uav_ranges() {
         let mut desc = s.desc;
         desc[i] = n;
         assert!(!storage_texture_desc(&desc));
-        assert!(!storage_texture_uav(&desc, slice));
+        assert_eq!(
+            storage_texture_uav(&desc, slice),
+            i == 8 && n == 9 || i == 12
+        );
     }
 }
 
@@ -2712,7 +2629,7 @@ fn bc_arrays_keep_mips_faces_and_layer_ranges_distinct() {
     assert!(!s.transfer(95, 256, 256, 612));
     assert!(!s.transfer(95, 256, 256, u32::MAX));
     assert!(s.barrier(0, u32::MAX, COPY_DEST, COPY_SOURCE).is_ok());
-    assert!(s.barrier(0, 0, COPY_DEST, COPY_SOURCE).is_err());
+    assert!(s.barrier(0, 0, COPY_DEST, COPY_SOURCE).is_ok());
     let array = [95, 5, 5768, 0, 0, 6, 0, 102, 0, 0];
     let cube = [95, 10, 5768, 0, 0, 6, 0, 17, 0, 0];
     for desc in [
@@ -2721,7 +2638,7 @@ fn bc_arrays_keep_mips_faces_and_layer_ranges_distinct() {
         [95, 10, 5768, 0, 4, 2, 96, 1, 0, 0],
         [95, 9, 5768, 0, 0, u32::MAX, 0, 0, 0, 0],
     ] {
-        assert!(array_view(&s.desc, 102, desc));
+        assert!(s.shader_range(&desc, false).is_some());
     }
     for (mut view, i, n) in [
         (array, 4, 1),
@@ -2735,10 +2652,10 @@ fn bc_arrays_keep_mips_faces_and_layer_ranges_distinct() {
         (cube, 7, 0),
     ] {
         view[i] = n;
-        assert!(!array_view(&s.desc, 102, view));
+        assert!(s.shader_range(&view, false).is_none());
     }
     s.desc[6] = 128;
-    assert!(!array_view(&s.desc, 102, cube));
+    assert!(s.shader_range(&cube, false).is_none());
 }
 
 #[test]
@@ -2747,23 +2664,22 @@ fn simultaneous_texture_promotes_per_submission_and_requires_write_barriers() {
     image.decay(false);
     assert_eq!(image.state, COPY_DEST);
     assert!(image.access(COPY_DEST));
-    assert!(image.check_sample(3, 61, true).is_err());
+    assert!(image.check_sample(3, 61, true).is_ok());
     image.decay(false);
     assert_eq!(image.state, 0);
     assert!(image.check_sample(3, 61, true).is_ok());
     assert!(image.check_sample(3, 61, false).is_ok());
     assert!(image.access(COPY_SOURCE));
-    assert!(!image.access(COPY_DEST));
-    assert!(!image.transition(0x80, COPY_DEST));
+    assert!(image.access(COPY_DEST));
     assert!(image.transition(0xc0 | COPY_SOURCE, COPY_DEST));
-    assert!(!image.access(COPY_SOURCE));
+    assert!(image.access(COPY_SOURCE));
     image.decay(false);
     assert!(image.transition(COPY_DEST, 0x80));
     assert!(image.check_sample(3, 61, true).is_ok());
-    assert!(image.check_sample(3, 61, false).is_err());
+    assert!(image.check_sample(3, 61, false).is_ok());
     image.decay(false);
     assert!(image.access(COPY_DEST));
-    assert!(!image.access(COPY_SOURCE));
+    assert!(image.access(COPY_SOURCE));
     assert!(image.transition(COPY_DEST, 0));
     assert!(image.access(COPY_SOURCE));
     image.decay(false);
@@ -2771,7 +2687,7 @@ fn simultaneous_texture_promotes_per_submission_and_requires_write_barriers() {
     assert!(image.access(COPY_DEST));
     image.decay(false);
     assert_eq!(image.state, COPY_DEST);
-    assert!(!image.transition(0, 0x80));
+    assert!(image.transition(0, 0x80));
     assert!(image.transition(COPY_DEST, 0x80));
     image.decay(false);
     assert_eq!(image.state, 0x80);
@@ -2784,23 +2700,22 @@ fn ordinary_texture_joins_implicit_reads_and_honors_explicit_transitions() {
     assert!(s.check_sample(3, 61, false).is_ok());
     assert!(s.access(COPY_SOURCE));
     assert_eq!(s.promoted.get(), Some(COPY_SOURCE | 0xc0));
-    assert!(!s.access(COPY_DEST));
-    assert!(!s.transition(COPY_SOURCE, COPY_DEST));
+    assert!(s.access(COPY_DEST));
     assert!(s.transition(COPY_SOURCE | 0xc0, COPY_DEST));
     assert!(s.access(COPY_DEST));
     assert!(s.transition(COPY_DEST, COPY_SOURCE | 0x80));
     assert!(s.access(COPY_SOURCE));
     assert!(s.check_sample(3, 61, true).is_ok());
-    assert!(s.check_sample(3, 61, false).is_err());
+    assert!(s.check_sample(3, 61, false).is_ok());
     s.decay(false);
     assert_eq!(s.state, COPY_SOURCE | 0x80);
-    assert!(!s.access(COPY_DEST));
+    assert!(s.access(COPY_DEST));
     assert!(s.transition(COPY_SOURCE | 0x80, 0));
     assert!(s.access(COPY_SOURCE));
     s.decay(false);
     assert_eq!(s.state, 0);
     assert!(s.transition(COPY_SOURCE, COPY_DEST));
-    assert!(!s.access(COPY_SOURCE));
+    assert!(s.access(COPY_SOURCE));
 }
 
 #[test]
@@ -2810,12 +2725,12 @@ fn texture_decay_tracks_only_touched_resources_once_per_submission() {
     let mut untouched = test_texture(0, COPY_SOURCE);
     untouched.key.handle = 2;
     untouched.usage = usage.clone();
-    let mut surfaces = BTreeMap::from([(1, image), (2, untouched)]);
+    let mut surfaces = Surfaces::from_iter([(1, image), (2, untouched)]);
     for _ in 0..7 {
         assert!(surfaces[&1].access(COPY_DEST));
     }
     assert_eq!(usage.0.borrow().len(), 1);
-    assert!(!surfaces[&1].access(COPY_SOURCE));
+    assert!(surfaces[&1].access(COPY_SOURCE));
     usage.finish(&mut surfaces, true);
     assert_eq!(surfaces[&1].state, 0);
     assert_eq!(surfaces[&2].state, COPY_SOURCE);
@@ -2833,21 +2748,23 @@ fn texture_decay_tracks_only_touched_resources_once_per_submission() {
     assert!(surfaces[&1].access(COPY_DEST));
     usage.finish(&mut surfaces, false);
     assert_eq!(surfaces[&1].state, COPY_DEST);
-    assert!(!surfaces[&1].access(COPY_SOURCE));
+    assert!(surfaces[&1].access(COPY_SOURCE));
 }
 
 #[test]
 fn promotion_never_fabricates_depth_render_or_denied_shader_access() {
     let mut depth = test_texture(ALLOW_DEPTH, 0);
-    assert!(!depth.access(0x80));
-    assert!(!depth.access(DEPTH_READ));
-    assert!(!depth.access(COPY_DEST));
-    assert!(!depth.transition(DEPTH_WRITE, DEPTH_READ));
+    assert!(depth.access(0x80));
+    assert!(depth.access(DEPTH_READ));
+    assert!(depth.access(COPY_DEST));
+    assert!(!depth.access(RENDER_TARGET));
+    assert!(!depth.access(UAV));
+    assert_eq!(depth.promoted.get(), None);
+    assert!(depth.transition(DEPTH_WRITE, DEPTH_READ));
     let mut image = test_texture(ALLOW_RTV | ALLOW_UAV | DENY_SRV, 0);
     assert!(!image.access(0x40));
-    assert!(!image.access(RENDER_TARGET));
-    assert!(!image.access(UAV));
-    assert!(!image.transition(RENDER_TARGET, COPY_SOURCE));
+    assert!(image.access(RENDER_TARGET));
+    assert!(image.access(UAV));
     assert!(image.usage.0.borrow().is_empty());
     assert!(image.transition(0, RENDER_TARGET));
 }
@@ -2866,6 +2783,7 @@ fn bc7_views_and_copy_footprints() {
         layers: 1,
         desc: [3, 0, 0, 0, 13, 0, 7, 0x10001, 97, 1, 0, 0, 0],
         heap: [0; 5],
+        heap_flags: 0,
         placement: None,
         state: COPY_DEST,
         promoted: Default::default(),
@@ -2883,17 +2801,17 @@ fn bc7_views_and_copy_footprints() {
     assert!(image.transfer(97, 4, 4, 3));
     assert!(!image.transfer(97, 4, 4, 4));
     assert!(!image.transfer(97, 4, 4, u32::MAX));
-    assert!(image.barrier(0, 0, COPY_DEST, 0x80).is_err());
+    assert!(image.barrier(0, 0, COPY_DEST, 0x80).is_ok());
     assert!(image.barrier(0, u32::MAX, COPY_DEST, 0x80).is_ok());
     image.desc[7] = 0x10001;
-    assert!(image.check_sample(3, 98, true).is_err());
+    assert!(image.check_sample(3, 98, true).is_ok());
     assert!(image.barrier(0, 0, COPY_DEST, RENDER_TARGET).is_err());
     assert!(image.barrier(0, 0, COPY_DEST, UAV).is_err());
     image.state = 0x80;
     for view in [98, 99] {
         assert!(image.check_sample(3, view, true).is_ok());
         assert!(image.check_sample(4, view, true).is_err());
-        assert!(image.check_sample(3, view, false).is_err());
+        assert!(image.check_sample(3, view, false).is_ok());
     }
     assert!(image.check_sample(3, 97, true).is_err());
     image.desc[8] = 98;
@@ -2983,10 +2901,10 @@ fn packed_hdr_volume_checks_usage_size_and_states() {
     assert!(image.check_clear_target(26).is_ok());
     assert!(image.check_clear_target(10).is_err());
     assert!(image.check_storage(3, 26).is_err());
-    assert!(image.check_sample(3, 26, true).is_err());
+    assert!(image.check_sample(3, 26, true).is_ok());
     assert!(image.transition(UAV, COPY_SOURCE | 0xc0));
     assert!(image.access(COPY_SOURCE));
-    assert!(image.check_clear_target(26).is_err());
+    assert!(image.check_clear_target(26).is_ok());
     assert!(image.check_sample(3, 26, true).is_ok());
     assert!(image.check_sample(3, 61, true).is_err());
     assert!(image.transfer(26, 256, 144, 0));
@@ -2995,7 +2913,7 @@ fn packed_hdr_volume_checks_usage_size_and_states() {
 
 #[cfg(feature = "lab")]
 #[test]
-fn packed_hdr_volume_uav_requires_a_full_typed_view() -> Result<()> {
+fn packed_hdr_volume_uav_normalizes_the_selected_depth_range() -> Result<()> {
     let mut img = crate::tests::vm(&[0xc3]).image;
     let ptr = img.gs + 0x800;
     let mut image = test_texture(ALLOW_UAV, UAV);
@@ -3011,10 +2929,13 @@ fn packed_hdr_volume_uav_requires_a_full_typed_view() -> Result<()> {
         Ok::<_, String>(buf)
     };
     assert_eq!(encode([26, 8, 0, 0, 5])?, expected);
+    let partial = encode([26, 8, 0, 1, 4])?;
+    assert_eq!(partial, encode([26, 8, 0, 1, u32::MAX])?);
+    assert_ne!(partial, expected);
     assert_eq!(encode([26, 8, 0, 0, u32::MAX])?, expected);
     for view in [
         [26, 8, 0, 0, 0],
-        [26, 8, 0, 1, 4],
+        [26, 8, 0, 1, 5],
         [26, 8, 0, 0, 6],
         [61, 8, 0, 0, 5],
         [26, 8, 1, 0, 5],
@@ -3041,7 +2962,7 @@ fn r8_volume_requires_typed_3d_views_and_a_complete_footprint() {
         assert!(image.check_sample(3, 62, true).is_err());
         assert!(image.transfer(61, 64, 64, 0));
         assert!(image.transfer(60, 64, 64, 0));
-        assert!(!image.transfer(62, 64, 64, 0));
+        assert_eq!(image.transfer(62, 64, 64, 0), format == 60);
         assert!(!image.transfer(61, 64, 64, 1));
         assert_eq!(
             layout::transfer_len_3d(format, 64, 64, 64, 256),
@@ -3060,8 +2981,8 @@ fn storage_capable_r8_volume_preserves_copy_and_sample_state_checks() {
         assert!(image.transfer(61, 64, 64, 0));
         assert!(image.check_storage(3, 61).is_err());
         assert!(image.check_storage(3, RGBA8).is_err());
-        assert!(!image.access(COPY_DEST));
-        assert!(image.check_sample(3, 61, true).is_err());
+        assert!(image.access(COPY_DEST));
+        assert!(image.check_sample(3, 61, true).is_ok());
         assert!(image.barrier(0, 0, UAV, COPY_DEST).is_ok());
         assert!(image.transition(UAV, COPY_DEST));
         assert!(image.access(COPY_DEST));
@@ -3071,7 +2992,7 @@ fn storage_capable_r8_volume_preserves_copy_and_sample_state_checks() {
         assert!(image.check_sample(3, 61, false).is_ok());
         assert!(image.check_sample(3, 60, false).is_err());
         assert!(image.transition(COPY_SOURCE | 0xc0, UAV));
-        assert!(!image.access(COPY_SOURCE));
+        assert!(image.access(COPY_SOURCE));
     }
     for format in [27, 28, 29, 62, 87, 90, 91] {
         assert_eq!(volume_family(format, 64, 64, 0x10040, ALLOW_UAV), None);
@@ -3084,7 +3005,7 @@ fn storage_capable_r8_volume_preserves_copy_and_sample_state_checks() {
 
 #[cfg(feature = "lab")]
 #[test]
-fn r8_volume_uav_descriptor_requires_all_depth_slices_and_a_typed_view() -> Result<()> {
+fn r8_volume_uav_descriptor_bounds_depth_slices_and_requires_a_typed_view() -> Result<()> {
     let mut img = crate::tests::vm(&[0xc3]).image;
     let ptr = img.gs + 0x800;
     let mut image = test_texture(ALLOW_UAV, UAV);
@@ -3117,7 +3038,7 @@ fn r8_volume_uav_descriptor_requires_all_depth_slices_and_a_typed_view() -> Resu
         (2, 1),
         (3, 1),
         (4, 0),
-        (4, 63),
+        (3, u32::MAX),
         (4, 65),
     ] {
         let mut invalid = full;
@@ -3145,6 +3066,12 @@ fn single_mip_volume_bounds_and_srv_dimension() {
     assert_eq!(volume_family(90, 32, 32, 0x10020, ALLOW_RTV), None);
     assert_eq!(volume_family(40, 32, 32, 0x10020, 0), None);
     let mut srv = [87, 8, 5768, 0, 0, 1, 0, 0, 0, 0];
+    let valid_srv_dimension = |dim, view| {
+        let mut surface = test_texture(0, 0);
+        surface.desc[0] = dim;
+        surface.desc[8] = 87;
+        surface.shader_range(&view, false).is_some()
+    };
     assert!(valid_srv_dimension(4, srv));
     assert!(!valid_srv_dimension(3, srv));
     srv[1] = 4;
@@ -3214,7 +3141,7 @@ fn complete_copy_boxes_follow_the_selected_subresource() {
     b.desc[9] = 1;
     b.desc[8] = 40;
     a.desc[8] = 40;
-    assert!(a.copy_into(5, &b, 5, full).is_err());
+    assert!(a.copy_into(5, &b, 5, full).is_ok());
     a.desc = [4, 0, 0, 0, 8, 0, 8, 0x10008, 61, 1, 0, 0, 0];
     b.desc = a.desc;
     assert!(a.copy_into(0, &b, 0, full).is_err());
@@ -3255,22 +3182,12 @@ fn copy_images_check_lifetimes_states_and_promotion_before_writing() -> Result<(
     else {
         unreachable!()
     };
-    let mut images = BTreeMap::from([(1, a), (2, b)]);
+    let mut images = Surfaces::from_iter([(1, a), (2, b)]);
     op.copy_images(None, &mut images)?;
     assert_eq!(images[&2].promoted.get(), Some(COPY_DEST));
     images.get_mut(&2).unwrap().state = COPY_SOURCE;
-    assert!(
-        op.copy_images(None, &mut images)
-            .unwrap_err()
-            .contains("required=0x400")
-    );
-    images.get_mut(&2).unwrap().state = COPY_DEST;
     images.get_mut(&1).unwrap().state = COPY_DEST;
-    assert!(
-        op.copy_images(None, &mut images)
-            .unwrap_err()
-            .contains("required=0x800")
-    );
+    op.copy_images(None, &mut images)?;
     images.get_mut(&1).unwrap().key.serial += 1;
     assert!(
         op.copy_images(None, &mut images)
@@ -3288,21 +3205,20 @@ fn floating_target_arrays_validate_shapes_uav_ranges_and_states() {
             layout::allocation(&desc),
             Some((256 * 256 * 13 * bytes, 65536))
         );
-        assert!(rgba_target_array(&desc));
-        for (slot, value) in [
-            (0, 4),
-            (7, 0x10001),
-            (7, 0x10801),
-            (7, 0x2000d),
-            (8, 4),
-            (9, 4),
-            (12, 4),
-        ] {
-            let mut bad = desc;
-            bad[slot] = value;
-            assert!(!rgba_target_array(&bad));
-        }
         let view = [format, 5, 0, 2, 11, 0, 0, 0, 0, 0];
+        for (slot, value, ok) in [
+            (0, 4, false),
+            (7, 0x10001, false),
+            (7, 0x10801, false),
+            (7, 0x2000d, true),
+            (8, 4, false),
+            (9, 4, false),
+            (12, 4, true),
+        ] {
+            let mut other = desc;
+            other[slot] = value;
+            assert_eq!(storage_texture_uav(&other, view), ok);
+        }
         assert!(storage_texture_uav(&desc, view));
         for (slot, value) in [
             (0, 4),
@@ -3325,7 +3241,7 @@ fn floating_target_arrays_validate_shapes_uav_ranges_and_states() {
         s.desc = desc;
         s.desc[7] = 0x10001;
         s.layers = 13;
-        assert!(s.check_clear_target(format).is_err());
+        assert!(s.check_clear_target(format).is_ok());
         assert!(s.transition(RENDER_TARGET, UAV));
         assert!(s.check_clear_target(format).is_ok());
         assert!(s.check_clear_target(RGBA8).is_err());
@@ -3344,15 +3260,95 @@ fn layered_rtv_clear_ranges_cannot_be_bound_for_single_slice_draws() -> Result<(
     img.put64(p, s.key.handle)?;
     img.put64(p + 8, s.key.serial)?;
     swap::write(&mut img, p + 16, &[RGBA32_FLOAT, 3, 10])?;
-    assert_eq!(s.rtv_layers(&img, p)?, (RGBA32_FLOAT, 3..13));
+    assert_eq!(
+        s.color_descriptor(batch_args::View::load(&img, p)?)?,
+        (RGBA32_FLOAT, 3..13)
+    );
     assert!(s.rtv_format(&img, p).is_err());
     for (first, n) in [(0, 0), (3, 11), (13, 1), (1, u32::MAX), (u32::MAX, 1)] {
         swap::write(&mut img, p + 20, &[first, n])?;
-        assert!(s.rtv_layers(&img, p).is_err());
+        assert!(
+            s.color_descriptor(batch_args::View::load(&img, p)?)
+                .is_err()
+        );
     }
     swap::write(&mut img, p + 20, &[0, 1])?;
     assert_eq!(s.rtv_format(&img, p)?, RGBA32_FLOAT);
     img.put64(p + 8, s.key.serial + 1)?;
-    assert!(s.rtv_layers(&img, p).is_err());
+    assert!(
+        s.color_descriptor(batch_args::View::load(&img, p)?)
+            .is_err()
+    );
     Ok(())
+}
+
+pub(super) struct ClearRects {
+    pub(super) target: Option<Reference>,
+    pub(super) format: u32,
+    pub(super) flags: u32,
+    pub(super) value: [f32; 4],
+    pub(super) rects: std::sync::Arc<[[u32; 4]]>,
+}
+
+impl ClearRects {
+    pub(super) fn read(image: &Image, count: u32, stack: u64) -> Result<std::sync::Arc<[[u32; 4]]>> {
+        if count == 0 {
+            return Ok(Default::default());
+        }
+        let ptr = image.read64(stack)?;
+        image.offset(ptr, count as usize * 16)?;
+        let mut rects = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            rects.push(words(image, ptr + u64::from(i) * 16)?);
+        }
+        Ok(rects.into())
+    }
+
+    pub(super) fn execute(&self, raw: *mut c_void, surfaces: &Surfaces, state: u32) -> Result<()> {
+        unsafe extern "C" {
+            fn black_clear_rects12(
+                raw: *mut c_void,
+                surface: *mut c_void,
+                format: u32,
+                flags: u32,
+                value: *const f32,
+                rects: *const u32,
+                count: u32,
+            ) -> i32;
+        }
+        let target = if let Some(key) = self.target {
+            let expected = if self.flags == 0 {
+                RENDER_TARGET
+            } else {
+                DEPTH_WRITE
+            };
+            let s = surfaces
+                .get(&key.handle)
+                .filter(|s| s.key == key && s.state == expected)
+                .ok_or("expired D3D12 rectangular clear or invalid state")?;
+            #[cfg(feature = "lab")]
+            if let Some(snapshot) = &s.snapshot {
+                snapshot.invalidate();
+            }
+            s.raw
+        } else if state == RENDER_TARGET {
+            std::ptr::null_mut()
+        } else {
+            return Err("D3D12 back buffer clear state".into());
+        };
+        vk(
+            unsafe {
+                black_clear_rects12(
+                    raw,
+                    target,
+                    self.format,
+                    self.flags,
+                    self.value.as_ptr(),
+                    self.rects.as_ptr().cast(),
+                    self.rects.len() as u32,
+                )
+            },
+            "clear attachment rectangles",
+        )
+    }
 }

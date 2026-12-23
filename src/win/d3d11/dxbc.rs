@@ -8,6 +8,10 @@ include!("dxbc/loops.rs");
 include!("dxbc/float_search.rs");
 include!("dxbc/branches.rs");
 
+#[cfg(any(black_mac_vulkan, target_os = "android"))]
+#[path = "dxbc/cache.rs"]
+mod cache;
+
 #[path = "dxbc/compute.rs"]
 mod compute;
 #[cfg(all(feature = "ssbo-dxil", feature = "wave-dxil"))]
@@ -27,6 +31,9 @@ pub(crate) use compute::{ComputeShader, compile_compute, compile_compute12};
 
 #[path = "dxbc/dxil.rs"]
 mod dxil;
+
+#[path = "dxbc/prime.rs"]
+pub(super) mod prime;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -52,8 +59,15 @@ const OUTPUT_COUNT: usize = DEPTH_SLOT + 1;
 impl Parameter {
     pub(super) fn accepts_vertex_format(&self, format: u32) -> bool {
         match self.component {
-            1 => matches!(format, 17 | 42),
-            3 => !matches!(format, 17 | 42),
+            1 => matches!(
+                format,
+                3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62
+            ),
+            2 => matches!(format, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64),
+            3 => !matches!(
+                format,
+                3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64
+            ),
             _ => false,
         }
     }
@@ -98,21 +112,6 @@ pub(super) struct Shader {
 }
 
 impl Shader {
-    pub fn color_mask(&self, count: usize) -> Result<u32> {
-        let mut mask = None;
-        for slot in 0..count {
-            let next = self
-                .outputs
-                .iter()
-                .find(|p| p.register as usize == slot)
-                .map_or(0, |p| p.mask);
-            if mask.replace(next).is_some_and(|prev| prev != next) {
-                return Err("D3D11 requires a shared color mask".into());
-            }
-        }
-        Ok(mask.unwrap_or(0).into())
-    }
-
     pub fn color_masks12(&self) -> [u32; 8] {
         let mut masks = [0; 8];
         for p in &self.outputs {
@@ -213,7 +212,7 @@ fn signature(bytes: &[u8], extended: bool, role: Interface) -> Result<Vec<Parame
         let packed = matches!(role, Interface::PixelInput | Interface::VertexOutput) && system == 0;
         let integer_varying = system == 0
             && ((!extended && matches!(ty, 1 | 2))
-                || (matches!(role, Interface::VertexInput12) && ty == 1));
+                || (matches!(role, Interface::VertexInput12) && matches!(ty, 1 | 2)));
         if name < 8 + count * stride
             || name >= bytes.len()
             || if system == 65 {
@@ -360,6 +359,20 @@ fn scan_chunks(bytes: &[u8]) -> Result<Chunks<'_>> {
         dxil,
         mask,
     })
+}
+
+#[cfg(any(target_os = "android", black_mac_vulkan))]
+pub(super) fn vertex_inputs12(bytes: &[u8]) -> Result<(Vec<Parameter>, [bool; 2])> {
+    let chunks = scan_chunks(bytes)?;
+    let mut inputs = signature(
+        chunks.inputs.ok_or("missing DXIL vertex input signature")?,
+        chunks.dxil,
+        Interface::VertexInput12,
+    )?;
+    // SV_VertexID and SV_InstanceID
+    let ids = [6, 8].map(|system| inputs.iter().any(|p| p.system == system));
+    inputs.retain(|p| p.system == 0);
+    Ok((inputs, ids))
 }
 
 fn chunks(bytes: &[u8]) -> Result<Chunks<'_>> {
@@ -647,6 +660,9 @@ struct Builder {
     thread_ids: [Register; 5],
     resources: HashMap<u32, (u32, u32)>,
     dynamic_buffers: u16,
+    // The device returns zero for a constant buffer read past the end.
+    uniform_zero: bool,
+    unroll: bool,
     comparison_samplers: u16,
     ms_textures: u128,
     uint_image: u32,
@@ -770,6 +786,26 @@ impl Builder {
     }
 }
 
+/// Whether the device keeps constant buffer reads in bounds, see `BLACK_UNIFORM_CHECK`.
+fn uniform_zero() -> bool {
+    #[cfg(any(black_mac_vulkan, target_os = "android"))]
+    {
+        unsafe extern "C" {
+            fn black_uniform_zero() -> u32;
+        }
+        unsafe { black_uniform_zero() != 0 }
+    }
+    #[cfg(not(any(black_mac_vulkan, target_os = "android")))]
+    false
+}
+
+/// Whether `BLACK_UNROLL11=1` asks the driver to unroll the shortest loops.
+fn unroll() -> bool {
+    static ASKED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("BLACK_UNROLL11").as_deref() == Ok("1"));
+    *ASKED
+}
+
 pub(super) fn compile(bytes: &[u8], stage: Stage) -> Result<Shader> {
     translate(bytes, stage, false, None)
 }
@@ -872,12 +908,42 @@ fn translate(
     {
         return Err("unsupported DXBC system value".into());
     }
+    // Only D3D11 binds exactly the declared vectors.
+    let uniform_zero = !d3d12 && uniform_zero();
+    let unroll = unroll();
+    #[cfg(any(black_mac_vulkan, target_os = "android"))]
+    let cached = if parts.dxil {
+        None
+    } else {
+        let choices = u8::from(uniform_zero) << 7 | u8::from(unroll) << 6;
+        let stage = u8::from(stage == Stage::Vertex) | choices;
+        crate::dxil_spirv::cache::dxbc(bytes, stage, d3d12)
+    };
+    #[cfg(any(black_mac_vulkan, target_os = "android"))]
+    if let Some(hit) = cached
+        .as_ref()
+        .and_then(|entry| cache::load(entry, &inputs))
+    {
+        let vertex_id = inputs.iter().any(|p| p.system == 6);
+        inputs.retain(|p| p.system == 0);
+        return Ok(Shader {
+            inputs,
+            outputs,
+            vertex_id,
+            registers: Vec::new(),
+            words: hit.words,
+            bindings: hit.bindings,
+            locations: hit.locations,
+        });
+    }
     let parameters = inputs.len() + outputs.len();
     let mut b = Builder {
         bound: VOLUME_PTR + 1,
         pixel: stage == Stage::Pixel,
         heap_flags: parts.mask,
         d3d12,
+        uniform_zero,
+        unroll,
         annotations: Vec::with_capacity(4 * parameters),
         variables: Vec::with_capacity(4 * parameters),
         body: Vec::with_capacity(4 * parameters + if parts.dxil { 32 } else { code.len() / 4 }),
@@ -1124,6 +1190,10 @@ fn translate(
             entries.extend(b.heaps);
         }
     }
+    #[cfg(any(black_mac_vulkan, target_os = "android"))]
+    if let Some(entry) = cached {
+        cache::write(&entry, &b.bindings, &locations, &words);
+    }
     Ok(Shader {
         inputs,
         vertex_id,
@@ -1149,7 +1219,7 @@ fn instruction<'a>(stream: &mut &'a [u32]) -> Result<Instruction<'a>> {
     let control = (token >> 11) & 0x1fff;
     let mut dimension = None;
     if token >> 31 != 0 {
-        if !matches!(opcode, 45 | 46 | 61 | 69 | 71..=74 | 109 | 126 | 167) {
+        if !matches!(opcode, 45 | 46 | 61 | 69 | 71..=74 | 109 | 126 | 165 | 167) {
             return Err("unsupported extended DXBC opcode".into());
         }
         let mut typed = false;
@@ -1161,12 +1231,19 @@ fn instruction<'a>(stream: &mut &'a [u32]) -> Result<Instruction<'a>> {
                         && dimension.is_none()
                         && (matches!(value >> 6, 2 | 3 | 5 | 6 | 8)
                             || (opcode == 167 && (value >> 6) & 31 == 12)
+                            || (opcode == 165 && value >> 6 == 11)
                             || (opcode == 46 && value >> 6 == 4)) =>
                 {
                     dimension = Some(value >> 6);
                 }
                 value
-                    if value == (if opcode == 167 { 0x6666 } else { 0x5555 } << 6 | 3)
+                    if value
+                        == (if matches!(opcode, 165 | 167) {
+                            0x6666
+                        } else {
+                            0x5555
+                        } << 6
+                            | 3)
                         && !typed =>
                 {
                     typed = true

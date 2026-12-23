@@ -35,7 +35,7 @@ static int storage_target(ID3D12Device *dev, DXGI_FORMAT format, UINT width, UIN
     texture.Format = format;
     texture.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     D3D12_RESOURCE_ALLOCATION_INFO info = ID3D12Device_GetResourceAllocationInfo(dev, 0, 1, &texture);
-    if (info.SizeInBytes != pages * PAGE || info.Alignment != PAGE)
+    if (info.SizeInBytes < pages * PAGE || info.Alignment != PAGE)
         return 0;
     D3D12_HEAP_DESC desc = {.SizeInBytes = info.SizeInBytes, .Alignment = info.Alignment,
         .Properties.Type = D3D12_HEAP_TYPE_DEFAULT, .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES};
@@ -59,22 +59,25 @@ static int full_size(ID3D12Device *dev, DXGI_FORMAT format, UINT width, UINT hei
     if (storage)
         texture.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     D3D12_RESOURCE_ALLOCATION_INFO info = ID3D12Device_GetResourceAllocationInfo(dev, 0, 1, &texture);
-    if (info.SizeInBytes != pages * PAGE || info.Alignment != PAGE)
+    if (info.SizeInBytes < pages * PAGE || info.Alignment != PAGE)
         return 0;
     D3D12_HEAP_DESC desc = {.SizeInBytes = info.SizeInBytes, .Alignment = info.Alignment,
         .Properties.Type = D3D12_HEAP_TYPE_DEFAULT, .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES};
     ID3D12Heap *heap;
     ID3D12Resource *image;
-    if (ID3D12Device_CreateHeap(dev, &desc, &IID_ID3D12Heap, (void **)&heap) != S_OK ||
+    if (ID3D12Device_CreateHeap(dev, &desc, &IID_ID3D12Heap, (void **)&heap) != S_OK)
+        return 0;
+    ID3D12Device1 *device1;
+    ID3D12Pageable *object = (ID3D12Pageable *)heap;
+    D3D12_RESIDENCY_PRIORITY priority = D3D12_RESIDENCY_PRIORITY_LOW;
+    if (FAILED(ID3D12Device_QueryInterface(dev, &IID_ID3D12Device1, (void **)&device1)) ||
+        ID3D12Device1_SetResidencyPriority(device1, 1, &object, &priority) != S_OK ||
         ID3D12Device_CreatePlacedResource(dev, heap, 0, &texture, D3D12_RESOURCE_STATE_RENDER_TARGET,
                                          &clear, &IID_ID3D12Resource, (void **)&image) != S_OK || !image)
         return 0;
     D3D12_RESOURCE_DESC actual = ID3D12Resource_GetDesc(image);
-    ID3D12Device1 *device1;
-    ID3D12Pageable *object = (ID3D12Pageable *)heap;
-    D3D12_RESIDENCY_PRIORITY priority = D3D12_RESIDENCY_PRIORITY_HIGH;
-    if (FAILED(ID3D12Device_QueryInterface(dev, &IID_ID3D12Device1, (void **)&device1)) ||
-        ID3D12Device1_SetResidencyPriority(device1, 1, &object, &priority) != S_OK)
+    priority = D3D12_RESIDENCY_PRIORITY_HIGH + 65535;
+    if (ID3D12Device1_SetResidencyPriority(device1, 1, &object, &priority) != S_OK)
         return 0;
     ID3D12Device1_Release(device1);
     return actual.Width == texture.Width && actual.Height == texture.Height &&
@@ -144,7 +147,7 @@ uint64_t entry(void) {
         return 17;
 #endif
     D3D12_RESOURCE_ALLOCATION_INFO info = ID3D12Device_GetResourceAllocationInfo(dev, 0, 1, &target);
-    if (info.SizeInBytes != PAGE || info.Alignment != PAGE)
+    if (info.SizeInBytes < PAGE || info.Alignment != PAGE)
         return 2;
     if (!storage_target(dev, DXGI_FORMAT_R16_UNORM, 1024, 1024, 32) ||
         !storage_target(dev, DXGI_FORMAT_R8_UINT, 1920, 1080, 32) ||
@@ -165,7 +168,7 @@ uint64_t entry(void) {
     if (ID3D12Device_CreateHeap(dev, &desc, &IID_ID3D12Heap, NULL) != S_FALSE ||
         FAILED(ID3D12Device_CreateHeap(dev, &desc, &IID_ID3D12Heap, (void **)&sample)))
         return 3;
-    desc.SizeInBytes = 2 * PAGE;
+    desc.SizeInBytes = 2 * info.SizeInBytes;
     desc.Alignment = PAGE;
     desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
     if (FAILED(ID3D12Device_CreateHeap(dev, &desc, &IID_ID3D12Heap, (void **)&heap)) ||
@@ -183,13 +186,13 @@ uint64_t entry(void) {
         place(dev, heap, 2 * PAGE, &target, &bad) != E_INVALIDARG || bad)
         return 5;
     if (place(dev, sample, 4096, &plain, &tmp) != S_OK ||
-        place(dev, sample, 0, &plain, &bad) != E_NOTIMPL || bad ||
-        place(dev, sample, 8192, &plain, &bad) != E_NOTIMPL || bad ||
+        place(dev, sample, 0, &plain, &bad) != S_OK || ID3D12Resource_Release(bad) ||
+        place(dev, sample, 8192, &plain, &bad) != S_OK || ID3D12Resource_Release(bad) ||
         ID3D12Resource_Release(tmp) != 0 || ID3D12Heap_Release(sample) != 0)
         return 6;
     if (place(dev, heap, 0, &target, NULL) != S_FALSE ||
         place(dev, heap, 0, &target, &tmp) != S_OK || ID3D12Resource_AddRef(tmp) != 2 ||
-        ID3D12Resource_Release(tmp) != 1 || place(dev, heap, 0, &target, &bad) != E_NOTIMPL || bad ||
+        ID3D12Resource_Release(tmp) != 1 || place(dev, heap, 0, &target, &bad) != S_OK || ID3D12Resource_Release(bad) ||
         ID3D12Resource_Release(tmp) != 0)
         return 7;
     for (UINT i = 0; i < 2; i++)

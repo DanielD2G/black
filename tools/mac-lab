@@ -14,14 +14,16 @@ BUILD = ROOT / "target/mac-lab"
 BLACK = BUILD / "release/black"
 
 
-def session(exe, folder, pad, root, unity=False):
+def session(exe, folder, pad, root, unity=False, black=BLACK):
     output = folder / "guest.log"
-    receiver_env = {}
+    receiver_env = {"BLACK_LOCAL_GPU": "0"}
     if pad:
         receiver_env["BLACK_LAB_PAD"] = "1"
     if "BLACK_LAB_CAPTURE" in os.environ:
         receiver_env["BLACK_LAB_CAPTURE"] = str(Path(os.environ["BLACK_LAB_CAPTURE"]).resolve())
-    guest_env = {"BLACK_LAB_DIR": str(folder)}
+    guest_env = {"BLACK_LOCAL_GPU": "0", "BLACK_LAB_DIR": str(folder)}
+    if os.environ.get("BLACK_LAB_PROFILE11") == "1":
+        guest_env["BLACK_LAB_PROFILE11"] = receiver_env["BLACK_LAB_PROFILE11"] = "1"
     if os.environ.get("BLACK_GUEST_DEBUG") == "1":
         guest_env["BLACK_GUEST_DEBUG"] = "1"
     if os.environ.get("BLACK_LAB_SINGLE_DISPATCH") == "1":
@@ -43,7 +45,7 @@ def session(exe, folder, pad, root, unity=False):
             ),
         )
     with output.open("wb") as stream:
-        guest = subprocess.Popen([BLACK, exe], cwd=exe.parent, env=guest_env, stdout=stream)
+        guest = subprocess.Popen([black, exe], cwd=exe.parent, env=guest_env, stdout=stream)
         receiver = None
         try:
             end = time.monotonic() + 60
@@ -53,7 +55,7 @@ def session(exe, folder, pad, root, unity=False):
                 if time.monotonic() >= end:
                     raise SystemExit("Guest did not open the display")
                 time.sleep(0.005)
-            receiver = subprocess.Popen([BLACK, "--lab-receiver", folder], cwd=folder, env=receiver_env)
+            receiver = subprocess.Popen([black, "--lab-receiver", folder], cwd=folder, env=receiver_env)
             if guest.wait(timeout=120):
                 raise SystemExit("Black guest failed")
             if receiver.wait(timeout=10):
@@ -74,6 +76,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path, nargs="?", help="Windows PE (default target/present12.exe)")
     parser.add_argument("--no-build", action="store_true", help="reuse existing binaries")
+    parser.add_argument("--black", type=Path, help="use a saved Mac lab binary for both processes")
     parser.add_argument("--queries-only", action="store_true", help="expect completed GPU queries without presentation or texture reads")
     parser.add_argument("--single-query", action="store_true", help="request each query result separately from presentation")
     parser.add_argument("--readback-only", action="store_true", help="expect staging reads and no presented frames")
@@ -96,14 +99,16 @@ def main():
         args.expect = 42 if args.pad else 41
     if root and not exe.is_relative_to(root):
         parser.error("guest executable must be within --game-root")
+    black = args.black.resolve() if args.black else BLACK
     if not args.no_build:
-        subprocess.run(["tools/mac-build", "--lab"], cwd=ROOT, check=True)
+        if not args.black:
+            subprocess.run(["tools/mac-build", "--lab"], cwd=ROOT, check=True)
         if args.exe is None and not args.unity_probe:
             subprocess.run(["tools/build-probe", "present12"], cwd=ROOT, check=True)
-    if not BLACK.is_file() or not exe.is_file():
+    if not black.is_file() or not exe.is_file():
         parser.error("missing Black or PE executable")
-    with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
-        result = session(exe, Path(tmp), args.pad, root, args.unity_probe)
+    with tempfile.TemporaryDirectory(dir=None if args.black else BUILD) as tmp:
+        result = session(exe, Path(tmp), args.pad, root, args.unity_probe, black)
     returned = re.findall(r"^returned (0x[0-9a-f]+)$", result, re.M)
     frame = re.search(r"^display frames=([1-9][0-9]*) ", result, re.M)
     if args.queries_only:

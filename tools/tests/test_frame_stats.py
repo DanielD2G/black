@@ -13,6 +13,107 @@ def window(count, n, wall):
 
 
 class FrameStats(unittest.TestCase):
+    def test_display_feedback_is_independent_of_guest_and_sample_rates(self):
+        rows = [
+            window(20, 19, 95000), "compat pacing12 count=20 us=" + str([5000] * 19),
+            "compat pc12 count=20 total=50 dropped=8 tid=2 n=42",
+            "compat display12 count=20 n=19 graphics_cpu_us=17000 gpu_wait_us=9000 dropped=1 us="
+            + str([8000] * 18),
+            window(22, 2, 10000), "compat pacing12 count=22 us=[5000, 5000]",
+            "compat display12 count=22 n=2 graphics_cpu_us=4000 gpu_wait_us=1500 dropped=0 us=[16000, 40000]",
+        ]
+        for api in (11, 12):
+            log = [line.replace("12 count=", f"{api} count=") for line in rows]
+            group, = periods(log)
+            summary = group.summary(pacing=True)
+            self.assertIn("fps=200.00 ", summary)
+            self.assertIn("samples=50 dropped=8 p50_ms=5.00", summary)
+            self.assertIn("display_intervals=20 display_fps=100.00 display_p50_ms=8.00 "
+                          "display_p95_ms=16.00 display_p99_ms=40.00 graphics_cpu_ms/frame=1.000 "
+                          "gpu_wait_ms/frame=0.500 dropped_frames=1", summary)
+            selected, = periods(log, frames=(21, 22))
+            self.assertIn("display_intervals=2 display_fps=35.71", selected.summary(display=True))
+            first, last = periods(log, windows=True)
+            self.assertIn("display_intervals=18 display_fps=125.00", first.summary())
+            self.assertEqual(last.summary(), selected.summary())
+
+    def test_display_does_not_substitute_guest_intervals_or_invent_zero_costs(self):
+        rows = [window(2, 1, 1000),
+                "compat display12 count=2 n=1 graphics_cpu_us=20 gpu_wait_us=-1 dropped=-1 us=[]",
+                window(3, 1, 1000),
+                "compat display12 count=3 n=1 graphics_cpu_us=30 gpu_wait_us=100 dropped=0 us=[]"]
+        period, = periods(rows)
+        self.assertIn("display_intervals=0 display_fps=n/a display_p50_ms=n/a display_p95_ms=n/a "
+                      "display_p99_ms=n/a graphics_cpu_ms/frame=0.025 gpu_wait_ms/frame=n/a "
+                      "dropped_frames=n/a", period.summary())
+        partial, = periods(rows[:-1])
+        with self.assertRaisesRegex(ValueError, "missing display"):
+            partial.summary()
+        legacy, = periods(rows[:1])
+        self.assertNotIn("display_fps", legacy.summary())
+        with self.assertRaisesRegex(ValueError, "missing display"):
+            legacy.summary(display=True)
+        for bad in (rows[-1], rows[-1].replace("n=1", "n=2"), rows[-1][:-1],
+                    rows[-1].replace("[]", "[0]"), rows[-1].replace("dropped=0", "dropped=-2")):
+            with self.assertRaisesRegex(ValueError, "display window"):
+                list(periods(rows + [bad] if bad == rows[-1] else [*rows[:-1], bad]))
+
+    def test_exact_counters_group_full_ranges_before_ranking(self):
+        def make(count):
+            rows = [window(count, 1, 5000) + " imports=47",
+                    f"compat cpu12 count={count} ns=1000000 t1=900000",
+                    f"compat cpu_ns12 count={count} t1=900000",
+                    f"compat cpu_ns12 count={count} t72=100000",
+                    f"compat imports12 count={count} fast=44 dispatcher=3 sleep=2"]
+            for tid in range(1, 42):
+                rows.append(f"compat import_calls12 count={count} tid={tid} fast=1 dispatcher=0 name=a.dll!Get")
+            rows.extend([f"compat import_calls12 count={count} tid=2 fast=3 dispatcher=1 name=b.dll!Draw",
+                         f"compat import_calls12 count={count} tid=3 fast=0 dispatcher=2 name=c.dll!Sleep",
+                         f"compat sleep_calls12 count={count} tid=3 caller=exe+0x12 op=Sleep ms=1 n=2",
+                         f"compat links12 count={count} total=5 full=3 dropped=0",
+                         f"compat flush_count12 count={count} reason=file n=5 full=3",
+                         f"compat native_exit12 count={count} tid=2 total=7 Import=3 Budget=4"])
+            return rows
+
+        for api in (11, 12):
+            rows = [row.replace("12 count=", f"{api} count=") for row in make(2) + make(3)]
+            group, = periods(rows)
+            text = group.summary(calls=True, threads=True)
+            self.assertIn("import_calls total=94 fast=88 dispatcher=6", text)
+            self.assertIn("t2 b.dll!Draw n=8 fast=6 dispatcher=2", text)
+            self.assertEqual(text.count(" dispatcher="), 41)
+            self.assertIn("native_exit t2 Import=6", text)
+            self.assertIn("sleep_calls t3 caller=exe+0x12 op=Sleep ms=1 n=4", text)
+            self.assertIn("flush_count file=10 full=6", text)
+            self.assertIn("cpu_ns t1=1800000 t72=200000", text)
+            self.assertIn("cpu_share=1=90.00%,72=10.00%", text)
+            self.assertEqual(group.import_calls[41, "a.dll!Get"], 2)
+            selected, = periods(rows, frames=(3, 3))
+            self.assertIn("import_calls total=47 fast=44 dispatcher=3", selected.summary(calls=True))
+        for index in (2, 5, -4, -2):
+            rows = make(2)
+            del rows[index]
+            with self.assertRaises(ValueError):
+                group, = periods(rows)
+                group.summary(calls=True)
+
+    def test_exact_counters_validate_totals_and_parallel_cpu_clocks(self):
+        rows = [window(2, 1, 10000) + " imports=1",
+                "compat cpu12 count=2 ns=5200000 hosts=2 t1=1200000 t2=4000000",
+                "compat cpu_ns12 count=2 t1=1200000 t2=4000000",
+                "compat imports12 count=2 fast=1 dispatcher=0 sleep=0",
+                "compat import_calls12 count=2 tid=2 fast=1 dispatcher=0 name=a.dll!Get"]
+        group, = periods(rows)
+        self.assertIn("cpu_ns t2=4000000 t1=1200000", group.summary(calls=True))
+        for bad in (rows[-1], rows[-2], rows[2],
+                    "compat native_exit12 count=2 tid=2 total=3 Cold=2"):
+            with self.assertRaises(ValueError):
+                group, = periods([*rows, bad])
+                group.summary(calls=True)
+        legacy, = periods(rows[:1])
+        with self.assertRaisesRegex(ValueError, "missing exact"):
+            legacy.summary(calls=True)
+
     def test_jit_samples_weight_native_exits_and_exclude_other_windows(self):
         first = window(3, 2, 19000) + " host=99 imports=5 compiled=0 jit_us=0"
         last = window(5, 2, 15000) + " host=50 imports=3 compiled=0 jit_us=0"

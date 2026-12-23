@@ -5,8 +5,8 @@ const WIDTH: usize = 320;
 const HEIGHT: usize = 180;
 
 unsafe extern "C" {
-    fn black_gpu_staging(gpu: *mut c_void) -> i32;
-    fn black_gpu_copy(gpu: *mut c_void) -> i32;
+    fn black_gpu_capture_staging(gpu: *mut c_void, width: *mut u32, height: *mut u32) -> i32;
+    fn black_gpu_capture_request(gpu: *mut c_void) -> i32;
     fn black_gpu_frame12(gpu: *mut c_void, w: u32, h: u32, bgra: *mut i32) -> *const u8;
 }
 
@@ -48,6 +48,7 @@ pub(super) struct Counts {
 
 pub(super) struct Capture {
     api: &'static str,
+    full: bool,
     dir: PathBuf,
     width: u32,
     height: u32,
@@ -60,17 +61,25 @@ impl Capture {
     pub(super) fn open(
         api: &'static str,
         raw: *mut c_void,
-        width: u32,
-        height: u32,
+        mut width: u32,
+        mut height: u32,
     ) -> Option<Box<Self>> {
-        let path = std::env::var_os("BLACK_FRAME_DIR").filter(|s| !s.is_empty())?;
+        let full = std::env::var_os("BLACK_LAB_CAPTURE").is_some();
+        let path = std::env::var_os(if full {
+            "BLACK_LAB_CAPTURE"
+        } else {
+            "BLACK_FRAME_DIR"
+        })
+        .filter(|s| !s.is_empty())?;
         let dir = PathBuf::from(path);
-        if !dir.is_dir() || unsafe { black_gpu_staging(raw) } != 0 {
+        if !dir.is_dir() || unsafe { black_gpu_capture_staging(raw, &mut width, &mut height) } != 0
+        {
             eprintln!("compat {api} capture unavailable");
             return None;
         }
         Some(Box::new(Self {
             api,
+            full,
             dir,
             width,
             height,
@@ -85,8 +94,8 @@ impl Capture {
     }
 
     pub(super) fn submit(&mut self, raw: *mut c_void, frame: u32) -> i32 {
-        if selected(frame) {
-            let status = unsafe { black_gpu_copy(raw) };
+        if self.full || selected(frame) {
+            let status = unsafe { black_gpu_capture_request(raw) };
             if status != 0 {
                 return status;
             }
@@ -112,6 +121,28 @@ impl Capture {
         let w = self.width as usize;
         let h = self.height as usize;
         let pixels = unsafe { std::slice::from_raw_parts(ptr, w * h * 4) };
+        if self.full {
+            let path = self.dir.join(format!("frame-{frame}.rgba"));
+            let result = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .and_then(|mut file| {
+                    if bgra == 0 {
+                        return file.write_all(pixels);
+                    }
+                    self.rgb.clear();
+                    for &[b, g, r, a] in pixels.as_chunks::<4>().0 {
+                        self.rgb.extend_from_slice(&[r, g, b, a]);
+                    }
+                    file.write_all(&self.rgb)
+                });
+            if let Err(e) = result {
+                eprintln!("compat {api} capture frame={frame} error={:?}", e.kind());
+            }
+            return;
+        }
         thumbnail(pixels, w, h, bgra != 0, &mut self.rgb);
         let pixels = self.rgb.as_chunks::<3>().0;
         let nonblack = pixels.iter().filter(|&&p| p != [0; 3]).count();

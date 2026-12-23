@@ -29,6 +29,8 @@ fn streaming_sha2_vectors_and_parameter_widths() {
     let (input, size, out) = (g.p + 128, g.p + 16, g.p + 33);
     g.img.put64(input, 0x636261).unwrap();
     for (algorithm, expected) in [
+        (0x8003, "900150983cd24fb0d6963f7d28e17f72"),
+        (0x8004, "a9993e364706816aba3e25717850c26c9cd0d89d"),
         (
             0x800c,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
@@ -159,7 +161,7 @@ fn provider_type_errors_and_unsupported_inputs_do_not_create_hashes() {
         g.hash_error(create, &[provider, alg, 0, 0, p], 0x80090003);
         assert_eq!(g.img.read64(p).unwrap(), 0);
     }
-    for alg in [0x8003, 0x8004, 0xffff] {
+    for alg in [0x8001, 0x8002, 0xffff] {
         g.img.put64(p, u64::MAX).unwrap();
         g.hash_error(create, &[provider, alg, 0, 0, p], 0x80090008);
         assert_eq!(g.img.read64(p).unwrap(), 0);

@@ -13,6 +13,7 @@ from zipfile import BadZipFile, ZipFile
 ANDROID = {"libaaudio.so", "libandroid.so", "liblog.so", "libEGL.so", "libGLESv2.so",
            "libvulkan.so", "libdl.so", "libm.so", "libc.so"}
 LOCAL = {"libscreen.so", "libpattern.so", "libblack.so"}
+EXTRA = {"libscreen.so": {"libnativewindow.so"}, "libblack.so": {"libscreen.so"}}
 
 
 def inspect(tool, file, allowed):
@@ -39,7 +40,7 @@ def check(tool, apk, cli):
         for name in sorted(libs):
             file = Path(folder) / Path(name).name
             file.write_bytes(archive.read(name))
-            inspect(tool, file, ANDROID | ({"libscreen.so"} if file.name == "libblack.so" else set()))
+            inspect(tool, file, ANDROID | EXTRA.get(file.name, set()))
     if cli:
         inspect(tool, cli, ANDROID)
 

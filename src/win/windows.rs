@@ -2,8 +2,13 @@ use super::*;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+mod adapter;
+mod desktop;
+pub(super) use desktop::task_dialog;
 mod display;
+pub(super) use display::metric;
 mod gdi;
+mod icons;
 mod ime;
 mod keyboard;
 pub(super) mod layouts;
@@ -13,6 +18,9 @@ mod topology;
 pub(super) use messages::Filter;
 use messages::{Message, Timer};
 
+const WM_ACTIVATE: u64 = 6;
+const WM_ACTIVATEAPP: u64 = 0x1c;
+const WM_NCACTIVATE: u64 = 0x86;
 const WS_CHILD: u32 = 0x40000000;
 const WS_EX_NOACTIVATE: u32 = 0x08000000;
 const WS_VISIBLE: u32 = 0x10000000;
@@ -51,10 +59,14 @@ pub(crate) struct Windows {
     z_order: Vec<u64>,
     next_window: u32,
     pub(crate) pending: Option<Callback>,
+    attached: BTreeSet<(u32, u32)>,
+    get_message_hooks: BTreeMap<u64, (u64, u64)>,
+    hook_serial: u32,
     active: u64,
     focus: u64,
     capture: u64,
-    cursor: u64,
+    icons: icons::Icons,
+    pub(crate) cursor: std::sync::Arc<std::sync::atomic::AtomicU64>,
     cursor_count: i32,
     point: [i32; 2],
     clip: Option<[i32; 4]>,
@@ -67,6 +79,8 @@ pub(crate) struct Windows {
     timer_id: u64,
     last_message: BTreeMap<u32, Message>,
     dpi: Option<u64>,
+    thread_dpi: BTreeMap<u64, u64>,
+    adapters: adapter::Adapters,
     gdi: gdi::Gdi,
     next_notify: u64,
     notifications: BTreeMap<u64, (u64, Option<bool>)>,
@@ -108,6 +122,10 @@ struct Window {
     extra: Vec<u8>,
     props: BTreeMap<String, u64>,
     touch: Option<u8>,
+    checked: u32,
+    theme: u32,
+    flashing: bool,
+    layered: Option<(u32, u8, u32)>,
     dirty: bool,
     destroying: bool,
 }
@@ -402,6 +420,10 @@ impl Windows {
                 extra: vec![0; class.window_bytes],
                 props: BTreeMap::new(),
                 touch: None,
+                checked: 0,
+                theme: 0,
+                flashing: false,
+                layered: None,
                 dirty: true,
                 destroying: false,
             },
@@ -481,11 +503,21 @@ impl Windows {
                 self.items.get_mut(&root).unwrap().last_popup = hwnd;
             }
             let old = std::mem::replace(&mut self.active, hwnd);
+            // The other window belongs to another application when it is not
+            // one of ours: the whole application gains or loses activation.
             if old != 0 {
-                out.push([old, 6, 0, hwnd]);
+                out.push([old, WM_NCACTIVATE, 0, 0]);
+                out.push([old, WM_ACTIVATE, 0, hwnd]);
+                if hwnd == 0 {
+                    out.push([old, WM_ACTIVATEAPP, 0, 0]);
+                }
             }
             if hwnd != 0 {
-                out.push([hwnd, 6, 1, old]);
+                if old == 0 {
+                    out.push([hwnd, WM_ACTIVATEAPP, 1, 0]);
+                }
+                out.push([hwnd, WM_NCACTIVATE, 1, 0]);
+                out.push([hwnd, WM_ACTIVATE, 1, old]);
             }
         }
         self.change_focus(hwnd, out);
@@ -803,6 +835,46 @@ impl Windows {
                     })
                     .map_or(0, |(&h, _)| h))
             }
+            "GetWindow"
+            | "GetTopWindow"
+            | "SetParent"
+            | "GetMenu"
+            | "GetClassInfoExW"
+            | "AllowSetForegroundWindow"
+            | "SetLayeredWindowAttributes"
+            | "GetLayeredWindowAttributes"
+            | "FlashWindowEx"
+            | "DragDetect"
+            | "GetDlgItem"
+            | "CheckDlgButton"
+            | "IsDlgButtonChecked"
+            | "SetDlgItemTextA"
+            | "SetDlgItemTextW"
+            | "SendDlgItemMessageW"
+            | "DialogBoxParamW"
+            | "DialogBoxIndirectParamW"
+            | "EndDialog"
+            | "SetWindowsHookExW"
+            | "UnhookWindowsHookEx"
+            | "CallNextHookEx"
+            | "GetPointerType"
+            | "GetPointerPenInfo"
+            | "GetPointerPenInfoHistory"
+            | "GetPointerTouchInfo"
+            | "GetPointerTouchInfoHistory"
+            | "GetTouchInputInfo"
+            | "CloseTouchInputHandle"
+            | "EnableNonClientDpiScaling"
+            | "GetThreadDpiAwarenessContext"
+            | "SetThreadDpiAwarenessContext"
+            | "IsValidDpiAwarenessContext"
+            | "GetAwarenessFromDpiAwarenessContext"
+            | "AreDpiAwarenessContextsEqual"
+            | "ChangeDisplaySettingsExW" => self.desktop_api(op, cpu, img),
+            "D3DKMTEnumAdapters2"
+            | "D3DKMTOpenAdapterFromDeviceName"
+            | "D3DKMTCloseAdapter"
+            | "D3DKMTQueryAdapterInfo" => self.adapters.call(op, img, a),
             "GetParent" => Ok(self.items.get(&a).map_or(0, |item| item.parent)),
             "IsWindow" => Ok(self.is_window(a) as u64),
             "IsWindowUnicode" => Ok(self
@@ -880,7 +952,12 @@ impl Windows {
             "GetActiveWindow" => Ok(self
                 .items
                 .get(&self.active)
-                .filter(|item| item.tid == img.tid)
+                .filter(|item| {
+                    item.tid == img.tid
+                        || self
+                            .attached
+                            .contains(&(item.tid.min(img.tid), item.tid.max(img.tid)))
+                })
                 .map_or(0, |_| self.active)),
             "GetLastActivePopup" => self.last_active_popup(img, a),
             "GetFocus" => Ok(self.focus),
@@ -958,6 +1035,19 @@ impl System {
                 self.synchronize(op, cpu, img)
             };
         }
+        if matches!(op, "AttachThreadInput") {
+            let [a, b] = [cpu.gpr[1] as u32, cpu.gpr[2] as u32];
+            if a == b || !self.sync.has_live_thread(a) || !self.sync.has_live_thread(b) {
+                return bad(img, 87);
+            }
+            let pair = (a.min(b), a.max(b));
+            if cpu.gpr[8] as u32 != 0 {
+                self.windows.attached.insert(pair);
+            } else if !self.windows.attached.remove(&pair) {
+                return bad(img, 87);
+            }
+            return Ok(1);
+        }
         if op == "GetThreadDesktop" {
             return if self.sync.has_live_thread(cpu.gpr[1] as u32) {
                 Ok(station::DEFAULT_DESKTOP)
@@ -980,6 +1070,7 @@ impl System {
             | "CreateWindowExW"
             | "DestroyWindow"
             | "SetWindowPos"
+            | "SetParent"
             | "MoveWindow"
             | "SetWindowPlacement"
             | "ShowWindow"
@@ -1060,6 +1151,35 @@ mod tests {
         assert_eq!(popup(&mut win, owner, &mut img), owner);
         assert_eq!(popup(&mut win, nested, &mut img), 0);
         assert_eq!(read32(&img, img.teb + 0x68).unwrap(), 1400);
+    }
+
+    #[test]
+    fn activation_reaches_the_application_the_frame_and_the_window() {
+        let mut win = Windows::default();
+        let mut out = vec![];
+        win.activate(1, &mut out);
+        win.activate(2, &mut out);
+        win.activate(0, &mut out);
+        let sent: Vec<_> = out.iter().map(|m| (m[0], m[1], m[2])).collect();
+        assert_eq!(
+            sent,
+            [
+                (1, 0x1c, 1),
+                (1, 0x86, 1),
+                (1, 6, 1),
+                (1, 7, 0),
+                (1, 0x86, 0),
+                (1, 6, 0),
+                (2, 0x86, 1),
+                (2, 6, 1),
+                (1, 8, 2),
+                (2, 7, 1),
+                (2, 0x86, 0),
+                (2, 6, 0),
+                (2, 0x1c, 0),
+                (2, 8, 0),
+            ]
+        );
     }
 
     #[test]

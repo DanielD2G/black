@@ -1,4 +1,5 @@
 use super::*;
+mod images;
 mod partition;
 mod sums;
 mod window;
@@ -103,7 +104,13 @@ unsafe extern "C" {
 
 pub(in crate::win::d3d12) struct Kernel {
     pub(super) id: u32,
-    signature: roots::InputSignature,
+    native: Option<spirv::Pipeline>,
+    // The general form of a fixed-register kernel, built once a descriptor needs it.
+    general: std::sync::OnceLock<Result<spirv::Pipeline>>,
+    source_form: Option<Box<crate::dxil_spirv::Shader>>,
+    // Root bindings of the general form when its registers differ.
+    general_plan: Option<roots::SamplingPlan>,
+    pub(super) signature: roots::InputSignature,
     plan: roots::SamplingPlan,
     #[cfg(feature = "ssbo-dxil")]
     storage: Option<Box<roots::StoragePlan>>,
@@ -114,7 +121,12 @@ pub(in crate::win::d3d12) struct Kernel {
 
 #[cfg(all(feature = "lab", feature = "apk"))]
 pub(super) fn compile(bytes: &[u8]) -> Result<d3d11::ComputeShader> {
-    let shader = compile_mapped(bytes, &mut d3d11::Registers12::default())?;
+    let shader = if crate::dxil::selected(bytes) {
+        let module = crate::dxil::compile(bytes, 5)?;
+        images::display(bytes, &module)?.0
+    } else {
+        compile_mapped(bytes, &mut d3d11::Registers12::default())?
+    };
     if shader.partition
         || shader.sum_pitch.is_some()
         || shader.linear.is_some()
@@ -225,15 +237,15 @@ fn validate_bindings(bindings: &[d3d11::Binding]) -> Result<()> {
 }
 
 impl Kernel {
-    pub(in crate::win::d3d12) fn parse(
-        roots: &roots::Roots,
-        img: &Image,
+    pub(super) fn parse(
+        signature: &roots::Named,
+        img: &dyn Guest,
         ptr: u64,
         _raw: *mut c_void,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<spirv::Blueprint>)> {
         // The Win64 cached pipeline descriptor starts at byte 32 after padding the node mask.
-        img.offset(ptr, 56)?;
-        let signature = roots.compute_signature(img.read64(ptr)?)?;
+        img.bytes(ptr, 56)?;
+        let signature = signature.compute()?;
         let size = img.read64(ptr + 16)?;
         if !(1..=1 << 20).contains(&size)
             || words::<1>(img, ptr + 24)?[0] > 1
@@ -242,8 +254,125 @@ impl Kernel {
         {
             return Err("unsupported D3D12 compute pipeline state".into());
         }
-        let start = img.offset(img.read64(ptr + 8)?, size as usize)?;
-        let bytes = &img.mem[start..start + size as usize];
+        let bytes = img.bytes(img.read64(ptr + 8)?, size as usize)?;
+        if crate::dxil::selected(bytes) {
+            return Self::converted(signature, bytes, _raw);
+        }
+        match Self::compiled(&signature, bytes, _raw) {
+            Ok(kernel) => Ok((kernel, None)),
+            Err(error)
+                if cfg!(feature = "lab") && std::env::var_os("BLACK_LAB_DIR").is_some()
+                    || !crate::dxil::convertible(bytes) =>
+            {
+                Err(error)
+            }
+            Err(error) => Self::converted(signature, bytes, _raw)
+                .map_err(|general| format!("{error} | converted: {general}")),
+        }
+    }
+
+    /// Goes through the general converter, for DXIL and for the DXBC that
+    /// Black's own compiler rejects.
+    fn converted(
+        signature: roots::InputSignature,
+        bytes: &[u8],
+        _raw: *mut c_void,
+    ) -> Result<(Self, Option<spirv::Blueprint>)> {
+        let module = crate::dxil::compile(bytes, 5)
+            .inspect_err(|_| d3d11::Program::diagnostic12(bytes, 5))?;
+        let threads = crate::dxil::threads(&module.words).ok_or("missing DXIL local size")?;
+        d3d11::validate_dispatch(threads, [1; 3])?;
+        #[cfg(feature = "lab")]
+        let display = std::env::var_os("BLACK_LAB_DIR").is_some();
+        #[cfg(feature = "lab")]
+        let compact = if display
+            && module
+                .bindings
+                .iter()
+                .any(|b| b.kind == 1 && b.descriptor == 7)
+        {
+            let mut slots = Vec::new();
+            let mut shader = d3d11::compile_storage12(bytes, &mut slots)?;
+            images::display_slots(&module, &mut shader, &slots)?;
+            let (layout, plan) =
+                roots::StoragePlan::build(&signature, &shader.bindings, &slots)?;
+            let kernel = Self {
+                id: 0,
+                signature,
+                plan,
+                shader,
+                native: None,
+                general: Default::default(),
+                source_form: None,
+                general_plan: None,
+                storage: Some(Box::new(layout)),
+                source: None,
+            };
+            return Ok((kernel, None));
+        } else if display {
+            Some(images::display(bytes, &module)?)
+        } else if crate::dxil::selected(bytes) {
+            images::specialize(bytes, &module)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "lab"))]
+        let compact = crate::dxil::selected(bytes)
+            .then(|| images::specialize(bytes, &module))
+            .flatten();
+        let module = crate::dxil::typed_loads(bytes, 5, module, spirv::typed_loads(_raw));
+        if let Some((shader, registers)) = compact {
+            let plan = signature.dispatch_sampling(&shader.bindings, &registers)?;
+            let general_plan = signature.spirv_plan(&module.bindings, true).ok();
+            let kernel = Self {
+                id: 0,
+                signature,
+                plan,
+                shader,
+                native: None,
+                general: Default::default(),
+                source_form: general_plan.is_some().then(|| Box::new(module)),
+                general_plan,
+                #[cfg(feature = "ssbo-dxil")]
+                storage: None,
+                #[cfg(feature = "lab")]
+                source: display.then(|| bytes.into()),
+            };
+            return Ok((kernel, None));
+        }
+        let (native, blueprint) =
+            spirv::draft(_raw, Some(&signature), &[(5, &module)], None)?;
+        let kernel = Self {
+            id: 0,
+            signature,
+            plan: native.plan(),
+            native: Some(native),
+            general: Default::default(),
+            source_form: None,
+            general_plan: None,
+            shader: d3d11::ComputeShader {
+                words: blueprint.identity(),
+                threads,
+                bindings: Vec::new(),
+                partition: false,
+                sum_pitch: None,
+                scatter: None,
+                linear: None,
+                window: None,
+            },
+            #[cfg(feature = "ssbo-dxil")]
+            storage: None,
+            #[cfg(feature = "lab")]
+            source: None,
+        };
+        Ok((kernel, Some(blueprint)))
+    }
+
+    fn compiled(
+        signature: &roots::InputSignature,
+        bytes: &[u8],
+        _raw: *mut c_void,
+    ) -> Result<Self> {
         let mut registers = d3d11::Registers12::default();
         #[cfg(feature = "ssbo-dxil")]
         let mut storage = None;
@@ -282,7 +411,7 @@ impl Kernel {
                 #[cfg(feature = "ssbo-dxil")]
                 if let Ok(shader) = buffer {
                     let (layout, plan) =
-                        roots::StoragePlan::build(&signature, &shader.bindings, &slots)?;
+                        roots::StoragePlan::build(signature, &shader.bindings, &slots)?;
                     storage = Some(Box::new(layout));
                     (shader, plan)
                 } else {
@@ -296,8 +425,30 @@ impl Kernel {
                 }
             }
         };
+        #[cfg(feature = "ssbo-dxil")]
+        let special = storage.is_some();
+        #[cfg(not(feature = "ssbo-dxil"))]
+        let special = false;
+        let general = !special
+            && registers.heaps.is_empty()
+            && !shader.partition
+            && shader.sum_pitch.is_none()
+            && shader.scatter.is_none()
+            && shader.linear.is_none()
+            && shader.window.is_none();
+        let source_form = if general {
+            legacy::module(5, &shader.words, &shader.bindings, &registers.slots)
+                .ok()
+                .map(Box::new)
+        } else {
+            None
+        };
         Ok(Self {
             id: 0,
+            native: None,
+            general: Default::default(),
+            source_form,
+            general_plan: None,
             #[cfg(feature = "lab")]
             source: (storage.is_none()
                 && !shader.partition
@@ -306,7 +457,7 @@ impl Kernel {
                 && shader.linear.is_none()
                 && std::env::var_os("BLACK_LAB_DIR").is_some())
             .then(|| bytes.into()),
-            signature,
+            signature: signature.clone(),
             plan,
             #[cfg(feature = "ssbo-dxil")]
             storage,
@@ -316,47 +467,13 @@ impl Kernel {
 }
 
 impl Pipeline {
-    pub(in crate::win::d3d12) fn cache_kernel(&mut self, mut kernel: Kernel) -> Option<Rc<Kernel>> {
-        let bucket = |k: &Kernel| ShaderIndex::bucket((&k.signature, &k.shader.words));
-        if let Some(entry) = self
-            .compute_index
-            .find(&self.kernels, &kernel, bucket, |k| {
-                // Uniform heap offsets and register spaces need not appear in SPIR-V.
-                k.signature == kernel.signature
-                    && k.shader.words == kernel.shader.words
-                    && k.shader.bindings == kernel.shader.bindings
-                    && k.shader.threads == kernel.shader.threads
-                    && k.shader.partition == kernel.shader.partition
-                    && k.shader.sum_pitch == kernel.shader.sum_pitch
-                    && k.shader.scatter == kernel.shader.scatter
-                    && k.shader.linear == kernel.shader.linear
-                    && k.shader.window == kernel.shader.window
-                    && k.plan == kernel.plan
-            })
-        {
-            return Some(Rc::clone(entry));
-        }
-        let bytes = kernel.shader.words.len() * 4;
-        #[cfg(feature = "lab")]
-        let source = kernel.source.as_ref().map_or(0, |cs| cs.len());
-        #[cfg(not(feature = "lab"))]
-        let source = 0;
-        if !self.budget.reserve(self.kernels.len(), bytes, source) {
-            return None;
-        }
-        kernel.id = self.kernels.len() as u32 + 1;
-        let entry = Rc::new(kernel);
-        self.kernels.push(Rc::clone(&entry));
-        Some(entry)
-    }
-
     pub(in crate::win::d3d12) fn dispatch(
         &self,
-        roots: &roots::Roots,
+        roots: &mut roots::Roots,
         groups: [u32; 3],
     ) -> Result<Option<Dispatch>> {
         let Some(Pso::Compute(kernel)) = &self.state.program else {
-            return Err("missing D3D12 compute pipeline".into());
+            return Ok(None);
         };
         d3d11::validate_dispatch(kernel.shader.threads, groups)?;
         if groups.contains(&0) {
@@ -366,24 +483,68 @@ impl Pipeline {
             return Err("missing or incompatible D3D12 compute root signature".into());
         }
         // An empty DXIL kernel has no instructions or resources after lowering.
-        if kernel.shader.bindings.is_empty() {
+        if kernel.native.is_none() && kernel.shader.bindings.is_empty() {
             return Ok(None);
         }
         let tables = roots
             .tables(&kernel.plan)?
             .ok_or("missing D3D12 compute bindings")?;
+        let general = match &kernel.general_plan {
+            Some(plan) => roots.tables(plan)?,
+            None => None,
+        };
         Ok(Some(Dispatch {
-            kernel: Rc::clone(kernel),
+            kernel: Arc::clone(kernel),
             tables,
+            general,
             groups,
         }))
     }
 }
 
 pub(in crate::win::d3d12) struct Dispatch {
-    pub(super) kernel: Rc<Kernel>,
-    pub(super) tables: Rc<roots::Tables>,
+    pub(super) kernel: Arc<Kernel>,
+    pub(super) tables: Arc<roots::Tables>,
+    pub(super) general: Option<Arc<roots::Tables>>,
     pub(super) groups: [u32; 3],
+}
+
+impl Kernel {
+    pub(super) fn native(&self) -> Option<&spirv::Pipeline> {
+        self.native.as_ref()
+    }
+
+    pub(super) fn native_mut(&mut self) -> Option<&mut spirv::Pipeline> {
+        self.native.as_mut()
+    }
+
+    // Uniform heap offsets and register spaces need not appear in SPIR-V.
+    pub(super) fn same(&self, other: &Self) -> bool {
+        self.signature == other.signature
+            && self.shader.words == other.shader.words
+            && self.shader.bindings == other.shader.bindings
+            && self.shader.threads == other.shader.threads
+            && self.shader.partition == other.shader.partition
+            && self.shader.sum_pitch == other.shader.sum_pitch
+            && self.shader.scatter == other.shader.scatter
+            && self.shader.linear == other.shader.linear
+            && self.shader.window == other.shader.window
+            && self.plan == other.plan
+            && self.native == other.native
+    }
+
+    fn general(&self, raw: *mut c_void) -> std::result::Result<&spirv::Pipeline, &str> {
+        self.general
+            .get_or_init(|| {
+                let module = self
+                    .source_form
+                    .as_deref()
+                    .ok_or("the compute kernel lacks a general form")?;
+                spirv::create(raw, Some(&self.signature), &[(5, module)], None)
+            })
+            .as_ref()
+            .map_err(String::as_str)
+    }
 }
 
 impl Dispatch {
@@ -399,10 +560,62 @@ impl Dispatch {
     pub(in crate::win::d3d12) fn execute(
         &self,
         raw: *mut c_void,
-        surfaces: &mut BTreeMap<u64, surfaces::Surface>,
+        surfaces: &mut surfaces::Surfaces,
         #[cfg(feature = "lab")] remote: Option<&mut lab::Client>,
         samples: &mut Execution<'_>,
-        #[cfg(feature = "ssbo-dxil")] memory: &mut memory::Memory,
+        memory: &mut memory::Memory,
+    ) -> Result<()> {
+        let native = self.kernel.native.as_ref().or_else(|| {
+            let general = self.kernel.general.get()?;
+            general.as_ref().ok()
+        });
+        if let Some(native) = native {
+            return native.dispatch(
+                raw,
+                Some(self.general.as_ref().unwrap_or(&self.tables)),
+                samples,
+                surfaces,
+                memory,
+                self.groups,
+            );
+        }
+        let cause = match self.specialized(
+            raw,
+            surfaces,
+            #[cfg(feature = "lab")]
+            remote,
+            samples,
+            memory,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(cause) => cause,
+        };
+        // A specialised kernel takes fewer kinds of views than Direct3D 12, and
+        // it fails before it records anything. Its general form takes them all.
+        self.kernel
+            .general(raw)
+            .map_err(str::to_owned)
+            .and_then(|native| {
+                native.dispatch(
+                    raw,
+                    Some(self.general.as_ref().unwrap_or(&self.tables)),
+                    samples,
+                    surfaces,
+                    memory,
+                    self.groups,
+                )
+            })
+            .map_err(|error| format!("{cause}; {error}"))
+    }
+
+    fn specialized(
+        &self,
+        raw: *mut c_void,
+        surfaces: &mut surfaces::Surfaces,
+        #[cfg(feature = "lab")] remote: Option<&mut lab::Client>,
+        samples: &mut Execution<'_>,
+        #[cfg_attr(not(feature = "ssbo-dxil"), allow(unused_variables))]
+        memory: &mut memory::Memory,
     ) -> Result<()> {
         let shader = &self.kernel.shader;
         #[cfg(feature = "ssbo-dxil")]

@@ -234,7 +234,51 @@ impl Windows {
         let Some(dc) = self.gdi.dc.get(&id).copied() else {
             return bad(img, 6);
         };
-        let measure = matches!(op, "GetTextExtentPoint32W" | "GetTextExtentPointW");
+        if op == "GetTextMetricsW" {
+            let font = self
+                .gdi
+                .fonts
+                .get(&dc.font)
+                .copied()
+                .unwrap_or_else(default_font);
+            let weight = i32::from_le_bytes(font[16..20].try_into().unwrap());
+            let style = usize::from(weight >= 600) + 2 * usize::from(font[20] != 0);
+            let Some(sz) = Font::size(style, i32::from_le_bytes(font[..4].try_into().unwrap()))
+            else {
+                return bad(img, 50);
+            };
+            let Ok(i) = img.writable(ptr, 60) else {
+                return bad(img, 998);
+            };
+            let buf = &mut img.mem[i..i + 60];
+            buf.fill(0);
+            let avg = sz.advance(sz.face.glyph('x'));
+            let max = sz.advance(sz.face.glyph('W'));
+            for (dst, n) in buf.as_chunks_mut::<4>().0.iter_mut().zip([
+                sz.height,
+                sz.ascent,
+                sz.height - sz.ascent,
+                0,
+                0,
+                avg,
+                max,
+                weight,
+                0,
+                96,
+                96,
+            ]) {
+                *dst = n.to_le_bytes()
+            }
+            buf[44..52].copy_from_slice(&[32, 0, 255, 255, 63, 0, 32, 0]);
+            buf[52..55].copy_from_slice(&font[20..23]);
+            buf[55] = 7;
+            buf[56] = font[23];
+            return Ok(1);
+        }
+        let measure = matches!(
+            op,
+            "GetTextExtentPoint32W" | "GetTextExtentPoint32A" | "GetTextExtentPointW"
+        );
         let flags = if measure {
             SINGLELINE | NOPREFIX
         } else {
@@ -255,7 +299,7 @@ impl Windows {
             return bad(img, 87);
         }
         let text = match count as i32 {
-            n @ -1..=8192 if op == "DrawTextA" => {
+            n @ -1..=8192 if op.ends_with('A') && (!measure || n >= 0) => {
                 let bytes = if n == -1 {
                     byte_string(img, ptr, 8192, None)
                 } else {

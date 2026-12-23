@@ -83,9 +83,9 @@ fn format_and_device_caps_match_the_endpoint() {
     assert_eq!(caps(ep, &mut img, p, 1, false), 0);
     assert_eq!(img.mem[at + 1], 0x77);
     assert_eq!(caps(ep, &mut img, p, u32::MAX, true), 0);
-    assert_eq!(dword(&img.mem, at + 72), 0xf000);
-    assert_eq!(word(&img.mem, at + 76), 2);
-    assert_eq!(dword(&img.mem, at + 80), 0);
+    assert_eq!(dword(&img.mem[at + 72..], 0), 0xf000);
+    assert_eq!(word(&img.mem[at + 76..], 0), 2);
+    assert_eq!(dword(&img.mem[at + 80..], 0), 12);
     assert_eq!(img.mem[at + 84], 0x77);
     assert_eq!(caps(ep, &mut img, u64::MAX, 84, true), BAD_PARAM);
 }
@@ -110,4 +110,75 @@ fn invalid_callbacks_and_handles_fail_before_any_device_is_accessed() {
     assert_eq!(sys.wave_out("waveOutWrite", &cpu, &mut img), Ok(BAD_HANDLE));
     assert!(!sys.wave_playing());
     assert!(sys.audio.wave.devices.is_empty());
+}
+
+#[test]
+fn detached_wave_write_keeps_owned_pcm_and_header_state() {
+    let mut img = crate::tests::vm(&[0xc3]).image;
+    let mut sys = System::new(&img);
+    let header = img.stack - 256;
+    let data = header + 64;
+    let ring = Arc::new(Ring::new(8, 2, 48000));
+    let handle = 0x77000000;
+    sys.audio.wave.devices.insert(
+        handle,
+        Device {
+            endpoint: Endpoint::new(1, 48000, 2, "Test").unwrap(),
+            format: Format {
+                channels: 1,
+                bytes: 2,
+                float: false,
+            },
+            callback: Callback {
+                kind: 0,
+                target: 0,
+                instance: 0,
+            },
+            output: Output::test(ring.clone()),
+            paused: true,
+            running: false,
+            submitted: 0,
+            prepared: BTreeMap::new(),
+            queue: VecDeque::new(),
+        },
+    );
+    img.put64(header, data).unwrap();
+    img.put64(header + 8, 4).unwrap();
+    img.put64(data, 0x40008000).unwrap();
+    let mut cpu = Cpu::default();
+    cpu.gpr[1] = handle;
+    cpu.gpr[2] = header;
+    cpu.gpr[8] = 48;
+    assert_eq!(sys.wave_out("waveOutPrepareHeader", &cpu, &mut img), Ok(0));
+    let job = sys
+        .prepare_audio("winmm.dll", "waveOutWrite", &cpu, &mut img)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ring.padding(), 0);
+    img.put64(data, 0).unwrap();
+    let done = std::thread::spawn(job).join().unwrap();
+    assert_eq!(done(&mut sys, &mut img), Ok(Some(0)));
+    assert_eq!(sample::<4>(&ring), [-1., -1., 0.5, 0.5]);
+    sys.poll_wave(&mut img).unwrap();
+    assert_eq!(
+        img.read64(header + 24).unwrap() as u32 & (DONE | IN_QUEUE),
+        DONE
+    );
+}
+
+#[test]
+fn volume_applies_to_already_queued_stereo_and_mono_samples() {
+    let ring = Ring::new(4, 2, 48000);
+    ring.push_pcm(&[1., -1., 0.5, 0.75]);
+    ring.volume
+        .store(0x5555_ffff, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(sample::<2>(&ring), [1., -1. / 3.]);
+    ring.volume
+        .store(0xffff_0000, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(sample::<2>(&ring), [0., 0.75]);
+    let mono = Ring::new(4, 1, 48000);
+    mono.push_pcm(&[1., 1.]);
+    mono.volume
+        .store(0x0000_ffff, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(sample::<2>(&mono), [1., 1.]);
 }

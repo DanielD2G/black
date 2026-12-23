@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Benchmark the same x64 sprite workload across Mac D3D11 presentation paths."""
+import argparse
+import os
+from pathlib import Path
+import re
+from statistics import median
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = ROOT / "target"
+FRAMES = 241
+WIDTH, HEIGHT = 3040, 1904
+CHECK = TARGET / "sprites11-4.exe"
+TIMED = TARGET / "sprites11.exe"
+
+
+def build():
+    start = time.monotonic()
+    headers = TARGET / "sprites11"
+    headers.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["python3", "-I", "probes/shaders.py", headers / "shaders.h"], cwd=ROOT, check=True)
+    for dest, count in [(CHECK, 4), (TIMED, FRAMES)]:
+        subprocess.run([
+            "x86_64-w64-mingw32-gcc", "-O2", "-fno-tree-vectorize", "-fno-builtin-memcpy", "-nostdlib",
+            "-Wall", "-Wextra", "-Werror", "-Wl,--entry,entry,--no-insert-timestamp", "-I", headers,
+            f"-DFRAMES={count}", "probes/sprites11.c", "-ld3d11", "-ldxgi", "-luser32", "-lmsvcrt",
+            "-lkernel32", "-o", dest,
+        ], cwd=ROOT, check=True)
+    print(f"sprites11 build_s={time.monotonic() - start:.3f}", flush=True)
+
+
+def expected(frame):
+    # Construct scan lines independently of the guest's triangle list and UVs.
+    black = bytes.fromhex("000000ff")
+    empty = black * WIDTH
+    gap = black * 2
+    rows = [empty, empty]
+    for row in range(25):
+        strip = [empty]
+        for half in range(2):
+            line = bytearray()
+            blue = 255 if half and (row + frame) % 2 == 0 else 0
+            for col in range(40):
+                red = 48 * ((col + frame) % 4 + 1)
+                sprite = bytes((red, 0, blue, 255)) * 18 + bytes((red, 255, blue, 255)) * 18
+                line.extend((gap + sprite if frame % 2 else sprite + gap) * 2)
+            strip.extend([line] * 18)
+        strip.append(empty)
+        rows.extend(strip * 2)
+    return b"".join(rows + [empty, empty])
+
+
+def run(black, key, capture=None, profile=False):
+    local = key in ("local", "surface")
+    exe = CHECK if capture else TIMED
+    env = {key: val for key, val in os.environ.items() if not key.startswith("BLACK_")}
+    if capture and key != "surface":
+        env["BLACK_LAB_CAPTURE"] = str(capture)
+    if profile:
+        env["BLACK_LOAD_STATS" if local else "BLACK_LAB_PROFILE11"] = "1"
+    if key == "surface":
+        command = [TARGET / "mac-surface", capture or "-", str(4 if capture else FRAMES), black, exe]
+    elif local:
+        env["BLACK_LOCAL_GPU"] = "1"
+        command = [black, exe]
+    else:
+        command = [ROOT / "tools/mac-lab", "--no-build", "--black", black, exe]
+    start = time.monotonic()
+    proc = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=180)
+    elapsed = time.monotonic() - start
+    output = proc.stdout + proc.stderr
+    returned = re.findall(r"^returned (0x[0-9a-f]+)$", proc.stdout, re.M)
+    if proc.returncode or len(returned) != 1:
+        raise SystemExit(output + f"Failed to run {exe.name} with {black}")
+    value = int(returned[0], 16)
+    if (capture and value != 0xd1100004) or (not capture and value >> 56 != 0xd1):
+        raise SystemExit(output + "Sprite probe failed")
+    if not local and not re.search(rf"^display frames={4 if capture else FRAMES} .* readbacks=0 readback_bytes=0$",
+                                   proc.stdout, re.M):
+        raise SystemExit(output + "Unexpected guest readback or frame count")
+    n = FRAMES - 1
+    timing = dict(first_ms=(value >> 40) & 65535, run_s=elapsed, frame_ms=((value >> 20) & 0xfffff) / (10 * n),
+                  process_cpu_ms=(value & 0xfffff) / (10 * n))
+    if key == "surface" and not capture:
+        stats = records(output, "surface")
+        if len(stats) != 1 or stats[0]["frames"] != FRAMES:
+            raise SystemExit(output + "Missing IOSurface consumer measurements")
+        timing["receiver_cpu_ms"] = stats[0]["receiver_cpu_ns"] / (1_000_000 * n)
+        timing["total_cpu_ms"] = timing["process_cpu_ms"] + timing["receiver_cpu_ms"]
+    return timing, output
+
+
+def verify(black, key):
+    with tempfile.TemporaryDirectory(dir=TARGET) as folder:
+        run(black, key, capture=folder)
+        paths = [Path(folder) / f"frame-{i}.rgba" for i in range(1, 5)]
+        if set(Path(folder).glob("frame-*.rgba")) != set(paths):
+            raise SystemExit(f"Expected four full frames from {black}")
+        for frame, path in enumerate(paths):
+            pixels = path.read_bytes()
+            reference = expected(frame)
+            if len(pixels) != WIDTH * HEIGHT * 4:
+                raise SystemExit(f"{path.name} has {len(pixels)} bytes")
+            if pixels != reference:
+                i = next(i for i, (a, b) in enumerate(zip(pixels, reference)) if a != b) & ~3
+                y, x = divmod(i // 4, WIDTH)
+                raise SystemExit(f"{path.name} x={x} y={y} expected={reference[i:i+4].hex()} "
+                                 f"received={pixels[i:i+4].hex()}")
+    print(f"{key} verified_pixels={4 * WIDTH * HEIGHT}", flush=True)
+
+
+def records(output, prefix):
+    return [dict((k, int(v)) for k, v in re.findall(r"(\w+)=(-?\d+)", line))
+            for line in output.splitlines() if line.startswith(prefix + " ")]
+
+
+def lab_profile(output):
+    guests = records(output, "profile11 guest")
+    receivers = records(output, "profile11 receiver")
+    n = FRAMES - 1
+    if (len(guests) != 1 or len(receivers) != 1 or
+            any(row["n"] != n or row["draws"] != n * 1000 for row in guests + receivers)):
+        raise SystemExit(output + "Expected matching guest and receiver profiles for 1000 draws per frame")
+    g, r = guests[0], receivers[0]
+    # Guest time outside packet encoding, sending and feedback includes the
+    # translated draw loop, D3D11 validation and vertex buffer Map/Unmap.
+    record = g["wall_us"] - g["encode_us"] - g["send_us"] - g["wait_us"]
+    scale = n * 1000
+    return dict(record_ms=record / scale, encode_ms=g["encode_us"] / scale,
+                ipc_send_ms=g["send_us"] / scale, ipc_bytes=g["bytes"] / n, ack_ms=g["wait_us"] / scale,
+                receiver_execute_ms=r["execute_us"] / scale, receiver_present_ms=r["present_us"] / scale,
+                guest_cpu_ms=g["cpu_us"] / scale, receiver_cpu_ms=r["cpu_us"] / scale,
+                total_cpu_ms=(g["cpu_us"] + r["cpu_us"]) / scale)
+
+
+def local_profile(output):
+    frames = records(output, "compat frame11")
+    frames = [row for row in frames if "n" in row]
+    display = records(output, "compat display11")
+    if (not frames or [(r["count"], r["n"]) for r in frames] != [(r["count"], r["n"]) for r in display] or
+            any(r["graphics_cpu_us"] < 0 or r["gpu_wait_us"] < 0 for r in display)):
+        raise SystemExit(output + "Missing D3D11 CPU or GPU counters")
+    n = sum(row["n"] for row in frames)
+    if n < 120 or n != frames[-1]["count"] - 1:
+        raise SystemExit(output + "Incomplete D3D11 profile windows")
+    scale = n * 1000
+    return dict(intervals=n, record_ms=sum(r["wall_us"] - r["publish_us"] for r in frames) / scale,
+                present_ms=sum(r["publish_us"] for r in frames) / scale,
+                graphics_cpu_ms=sum(r["graphics_cpu_us"] for r in display) / scale,
+                gpu_wait_ms=sum(r["gpu_wait_us"] for r in display) / scale)
+
+
+def report(label, rows):
+    values = {k: median(r[k] for r in rows) for k in rows[0]}
+    if "frame_ms" in values:
+        values["fps"] = 1000 / values["frame_ms"]
+    print(label, " ".join(f"{key}={value:.4f}" for key, value in values.items()), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-build", action="store_true", help="reuse both x64 probes")
+    parser.add_argument("--build-only", action="store_true", help="build the two probes and exit")
+    parser.add_argument("--samples", type=int, default=3, help="runs per path and mode")
+    parser.add_argument("--baseline", type=Path, help="original uninstrumented Mac lab executable")
+    parser.add_argument("--lab", type=Path, nargs="?", const=TARGET / "mac-lab/release/black",
+                        help="profile the two-process path, optionally with a saved binary")
+    parser.add_argument("--local", type=Path, nargs="?", const=TARGET / "mac/release/black",
+                        help="benchmark BLACK_LOCAL_GPU=1, optionally with a saved binary")
+    parser.add_argument("--surface", type=Path, nargs="?", const=TARGET / "mac/release/black",
+                        help="benchmark two processes with shared Mac IOSurfaces")
+    args = parser.parse_args()
+    if args.surface and not args.no_build:
+        subprocess.run(["tools/build-mac-surface"], cwd=ROOT, check=True)
+    if args.samples < 1 or args.build_only and args.no_build:
+        parser.error("invalid sample count or build options")
+    if not args.no_build:
+        build()
+    if args.build_only:
+        return
+    paths = {k: v.resolve() for k, v in vars(args).items() if k in ("baseline", "lab", "local", "surface") and v}
+    if not paths:
+        paths["lab"] = TARGET / "mac-lab/release/black"
+    print(f"sprites11 size={WIDTH}x{HEIGHT} draws=1000 dynamic_bytes=576000 intervals={FRAMES - 1} "
+          f"samples={args.samples}", flush=True)
+    for key, black in paths.items():
+        if not black.is_file():
+            parser.error(f"missing {key} binary {black}")
+        verify(black, key)
+    timings = {k: [] for k in paths}
+    profiles = {k: [] for k in paths if k != "baseline"}
+    for sample in range(args.samples):
+        for key in (reversed(paths) if sample % 2 else paths):
+            timing, _ = run(paths[key], key)
+            timings[key].append(timing)
+        for key in profiles:
+            _, output = run(paths[key], key, profile=True)
+            profiles[key].append((local_profile if key in ("local", "surface") else lab_profile)(output))
+    for key, rows in timings.items():
+        report(key, rows)
+        if key in profiles:
+            report(key + " profiled", profiles[key])
+
+
+if __name__ == "__main__":
+    main()

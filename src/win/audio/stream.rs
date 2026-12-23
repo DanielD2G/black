@@ -1,7 +1,4 @@
-#[cfg(target_os = "android")]
-pub(super) use super::android::Output;
-#[cfg(target_os = "macos")]
-pub(super) use super::mac::Output;
+pub(super) use super::work::Output;
 use super::{ring::Ring, *};
 use std::sync::{
     Arc,
@@ -9,11 +6,11 @@ use std::sync::{
 };
 
 #[cfg(not(any(target_os = "android", target_os = "macos")))]
-pub(super) struct Output {
+pub(super) struct Native {
     pub(super) ring: Arc<Ring>,
 }
 #[cfg(not(any(target_os = "android", target_os = "macos")))]
-impl Output {
+impl Native {
     pub(super) fn open(_: Endpoint, _: Arc<Ring>) -> Option<Self> {
         None
     }
@@ -34,16 +31,26 @@ const UNSUPPORTED: u64 = 0x88890008;
 
 pub(super) struct Stream {
     pub(super) output: Output,
+    forwarded: bool,
     event_mode: bool,
     event: u64,
     pub(super) running: bool,
-    scratch: u64,
-    pending: usize,
+    pub(super) scratch: u64,
+    pub(super) pending: usize,
     pub(super) submitted: u64,
     next_report: u64,
 }
 
 impl Stream {
+    fn forward(&mut self, sync: &crate::win::sync::Sync) {
+        self.forwarded = *crate::vm::fast::options::AUDIO
+            && self.running
+            && self.event_mode
+            && sync
+                .output_signal(self.event)
+                .is_some_and(|deliver| self.output.ring.listen(deliver));
+    }
+
     fn set_pending(&mut self, frames: usize) {
         self.pending = frames;
         if let Some(d) = &self.output.ring.diagnostics {
@@ -93,7 +100,7 @@ impl System {
             self.poll_capture();
         }
         for s in self.audio.streams.values_mut() {
-            if s.running && s.event != 0 {
+            if s.running && s.event != 0 && !s.forwarded {
                 let ring = &s.output.ring;
                 if ring.request.load(Relaxed) && ring.request.swap(false, AcqRel) {
                     self.sync.signal(s.event, true);
@@ -108,6 +115,34 @@ impl System {
             }
         }
     }
+    pub(crate) fn forward_audio(&mut self) {
+        for stream in self.audio.streams.values_mut() {
+            stream.forward(&self.sync);
+        }
+    }
+
+    pub(crate) fn audio_active(&self) -> bool {
+        if !*crate::vm::fast::options::AUDIO {
+            return self.audio.active != 0;
+        }
+        self.audio.captures.active != 0
+            || self
+                .audio
+                .streams
+                .values()
+                .any(|s| s.running && s.event_mode && !s.forwarded)
+    }
+
+    pub(crate) fn audio_timer(&self) -> bool {
+        if !*crate::vm::fast::options::AUDIO {
+            return self.audio.active != 0;
+        }
+        self.audio.captures.active != 0
+            || self.audio.streams.values().any(|s| {
+                s.running && s.event_mode && (!s.forwarded || self.sync.needs_scan(s.event))
+            })
+    }
+
     pub(crate) fn waiting_audio(&self) -> bool {
         self.audio.active != 0
             && (self.audio.streams.values().any(|s| {
@@ -132,6 +167,7 @@ impl System {
             Kind::Enumerator => self.audio.subscriptions.retain(|(owner, _)| *owner != base),
             Kind::Client => {
                 if let Some(s) = self.audio.streams.remove(&base) {
+                    s.output.ring.disconnect();
                     if s.running {
                         if self.audio.captures.active != 0 {
                             s.output.stop();
@@ -215,7 +251,7 @@ impl System {
                     capacity as usize,
                     scratch,
                     flags & EVENT != 0,
-                    self.clock,
+                    self.counter_origin,
                 ),
             );
             return Ok(0);
@@ -240,6 +276,7 @@ impl System {
             client,
             Stream {
                 output,
+                forwarded: false,
                 event_mode: flags & EVENT != 0,
                 event: 0,
                 running: false,
@@ -345,6 +382,9 @@ impl System {
                     return Ok(LOST);
                 }
                 stream.running = true;
+                if img.mem.on_code_write.is_some() {
+                    stream.forward(&self.sync);
+                }
                 self.audio.active += 1;
                 Ok(0)
             }
@@ -359,6 +399,8 @@ impl System {
                 if let Some(d) = &ring.diagnostics {
                     d.end_gap();
                 }
+                ring.disconnect();
+                stream.forwarded = false;
                 stream.running = false;
                 self.audio.active -= 1;
                 if self.guest_debug {
@@ -486,7 +528,13 @@ impl System {
                     _ => return Ok(INVALID_ARG),
                 };
                 self.audio.captures.before_write();
-                ring.push(data, frames);
+                if work::recording() {
+                    let samples = data.map(<[u8]>::to_vec);
+                    let ring = ring.clone();
+                    work::push(move |_| ring.push(samples.as_deref(), frames));
+                } else {
+                    ring.push(data, frames);
+                }
                 stream.submitted += frames as u64;
                 stream.set_pending(0);
                 Ok(0)
@@ -494,4 +542,135 @@ impl System {
             _ => Err(format!("unsupported render client method {op}")),
         }
     }
+}
+
+#[test]
+fn detached_release_buffer_copies_before_publication() {
+    let mut img = crate::tests::vm(&[0xc3]).image;
+    let mut sys = System::new(&img);
+    let scratch = img.stack - 256;
+    let ep = Endpoint::new(1, 48000, 2, "Test").unwrap();
+    let ring = Arc::new(Ring::new(8, 2, 48000));
+    sys.audio.objects.insert(
+        80,
+        Object {
+            kind: Kind::Render,
+            endpoint: Some(ep),
+            refs: 1,
+            owner: 11,
+        },
+    );
+    sys.audio.streams.insert(
+        11,
+        Stream {
+            output: Output::test(ring.clone()),
+            forwarded: false,
+            event_mode: false,
+            event: 0,
+            running: false,
+            scratch,
+            pending: 1,
+            submitted: 0,
+            next_report: 256,
+        },
+    );
+    let mut cpu = Cpu::default();
+    cpu.gpr[1] = 80;
+    cpu.gpr[2] = 1;
+    img.put64(scratch, 0x3f800000bf000000).unwrap();
+    let job = sys
+        .prepare_audio("ole32.dll", "Audio::ReleaseBuffer", &cpu, &mut img)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ring.padding(), 0);
+    img.put64(scratch, 0).unwrap();
+    let done = std::thread::spawn(job).join().unwrap();
+    assert_eq!(done(&mut sys, &mut img), Ok(Some(0)));
+    assert_eq!(ring.padding(), 1);
+    assert_eq!(ring.played(0, 1).next(), Some([-0.5, 1.]));
+    assert_eq!(sys.audio.streams[&11].submitted, 1);
+}
+
+#[test]
+fn pinned_packets_preserve_pending_samples_and_reject_stale_render_handles() {
+    let mut img = crate::tests::vm(&[0xc3]).image;
+    let mut sys = System::new(&img);
+    let ring = Arc::new(Ring::new(8, 2, 48000));
+    let ep = Endpoint::new(1, 48000, 2, "Test").unwrap();
+    let scratch = img.stack - 256;
+    for (handle, kind, owner) in [(32, Kind::Client, 0), (80, Kind::Render, 32)] {
+        sys.audio.objects.insert(
+            handle,
+            Object {
+                kind,
+                endpoint: Some(ep),
+                refs: 2,
+                owner,
+            },
+        );
+    }
+    sys.audio.streams.insert(
+        32,
+        Stream {
+            output: Output::test(ring.clone()),
+            forwarded: false,
+            event_mode: false,
+            event: 0,
+            running: false,
+            scratch,
+            pending: 0,
+            submitted: 0,
+            next_report: 256,
+        },
+    );
+    let mut cpu = Cpu::default();
+    let mut snapshot = None;
+    sys.prepare_render(&mut snapshot);
+    cpu.fast.audio = std::ptr::from_ref(&snapshot) as usize;
+    cpu.fast.mem = img.jit_base() as usize;
+    cpu.fast.len = img.jit_len();
+    let out = img.stack - 128;
+    let get = packets::resolve("ole32.dll!Audio::GetBuffer").unwrap();
+    let release = packets::resolve("ole32.dll!Audio::ReleaseBuffer").unwrap();
+    let padding = packets::resolve("ole32.dll!Audio::GetCurrentPadding").unwrap();
+    cpu.gpr[1] = 80;
+    cpu.gpr[2] = 1;
+    cpu.gpr[8] = u64::MAX;
+    assert_eq!(get(&mut cpu), 1);
+    cpu.gpr[8] = out;
+    assert_eq!(get(&mut cpu), 0);
+    assert_eq!(img.read64(out).unwrap(), scratch);
+    img.put64(scratch, 0x3f800000bf000000).unwrap();
+    cpu.gpr[8] = 0;
+    cpu.gpr[2] = 2;
+    assert_eq!(release(&mut cpu), 1);
+    cpu.gpr[2] = 1;
+    assert_eq!(release(&mut cpu), 0);
+    assert_eq!(ring.played(0, 1).next(), Some([-0.5, 1.]));
+    cpu.gpr[1] = 32;
+    cpu.gpr[2] = out;
+    assert_eq!(padding(&mut cpu), 0);
+    assert_eq!(img.read64(out).unwrap() as u32, 1);
+    cpu.gpr[1] = 80;
+    cpu.gpr[2] = 1;
+    cpu.gpr[8] = out;
+    assert_eq!(get(&mut cpu), 0);
+    cpu.gpr[8] = 2;
+    assert_eq!(
+        sys.audio_call("Audio::ReleaseBuffer", &cpu, &mut img),
+        Ok(0)
+    );
+    assert_eq!(release(&mut cpu), 1);
+    assert_eq!(sys.audio.streams[&32].submitted, 2);
+    assert_eq!(ring.played(1, 1).next(), Some([0., 0.]));
+    sys.prepare_render(&mut snapshot);
+    cpu.fast.audio = std::ptr::from_ref(&snapshot) as usize;
+    cpu.gpr[1] = 32;
+    assert_eq!(
+        packets::resolve("ole32.dll!Audio::Reset").unwrap()(&mut cpu),
+        0
+    );
+    assert_eq!(ring.padding(), 0);
+    sys.audio.retire_ports();
+    assert_eq!(sys.audio.streams[&32].submitted, 0);
 }

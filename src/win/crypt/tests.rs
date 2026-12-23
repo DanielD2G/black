@@ -260,3 +260,37 @@ fn pkcs_record_length_requires_exact_header_and_valid_signature() {
     assert_eq!(g.last_error(), 0x80090006);
     assert_eq!(g.img.read64(p + 72).unwrap(), 0);
 }
+
+#[test]
+fn signed_message_and_memory_store_own_their_certificates() {
+    let mut g = Guest::new();
+    let p = g.p;
+    let msg = g.call("CryptMsgOpenToDecode", &[0x10001, 0, 0, 0, 0, 0]);
+    assert_ne!(msg, 0);
+    assert_eq!(g.call("CryptMsgUpdate", &[msg, p + 1024, g.n, 1]), 1);
+    assert_eq!(g.call("CryptMsgGetParam", &[msg, 12, 0, 0, p + 64]), 1);
+    let n = count(&g.img, p + 64).unwrap() as u64;
+    assert!(n < 4096);
+    assert_eq!(
+        g.call("CryptMsgGetParam", &[msg, 12, 0, p + 4096, p + 64]),
+        1
+    );
+    assert_eq!(g.call("CryptMsgClose", &[msg]), 1);
+    let store = g.call("CertOpenStore", &[2, 0, 0, 0, 0]);
+    assert_ne!(store, 0);
+    assert_eq!(
+        g.call(
+            "CertAddEncodedCertificateToStore",
+            &[store, 1, p + 4096, n, 1, p + 72]
+        ),
+        1
+    );
+    let first = g.img.read64(p + 72).unwrap();
+    let second = g.call("CertFindCertificateInStore", &[store, 1, 0, 0, 0, 0]);
+    assert_ne!(first, second);
+    assert_ne!(second, 0);
+    assert_eq!(g.call("CertFreeCertificateContext", &[first]), 1);
+    assert_eq!(g.call("CertCloseStore", &[store, 0]), 1);
+    assert!(g.system.signer_cert(second).is_some());
+    assert_eq!(g.call("CertFreeCertificateContext", &[second]), 1);
+}

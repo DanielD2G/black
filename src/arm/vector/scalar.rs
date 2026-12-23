@@ -47,47 +47,38 @@ impl Emit {
             d.set_ip(first.next_ip());
             return Ok(false);
         }
-        let hint = if first.memory_index() == R::None && !self.secondary_read {
-            22
-        } else {
-            25
-        };
-        self.address(if a < b { first } else { &second }, true)?;
-        // A hit for the lower address covers 16 bytes in a single unaliased view.
-        self.rr(0xcb000000, PTR, VA, hint);
-        self.rr(0xeb000000, 31, PTR, hint + 1);
-        let miss = self.words.len();
-        self.emit(0);
-        self.rr(0x8b000000, PTR, PTR, hint + 2);
-        let saved = self.xmm_cache;
-        let x = 16 + first.op0_register().number() as u32;
-        let y = 16 + second.op0_register().number() as u32;
-        let (lo, hi) = if op.is_some() { (0, 1) } else { (x, y) };
-        let (lo, hi) = if a < b { (lo, hi) } else { (hi, lo) };
-        let ldp = if n == 4 { 0x2d400000 } else { 0x6d400000 };
-        self.emit(ldp | PTR << 5 | hi << 10 | lo);
-        if let Some(op) = op {
-            let opcode = op | (u32::from(n == 8) << 22);
-            self.xmm_read(first.op0_register(), n as u8)?;
-            self.xmm_read(second.op0_register(), n as u8)?;
-            self.rr(opcode, x, x, 0);
-            self.rr(opcode, y, y, 1);
-            self.scalar_store(first, n == 8, x)?;
-        } else {
-            self.vstore(first, x, 0, 16)?;
-        }
-        let done = self.words.len();
-        self.emit(0);
-        self.words[miss] = 0x54000002 | (((self.words.len() - miss) as u32) << 5);
-        self.xmm_cache = saved;
-        // Preserve partial progress and fault address on a crossing or cold range.
+        self.flag_words = None;
+        self.nzcv = None;
+        self.address(first, true)?;
+        self.forwarded = None;
+        // Share address generation but retire each guest lane before the next load.
         for i in [first, &second] {
+            if i.ip() == second.ip() {
+                self.adjust_va(b - a);
+            }
             self.ip = i.ip();
-            self.instruction(i, &[])?;
+            let r = i.op0_register();
+            let v = 16 + r.number() as u32;
+            let load = if n == 4 { 0xbc606800 } else { 0xfc606800 };
+            if let Some(op) = op {
+                self.xmm_read(r, n as u8)?;
+                self.indexed(load);
+                self.rr(op | (u32::from(n == 8) << 22), v, v, 0);
+                self.scalar_store(i, n == 8, v)?;
+                self.xmm_cache[r.number()] = XmmCache {
+                    valid: n as u8,
+                    zero_from: None,
+                };
+            } else {
+                self.indexed(load | v);
+                self.vstore(i, v, 0, 16)?;
+                self.xmm_cache[r.number()] = XmmCache {
+                    valid: 16,
+                    zero_from: Some(n as u8),
+                };
+            }
             self.count += 1;
         }
-        // Both paths finish at the original second register store.
-        self.words[done] = 0x14000000 | ((self.words.len() - 1 - done) as u32);
         Ok(true)
     }
 
@@ -137,34 +128,45 @@ impl Emit {
             d.set_ip(first.next_ip());
             return Ok(false);
         }
-        self.forwarded = None;
+        self.sse_stores(&ops[..count])?;
+        Ok(true)
+    }
+
+    pub(in crate::arm) fn adjust_va(&mut self, delta: i64) {
+        let op = if delta > 0 { 0x91000000 } else { 0xd1000000 };
+        self.emit(op | (delta.unsigned_abs() as u32) << 10 | VA << 5 | VA);
+    }
+
+    fn sse_stores(&mut self, ops: &[Instruction]) -> Result<()> {
         self.flag_words = None;
         self.nzcv = None;
-        self.address(first, true)?;
-        let retry = self.memory_guard::<false, false, true>(span as usize, true, 1, true, None);
-        self.rr(0xeb000000, 31, VA, STORE_END);
-        let dirty = self.words.len();
-        self.emit(0);
-        let saved = self.xmm_cache;
-        for op in &ops[..count] {
-            let v = self.xmm_read(op.op1_register(), 16)?;
-            let disp = op.memory_displacement64().cast_signed().wrapping_sub(base) as u32;
-            self.emit(0x3d8001a0 | ((disp / 16) << 10) | v);
-        }
-        let done = self.words.len();
-        self.emit(0);
-        self.words[retry] = 0x14000000 | (self.words.len() - retry) as u32;
-        self.words[dirty] = 0x54000003 | (((self.words.len() - dirty) as u32) << 5);
-        self.xmm_cache = saved;
-        // A failing or executable span must commit each earlier store at its own guest IP.
-        for op in &ops[..count] {
+        self.address(&ops[0], true)?;
+        self.forwarded = None;
+        let mut last = ops[0].memory_displacement64();
+        for op in ops {
             self.ip = op.ip();
-            self.instruction(op, &[])?;
+            let disp = op.memory_displacement64();
+            if disp != last {
+                self.adjust_va(disp.wrapping_sub(last).cast_signed());
+            }
+            last = disp;
+            let width = op.memory_size().size() as u8;
+            let v = self.xmm_read(op.op1_register(), width)?;
+            self.store_lane(width, v);
             self.count += 1;
-            self.continue_after_store(op.next_ip());
+            self.wrote = false;
         }
-        self.words[done] = 0x14000000 | (self.words.len() - done) as u32;
-        Ok(true)
+        Ok(())
+    }
+
+    fn store_lane(&mut self, width: u8, v: u32) {
+        self.wrote = true;
+        let store = match width {
+            4 => 0xbc206800,
+            8 => 0xfc206800,
+            _ => 0x3ca06800,
+        };
+        self.indexed(store | v);
     }
 
     pub(in crate::arm) fn store_pair(
@@ -197,38 +199,7 @@ impl Emit {
             d.set_ip(first.next_ip());
             return Ok(false);
         }
-        self.forwarded = None;
-        self.flag_words = None;
-        self.nzcv = None;
-        let x = self.xmm_read(first.op1_register(), n as u8)?;
-        let y = self.xmm_read(second.op1_register(), n as u8)?;
-        self.address(if a < b { first } else { &second }, true)?;
-        // Both stores must stay inside one previously written page.
-        self.rr(0xcb000000, PTR, VA, 22);
-        self.rr(0xcb000000, 11, PTR, 28);
-        self.emit(0xf100017f | ((4097 - 2 * n as u32) << 10));
-        self.emit(0xfa5731a2);
-        let miss = self.words.len();
-        self.emit(0);
-        self.rr(0x8b000000, PTR, PTR, 24);
-        let store = if n == 4 { 0xbd0001a0 } else { 0xfd0001a0 };
-        self.emit(store | x | ((a > b) as u32) << 10);
-        self.emit(store | y | ((b > a) as u32) << 10);
-        let done = self.words.len();
-        self.emit(0);
-        self.words[miss] = 0x54000002 | (((self.words.len() - miss) as u32) << 5);
-        // A writable mapping is also readable. Prime its bounds without
-        // loading data, then check and commit both stores in guest order.
-        self.address(first, true)?;
-        self.memory_guard::<false, false, false>(n, false, 1, false, Some(22));
-        for op in [first, &second] {
-            self.ip = op.ip();
-            self.instruction(op, &[])?;
-            self.count += 1;
-            self.continue_after_store(op.next_ip());
-        }
-        self.remember_write();
-        self.words[done] = 0x14000000 | (self.words.len() - done) as u32;
+        self.sse_stores(&[*first, second])?;
         Ok(true)
     }
 
@@ -251,16 +222,38 @@ impl Emit {
         Ok(v)
     }
 
+    // X12 survives adjacent legacy SIMD moves and cached register operations.
+    // An IP gap ends the sequence, including fused instructions and GPR writes.
+    fn sse_address(&mut self, i: &Instruction) -> Result<()> {
+        let base = i.memory_base();
+        let index = i.memory_index();
+        let scale = i.memory_index_scale();
+        let disp = i.memory_displacement64().cast_signed();
+        if !base.is_gpr64() || i.segment_prefix() != R::None {
+            return self.address(i, true);
+        }
+        if let Some((next, b, x, k, previous)) = self.xmm_address
+            && (next, b, x, k) == (i.ip(), base, index, scale)
+            && previous.abs_diff(disp) < 4096
+        {
+            if disp != previous {
+                self.adjust_va(disp - previous);
+            }
+        } else {
+            self.address(i, true)?;
+        }
+        self.xmm_address = Some((i.next_ip(), base, index, scale, disp));
+        Ok(())
+    }
+
     pub(super) fn sse_move(&mut self, i: &Instruction, width: u8) -> Result<()> {
         if i.op0_kind() == Op::Memory {
             let v = self.xmm_read(i.op1_register(), width)?;
-            self.vector_mem(i, width.into(), true)?;
-            let store = match width {
-                4 => 0xbd0001a0,
-                8 => 0xfd0001a0,
-                _ => 0x3d8001a0,
-            };
-            self.emit(store | v);
+            if i.memory_size().size() != width as usize {
+                return Err("scalar width mismatch".into());
+            }
+            self.sse_address(i)?;
+            self.store_lane(width, v);
             return Ok(());
         }
         reg(i.op0_register())?;
@@ -269,7 +262,11 @@ impl Emit {
         if i.op1_kind() == Op::Memory {
             // LDR S/D clears the rest of Q, as legacy MOVSS/MOVSD memory loads require.
             if width == 16 {
-                self.vload(i, 1, d, 0, 16)?;
+                if i.memory_size().size() != 16 {
+                    return Err("vector width mismatch".into());
+                }
+                self.sse_address(i)?;
+                self.indexed(0x3ce06800 | d);
             } else {
                 self.scalar_source(i, 1, d, width == 8)?;
             }
@@ -343,15 +340,8 @@ impl Emit {
         } else {
             self.xmm_read(i.op1_register(), width)?
         };
-        if before != 0 && self.words[before - 1] == store {
+        if !memory && before != 0 && self.words[before - 1] == store {
             self.words.remove(before - 1);
-            if memory {
-                // On a failed read the old lane must be visible at the faulting IP.
-                let (site, offset, alternate) = self.misses.last_mut().unwrap();
-                *site -= 1;
-                self.cold
-                    .insert(*offset + if *alternate { 6 } else { 0 }, store);
-            }
         }
         let op = scalar_op(m).unwrap();
         self.rr(op | (u32::from(double) << 22), d, d, s);

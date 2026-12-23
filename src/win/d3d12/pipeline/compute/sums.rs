@@ -37,7 +37,7 @@ impl Dispatch {
     pub(super) fn sum_dispatch(
         &self,
         raw: *mut c_void,
-        surfaces: &mut BTreeMap<u64, surfaces::Surface>,
+        surfaces: &mut surfaces::Surfaces,
         #[cfg(feature = "lab")] mut remote: Option<&mut lab::Client>,
         samples: &mut Execution<'_>,
         memory: &mut memory::Memory,
@@ -78,6 +78,7 @@ impl Dispatch {
                             serial,
                             dimension: 8,
                             format: RG32_FLOAT,
+                            mapping: roots::IDENTITY,
                         },
                     ) if pitch != 0 => {
                         let source = surfaces
@@ -101,9 +102,9 @@ impl Dispatch {
                         items[0].format = RG32_FLOAT;
                     }
                     (2.., roots::Sample::StorageBuffer(addr)) if i != 2 || pitch == 0 => {
-                        let p = image.offset(addr, 64)?;
+                        let encoded = image.bytes(addr, 64)?;
                         let mut binding = shader.bindings[i];
-                        let encoded: &[u8; 64] = image.mem[p..p + 64].try_into().unwrap();
+                        let encoded: &[u8; 64] = encoded.try_into().unwrap();
                         if i == 2 {
                             binding.layers = d3d11::Binding::FLOAT_BUFFER;
                             let count = u32::from_le_bytes(encoded[40..44].try_into().unwrap());

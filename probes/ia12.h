@@ -27,7 +27,7 @@ static void upload_geometry(ID3D12GraphicsCommandList *list, ID3D12Resource *src
                             unsigned frame) {
     if (frame < 2) {
         ID3D12GraphicsCommandList_CopyBufferRegion(list, vertices, VB_OFFSET, src, start,
-                                                   sizeof(geometry.vertex));
+                                                   offsetof(Geometry, index));
 #ifndef BLACK_IA_STATE
         transition(list, vertices, D3D12_RESOURCE_STATE_COPY_DEST,
                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
@@ -40,9 +40,11 @@ static void upload_geometry(ID3D12GraphicsCommandList *list, ID3D12Resource *src
         transition(list, indices, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDEX_BUFFER);
     }
 #ifdef BLACK_IA_PARTIAL
+    // Rewrites two of the indices with the values that they already had.
     if (frame == 1) {
+        transition(list, indices, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
         ID3D12GraphicsCommandList_CopyBufferRegion(list, indices, IB_OFFSET + 4, src,
-                                                   start + offsetof(Geometry, index), 4);
+                                                   start + offsetof(Geometry, index) + 4, 4);
         transition(list, indices, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDEX_BUFFER);
     }
 #endif

@@ -62,7 +62,7 @@ fn invalid_temp_requests_leave_no_files_or_partial_output() {
         g.sys
             .files
             .files
-            .insert(format!(r"c:\ship\{i}"), Vec::new());
+            .insert(format!(r"c:\ship\{i}"), Vec::new().into());
     }
     assert_eq!(g.call("GetTempFileNameA", &[dir, 0, 0, out]), 0);
     assert_eq!(g.call("GetLastError", &[]), 4);

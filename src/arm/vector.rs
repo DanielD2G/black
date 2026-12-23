@@ -9,7 +9,7 @@ mod lanes;
 mod masked;
 mod packed;
 mod permute;
-mod reciprocal;
+pub(crate) mod reciprocal;
 mod scalar;
 mod sha512;
 mod sse4a;
@@ -66,7 +66,14 @@ impl Emit {
             return Err("vector width mismatch".into());
         }
         self.address(i, true)?;
-        self.guard_range(size, write, aligned);
+        if aligned {
+            self.alignment(size);
+        }
+        // Q loads use the indexed form. Pair and broadcast instructions
+        // require a base register, as do the separate halves of a YMM operand.
+        if size != 16 {
+            self.pointer();
+        }
         self.wrote |= write;
         Ok(())
     }
@@ -77,17 +84,42 @@ impl Emit {
                 return self.scalar_read(i, size, op | v);
             }
             self.vector_mem(i, size, false)?;
-            self.emit(if size == 8 { 0xfd4001a0 } else { 0x3dc001a0 } | (half << 10) | v)
+            self.load_half(size, half, v)
         } else {
             let index = reg(i.op_register(k))? + half;
             self.emit(0x3dc00000 | (index << 10) | v)
         }
         Ok(())
     }
+    fn load_half(&mut self, size: usize, half: u32, v: u32) {
+        if size == 16 {
+            self.indexed(0x3ce06800 | v);
+            return;
+        }
+        // Some AVX operations publish the low result before computing the high
+        // one. Touch the final byte first so a page fault leaves both intact.
+        if size == 32 && half == 0 {
+            self.access(0x39407dbf);
+        }
+        self.access(0x3dc001a0 | (half << 10) | v);
+    }
     fn vstore(&mut self, i: &Instruction, v: u32, half: u32, size: usize) -> Result<()> {
         if i.op0_kind() == Op::Memory {
-            self.vector_mem(i, size, true)?;
-            self.emit(if size == 8 { 0xfd0001a0 } else { 0x3d8001a0 } | (half << 10) | v)
+            if i.memory_size().size() != size {
+                return Err("vector width mismatch".into());
+            }
+            self.address(i, true)?;
+            if size == 32 {
+                if half == 0 {
+                    self.probe(32, true);
+                } else {
+                    self.pointer();
+                }
+                self.access(0x3d8001a0 | (half << 10) | v);
+            } else {
+                self.indexed(if size == 8 { 0xfc206800 } else { 0x3ca06800 } | v);
+            }
+            self.wrote = true;
         } else {
             let index = reg(i.op0_register())? + half;
             self.emit(0x3d800000 | (index << 10) | v);
@@ -120,7 +152,7 @@ impl Emit {
             16 => self.vload(i, 1, 0, 0, 16)?,
             32 if i.op1_kind() == Op::Memory => {
                 self.vector_mem(i, 32, false)?;
-                self.emit(0xad4005a0);
+                self.access(0xad4005a0);
             }
             32 => self.emit(0xad400400 | (reg(i.op1_register())? << 15)),
             _ => return Err("packed source width".into()),
@@ -166,8 +198,11 @@ impl Emit {
         let wide = i.op0_register().is_ymm();
         let bytes = (if wide { 32 } else { 16 }) * lane / target;
         if i.op1_kind() == Op::Memory && bytes < 8 {
-            self.vector_mem(i, bytes as usize, false)?;
-            self.emit(if bytes == 2 { 0x7d4001a0 } else { 0xbd4001a0 });
+            self.scalar_read(
+                i,
+                bytes as usize,
+                if bytes == 2 { 0x7c606800 } else { 0xbc606800 },
+            )?;
         } else {
             self.vload(i, 1, 0, 0, bytes as usize)?;
         }
@@ -195,7 +230,7 @@ impl Emit {
             self.vload(i, 1, 0, 0, 16)?;
         } else if i.op1_kind() == Op::Memory {
             self.vector_mem(i, size, false)?;
-            self.emit(0x4d40c1a0 | (size.ilog2() << 10));
+            self.access(0x4d40c1a0 | (size.ilog2() << 10));
         } else {
             self.vload(i, 1, 0, 0, 16)?;
             self.emit(0x4e000400 | ((size as u32) << 16));
@@ -216,6 +251,7 @@ impl Emit {
             return Err("vector encoding".into());
         }
         let m = i.mnemonic();
+        let cached = self.xmm_cache;
         match m {
             M::Movss | M::Movntss => return self.sse_move(i, 4),
             M::Movsd | M::Movntsd => return self.sse_move(i, 8),
@@ -535,12 +571,7 @@ impl Emit {
         if matches!(m, M::Cvtsd2ss | M::Cvtss2sd | M::Vcvtsd2ss | M::Vcvtss2sd) {
             let src = i.op_count() - 1;
             let double = matches!(m, M::Cvtss2sd | M::Vcvtss2sd);
-            if i.op_kind(src) == Op::Memory {
-                self.vector_mem(i, if double { 4 } else { 8 }, false)?;
-                self.emit(if double { 0xbd4001a0 } else { 0xfd4001a0 });
-            } else {
-                self.vload(i, src, 0, 0, 16)?;
-            }
+            self.scalar_source(i, src, 0, !double)?;
             self.emit(if double { 0x1e22c000 } else { 0x1e624000 });
             return self.conversion_store(i, double);
         }
@@ -632,7 +663,7 @@ impl Emit {
             M::Movntdqa | M::Vmovntdqa => {
                 self.checked_vector_mem(i, size, false, true)?;
                 for half in 0..size as u32 / 16 {
-                    self.emit(0x3dc001a0 | (half << 10));
+                    self.load_half(size, half, 0);
                     self.vstore(i, 0, half, size)?;
                 }
             }
@@ -642,7 +673,7 @@ impl Emit {
                 }
                 for half in 0..size as u32 / 16 {
                     if size == 32 && i.op1_kind() == Op::Memory {
-                        self.emit(0x3dc001a0 | (half << 10));
+                        self.load_half(size, half, 0);
                     } else {
                         self.vload(i, 1, 0, half, 8)?;
                     }
@@ -653,7 +684,7 @@ impl Emit {
             M::Phminposuw | M::Vphminposuw => {
                 if i.op1_kind() == Op::Memory {
                     self.checked_vector_mem(i, 16, false, i.encoding() == EncodingKind::Legacy)?;
-                    self.emit(0x3dc001a0);
+                    self.indexed(0x3ce06800);
                 } else {
                     self.vload(i, 1, 0, 0, 16)?;
                 }
@@ -717,7 +748,8 @@ impl Emit {
                     let last = i.op_count() - 1;
                     if i.op_kind(last) == Op::Memory {
                         self.vector_mem(i, 16, false)?;
-                        self.emit(0xf94001a5);
+                        self.indexed(0x3ce06801);
+                        self.emit(0x9e660025); // fmov x5, d1
                     } else {
                         self.get(A, reg(i.op_register(last))? * 2);
                     }
@@ -841,10 +873,14 @@ impl Emit {
             M::Cvtdq2ps | M::Vcvtdq2ps | M::Sqrtps | M::Vsqrtps => {
                 for half in 0..(size as u32 / 16) {
                     self.vload(i, 1, 0, half, size)?;
-                    self.emit(match m {
-                        M::Cvtdq2ps | M::Vcvtdq2ps => 0x4e21d800,
-                        _ => 0x6ea1f800,
-                    });
+                    if matches!(m, M::Cvtdq2ps | M::Vcvtdq2ps) {
+                        self.emit(0x4e21d800);
+                    } else {
+                        // Preserve each input sign, including x86 indefinite NaNs.
+                        self.emit(0x6f210402);
+                        self.emit(0x6ea1f800);
+                        self.emit(0x6f3f5440);
+                    }
                     self.vstore(i, 0, half, size)?
                 }
             }
@@ -869,9 +905,13 @@ impl Emit {
                 }
                 for half in 0..(size as u32 / 16) {
                     self.vload(i, 1, 0, half, size)?;
-                    self.emit(if reciprocal { 0x6ea1f801 } else { 0x6ee1f801 });
                     if reciprocal {
+                        self.emit(0x6ea1f801);
                         self.emit(0x6e21fc41);
+                    } else {
+                        self.emit(0x6f410402);
+                        self.emit(0x6ee1f801);
+                        self.emit(0x6f7f5441);
                     }
                     self.vstore(i, 1, half, size)?;
                 }
@@ -879,9 +919,8 @@ impl Emit {
             M::Rcpps | M::Vrcpps => {
                 for half in 0..(size as u32 / 16) {
                     self.vload(i, 1, 0, half, size)?;
-                    self.emit(0x4ea1d801);
-                    self.emit(0x4e20fc22);
-                    self.emit(0x6e22dc20);
+                    self.words
+                        .extend_from_slice(&reciprocal::estimate(0, 0, 1, 2));
                     self.vstore(i, 0, half, size)?
                 }
             }
@@ -938,14 +977,15 @@ impl Emit {
                     return Err("invalid streaming store".into());
                 }
                 self.address(i, true)?;
-                self.guard_range(size, true, true);
+                self.alignment(size);
                 self.wrote = true;
                 self.vload(i, 1, 0, 0, size)?;
                 if size == 32 {
                     self.vload(i, 1, 1, 1, size)?;
-                    self.emit(0xac0005a0);
+                    self.pointer();
+                    self.access(0xac0005a0);
                 } else {
-                    self.emit(0x3d8001a0)
+                    self.indexed(0x3ca06800)
                 }
             }
             M::Lddqu
@@ -958,12 +998,18 @@ impl Emit {
             | M::Vmovupd => {
                 if size == 32 && i.op0_kind() == Op::Memory {
                     self.vector_mem(i, size, true)?;
+                    // STP can commit the first Q register before faulting on
+                    // the second. Only a split page needs both write probes.
+                    let same_page = self.crosses_page(32);
+                    self.probe(32, true);
+                    self.words[same_page] =
+                        0x54000009 | (((self.words.len() - same_page) as u32) << 5);
                     self.vload(i, 1, 0, 0, size)?;
                     self.vload(i, 1, 1, 1, size)?;
-                    self.emit(0xad0005a0);
+                    self.access(0xad0005a0);
                 } else if size == 32 && i.op1_kind() == Op::Memory {
                     self.vector_mem(i, size, false)?;
-                    self.emit(0xad4005a0);
+                    self.access(0xad4005a0);
                     self.vstore(i, 0, 0, size)?;
                     self.vstore(i, 1, 1, size)?;
                 } else {
@@ -1079,6 +1125,27 @@ impl Emit {
                     M::Vandps | M::Andps | M::Vandpd | M::Andpd | M::Pand | M::Vpand => 0x4e211c02,
                     _ => return self.packed_sequence(i, size),
                 };
+                // Legacy register pairs consume and update the same XMM cache
+                // as MOVDQU. Still spill each result for a precise later fault.
+                // Only the ordinary V2 = op(V0,V1) encoding is interchangeable.
+                if size == 16
+                    && i.encoding() == EncodingKind::Legacy
+                    && i.op0_register().is_xmm()
+                    && i.op1_register().is_xmm()
+                    && opcode & 0x1f03ff == 0x10002
+                {
+                    if let Some((next, ..)) = &mut self.xmm_address
+                        && *next == i.ip()
+                    {
+                        *next = i.next_ip();
+                    }
+                    self.xmm_cache = cached;
+                    let lhs = self.xmm_read(i.op0_register(), 16)?;
+                    let rhs = self.xmm_read(i.op1_register(), 16)?;
+                    self.rr(opcode & !0x1f03ff, lhs, lhs, rhs);
+                    self.xmm_cache[i.op0_register().number()].zero_from = None;
+                    return self.vstore(i, lhs, 0, 16);
+                }
                 self.binary_sequence(i, size, &[opcode])?;
             }
         }

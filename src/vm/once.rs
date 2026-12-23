@@ -13,9 +13,6 @@ impl Vm<'_> {
             self.cpu.gpr[8],
             self.cpu.gpr[9],
         ];
-        if self.image.touches_code(frame, 64, self.cpu.watch_end) {
-            self.clear_links(profile::Flush::Import);
-        }
         self.image.put64(frame, ONCE_RETURN)?;
         self.image.put64(frame + 40, addr)?;
         self.image.put64(frame + 48, context)?;
@@ -43,13 +40,6 @@ impl Vm<'_> {
         } else {
             0
         };
-        if self.image.touches_code(addr, 8, self.cpu.watch_end)
-            || self
-                .image
-                .touches_code(self.image.teb + 0x68, 4, self.cpu.watch_end)
-        {
-            self.clear_links(profile::Flush::Import);
-        }
         let flags = if success { 0 } else { 4 };
         let complete = self
             .sys
@@ -179,6 +169,8 @@ mod tests {
             let retry = code.len() as u64;
             code.extend_from_slice(SAVE);
             let mut v = vm(&code);
+            // The assertions require the worker to enter the initializer first.
+            v.disable_parallel();
             v.image
                 .imports
                 .insert(IMPORTS + 16, "kernel32.dll!SwitchToThread".into());

@@ -2,6 +2,7 @@
 """Compare fixed-work guest thread timings on an ARM64 Mac with native pthreads."""
 
 import argparse
+import ctypes
 import os
 from pathlib import Path
 import platform
@@ -10,16 +11,17 @@ import re
 from statistics import median
 import subprocess
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKERS = (1, 2, 4)
 EXPECTED = 0x2e29249a
 
 
-def build(folder, n):
+def build(folder, n, *flags):
     native = folder / f"native{n}"
     guest = folder / f"guest{n}.exe"
-    common = ("-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", f"-DWORKERS={n}",
+    common = ("-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", f"-DWORKERS={n}", *flags,
               ROOT / "probes/thread-scaling.c")
     subprocess.run(["clang", *common, "-fno-vectorize", "-fno-slp-vectorize", "-pthread",
                     "-o", native], check=True)
@@ -30,15 +32,19 @@ def build(folder, n):
 
 def sample(command, n, env, expected=EXPECTED):
     result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=30, check=True)
-    values = re.findall(r"^returned (0x[0-9a-f]+)$", result.stdout, re.M)
-    times = re.findall(r"^elapsed_us=(\d+)\b", result.stdout, re.M)
+    return check(result.stdout, command, n, expected)
+
+
+def check(log, command, n, expected):
+    values = re.findall(r"^returned (0x[0-9a-f]+)$", log, re.M)
+    times = re.findall(r"^elapsed_us=(\d+)\b", log, re.M)
     if len(values) != 1 or int(values[0], 0) != expected or len(times) != 1 or int(times[0]) == 0:
-        raise ValueError(f"incorrect result for {command}: {result.stdout[-300:]}")
+        raise ValueError(f"incorrect result for {command}: {log[-300:]}")
     if len(command) == 2:
-        counters = re.findall(r"^threads=(\d+) switches=(\d+) active_tid=(\d+)$", result.stdout, re.M)
+        counters = re.findall(r"^threads=(\d+) switches=(\d+) active_tid=(\d+)$", log, re.M)
         if len(counters) != 1 or int(counters[0][0]) != n + 1 or counters[0][2] != "1":
             raise ValueError(f"unexpected thread completion for {command}")
-    return int(times[0]), result.stdout
+    return int(times[0]), log
 
 
 def work(log):
@@ -67,6 +73,87 @@ def serial_reference(command, n, env, expected=EXPECTED):
     return work(log)
 
 
+def core_sample(command, n, env, expected, cpu):
+    # proc_pid_rusage is unavailable after waitpid. Keep the final live
+    # snapshot, within one polling interval of exit under normal load.
+    times = (ctypes.c_uint64 * 2)()
+    start = time.monotonic()
+    with subprocess.Popen(command, env=env, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as child:
+        while True:
+            cpu(child.pid, times)
+            try:
+                log, err = child.communicate(timeout=0.002)
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() - start > 30:
+                    child.kill()
+                    raise
+    if child.returncode or not sum(times):
+        raise RuntimeError(f"failed sample or no core timings for {command}: {err[-500:]}")
+    duration, log = check(log, command, n, expected)
+    interval = duration
+    if len(command) == 2:
+        ticks = re.findall(r"worker_ns ([0-9a-f]{16})", err + log)
+        if len(ticks) != 1 or not 0 < int(ticks[0], 16) < (duration + 1) * 1000:
+            raise ValueError(f"invalid worker interval for {command}: {err[-500:]}")
+        interval = int(ticks[0], 16) / 1000
+    return duration, log, tuple(times), interval
+
+
+def eight(args, folder, env, rng):
+    workers = (1, 2, 4, 6, 8)
+    flags = ["-DBLACK_SCALE_EIGHT"]
+    if args.balanced:
+        flags.append("-DBLACK_SCALE_BALANCE")
+    started = time.monotonic()
+    programs = {n: build(folder, n, *flags) for n in workers}
+    dylib = folder / "cores.dylib"
+    subprocess.run(["clang", "-O2", "-Wall", "-Wextra", "-Werror", "-dynamiclib",
+                    ROOT / "tools/bench/cores.c", "-o", dylib], check=True)
+    cpu = ctypes.CDLL(str(dylib)).core_times
+    cpu.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint64)]
+    print(f"build_s={time.monotonic()-started:.3f} balanced={args.balanced}", flush=True)
+    # Only test builds count Tier 2 instructions. Verify full instruction
+    # counts outside the timer using the baseline translator, then require
+    # the same block count, imports, final PC and checksum at both tiers.
+    env = dict(env, BLACK_GUEST_DEBUG="1")
+    expected = 0x6705311a
+    serial = {}
+    baseline = dict(env, BLACK_TIER2="0")
+    for n, (_, guest) in programs.items():
+        cmd = [args.black.resolve(), guest]
+        serial[n] = serial_reference(cmd, n, baseline, expected)
+        _, log = sample(cmd, n, baseline, expected)
+        if work(log) != serial[n]:
+            raise ValueError(f"baseline work differs from serial with {n} workers: {work(log)} vs {serial[n]}")
+    print(f"samples={args.samples} warmups=2 checksum={expected:#x} iterations={256 << 19}", flush=True)
+    results = {name: {n: [] for n in workers} for name in ("black", "native")}
+    for i in range(-2, args.samples):
+        for n in rng.sample(workers, len(workers)):
+            native, guest = programs[n]
+            pair = [("black", [args.black.resolve(), guest]), ("native", [native])]
+            if i % 2:
+                pair.reverse()
+            for name, cmd in pair:
+                duration, log, cores, interval = core_sample(cmd, n, env, expected, cpu)
+                if name == "black":
+                    actual = work(log)
+                    if actual[:2] + actual[3:] != serial[n][:2] + serial[n][3:]:
+                        raise ValueError(f"work differs from serial with {n} workers: {actual} vs {serial[n]}")
+                if i >= 0:
+                    results[name][n].append((duration, *cores, interval))
+    for n in workers:
+        for name, rows in results.items():
+            speedup = median(a[0]/b[0] for a, b in zip(rows[1], rows[n], strict=True))
+            elapsed, fast, efficient, interval = map(median, zip(*rows[n], strict=True))
+            worker_speedup = median(a[3]/b[3] for a, b in zip(rows[1], rows[n], strict=True))
+            outside = median(row[0] - row[3] for row in rows[n])
+            print(f"{name} workers={n} median_us={elapsed:g} relative_to_one={speedup:.3f}x "
+                  f"worker_us={interval:.3f} worker_relative_to_one={worker_speedup:.3f}x "
+                  f"outside_worker_us={outside:.3f} process_user_p_ms={fast/1e6:.3f} process_user_e_ms={efficient/1e6:.3f}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--black", type=Path, default=ROOT / "target/mac/release/black")
@@ -74,7 +161,15 @@ def main():
     parser.add_argument("--samples", type=int, default=15)
     parser.add_argument("--require-parallel", action="store_true",
                         help="check serial equivalence, shared reads and simultaneous host CPU time")
+    parser.add_argument("--eight", action="store_true",
+                        help="check 256 fixed streams on 1, 2, 4, 6 and 8 workers with P/E CPU times")
+    parser.add_argument("--balanced", action="store_true",
+                        help="with --eight, claim the same streams dynamically")
     args = parser.parse_args()
+    if args.balanced and not args.eight:
+        parser.error("--balanced requires --eight")
+    if args.eight and (args.baseline or args.require_parallel):
+        parser.error("--eight is a separate fixed-work experiment with serial verification")
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         parser.error("requires an ARM64 Mac")
     if not 1 <= args.samples <= 101:
@@ -82,6 +177,8 @@ def main():
     rng = random.Random(215)
     env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
     with tempfile.TemporaryDirectory(prefix="black-threads-") as temp:
+        if args.eight:
+            return eight(args, Path(temp), env, rng)
         programs = {n: build(Path(temp), n) for n in WORKERS}
         names = ["native", "black"] + (["baseline"] if args.baseline else [])
         times = {name: {n: [] for n in WORKERS} for name in names}

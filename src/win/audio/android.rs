@@ -57,7 +57,7 @@ unsafe extern "C" fn render(
 unsafe extern "C" fn fail(_stream: Handle, user: *const c_void, _error: i32) {
     let ring = unsafe { &*user.cast::<Ring>() };
     ring.lost.store(true, Release);
-    ring.request.store(true, Release);
+    ring.request_buffer();
 }
 const FLOAT: i32 = 2;
 struct HandleOwner {

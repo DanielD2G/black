@@ -36,26 +36,49 @@ impl Samples {
         *state
     }
 
+    pub(in crate::vm) fn seed(&mut self) -> u64 {
+        Self::draw(&mut self.random)
+    }
+
+    pub(in crate::vm) fn interval(random: &mut u64) -> u64 {
+        1 + (Self::draw(random) >> 49)
+    }
+
     fn schedule(&mut self, now: u64) {
         // Vary the block budget independently of loop lengths and scheduler quanta.
-        self.next = now.saturating_add(1 + (Self::draw(&mut self.random) >> 49));
+        self.next = now.saturating_add(Self::interval(&mut self.random));
     }
 
     pub(in crate::vm) fn hit(&mut self, now: u64, tid: u32, pc: u64) {
         // An outer dispatch can resume with a deadline already sampled by a nested callback.
         if now >= self.next {
-            if self.sites.len() < MAX {
-                self.sites.push((tid, pc));
-            } else {
-                // Reservoir sampling keeps the end of long frames visible without moving deadlines.
-                self.dropped += 1;
-                let seen = (MAX + self.dropped) as u128;
-                let slot = ((Self::draw(&mut self.selection) as u128 * seen) >> 64) as usize;
-                if slot < MAX {
-                    self.sites[slot] = (tid, pc);
-                }
-            }
+            self.record(tid, pc);
             self.schedule(now);
+        }
+    }
+
+    pub(in crate::vm) fn collect(&mut self, now: u64, tid: u32, sites: &mut Vec<u64>) {
+        if !sites.is_empty() {
+            for pc in sites.drain(..) {
+                self.record(tid, pc);
+            }
+            if now >= self.next {
+                self.schedule(now);
+            }
+        }
+    }
+
+    fn record(&mut self, tid: u32, pc: u64) {
+        if self.sites.len() < MAX {
+            self.sites.push((tid, pc));
+        } else {
+            // Reservoir sampling keeps the end of long frames visible without moving deadlines.
+            self.dropped += 1;
+            let seen = (MAX + self.dropped) as u128;
+            let slot = ((Self::draw(&mut self.selection) as u128 * seen) >> 64) as usize;
+            if slot < MAX {
+                self.sites[slot] = (tid, pc);
+            }
         }
     }
 }
@@ -68,7 +91,7 @@ struct Hot {
     pc: u64,
 }
 
-fn routines(sites: &[(u32, u64)], resolve: impl Fn(u64) -> Option<u64>) -> Vec<Hot> {
+fn routines(sites: &[(u32, u64)], mut resolve: impl FnMut(u64) -> Option<u64>) -> Vec<Hot> {
     let mut totals = HashMap::<u64, Hot>::new();
     for block in sites.chunk_by(|a, b| a.1 == b.1) {
         let pc = block[0].1;
@@ -92,8 +115,13 @@ fn routines(sites: &[(u32, u64)], resolve: impl Fn(u64) -> Option<u64>) -> Vec<H
 
 impl Vm<'_> {
     pub(in crate::vm) fn sample_window(&mut self, api: u8, count: u64) {
+        self.perf_symbols();
+        self.close_calls(api, count);
         self.close_flushes(api, count);
         self.close_exits(api, count);
+        if !self.instrumented() {
+            return;
+        }
         if self.samples.next == u64::MAX {
             self.samples.schedule(self.blocks);
             return;
@@ -101,6 +129,7 @@ impl Vm<'_> {
         self.samples.sites.sort_unstable();
         let mut threads: Vec<_> = self.samples.sites.chunk_by(|a, b| a.0 == b.0).collect();
         threads.sort_unstable_by_key(|s| (std::cmp::Reverse(s.len()), s[0].0));
+        let mut resolve = self.sys.sampled_functions(&self.image);
         for thread in threads.into_iter().take(4) {
             let mut line = format!(
                 "compat pc{api} count={count} total={} dropped={} tid={} n={}",
@@ -109,10 +138,7 @@ impl Vm<'_> {
                 thread[0].0,
                 thread.len()
             );
-            for h in routines(thread, |pc| {
-                let (base, entry) = self.sys.lookup_function(&self.image, pc)?;
-                base.checked_add(self.image.read64(entry).ok()? as u32 as u64)
-            }) {
+            for h in routines(thread, &mut resolve) {
                 let Some((site, _)) = self.sys.module_site(&self.image, h.pc) else {
                     continue;
                 };
@@ -207,6 +233,7 @@ mod tests {
     fn profiling_preserves_dispatch_limit_and_guest_state() {
         let mut v = crate::tests::vm(&[0x48, 0xff, 0xc0, 0xeb, 0xfb]);
         v.limit = 123456;
+        v.sys.load = Some(Box::new(crate::win::load::Load::new()));
         v.sample_window(11, 1);
         assert_eq!(v.run().unwrap_err(), "dispatch limit");
         assert_eq!(v.blocks, v.limit);

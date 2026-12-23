@@ -1,13 +1,18 @@
 // Drive the production receiver with UNIX sockets and a deferred compositor on the Mac.
 #include "../android/frame_message.h"
+#include "../android/frame_pacing.h"
+#include "../android/shared_input.h"
 
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -15,6 +20,14 @@
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static BlackPad pad;
 static bool attached;
+static DisplayTiming timing{100000000, 8333333, 165};
+static int64_t monotonic_ns() { return timing.vsync + 1000; }
+static int share_input() { return open("/dev/null", O_RDONLY); }
+static int64_t signaled;
+static int64_t signal_time(int fd) {
+    assert(fcntl(fd, F_GETFD) >= 0);
+    return signaled;
+}
 static void log_line(const char *, ...) {}
 #define LOG log_line
 
@@ -31,6 +44,7 @@ struct ASurfaceControl {
     float x, y, sx, sy;
     int z;
     bool pressure;
+    float requested;
 };
 struct ASurfaceTransactionStats {
     ASurfaceControl *layer;
@@ -42,9 +56,11 @@ struct ASurfaceTransaction {
     AHardwareBuffer *buffer;
     void *context;
     void (*callback)(void *, ASurfaceTransactionStats *);
+    int64_t desired;
 };
 static std::vector<ASurfaceTransaction> pending;
 static AHardwareBuffer *incoming;
+static AHardwareBuffer_Desc extent;
 
 static int recv_packet(int fd, Message *msg, int *fence) {
     *fence = -1;
@@ -53,7 +69,7 @@ static int recv_packet(int fd, Message *msg, int *fence) {
     return n ? 0 : -EPIPE;
 }
 static int send_packet(int fd, const Message *msg, int fence) {
-    assert((msg->previous >= 0 && msg->type == COMPLETE) == (fence >= 0));
+    assert(((msg->previous >= 0 && msg->type == COMPLETE) || msg->type == INPUT_READY) == (fence >= 0));
     if (fence >= 0) assert(fcntl(fence, F_GETFD) != -1);
     assert(write(fd, msg, sizeof(*msg)) == sizeof(*msg));
     return 0;
@@ -63,7 +79,7 @@ static int AHardwareBuffer_recvHandleFromUnixSocket(int, AHardwareBuffer **p) {
     return 0;
 }
 static void AHardwareBuffer_describe(AHardwareBuffer *, AHardwareBuffer_Desc *d) {
-    *d = {4, 2, 1, 1, 256};
+    *d = extent;
 }
 static void AHardwareBuffer_release(AHardwareBuffer *b) { assert(++b->releases == 1); }
 static void ASurfaceControl_release(ASurfaceControl *l) { assert(++l->releases == 1); }
@@ -72,6 +88,16 @@ static int ASurfaceTransactionStats_getPreviousReleaseFenceFd(ASurfaceTransactio
     return s->fd;
 }
 static int64_t ASurfaceTransactionStats_getLatchTime(ASurfaceTransactionStats *s) { return s->time; }
+static int ASurfaceTransactionStats_getPresentFenceFd(ASurfaceTransactionStats *) {
+    return open("/dev/null", O_RDONLY);
+}
+enum { ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT = 0 };
+static void ASurfaceTransaction_setFrameRate(ASurfaceTransaction *, ASurfaceControl *l, float hz, int) {
+    l->requested = hz;
+}
+static void ASurfaceTransaction_setDesiredPresentTime(ASurfaceTransaction *t, int64_t time) {
+    t->desired = time;
+}
 static ASurfaceTransaction *ASurfaceTransaction_create() { return new ASurfaceTransaction{}; }
 static void ASurfaceTransaction_delete(ASurfaceTransaction *t) { delete t; }
 static void ASurfaceTransaction_reparent(ASurfaceTransaction *t, ASurfaceControl *l, void *parent) {
@@ -118,7 +144,7 @@ struct Producer {
     int peer, fd;
     Session *session;
 
-    Producer(unsigned marker, int w, int h) : buffers{{marker, 0}, {marker + 1, 0}} {
+    Producer(unsigned marker, int w, int h, bool local = false) : buffers{{marker, 0}, {marker + 1, 0}} {
         int pair[2];
         assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
         fd = pair[0];
@@ -129,19 +155,32 @@ struct Producer {
         session->fd = fd;
         session->refs = 1;
         incoming = buffers;
+        extent = {local ? 1920u : 4u, local ? 1080u : 2u, 1, 1, 256};
+        if (local) {
+            Message m = {INPUT_REQUEST, 0, -1, 1, {}};
+            assert(write(peer, &m, sizeof(m)) == sizeof(m));
+        }
         for (uint8_t type : {REGISTER, PRESENT}) {
             for (uint8_t i = 0; i < 2; ++i) {
                 Message m = {type, i, -1, 0, {}};
+                if (local && type == PRESENT)
+                    m = black_present_message(i, i ? 0 : 2, i ? 0x200 : 0);
                 assert(write(peer, &m, sizeof(m)) == sizeof(m));
             }
         }
         assert(!shutdown(peer, SHUT_WR));
-        assert(frames(session, w, h));
+        int starts = 0;
+        assert(frames(session, w, h, [&](bool shared) {
+            assert(shared == local);
+            ++starts;
+        }));
+        assert(starts == 1);
         assert(pop(CONNECTED, 0).connected == 0);
+        if (local) pop(INPUT_READY, 0);
         pop(REGISTERED, 0);
         pop(REGISTERED, 1);
         assert(layer.pixels == std::vector<unsigned>({marker, marker + 1}));
-        assert(layer.z == 1 && layer.pressure);
+        assert(layer.z == 1 && layer.pressure == !local);
     }
     Message pop(int type, int slot) {
         Message m;
@@ -169,7 +208,105 @@ static void finish(unsigned i, int fence) {
     t.callback(t.context, &stats);
 }
 
+static void shared_input() {
+    static_assert(sizeof(Message) == 16 && sizeof(BlackPad) == 12);
+    auto *input = static_cast<BlackInput *>(mmap(nullptr, sizeof(BlackInput),
+        PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0));
+    assert(input != MAP_FAILED);
+    BlackPad expected = {0x3000, -123, 987, 340, -1234, 23, 250};
+    input->generation = UINT32_MAX;
+    black_input_write(input, 1, &expected);
+    assert(input->generation == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        assert(!mprotect(input, sizeof(*input), PROT_READ));
+        BlackPad value;
+        for (int i = 0; i < 250000; ++i) {
+            BlackPad want = black_input_read(input, &value) ? expected : BlackPad{};
+            assert(!memcmp(&value, &want, sizeof(value)));
+        }
+        _exit(0);
+    }
+    for (int i = 0; i < 250000; ++i)
+        black_input_write(input, i & 1, &expected);
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    BlackPad value;
+    assert(black_input_read(input, &value) && !memcmp(&value, &expected, sizeof(value)));
+    black_input_write(input, 0, nullptr);
+    assert(!black_input_read(input, &value) && !value.buttons && !value.lx && !value.rt);
+    assert(!munmap(input, sizeof(*input)));
+}
+
+static void local_frames() {
+    Producer local(0x44, 3040, 1904, true);
+    assert(local.layer.sx == local.layer.sy && std::abs(local.layer.sx * 1920 - 3040) < .001);
+    assert(std::abs(local.layer.sy * 1080 - 1710) < .001);
+    assert(std::abs(local.layer.x) < .001 && std::abs(local.layer.y - 97) < .001);
+    assert(local.layer.requested == 165 && pending.front().desired == timing.vsync + timing.period);
+    assert(!pending.back().desired && local.session->pacing.mode == PresentMode::Immediate);
+    signaled = 0;
+    finish(0, -1);
+    auto first = local.pop(COMPLETE, 0);
+    assert(!first.connected && !first.pad.buttons);
+    signaled = 9876543210;
+    finish(1, open("/dev/null", O_RDONLY));
+    auto second = local.pop(COMPLETE, 1);
+    int64_t ns;
+    memcpy(&ns, &second.pad, sizeof(ns));
+    assert(ns == signaled);
+    assert(local.session->fences.sample(-1) == -1); // duplicate signal
+    assert(local.session->fences.sample(-1) == -2); // unavailable
+    local.retire();
+    pending.clear();
+    Producer reordered(0x60, 1920, 1080, true);
+    finish(1, open("/dev/null", O_RDONLY));
+    Message early;
+    assert(recv(reordered.peer, &early, sizeof(early), MSG_DONTWAIT) < 0 && errno == EAGAIN);
+    finish(0, -1);
+    assert(reordered.pop(COMPLETE, 0).previous == -1);
+    assert(reordered.pop(COMPLETE, 1).previous == 0);
+    reordered.retire();
+    pending.clear();
+
+    assert(black_target_fps(nullptr) == 0 && black_target_fps("0") == 0);
+    assert(black_target_fps("24") == 24 && black_target_fps("240") == 240);
+    assert(black_target_fps("241") == 0 && black_target_fps("120hz") == 0);
+    FramePacing adaptive{};
+    adaptive.mode = PresentMode::Relaxed;
+    DisplayTiming panel{100000000, 6060606, 165};
+    int64_t start = adaptive.schedule(1, panel, panel.vsync, 120);
+    int64_t last = start;
+    for (int i = 1; i <= 120; ++i) {
+        int64_t now = start + i * 8333333LL - 1000000;
+        panel.vsync = now - now % panel.period;
+        last = adaptive.schedule(1, panel, now, 120);
+    }
+    assert(std::abs(last - start - 1000000000LL) < 100);
+    panel.vsync = last + 20000000;
+    assert(!adaptive.schedule(1, panel, panel.vsync, 120));
+    adaptive.mode = PresentMode::Immediate;
+    assert(!adaptive.schedule(0, panel, panel.vsync, 120));
+
+    FramePacing p{};
+    p.mode = FramePacing::policy(0, 0);
+    assert(p.mode == PresentMode::Mailbox);
+    int64_t mailbox = p.schedule(0, timing, monotonic_ns());
+    assert(mailbox == p.schedule(0, timing, monotonic_ns() + 500));
+    p.mode = FramePacing::policy(2, 0);
+    assert(p.mode == PresentMode::Fifo);
+    int64_t t = p.schedule(2, timing, monotonic_ns());
+    assert(p.schedule(2, timing, monotonic_ns()) == t + 2 * timing.period);
+    p.mode = FramePacing::policy(1, 0);
+    assert(p.mode == PresentMode::Relaxed);
+    assert(!p.schedule(1, timing, monotonic_ns() + 5 * timing.period));
+    assert(!p.schedule(1, timing, monotonic_ns() + 20 * timing.period));
+}
+
 int main() {
+    shared_input();
+    local_frames();
     for (unsigned cycle = 0; cycle < 64; ++cycle) {
         pending.clear();
         Producer old(0xa0, 8, 6);

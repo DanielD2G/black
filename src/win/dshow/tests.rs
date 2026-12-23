@@ -36,7 +36,10 @@ fn query(g: &mut Guest, object: u64, iid: Guid) -> u64 {
 fn open(g: &mut Guest, graph: u64) {
     let p = g.p + 1024;
     g.text(p, r"C:\clip.AVI");
-    g.sys.files.files.insert(r"c:\clip.avi".into(), make_avi());
+    g.sys
+        .files
+        .files
+        .insert(r"c:\clip.avi".into(), make_avi().into());
     assert_eq!(g.method(graph, 13, &[p, 0]), 0);
 }
 
@@ -210,7 +213,7 @@ fn invalid_files_and_network_paths_do_not_commit_a_graph() {
     g.sys
         .files
         .files
-        .insert(r"c:\bad.avi".into(), b"RIFF".to_vec());
+        .insert(r"c:\bad.avi".into(), b"RIFF".to_vec().into());
     assert_eq!(g.method(graph, 13, &[p, p]), INVALID);
     assert_eq!(g.method(graph, 13, &[p, 0]), BAD_FILE);
     g.text(p, "http://example.invalid/m.avi");

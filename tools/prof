@@ -1,0 +1,876 @@
+#!/usr/bin/env python3
+"""Black profiler: record a run, then read everything Black did.
+
+  tools/prof record [--label L] [--hz N] [--gpu] EXE [ARGS...]      run on the Mac
+  tools/prof record --legion SERIAL GAME [legion-cycle args...]      run on the Legion
+  tools/prof report [RUN|LOG|PERF] [--json] [--top N]                summarize (default: latest)
+  tools/prof diff BASE NEW [--json]                                  compare two runs
+  tools/prof focus RUN PATTERN                                       callers and callees
+  tools/prof list                                                    recorded runs
+
+A run lives in .local/prof/<id>/ with black.perf (host samples), run.log
+(Black's own counters) and the outputs: summary.md (read this first),
+summary.json (schema black-prof/1), stacks.folded (speedscope, inferno,
+flamegraph.pl) and trace.json (ui.perfetto.dev or chrome://tracing).
+Any log that contains `perf saved PATH`, such as a legion-cycle log or a
+pass.sh run with BLACK_PERF=1, can be passed to report directly.
+"""
+
+import argparse
+import bisect
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+from collections import Counter, defaultdict
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNS = ROOT / ".local" / "prof"
+SCHEMA = "black-prof/1"
+NDK = Path(os.environ.get("ANDROID_HOME", Path.home() / "Library/Android/sdk")) / "ndk"
+
+
+# ---------------------------------------------------------------- parsing
+
+
+def parse_perf(path):
+    head, stacks, windows, native, guest, threads, end, cost = {}, {}, [], {}, {}, {}, None, {}
+    with open(path, errors="replace") as f:
+        for line in f:
+            tag, _, rest = line.rstrip("\n").partition(" ")
+            if tag == "S":
+                p = rest.split()
+                stacks[int(p[0])] = (int(p[1]), int(p[2]), int(p[3]), int(p[4], 16),
+                                     int(p[5], 16), int(p[6], 16), [int(x, 16) for x in p[7:]])
+            elif tag == "W":
+                p = rest.split()
+                counts = {}
+                for item in p[6:]:
+                    k, _, n = item.partition(":")
+                    counts[int(k)] = int(n)
+                windows.append({"start": int(p[0], 16), "end": int(p[1], 16), "user_us": int(p[2]),
+                                "sys_us": int(p[3]), "samples": int(p[4]), "dropped": int(p[5]),
+                                "counts": counts})
+            elif tag == "N":
+                p = rest.split(" ", 2)
+                native[int(p[0], 16)] = (p[1], p[2] if len(p) > 2 else "?")
+            elif tag == "G":
+                p = rest.split()
+                guest[int(p[0], 16)] = (p[1], p[2] if len(p) > 2 else "?")
+            elif tag == "T":
+                tid, _, name = rest.partition(" ")
+                threads[int(tid)] = name
+            elif tag == "C":
+                cost = {k: int(v) for k, v in (x.split("=") for x in rest.split()[1:])}
+            elif tag == "E":
+                end = rest
+            elif tag == "black-perf":
+                for item in rest.split()[1:]:
+                    k, _, v = item.partition("=")
+                    head[k] = v.replace("%20", " ")
+    return {"head": head, "stacks": stacks, "windows": windows, "native": native,
+            "guest": guest, "threads": threads, "end": end, "cost": cost}
+
+
+def numbers(text):
+    return {k: int(v) for k, v in re.findall(r"\b(\w+)=(-?\d+)\b", text)}
+
+
+def parse_log(path):
+    """Black's counter lines: frame windows, present intervals, GPU time."""
+    log = {"frames": [], "pacing": [], "gpu": [], "passes": defaultdict(list), "lines": 0,
+           "ready_ms": None, "elapsed_us": None, "perf": None, "profile": [], "api": None,
+           "thread_cpu": Counter(), "stopped": None}
+    if not path:
+        return log
+    with open(path, errors="replace") as f:
+        for line in f:
+            log["lines"] += 1
+            if line.startswith(("compat frame12 ", "compat frame11 ")):
+                log["api"] = line[12:14]
+                log["frames"].append(numbers(line))
+            elif line.startswith(("compat pacing12 ", "compat pacing11 ")):
+                m = re.search(r"us=\[([^\]]*)\]", line)
+                if m and m.group(1).strip():
+                    log["pacing"].extend(int(x) for x in m.group(1).split(","))
+            elif line.startswith("compat gpu_time "):
+                n = numbers(line)
+                if n.get("valid") == 1:
+                    log["gpu"].append(n)
+            elif line.startswith("compat gpu_pass "):
+                n = numbers(line)
+                if n.get("valid") == 1:
+                    log["passes"][n["pass"]].append(n["gpu_ns"])
+            elif line.startswith(("compat cpu_ns12 ", "compat cpu_ns11 ")):
+                for k, v in numbers(line).items():
+                    if k.startswith("t") and k[1:].isdigit():
+                        log["thread_cpu"][int(k[1:])] += v
+            elif line.startswith("ready_ms="):
+                log["ready_ms"] = float(line.split()[0].split("=")[1])
+            elif line.startswith("elapsed_us="):
+                log["elapsed_us"] = numbers(line).get("elapsed_us")
+            elif line.startswith("perf saved "):
+                log["perf"] = line.split()[2]
+            elif line.startswith("profile "):
+                log["profile"].append(line.strip())
+            elif line.startswith("stopped:"):
+                log["stopped"] = line.strip()
+    return log
+
+
+# ------------------------------------------------------------- symbolize
+
+
+def symbolizer():
+    found = shutil.which("llvm-symbolizer")
+    if found:
+        return found
+    for ndk in sorted(NDK.glob("*"), reverse=True):
+        for tool in ndk.glob("toolchains/llvm/prebuilt/*/bin/llvm-symbolizer"):
+            return str(tool)
+    return None
+
+
+def find_binary(head, override=None):
+    exe = Path(head.get("exe", ""))
+    size = int(head.get("exe_size", "0") or 0)
+    candidates = [Path(override)] if override else []
+    candidates.append(exe)
+    candidates += [ROOT / "target/lab/aarch64-linux-android/release/black",
+                   ROOT / "target/aarch64-linux-android/release/black",
+                   ROOT / "target/mac/release/black", ROOT / "target/mac-lab/release/black"]
+    candidates += sorted((ROOT / ".local/stage").glob("*/black"), key=lambda p: -p.stat().st_mtime)
+    for path in candidates:
+        try:
+            if path.is_file() and (override or not size or path.stat().st_size == size):
+                return path
+        except OSError:
+            pass
+    return None
+
+
+def symbolize(binary, offsets):
+    """Map offsets in Black's binary to (function, file) with llvm-symbolizer."""
+    tool = symbolizer()
+    if not tool or not binary or not offsets:
+        return {}
+    with open(binary, "rb") as f:
+        magic = f.read(4)
+    bias = 0x100000000 if magic in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf") else 0
+    order = sorted(offsets)
+    text = "".join(f"0x{o - 1 + bias:x}\n" for o in order)
+    try:
+        out = subprocess.run([tool, f"--obj={binary}", "--no-inlines", "--demangle"], input=text,
+                             capture_output=True, text=True, timeout=300).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    blocks = [b.split("\n") for b in out.strip("\n").split("\n\n")]
+    result = {}
+    for offset, block in zip(order, blocks):
+        name = block[0] if block and block[0] not in ("??", "") else None
+        where = block[1] if len(block) > 1 else ""
+        if name:
+            result[offset] = (clean(name), where.rsplit(":", 2)[0] if where and not where.startswith("??") else "")
+    return result
+
+
+def clean(name):
+    name = re.sub(r"::h[0-9a-f]{16}$", "", name)
+    name = re.sub(r"\[[0-9a-f]{16}\]", "", name)
+    return re.sub(r"\.llvm\.\d+|\(\.llvm\.\d+\)", "", name)
+
+
+# ------------------------------------------------------------------ model
+
+
+DRIVER = re.compile(r"vulkan|adreno|gsl|llvm-qgl|MoltenVK|libGLES|libEGL|libdrm|AGX|Metal|IOGPU|IOSurface|IOKit")
+SYSTEM = re.compile(r"^(libc\.so|libm\.so|libdl|linker|libsystem_|libdyld|libc\+\+|libpthread|libobjc|"
+                    r"CoreFoundation|libz|libutils|libbinder|libandroid)")
+
+
+# Thread entry frames carry no information in an inclusive table.
+ROOTS = re.compile(r"^(start|main|_start|thread_start|_pthread_start|__pthread_start|__start_thread|black::main|"
+                   r"black::run|std::rt::|std::sys::backtrace::__rust_begin|std::sys::pal::.*thread.*::new::thread_start|"
+                   r"<std::thread::|core::ops::function::FnOnce::call_once|black::jit2::aot::progress::measure_guest|"
+                   r"__libc_start_main|__libc_init|\[unknown\]|<black::vm::Vm>::run$)")
+
+
+def black_layer(func, file):
+    f = func or ""
+    if re.match(r"<?black::(jit2|arm|tso)\b", f):
+        return "black: translator compile"
+    if re.match(r"<?black::(vm|native)\b", f):
+        return "black: dispatcher/runtime"
+    if re.match(r"<?black::(win::(d3d1[12]|dxgi|vkguest|wgl|d3d9|ddraw)|dxil|dxil_spirv|shader_cache)\b", f) \
+            or re.search(r"(native|android)/[^/]+\.(c|h|cpp)$", file or ""):
+        return "black: graphics (D3D->Vulkan)"
+    if re.match(r"<?black::win\b", f):
+        return "black: Windows API"
+    if re.match(r"<?black::pe\b", f):
+        return "black: loader"
+    if re.match(r"<?(core|alloc|std|hashbrown)::", f) or f.startswith(("__rust", "<alloc", "<core", "<std")):
+        return "black: Rust runtime"
+    if "::" not in f and not f.startswith("<"):
+        # C from native/ and android/ (graphics, presentation, input).
+        return "black: native C (graphics)"
+    return "black: other"
+
+
+class Model:
+    def __init__(self, perf, binary, after=None, before=None):
+        self.perf = perf
+        head = perf["head"]
+        self.freq = int(head.get("freq", "1") or 1)
+        self.t0 = int(head.get("start", "0"), 16) if head.get("start") else (
+            perf["windows"][0]["start"] if perf["windows"] else 0)
+        self.black = Path(head.get("exe", "black")).name.replace(" ", "_")
+        self.binary = binary
+        sel = []
+        for w in perf["windows"]:
+            a = (w["start"] - self.t0) / self.freq
+            b = (w["end"] - self.t0) / self.freq
+            if after is not None and b <= after:
+                continue
+            if before is not None and a >= before:
+                continue
+            sel.append(w)
+        self.windows = sel
+        offsets = set()
+        for pc, (modoff, _) in perf["native"].items():
+            mod, _, off = modoff.rpartition("+")
+            if mod == self.black and off.startswith("0x"):
+                offsets.add(int(off, 16))
+        self.symbols = symbolize(binary, offsets)
+        self.cache = {}
+
+    def frame(self, pc):
+        """(module, function, file) for a native address."""
+        hit = self.cache.get(pc)
+        if hit:
+            return hit
+        modoff, sym = self.perf["native"].get(pc, ("?", "?"))
+        mod, _, off = modoff.rpartition("+")
+        mod = mod or "?"
+        func, file = None, ""
+        if mod == self.black and off.startswith("0x"):
+            func, file = self.symbols.get(int(off, 16), (None, ""))
+        if not func:
+            if sym != "?":
+                func = clean(re.sub(r"\+0x[0-9a-f]+$", "", sym))
+            else:
+                func = f"{mod}+{off}" if mod != "?" else "[unknown]"
+        hit = (mod, func, file)
+        self.cache[pc] = hit
+        return hit
+
+    def layer(self, mod, func, file):
+        if mod == self.black:
+            return black_layer(func, file)
+        if DRIVER.search(mod):
+            return "gpu driver"
+        if SYSTEM.match(mod):
+            return "libc/system"
+        return "other: " + mod
+
+    def overhead(self):
+        """The profiler's own cost over the whole run, as measured by Black."""
+        c = self.perf["cost"]
+        if not c:
+            return None
+        handler_ms = c.get("handler_ticks", 0) / self.freq * 1000
+        writer_ms = c.get("writer_us", 0) / 1000
+        cpu_ms = sum(w["user_us"] + w["sys_us"] for w in self.perf["windows"]) / 1000
+        return {"handler_ms": round(handler_ms, 1), "writer_ms": round(writer_ms, 1),
+                "pct_of_cpu": round(100 * (handler_ms + writer_ms) / cpu_ms, 3) if cpu_ms else None,
+                "handler_us_per_sample": round(1000 * handler_ms / max(1, sum(
+                    w["samples"] for w in self.perf["windows"])), 2)}
+
+    def samples(self):
+        """Yield (weight_ms, stack tuple) for every sample in the selected windows."""
+        stacks = self.perf["stacks"]
+        for w in self.windows:
+            cpu_ms = (w["user_us"] + w["sys_us"]) / 1000
+            per = cpu_ms / w["samples"] if w["samples"] else 0
+            for sid, n in w["counts"].items():
+                yield sid, n, per * n
+
+    def analyze(self, top):
+        stacks = self.perf["stacks"]
+        guest_names = self.perf["guest"]
+        layer_self, layer_owner = Counter(), Counter()
+        thread_n, thread_ms, thread_g = Counter(), Counter(), defaultdict(Counter)
+        guest_fn, guest_tier, guest_blocks = Counter(), defaultdict(Counter), defaultdict(Counter)
+        host_self, host_total, host_mod = Counter(), Counter(), {}
+        folded = Counter()
+        total, total_ms = 0, 0.0
+        tname = self.perf["threads"]
+        for sid, n, ms in self.samples():
+            tid, gtid, kind, gip, pc, lr, frames = stacks[sid]
+            total += n
+            total_ms += ms
+            thread_n[tid] += n
+            thread_ms[tid] += ms
+            if gtid:
+                thread_g[tid][gtid] += n
+            root = f"{tname.get(tid, 'thread')}-{tid}" + (f" (guest {gtid})" if gtid else "")
+            if kind:
+                site, fn = guest_names.get(gip, (f"guest+{gip:#x}", "?"))
+                fn = fn if fn != "?" else site
+                lay = f"guest: tier {kind}"
+                layer_self[lay] += n
+                layer_owner["guest code"] += n
+                guest_fn[fn] += n
+                guest_tier[fn][kind] += n
+                guest_blocks[fn][site] += n
+                folded[f"{root};[guest];{fn}"] += n
+                continue
+            chain = [self.frame(pc)]
+            if lr:
+                caller = self.frame(lr)
+                first = self.frame(frames[0]) if frames else None
+                if caller[1] != chain[0][1] and (first is None or caller[1] != first[1]):
+                    chain.append(caller)
+            chain += [self.frame(f) for f in frames]
+            mod, func, file = chain[0]
+            layer_self[self.layer(mod, func, file)] += n
+            owner = next((self.layer(*c) for c in chain if c[0] == self.black), None)
+            layer_owner[owner or self.layer(mod, func, file)] += n
+            key = func
+            host_self[key] += n
+            host_mod[key] = mod
+            for name in {c[1] for c in chain}:
+                host_total[name] += n
+                host_mod.setdefault(name, next(c[0] for c in chain if c[1] == name))
+            folded[";".join([root] + [c[1] for c in reversed(chain)])] += n
+        wall = sum((w["end"] - w["start"]) for w in self.windows) / self.freq
+        user = sum(w["user_us"] for w in self.windows) / 1e6
+        sys_ = sum(w["sys_us"] for w in self.windows) / 1e6
+        dropped = sum(w["dropped"] for w in self.windows)
+
+        def pct(n):
+            return round(100 * n / total, 2) if total else 0.0
+
+        def ms(n):
+            return round(total_ms * n / total, 1) if total else 0.0
+
+        def table(counter, limit, extra=None):
+            rows = []
+            for name, n in counter.most_common(limit):
+                row = {"name": name, "self_pct": pct(n), "self_ms": ms(n), "samples": n}
+                if extra:
+                    row.update(extra(name))
+                rows.append(row)
+            return rows, max(0, len(counter) - limit)
+
+        threads = []
+        for tid, n in thread_n.most_common(top):
+            g = thread_g[tid].most_common(1)
+            threads.append({"tid": tid, "name": tname.get(tid, ""), "guest_tid": g[0][0] if g else 0,
+                            "cpu_pct": pct(n), "cpu_ms": round(thread_ms[tid], 1), "samples": n})
+        guest_rows, guest_cut = table(guest_fn, top, lambda f: {
+            "tier2_pct": round(100 * guest_tier[f][2] / max(1, sum(guest_tier[f].values())), 1),
+            "hot_block": guest_blocks[f].most_common(1)[0][0]})
+        host_rows, host_cut = table(host_self, top, lambda f: {
+            "module": host_mod.get(f, "?"), "total_pct": pct(host_total[f])})
+        inclusive = [{"name": f, "module": host_mod.get(f, "?"), "total_pct": pct(n), "self_pct": pct(host_self[f])}
+                     for f, n in host_total.most_common() if not ROOTS.search(f)][:top]
+        return {
+            "sampler": {"samples": total, "windows": len(self.windows), "wall_s": round(wall, 2),
+                        "cpu_s": round(user + sys_, 2), "user_s": round(user, 2), "sys_s": round(sys_, 2),
+                        "cores_busy": round((user + sys_) / wall, 2) if wall else 0,
+                        "rate_hz": round(total / (user + sys_), 1) if user + sys_ else 0,
+                        "dropped": dropped, "hz": int(self.perf["head"].get("hz", 0) or 0),
+                        "overhead": self.overhead(),
+                        "clean_end": self.perf["end"] is not None},
+            "layers": [{"name": k, "self_pct": pct(v), "self_ms": ms(v)} for k, v in layer_self.most_common()],
+            "owners": [{"name": k, "pct": pct(v), "ms": ms(v)} for k, v in layer_owner.most_common()],
+            "threads": threads,
+            "guest_functions": guest_rows,
+            "host_functions": host_rows,
+            "host_inclusive": inclusive,
+            "truncated": {"guest_functions": guest_cut, "host_functions": host_cut,
+                          "threads": max(0, len(thread_n) - top)},
+            "_folded": folded,
+        }
+
+
+# ----------------------------------------------------------------- frames
+
+
+def pctl(values, q):
+    if not values:
+        return None
+    s = sorted(values)
+    k = (len(s) - 1) * q
+    lo, hi = math.floor(k), math.ceil(k)
+    return s[lo] + (s[hi] - s[lo]) * (k - lo)
+
+
+def ci95(values):
+    if len(values) < 2:
+        return None
+    return 1.96 * statistics.stdev(values) / math.sqrt(len(values))
+
+
+def frames_summary(log, min_draws=0):
+    rows = [r for r in log["frames"] if r.get("n") and r.get("wall_us")]
+    kept = [r for r in rows if r.get("draws", 0) / r["n"] >= min_draws] if min_draws else rows
+    if not kept:
+        return None
+    n = sum(r["n"] for r in kept)
+    wall = sum(r["wall_us"] for r in kept)
+    fps_w = [r["n"] / (r["wall_us"] / 1e6) for r in kept if r["n"] >= 30]
+
+    def per(key):
+        if not any(key in r for r in kept):
+            return None
+        return round(sum(r.get(key, 0) for r in kept) / n / 1000, 3)
+
+    out = {"api": f"D3D{log['api']}" if log["api"] else None, "windows": len(kept), "skipped_windows": len(rows) - len(kept),
+           "frames": n, "seconds": round(wall / 1e6, 2), "fps": round(n / (wall / 1e6), 1),
+           "fps_ci95": round(ci95(fps_w), 1) if ci95(fps_w) is not None else None,
+           "frame_ms_mean": round(wall / n / 1000, 3),
+           "per_frame_ms": {k: per(k + "_us") for k in ("cpu", "record", "execute", "execute_cpu", "publish", "jit")},
+           "draws_per_frame": round(sum(r.get("draws", 0) for r in kept) / n, 1),
+           "compiled_blocks": sum(r.get("compiled", 0) for r in kept)}
+    if log["pacing"]:
+        p = [u / 1000 for u in log["pacing"]]
+        out["present_ms"] = {"p50": round(pctl(p, .5), 3), "p95": round(pctl(p, .95), 3),
+                             "p99": round(pctl(p, .99), 3), "max": round(max(p), 3), "n": len(p),
+                             "over_33ms": sum(x > 33.4 for x in p)}
+    return out
+
+
+def gpu_summary(log, top):
+    if not log["gpu"]:
+        return None
+    g = [r["gpu_ns"] / 1e6 for r in log["gpu"]]
+    passes = []
+    for k, v in log["passes"].items():
+        passes.append({"pass": k, "median_ms": round(statistics.median(v) / 1e6, 3), "frames": len(v)})
+    passes.sort(key=lambda r: -r["median_ms"])
+    return {"frames": len(g), "gpu_ms": {"p50": round(pctl(g, .5), 3), "p95": round(pctl(g, .95), 3),
+                                         "max": round(max(g), 3)},
+            "passes": passes[:top], "passes_total": len(passes)}
+
+
+# ----------------------------------------------------------------- output
+
+
+def resolve_run(arg):
+    """A run directory, a black.perf, or a log that names one."""
+    if arg is None:
+        runs = sorted(p for p in RUNS.glob("*") if (p / "black.perf").exists())
+        if not runs:
+            sys.exit("no runs in .local/prof; pass a run, a log or a black.perf")
+        return runs[-1], runs[-1] / "black.perf", runs[-1] / "run.log"
+    path = Path(arg)
+    if not path.exists() and (RUNS / arg).exists():
+        path = RUNS / arg
+    if path.is_dir():
+        return path, path / "black.perf", path / "run.log" if (path / "run.log").exists() else None
+    with open(path, "rb") as f:
+        is_perf = f.read(11) == b"black-perf "
+    if is_perf:
+        return path.parent, path, None
+    log = parse_log(path)
+    if not log["perf"]:
+        sys.exit(f"{path}: no 'perf saved' line; was the run made with BLACK_PERF=1?")
+    run = RUNS / path.stem
+    run.mkdir(parents=True, exist_ok=True)
+    for name, src in (("black.perf", ROOT / log["perf"]), ("run.log", path)):
+        dst = run / name
+        if not dst.exists():
+            shutil.copyfile(src, dst)
+    return run, run / "black.perf", run / "run.log"
+
+
+def build(run, perf_path, log_path, args):
+    perf = parse_perf(perf_path)
+    binary = find_binary(perf["head"], args.binary)
+    model = Model(perf, binary, args.after, args.before)
+    result = model.analyze(args.top)
+    folded = result.pop("_folded")
+    log = parse_log(log_path)
+    meta = {}
+    if (run / "meta.json").exists():
+        meta = json.loads((run / "meta.json").read_text())
+    notes = []
+    if not binary:
+        notes.append("Black binary not found locally: native frames show module+offset only (use --binary).")
+    if result["sampler"]["dropped"]:
+        notes.append(f"{result['sampler']['dropped']} samples dropped (ring full).")
+    if not result["sampler"]["clean_end"]:
+        notes.append("No end record: the process was killed; the last window may be missing.")
+    notes.append("Samples cover CPU time only. Waiting (GPU, vsync, locks) appears in frames/gpu, not in functions.")
+    summary = {
+        "schema": SCHEMA,
+        "run": {"id": run.name, "os": perf["head"].get("os"), "binary": str(binary) if binary else None,
+                "label": meta.get("label"), "commit": meta.get("commit"), "command": meta.get("command"),
+                "window_s": [args.after, args.before]},
+        "startup": {"ready_ms": log["ready_ms"], "elapsed_ms": log["elapsed_us"] / 1000 if log["elapsed_us"] else None},
+        "frames": frames_summary(log, args.min_draws),
+        "gpu": gpu_summary(log, 12),
+        **result,
+        "translator_counters": log["profile"][:8],
+        "stopped": log["stopped"],
+        "notes": notes,
+    }
+    write_outputs(run, summary, folded, model, log)
+    return summary
+
+
+def write_outputs(run, summary, folded, model, log):
+    (run / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
+    with open(run / "stacks.folded", "w") as f:
+        for stack, n in folded.most_common():
+            f.write(f"{stack.replace(' ', '_')} {n}\n")
+    events = [{"ph": "M", "pid": 1, "name": "process_name", "args": {"name": "Black CPU (sampler)"}},
+              {"ph": "M", "pid": 2, "name": "process_name", "args": {"name": "Black frames (from first present)"}}]
+    stacks = model.perf["stacks"]
+    for w in model.windows:
+        ts = (w["start"] - model.t0) / model.freq * 1e6
+        dur = max(1e-6, (w["end"] - w["start"]) / model.freq)
+        cpu = (w["user_us"] + w["sys_us"]) / 1000
+        by_kind, by_thread = Counter(), Counter()
+        for sid, n in w["counts"].items():
+            tid, _, kind, *_ = stacks[sid]
+            by_kind["guest" if kind else "host"] += n
+            by_thread[f"{model.perf['threads'].get(tid, 't')}-{tid}"] += n
+        total = max(1, w["samples"])
+        events.append({"ph": "C", "pid": 1, "ts": ts, "name": "CPU ms per s",
+                       "args": {k: round(cpu * v / total / dur, 2) for k, v in by_kind.items()}})
+        events.append({"ph": "C", "pid": 1, "ts": ts, "name": "CPU ms per s by thread",
+                       "args": {k: round(cpu * v / total / dur, 2) for k, v in by_thread.most_common(8)}})
+    t = 0.0
+    for r in log["frames"]:
+        if not r.get("n") or not r.get("wall_us"):
+            continue
+        events.append({"ph": "X", "pid": 2, "tid": 1, "ts": t, "dur": r["wall_us"], "name": f"{r['n']} frames",
+                       "args": {k: v for k, v in r.items() if k != "count"}})
+        events.append({"ph": "C", "pid": 2, "ts": t, "name": "FPS", "args": {"fps": round(r["n"] / (r["wall_us"] / 1e6), 1)}})
+        events.append({"ph": "C", "pid": 2, "ts": t, "name": "ms per frame",
+                       "args": {k: round(r.get(k + "_us", 0) / r["n"] / 1000, 3)
+                                for k in ("cpu", "record", "execute", "publish", "jit")}})
+        t += r["wall_us"]
+    (run / "trace.json").write_text(json.dumps({"traceEvents": events, "displayTimeUnit": "ms"}))
+    (run / "summary.md").write_text(markdown(summary))
+
+
+def fmt(v, unit=""):
+    return "-" if v is None else f"{v}{unit}"
+
+
+def markdown(s):
+    out = []
+    w = out.append
+    r = s["run"]
+    w(f"# Black profile {r['id']}  ({SCHEMA})")
+    w(f"label={fmt(r.get('label'))} commit={fmt(r.get('commit'))} os={r['os']} binary={'yes' if r['binary'] else 'NO'}")
+    sm = s["sampler"]
+    w(f"sampler: {sm['samples']} samples over {sm['wall_s']} s wall, {sm['cpu_s']} s CPU "
+      f"(user {sm['user_s']}, sys {sm['sys_s']}), {sm['cores_busy']} cores busy on average, "
+      f"{sm['rate_hz']} samples per CPU-second, dropped {sm['dropped']}")
+    oh = sm.get("overhead")
+    if oh:
+        w(f"profiler cost: {oh['pct_of_cpu']}% of CPU (handler {oh['handler_ms']} ms, "
+          f"{oh['handler_us_per_sample']} us/sample; writer thread {oh['writer_ms']} ms)")
+    st = s["startup"]
+    w(f"startup: ready_ms={fmt(st['ready_ms'])} elapsed_ms={fmt(st['elapsed_ms'])}")
+    f = s["frames"]
+    if f:
+        pm = f["per_frame_ms"]
+        w("")
+        w(f"## Frames ({f['api']}, {f['frames']} frames in {f['windows']} windows, {f['seconds']} s, skipped {f['skipped_windows']})")
+        w(f"FPS {f['fps']} ±{fmt(f['fps_ci95'])} (95% CI over windows); mean frame {f['frame_ms_mean']} ms; "
+          f"{f['draws_per_frame']} draws/frame; {f['compiled_blocks']} blocks compiled")
+        if "present_ms" in f:
+            p = f["present_ms"]
+            w(f"present interval ms: p50 {p['p50']} p95 {p['p95']} p99 {p['p99']} max {p['max']} "
+              f"(n={p['n']}, {p['over_33ms']} over 33 ms)")
+        w("per frame ms: " + " ".join(f"{k}={fmt(v)}" for k, v in pm.items()))
+    g = s["gpu"]
+    if g:
+        w("")
+        w(f"## GPU ({g['frames']} timed frames)")
+        w(f"gpu ms/frame: p50 {g['gpu_ms']['p50']} p95 {g['gpu_ms']['p95']} max {g['gpu_ms']['max']}")
+        w("| pass | median ms | frames |")
+        w("|---:|---:|---:|")
+        for p in g["passes"]:
+            w(f"| {p['pass']} | {p['median_ms']} | {p['frames']} |")
+        if g["passes_total"] > len(g["passes"]):
+            w(f"TRUNCATED: {g['passes_total'] - len(g['passes'])} passes omitted")
+    w("")
+    w("## CPU by owner (first Black frame up the stack; guest code; else module)")
+    w("| owner | % CPU | ms |")
+    w("|---|---:|---:|")
+    for x in s["owners"]:
+        w(f"| {x['name']} | {x['pct']} | {x['ms']} |")
+    w("")
+    w("## CPU by leaf layer (where the instruction ran)")
+    w("| layer | self % | self ms |")
+    w("|---|---:|---:|")
+    for x in s["layers"]:
+        w(f"| {x['name']} | {x['self_pct']} | {x['self_ms']} |")
+    w("")
+    w("## Threads")
+    w("| tid | name | guest tid | % CPU | CPU ms |")
+    w("|---:|---|---:|---:|---:|")
+    for x in s["threads"]:
+        w(f"| {x['tid']} | {x['name'] or '-'} | {x['guest_tid'] or '-'} | {x['cpu_pct']} | {x['cpu_ms']} |")
+    if s["truncated"]["threads"]:
+        w(f"TRUNCATED: {s['truncated']['threads']} threads omitted")
+    w("")
+    w("## Guest functions (translated game code, self time)")
+    w("| function | self % | self ms | tier2 % | hottest block |")
+    w("|---|---:|---:|---:|---|")
+    for x in s["guest_functions"]:
+        w(f"| {x['name']} | {x['self_pct']} | {x['self_ms']} | {x['tier2_pct']} | {x['hot_block']} |")
+    if s["truncated"]["guest_functions"]:
+        w(f"TRUNCATED: {s['truncated']['guest_functions']} guest functions omitted")
+    w("")
+    w("## Host functions (Black, driver, libc; self time)")
+    w("| function | module | self % | total % | self ms |")
+    w("|---|---|---:|---:|---:|")
+    for x in s["host_functions"]:
+        w(f"| {x['name'][:110]} | {x['module']} | {x['self_pct']} | {x['total_pct']} | {x['self_ms']} |")
+    if s["truncated"]["host_functions"]:
+        w(f"TRUNCATED: {s['truncated']['host_functions']} host functions omitted")
+    w("")
+    w("## Host functions by inclusive time")
+    w("| function | module | total % | self % |")
+    w("|---|---|---:|---:|")
+    for x in s["host_inclusive"]:
+        w(f"| {x['name'][:110]} | {x['module']} | {x['total_pct']} | {x['self_pct']} |")
+    if s["translator_counters"]:
+        w("")
+        w("## Translator counters (BLACK_PROFILE=1)")
+        for line in s["translator_counters"]:
+            w(f"    {line[:300]}")
+    if s.get("stopped"):
+        w("")
+        w(f"guest {s['stopped']}")
+    w("")
+    w("## Notes")
+    for n in s["notes"]:
+        w(f"- {n}")
+    w("- Percentages are of sampled CPU time in the selected windows; ms = share x measured process CPU.")
+    w("- Files: summary.json (same data), stacks.folded (speedscope/inferno), trace.json (ui.perfetto.dev).")
+    return "\n".join(out) + "\n"
+
+
+# ------------------------------------------------------------------- diff
+
+
+def load_summary(arg, args):
+    path = Path(arg)
+    if path.is_file() and path.suffix == ".json":
+        return json.loads(path.read_text())
+    run, perf, log = resolve_run(arg)
+    return build(run, perf, log, args)
+
+
+def diff(a, b, top):
+    rows = []
+
+    def add(metric, x, y, unit, noise=None, better="lower"):
+        if x is None or y is None:
+            return
+        delta = y - x
+        rel = 100 * delta / x if x else None
+        flag = ""
+        if noise is not None:
+            flag = "noise" if abs(delta) <= noise else ("better" if (delta < 0) == (better == "lower") else "worse")
+        rows.append({"metric": metric, "base": x, "new": y, "delta": round(delta, 3),
+                     "delta_pct": round(rel, 1) if rel is not None else None, "unit": unit, "verdict": flag})
+
+    fa, fb = a.get("frames"), b.get("frames")
+    if fa and fb:
+        ci = math.hypot(fa.get("fps_ci95") or 0, fb.get("fps_ci95") or 0) or None
+        add("fps", fa["fps"], fb["fps"], "fps", ci, "higher")
+        add("frame_ms_mean", fa["frame_ms_mean"], fb["frame_ms_mean"], "ms")
+        for k in fa["per_frame_ms"]:
+            add(f"{k}_ms_per_frame", fa["per_frame_ms"][k], fb["per_frame_ms"][k], "ms")
+        if "present_ms" in fa and "present_ms" in fb:
+            for q in ("p50", "p95", "p99"):
+                add(f"present_{q}", fa["present_ms"][q], fb["present_ms"][q], "ms")
+    ga, gb = a.get("gpu"), b.get("gpu")
+    if ga and gb:
+        add("gpu_p50", ga["gpu_ms"]["p50"], gb["gpu_ms"]["p50"], "ms")
+    sa, sb = a["sampler"], b["sampler"]
+    add("cores_busy", sa["cores_busy"], sb["cores_busy"], "cores")
+    na, nb = max(1, sa["samples"]), max(1, sb["samples"])
+
+    def share(kind, la, lb, key):
+        names = {x["name"] for x in la} | {x["name"] for x in lb}
+        da, db = {x["name"]: x[key] for x in la}, {x["name"]: x[key] for x in lb}
+        out = []
+        for name in names:
+            x, y = da.get(name, 0.0), db.get(name, 0.0)
+            p = (x + y) / 200
+            se = 100 * math.sqrt(max(p * (1 - p), 1e-9) * (1 / na + 1 / nb))
+            d = y - x
+            out.append({"metric": f"{kind}: {name}", "base": x, "new": y, "delta": round(d, 2), "delta_pct": None,
+                        "unit": "% CPU", "verdict": "noise" if abs(d) <= 1.96 * se else ("better" if d < 0 else "worse")})
+        out.sort(key=lambda r: -abs(r["delta"]))
+        return out[:top]
+
+    rows += share("owner", a["owners"], b["owners"], "pct")
+    rows += share("guest", a["guest_functions"], b["guest_functions"], "self_pct")
+    rows += share("host", a["host_functions"], b["host_functions"], "self_pct")
+    return rows
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_record(args, extra):
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    run = RUNS / (stamp + (f"-{args.label}" if args.label else ""))
+    run.mkdir(parents=True)
+    commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True,
+                            text=True).stdout.strip()
+    env = dict(os.environ, BLACK_PERF="1", BLACK_PERF_DIR=str(run))
+    if args.hz:
+        env["BLACK_PERF_HZ"] = str(args.hz)
+    if args.gpu:
+        env.update(BLACK_GPU_STATS="1", BLACK_PRESENT_STATS="1")
+    if args.legion:
+        command = [str(ROOT / "tools/legion-cycle"), *extra]
+        env.setdefault("BLACK_TEST_TRACE", "0")
+    else:
+        binary = Path(args.binary) if args.binary else ROOT / "target/mac/release/black"
+        if not binary.exists():
+            sys.exit(f"{binary} missing; run tools/mac-build first")
+        env.setdefault("BLACK_OFFSCREEN", "1")
+        command = [str(binary), *extra]
+    (run / "meta.json").write_text(json.dumps({"label": args.label, "commit": commit, "command": command,
+                                               "legion": bool(args.legion),
+                                               "env": {k: v for k, v in env.items() if k.startswith("BLACK_")}},
+                                              indent=1))
+    print(f"recording {run.relative_to(ROOT)}: {' '.join(command)}", flush=True)
+    start = time.monotonic()
+    with open(run / "run.log", "w") as log:
+        proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                cwd=ROOT if args.legion else None)
+        for line in proc.stdout:
+            log.write(line)
+            if args.verbose or line.startswith(("perf saved", "cycle_ms", "Error", "black-perf")):
+                sys.stdout.write(line)
+        status = proc.wait()
+    print(f"run_s={time.monotonic() - start:.1f} exit={status}")
+    if args.legion:
+        found = parse_log(run / "run.log")["perf"]
+        if not found:
+            sys.exit("no 'perf saved' line in the cycle output; see run.log")
+        shutil.copyfile(ROOT / found, run / "black.perf")
+    if not (run / "black.perf").exists():
+        sys.exit("no black.perf was written; see run.log")
+    return run
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--top", type=int, default=15, help="rows per table (default 15)")
+    common.add_argument("--json", action="store_true", help="print summary.json instead of markdown")
+    common.add_argument("--binary", help="Black binary to symbolize with (default: found by size)")
+    common.add_argument("--after", type=float, help="only sampler windows after this many seconds")
+    common.add_argument("--before", type=float, help="only sampler windows before this many seconds")
+    common.add_argument("--min-draws", type=float, default=0, help="only frame windows with this many draws/frame")
+    rec = sub.add_parser("record", parents=[common], help="run with the profiler and report")
+    rec.add_argument("--label")
+    rec.add_argument("--hz", type=int, help="samples per CPU-second (default 997)")
+    rec.add_argument("--gpu", action="store_true", help="also time GPU passes and presentation")
+    rec.add_argument("--legion", action="store_true", help="pass the rest to tools/legion-cycle")
+    rec.add_argument("--verbose", action="store_true")
+    rep = sub.add_parser("report", parents=[common], help="summarize a run")
+    rep.add_argument("run", nargs="?")
+    dif = sub.add_parser("diff", parents=[common], help="compare two runs")
+    dif.add_argument("base")
+    dif.add_argument("new")
+    foc = sub.add_parser("focus", parents=[common], help="callers and callees of a function")
+    foc.add_argument("run")
+    foc.add_argument("pattern")
+    sub.add_parser("list", help="recorded runs")
+    args, extra = parser.parse_known_args(argv)
+    if args.cmd != "record" and extra:
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")
+
+    if args.cmd == "list":
+        for run in sorted(RUNS.glob("*")):
+            s = run / "summary.json"
+            info = ""
+            if s.exists():
+                d = json.loads(s.read_text())
+                fps = d["frames"]["fps"] if d.get("frames") else "-"
+                info = f"fps={fps} samples={d['sampler']['samples']} cpu_s={d['sampler']['cpu_s']}"
+            print(f"{run.name}  {info}")
+        return 0
+    if args.cmd == "record":
+        if extra and extra[0] == "--":
+            extra = extra[1:]
+        if not extra:
+            parser.error("record needs an EXE (Mac) or legion-cycle arguments (--legion)")
+        run = cmd_record(args, extra)
+        summary = build(run, run / "black.perf", run / "run.log", args)
+        print(json.dumps(summary, indent=1) if args.json else (run / "summary.md").read_text())
+        return 0
+    if args.cmd == "report":
+        run, perf, log = resolve_run(args.run)
+        summary = build(run, perf, log, args)
+        print(json.dumps(summary, indent=1) if args.json else (run / "summary.md").read_text())
+        print(f"(written to {run}/summary.md, summary.json, stacks.folded, trace.json)", file=sys.stderr)
+        return 0
+    if args.cmd == "diff":
+        a, b = load_summary(args.base, args), load_summary(args.new, args)
+        rows = diff(a, b, args.top)
+        if args.json:
+            print(json.dumps({"schema": SCHEMA + "-diff", "base": a["run"]["id"], "new": b["run"]["id"],
+                              "rows": rows}, indent=1))
+            return 0
+        print(f"# diff {a['run']['id']} -> {b['run']['id']}  (verdict: noise = inside 95% interval)")
+        print("| metric | base | new | delta | delta % | unit | verdict |")
+        print("|---|---:|---:|---:|---:|---|---|")
+        for r in rows:
+            print(f"| {r['metric'][:90]} | {r['base']} | {r['new']} | {r['delta']} | {fmt(r['delta_pct'])} | {r['unit']} | {r['verdict']} |")
+        return 0
+    if args.cmd == "focus":
+        run, perf_path, _ = resolve_run(args.run)
+        perf = parse_perf(perf_path)
+        model = Model(perf, find_binary(perf["head"], args.binary), args.after, args.before)
+        rx = re.compile(args.pattern)
+        callers, callees, hits, total = Counter(), Counter(), 0, 0
+        for sid, n, _ in model.samples():
+            total += n
+            tid, gtid, kind, gip, pc, lr, frames = perf["stacks"][sid]
+            if kind:
+                site, fn = perf["guest"].get(gip, (f"{gip:#x}", "?"))
+                chain = [fn if fn != "?" else site]
+            else:
+                chain = [model.frame(pc)[1]] + [model.frame(x)[1] for x in frames]
+            idx = next((i for i, c in enumerate(chain) if rx.search(c)), None)
+            if idx is None:
+                continue
+            hits += n
+            callers[chain[idx + 1] if idx + 1 < len(chain) else "(root)"] += n
+            callees[chain[idx - 1] if idx > 0 else "(self)"] += n
+        print(f"# focus /{args.pattern}/ in {run.name}: {hits} of {total} samples "
+              f"({100 * hits / max(1, total):.2f}% CPU)")
+        for title, c in (("callers", callers), ("callees (self = time in the function itself)", callees)):
+            print(f"\n## {title}\n| function | % of focus |\n|---|---:|")
+            for name, n in c.most_common(args.top):
+                print(f"| {name[:110]} | {100 * n / max(1, hits):.1f} |")
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

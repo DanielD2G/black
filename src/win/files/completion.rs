@@ -2,6 +2,9 @@ use super::*;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
 const MAX_PACKETS: usize = 65536;
 const ABANDONED_WAIT: u32 = 735;
@@ -93,15 +96,48 @@ impl Queue {
 pub(in crate::win) struct Port {
     queue: RefCell<Queue>,
     closed: Cell<bool>,
+    idle: Arc<Idle>,
+    signal: sync::PortSignal,
+}
+
+/// When the dispatcher last found a port empty. A thread that polls without
+/// waiting may repeat that answer for a moment, unless a packet arrived.
+#[derive(Default)]
+pub(crate) struct Idle(AtomicU64);
+
+impl Idle {
+    const SPAN: u64 = 20_000;
+
+    fn now() -> u64 {
+        static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+        START.elapsed().as_nanos() as u64 + 1
+    }
+
+    fn set(&self, empty: bool) {
+        self.0
+            .store(if empty { Self::now() } else { 0 }, Ordering::Release);
+    }
+
+    pub(crate) fn lasts(&self) -> bool {
+        let since = self.0.load(Ordering::Acquire);
+        since != 0 && Self::now().saturating_sub(since) < Self::SPAN
+    }
 }
 
 #[derive(Clone)]
-pub(super) struct Association {
+pub(in crate::win) struct Association {
     port: Weak<Port>,
     key: u64,
 }
 
 impl Association {
+    pub(in crate::win) fn job_started(&self, pid: u32) -> bool {
+        // JOB_OBJECT_MSG_NEW_PROCESS carries the PID as an opaque value.
+        self.port.upgrade().is_some_and(|port| {
+            !port.closed.get() && port.reserve() && port.post(6, self.key, pid.into())
+        })
+    }
+
     pub(super) fn reserve_locks(&self, count: usize) -> bool {
         let Some(port) = self.port.upgrade() else {
             return true;
@@ -115,11 +151,21 @@ impl Association {
     }
 
     pub(super) fn finish_lock(&self, ov: u64, status: u64) -> bool {
+        self.finish_io(ov, status, 0)
+    }
+
+    pub(super) fn release_read(&self) {
+        if let Some(port) = self.port.upgrade() {
+            port.queue.borrow_mut().reserved -= 1;
+        }
+    }
+
+    pub(super) fn finish_io(&self, ov: u64, status: u64, bytes: u32) -> bool {
         let Some(port) = self.port.upgrade() else {
             return false;
         };
         port.queue.borrow_mut().reserved -= 1;
-        !port.closed.get() && port.post_io(0, self.key, ov, status)
+        !port.closed.get() && port.post_io(bytes, self.key, ov, status)
     }
 }
 
@@ -137,6 +183,7 @@ impl Port {
     }
 
     pub(super) fn post_io(&self, bytes: u32, key: u64, ov: u64, status: u64) -> bool {
+        self.idle.set(false);
         let mut queue = self.queue.borrow_mut();
         queue.packets.push_back(Packet {
             bytes,
@@ -144,7 +191,7 @@ impl Port {
             ov,
             status: status as u32,
         });
-        queue.dispatch()
+        queue.dispatch() | self.signal.set(!queue.packets.is_empty())
     }
 }
 
@@ -183,6 +230,7 @@ pub(in crate::win) struct Request {
 impl Drop for Request {
     fn drop(&mut self) {
         if let Some(ticket) = self.ticket.take() {
+            self.port.idle.set(false);
             let mut queue = self.port.queue.borrow_mut();
             queue.unpark(ticket, true);
             if self.port.closed.get() {
@@ -190,6 +238,7 @@ impl Drop for Request {
             } else {
                 queue.dispatch();
             }
+            self.port.signal.set(!queue.packets.is_empty());
         }
     }
 }
@@ -200,21 +249,6 @@ impl Request {
             Output::Batch { removed, .. } => Some(removed),
             Output::One { .. } => None,
         }
-    }
-
-    pub(in crate::win) fn touches_code(&self, image: &Image, watch_end: u64) -> bool {
-        let code = |p, n| image.touches_code(p, n, watch_end);
-        // Multiple deferred writes conservatively invalidate translated code on resume.
-        self.status.get().is_some_and(|p| p == 0 || code(p, 16))
-            || code(self.teb + 0x68, 4)
-            || match self.output {
-                Output::One { bytes, key, ov } => code(bytes, 4) || code(key, 8) || code(ov, 8),
-                Output::Batch {
-                    entries,
-                    limit,
-                    removed,
-                } => code(entries, (limit * 32) as u64) || code(removed, 4),
-            }
     }
 
     fn valid(&self, image: &Image, count: usize) -> bool {
@@ -232,6 +266,12 @@ impl Request {
     }
 
     pub(in crate::win) fn poll(&self, image: &mut Image, expired: bool) -> Result<Option<u64>> {
+        let result = self.take(image, expired);
+        self.port.signal.set(self.port.ready());
+        result
+    }
+
+    fn take(&self, image: &mut Image, expired: bool) -> Result<Option<u64>> {
         let mut state = self.port.queue.borrow_mut();
         let closed = self.port.closed.get();
         if let Some(ticket) = self.ticket.get() {
@@ -325,7 +365,14 @@ impl Request {
     }
 }
 
-impl Files {
+impl Local {
+    pub(in crate::win) fn job_port(&self, handle: u64, key: u64) -> Option<Association> {
+        Some(Association {
+            port: Rc::downgrade(self.ports.get(&handle)?),
+            key,
+        })
+    }
+
     fn create_port(
         &mut self,
         image: &mut Image,
@@ -383,6 +430,8 @@ impl Files {
     pub(super) fn close_port(&mut self, id: u64, image: &mut Image, sync: &mut sync::Sync) {
         if let Some(port) = self.ports.remove(&id) {
             port.closed.set(true);
+            port.idle.set(false);
+            sync.close(id);
             let mut queue = port.queue.borrow_mut();
             for mut packet in queue.packets.drain(..) {
                 if packet.deferred() {
@@ -408,7 +457,13 @@ impl System {
     ) -> Result<u64> {
         let [a, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         match op {
-            "CreateIoCompletionPort" => return self.files.create_port(image, a, b, c),
+            "CreateIoCompletionPort" => {
+                let id = self.files.create_port(image, a, b, c)?;
+                if let Some(port) = self.files.resident().ports.get(&id) {
+                    self.sync.publish_port(id, &port.signal, port.ready());
+                }
+                return Ok(id);
+            }
             "SetFileCompletionNotificationModes" => {
                 let Some(h) = self.files.handles.get_mut(&a) else {
                     return failure(image, 6, 0);
@@ -422,7 +477,7 @@ impl System {
             }
             _ => (),
         }
-        let Some(port) = self.files.ports.get(&a) else {
+        let Some(port) = self.files.resident().ports.get(&a) else {
             if op == "GetQueuedCompletionStatus" && image.put64(d, 0).is_err() {
                 return failure(image, 998, 0);
             }
@@ -466,6 +521,11 @@ impl System {
             return Ok(0);
         }
         if let Some(result) = request.poll(image, ms == 0)? {
+            if ms == 0 && result == 0 && !port.closed.get() && port.queue.borrow().waiters.is_empty()
+            {
+                port.idle.set(!port.ready());
+                self.sync.idle_port = Some((a, port.idle.clone()));
+            }
             return Ok(result);
         }
         if !request.valid(image, 1) {
@@ -474,4 +534,14 @@ impl System {
         request.ticket.set(Some(port.queue.borrow_mut().park()));
         Ok(self.sync.park_completion(request, ms, alertable))
     }
+}
+
+#[test]
+fn a_packet_ends_the_remembered_empty_answer() {
+    let port = Port::default();
+    assert!(!port.idle.lasts());
+    port.idle.set(true);
+    assert!(port.idle.lasts());
+    port.post(1, 2, 3);
+    assert!(!port.idle.lasts());
 }

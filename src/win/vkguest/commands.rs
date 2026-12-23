@@ -91,6 +91,11 @@ impl Command {
         Ok(())
     }
 
+    #[cfg(any(target_os = "android", black_mac_vulkan))]
+    pub fn reject(&mut self) {
+        self.stage = Stage::Invalid;
+    }
+
     pub fn end(&mut self) -> Vk {
         if self.stage != Stage::Recording {
             return Err(INVALID);

@@ -1,6 +1,7 @@
 use super::*;
 use std::fmt::Write;
 
+mod calls;
 #[cfg(any(target_os = "android", black_mac_vulkan, test))]
 mod exits;
 #[cfg(any(target_os = "android", black_mac_vulkan, test))]
@@ -9,71 +10,8 @@ mod links;
 pub(super) mod pc;
 
 const LIMIT: usize = 131072;
+#[cfg(any(target_os = "android", black_mac_vulkan, test))]
 const FLUSH_LIMIT: usize = 4096;
-
-#[derive(Default)]
-struct FlushSite {
-    count: u64,
-    blocked: u64,
-}
-
-fn category(name: &str) -> &'static str {
-    let Some((dll, op)) = name.split_once('!') else {
-        return "other";
-    };
-    match op {
-        "TlsGetValue" | "FlsGetValue" | "FlsGetValue2" => "tls_get",
-        "TlsAlloc" | "FlsAlloc" => "tls_alloc",
-        "SetLastError" => "last_error",
-        "QueryPerformanceCounter" | "QueryPerformanceFrequency" => "counter",
-        "GetProcessTimes" | "GetThreadTimes" => "thread_time",
-        "GetSystemTimeAsFileTime"
-        | "GetSystemTimePreciseAsFileTime"
-        | "GetSystemTime"
-        | "GetLocalTime" => "clock",
-        "EnterCriticalSection" | "LeaveCriticalSection" | "TryEnterCriticalSection" => "section",
-        "InitializeCriticalSection"
-        | "InitializeCriticalSectionAndSpinCount"
-        | "InitializeCriticalSectionEx"
-        | "DeleteCriticalSection" => "section_init",
-        "AcquireSRWLockExclusive"
-        | "AcquireSRWLockShared"
-        | "TryAcquireSRWLockExclusive"
-        | "TryAcquireSRWLockShared"
-        | "ReleaseSRWLockExclusive"
-        | "ReleaseSRWLockShared" => "lock",
-        "WaitForSingleObject"
-        | "WaitForSingleObjectEx"
-        | "WaitForMultipleObjects"
-        | "WaitForMultipleObjectsEx" => "wait",
-        "SetEvent" | "ResetEvent" | "ReleaseMutex" | "ReleaseSemaphore" => "signal",
-        "Sleep" | "SleepEx" | "SwitchToThread" => "yield",
-        "SleepConditionVariableCS" | "SleepConditionVariableSRW" => "condition",
-        "GetProcessHeap" => "get_heap",
-        "HeapAlloc" | "HeapReAlloc" | "HeapFree" | "HeapSize" | "malloc" | "free" | "calloc"
-        | "realloc" | "_aligned_malloc" | "_aligned_realloc" | "_aligned_free"
-        | "_aligned_msize" => "heap",
-        "VirtualAlloc" | "VirtualFree" | "VirtualProtect" | "VirtualQuery" => "virtual_memory",
-        "memset" | "memcpy" | "memmove" | "strncpy" => "copy",
-        "WideCharToMultiByte" | "MultiByteToWideChar" => "conversion",
-        "GetModuleHandleA" | "GetModuleHandleW" | "GetModuleHandleExA" | "GetModuleHandleExW"
-        | "LoadLibraryA" | "LoadLibraryW" | "LoadLibraryExA" | "LoadLibraryExW" => "module",
-        "ReadFile" | "WriteFile" | "CreateFileA" | "CreateFileW" | "CloseHandle" => "file",
-        "EncodePointer" | "DecodePointer" => "pointer",
-        "PeekMessageA" | "PeekMessageW" | "GetMessageA" | "GetMessageW" => "messages",
-        "CreateThread" | "_beginthreadex" => "create_thread",
-        _ => match dll {
-            "kernel32.dll" | "kernelbase.dll" => "kernel",
-            "ntdll.dll" => "nt",
-            "steamclient64.dll" | "steam_api64.dll" => "steam",
-            "user32.dll" => "user",
-            "d3d11.dll" | "d3d12.dll" | "dxgi.dll" => "graphics",
-            "ucrtbase.dll" | "msvcrt.dll" | "vcruntime140.dll" => "crt",
-            _ if dll.starts_with("api-ms-win-crt-") => "crt",
-            _ => "other",
-        },
-    }
-}
 
 #[derive(Default)]
 struct Site {
@@ -111,22 +49,7 @@ pub(super) struct Profile {
     strings: u64,
     cpu: u64,
     ticks: u64,
-    flushes: [u64; 9],
-    flush_sites: HashMap<(u64, &'static str), FlushSite>,
-    flush_dropped: u64,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Flush {
-    Import,
-    Stdio,
-    Pad,
-    Sort,
-    String,
-    Store,
-    Unload,
-    Resume,
-    Heap,
+    unloads: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
@@ -149,7 +72,7 @@ fn classify(
     cpu: &Cpu,
     chain: bool,
     table: &Dispatch,
-    cache: &HashMap<u64, Block>,
+    cache: &super::blocks::Blocks,
 ) -> Exit {
     if cpu.trap == 4 {
         Exit::Pause
@@ -177,18 +100,38 @@ fn classify(
     }
 }
 
-impl Profile {
-    fn import_flush(&mut self, ret: u64, name: &str, blocked: bool) {
-        let key = (ret, category(name));
-        if self.flush_sites.len() >= FLUSH_LIMIT && !self.flush_sites.contains_key(&key) {
-            self.flush_dropped += 1;
-            return;
+impl Vm<'_> {
+    pub(super) fn world_exit(&mut self, tier2: bool) {
+        if let Some(load) = &mut self.sys.load
+            && load.world.window.counting()
+        {
+            let reason = match classify(
+                self.ip,
+                &self.cpu,
+                self.chain && !self.trace,
+                &self.table,
+                &self.cache,
+            ) {
+                Exit::Pause => "pause",
+                Exit::Fault => "fault",
+                Exit::Store => "store",
+                Exit::Budget => "budget",
+                Exit::Return => "return",
+                Exit::Import => "import",
+                Exit::Unlinked => "unlinked",
+                Exit::Cold => "cold",
+                Exit::Empty => "empty",
+                Exit::Conflict => "conflict",
+                Exit::Linked if tier2 => "linked2",
+                Exit::Linked => "linked1",
+            };
+            load.world.window.native(tier2);
+            load.world.window.site(self.ip, reason);
         }
-        let site = self.flush_sites.entry(key).or_default();
-        site.count += 1;
-        site.blocked += u64::from(blocked);
     }
+}
 
+impl Profile {
     fn site(&mut self, ip: u64) -> Option<&mut Site> {
         if self.sites.len() >= LIMIT && !self.sites.contains_key(&ip) {
             self.dropped += 1;
@@ -247,7 +190,7 @@ impl Profile {
         cpu: &Cpu,
         chain: bool,
         table: &Dispatch,
-        cache: &HashMap<u64, Block>,
+        cache: &super::blocks::Blocks,
         image: &Image,
     ) {
         self.native += 1;
@@ -298,29 +241,44 @@ impl Profile {
 }
 
 impl Vm<'_> {
+    /// Name the guest blocks the host sampler has seen. Runs on the VM
+    /// thread while the module and unwind tables are current.
+    pub(crate) fn perf_symbols(&self) {
+        let pending = crate::native::perf::take_pending();
+        if pending.is_empty() {
+            return;
+        }
+        let mut function = self.sys.sampled_functions(&self.image);
+        let lines = pending
+            .into_iter()
+            .map(|ip| {
+                let name = |ip| {
+                    self.sys
+                        .module_site(&self.image, ip)
+                        .map_or_else(|| "?".to_string(), |(site, _)| site)
+                };
+                let f = function(ip).map_or_else(|| "?".to_string(), name);
+                format!("G {ip:x} {} {f}", name(ip))
+            })
+            .collect();
+        crate::native::perf::resolved(lines);
+    }
+}
+
+impl Vm<'_> {
     pub(crate) fn enable_profile(&mut self) {
         self.profile = Some(Box::default());
     }
     #[inline]
-    pub(super) fn clear_links(&mut self, why: Flush) {
+    pub(super) fn clear_unloaded_links(&mut self) {
         let full = self.table.clear_links();
         if let Some(load) = self.sys.load.as_mut() {
             load.flush(full);
             #[cfg(any(target_os = "android", black_mac_vulkan, test))]
-            self.record_flush(why, full);
+            self.record_flush(full);
         }
         if let Some(p) = self.profile.as_mut() {
-            p.flushes[why as usize] += 1;
-            if matches!(why, Flush::Import)
-                && let Some(name) = self
-                    .image
-                    .imports
-                    .get(&self.ip)
-                    .or_else(|| self.sys.functions.get(&self.ip))
-                && let Ok(ret) = self.image.read64(self.cpu.gpr[4])
-            {
-                p.import_flush(ret, name, self.scheduler.blocked != 0);
-            }
+            p.unloads += 1;
         }
     }
     fn rva(&self, ip: u64) -> Option<String> {
@@ -370,32 +328,8 @@ impl Vm<'_> {
             self.pages.active_bytes()
         )
         .unwrap();
-        let [
-            import,
-            stdio,
-            pad,
-            sort,
-            string,
-            store,
-            unload,
-            resume,
-            heap,
-        ] = p.flushes;
-        writeln!(text,"profile flush import={import} stdio={stdio} pad={pad} sort={sort} string={string} store={store} unload={unload} resume={resume} heap={heap} sites={} dropped={}", p.flush_sites.len(), p.flush_dropped).unwrap();
-        let mut flush_sites = p.flush_sites.iter().collect::<Vec<_>>();
-        flush_sites.sort_unstable_by_key(|(key, s)| (std::cmp::Reverse(s.count), **key));
-        for (name, api, s) in flush_sites
-            .into_iter()
-            .filter_map(|((ip, api), s)| self.rva(*ip).map(|r| (r, api, s)))
-            .take(12)
-        {
-            writeln!(
-                text,
-                "profile flush_site rva={name} api={api} count={} blocked={}",
-                s.count, s.blocked
-            )
-            .unwrap();
-        }
+        let (pages, faults, mixed) = self.image.code_watch().counts();
+        writeln!(text, "profile flush unload={} invalidated_pages={pages} code_write_faults={faults} mixed_pages={mixed}", p.unloads).unwrap();
         let mut sites = p
             .sites
             .iter()
@@ -421,6 +355,7 @@ mod tests {
         vm.enable_profile();
         let page = vm.pages.publish(&[0xd65f03c0]).unwrap();
         let block = |slots| super::Block {
+            mixed: Default::default(),
             code: page.entry(0),
             bytes: vec![0xc3],
             count: 1,
@@ -465,6 +400,7 @@ mod tests {
     fn page_budget_counts_shared_code_once_and_unlinks_evictions() {
         let mut vm = crate::tests::vm(&[0xc3]);
         let block = |code| super::Block {
+            mixed: Default::default(),
             code,
             bytes: vec![0xc3],
             count: 1,
@@ -541,7 +477,7 @@ mod tests {
             assert_eq!(vm.calls, 14 * 258);
             assert_eq!(vm.blocks, vm.calls);
             assert_eq!(vm.profile.as_ref().unwrap().imports, vm.calls);
-            assert_eq!(vm.profile.as_ref().unwrap().flushes, [0; 9]);
+            assert_eq!(vm.profile.as_ref().unwrap().unloads, 0);
         }
         assert_eq!(
             crate::win::byte_classify("other.dll", "isspace", 32, 0),
@@ -592,17 +528,22 @@ mod tests {
                 }
             }
             assert_eq!(vm.blocks, vm.calls);
-            assert_eq!(vm.profile.as_ref().unwrap().flushes, [0; 9]);
+            assert_eq!(vm.profile.as_ref().unwrap().unloads, 0);
             for op in [
                 "other.dll!_isctype",
                 "api-ms-win-crt-convert-l1-1-0.dll!isalpha",
                 "api-ms-win-crt-string-l1-1-0.dll!__toascii",
-                "msvcrt.dll!toupper",
             ] {
                 vm.image.imports.insert(IMPORTS, op.into());
                 vm.cpu.gpr[1] = 256;
-                assert!(vm.invoke(IMPORTS).is_err(), "{op}");
+                assert_eq!(vm.invoke(IMPORTS), Ok(0), "{op}");
+                assert_eq!(vm.image.read64(vm.image.teb + 0x68).unwrap() as u32, 127);
             }
+            vm.image
+                .imports
+                .insert(IMPORTS, "msvcrt.dll!toupper".into());
+            vm.cpu.gpr[1] = 256;
+            assert!(vm.invoke(IMPORTS).is_err());
         }
     }
 
@@ -614,6 +555,7 @@ mod tests {
             code.extend(IMPORTS.to_le_bytes());
             code.extend([0xff, 0xd6, 0xff, 0xcb, 0x75, 0xfa, 0xc3]);
             let mut v = crate::tests::vm(&code);
+            v.tier2 = None; // Inspect the baseline dispatch table.
             v.chain = chain;
             v.image.permissions[1] = permission;
             let a = v.image.stack - 256;
@@ -714,7 +656,6 @@ mod tests {
             v.image
                 .put64(a, u64::from_le_bytes(*b"abca\0\0\0\0"))
                 .unwrap();
-            let flush = super::Flush::Import as usize;
             for (op, x, y, expected) in [
                 ("strchr", a, 97, a),
                 ("strrchr", a, 97, a + 3),
@@ -724,7 +665,6 @@ mod tests {
                 ("_o__stricmp", a, a, 0),
                 ("_o_strcoll", 0, a, i32::MAX as u64),
             ] {
-                let before = v.profile.as_ref().unwrap().flushes[flush];
                 v.image
                     .imports
                     .insert(IMPORTS, format!("{PRIVATE}!{op}").into());
@@ -733,16 +673,13 @@ mod tests {
                 assert_eq!(v.invoke(IMPORTS), Ok(expected), "{op}");
                 if op == "_o_strcoll" {
                     assert_eq!(v.image.read64(v.image.teb + 0x6050).unwrap() as u32, 22);
-                    assert_eq!(v.profile.as_ref().unwrap().flushes[flush], before + 1);
                 }
             }
             v.image
                 .imports
                 .insert(IMPORTS, format!("{PRIVATE}!_o___pctype_func").into());
-            let before = v.profile.as_ref().unwrap().flushes[flush];
             let table = v.invoke(IMPORTS).unwrap();
             assert_eq!(v.image.read64(table + 130).unwrap() as u16, 0x181);
-            assert_eq!(v.profile.as_ref().unwrap().flushes[flush], before + 1);
             for (dll, op) in [
                 (PRIVATE, "strlen"),
                 (PRIVATE, "strspn"),
@@ -764,13 +701,14 @@ mod tests {
                 assert_eq!(byte_import(&name), Some((dll, op)));
                 v.image.imports.insert(IMPORTS, name.into());
                 v.cpu.gpr[1] = a;
-                assert!(v.invoke(IMPORTS).is_err(), "{dll}!{op}");
+                assert_eq!(v.invoke(IMPORTS), Ok(0), "{dll}!{op}");
+                assert_eq!(v.image.read64(v.image.teb + 0x68).unwrap() as u32, 127);
             }
         }
     }
 
     #[test]
-    fn digit_outputs_only_preserve_links_for_non_executable_storage() {
+    fn digit_outputs_do_not_flush_unrelated_links() {
         use crate::pe::IMPORTS;
         for secure in [true, false] {
             for code in 0u64..=3 {
@@ -805,14 +743,12 @@ mod tests {
                 let result = v.invoke(IMPORTS).unwrap();
                 let addr = if secure { dst } else { result };
                 assert_eq!(v.image.read64(addr).unwrap() as u16, 0x3331);
-                let flushes = v.profile.as_ref().unwrap().flushes[super::Flush::Import as usize];
-                assert_eq!(flushes, u64::from(code >= 2 || (secure && code == 1)));
             }
         }
     }
 
     #[test]
-    fn printf_keeps_links_for_data_and_flushes_for_executable_output() {
+    fn printf_does_not_flush_unrelated_links() {
         use crate::pe::IMPORTS;
         for wide in [false, true] {
             let mut v = crate::tests::vm(&[0xc3]);
@@ -834,7 +770,7 @@ mod tests {
                 .unwrap();
             v.image.put64(arg, 42.0f64.to_bits()).unwrap();
             v.image.put64(sp + 48, arg).unwrap();
-            for (addr, expected) in [(sp - 256, 0), (v.image.entry + 16, 1)] {
+            for addr in [sp - 256, v.image.entry + 16] {
                 v.cpu.gpr[1] = 0;
                 v.cpu.gpr[2] = addr;
                 v.cpu.gpr[8] = 16;
@@ -843,10 +779,6 @@ mod tests {
                 assert_eq!(
                     v.image.read64(addr),
                     Ok(if wide { 0x0032_0034 } else { 0x3234 })
-                );
-                assert_eq!(
-                    v.profile.as_ref().unwrap().flushes[super::Flush::Import as usize],
-                    expected
                 );
             }
         }
@@ -886,26 +818,18 @@ mod tests {
     }
 
     #[test]
-    fn flush_report_is_bounded_and_never_contains_arbitrary_import_names() {
+    fn flush_report_never_contains_arbitrary_import_names() {
         let mut vm =
             crate::tests::vm(&[0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xd0, 0xc3]);
         vm.enable_profile();
         vm.image
             .imports
             .insert(crate::pe::IMPORTS, "private.dll!hidden".into());
-        assert!(vm.run().is_err());
+        assert_eq!(vm.run(), Ok(0));
+        assert_eq!(vm.image.read64(vm.image.teb + 0x68).unwrap() as u32, 127);
         let report = vm.profile_report().unwrap();
-        assert!(report.contains("flush_site rva=main+0x100c api=other count=1 blocked=0"));
+        assert!(report.contains("profile flush unload=0 invalidated_pages="));
         assert!(!report.contains("private") && !report.contains("hidden"));
-        let p = vm.profile.as_mut().unwrap();
-        for i in 0..super::FLUSH_LIMIT as u64 + 8 {
-            p.import_flush(i, "kernel32.dll!GetProcessHeap", true);
-        }
-        assert_eq!(p.flush_sites.len(), super::FLUSH_LIMIT);
-        assert_eq!(p.flush_dropped, 9);
-        p.import_flush(3, "kernel32.dll!GetProcessHeap", false);
-        let site = &p.flush_sites[&(3, "get_heap")];
-        assert_eq!((site.count, site.blocked), (2, 1));
     }
 
     #[test]
@@ -930,10 +854,9 @@ mod tests {
             vm.enable_profile();
             assert_eq!(vm.run(), Ok(1));
             assert_eq!(vm.image.read64(out), Ok(1_000_000_000));
-            assert_eq!(
-                vm.profile.as_ref().unwrap().flushes[super::Flush::Import as usize],
-                executable as u64
-            );
+            let ip = vm.image.entry;
+            let link = vm.table.links[super::Dispatch::index(ip)].target();
+            assert_eq!(link, (!executable).then_some(ip));
         }
     }
 
@@ -974,16 +897,12 @@ mod tests {
                     vm.cpu.gpr[1] = handle;
                     assert_eq!(vm.invoke(IMPORTS + 8), Ok(0));
                 }
-                assert_eq!(
-                    vm.profile.as_ref().unwrap().flushes[super::Flush::Import as usize],
-                    u64::from(overlap)
-                );
             }
         }
     }
 
     #[test]
-    fn unwind_imports_flush_on_each_executable_output() {
+    fn unwind_imports_accept_executable_outputs() {
         use crate::pe::IMPORTS;
         for (op, count) in [
             ("RtlCaptureContext", 1),
@@ -1020,17 +939,13 @@ mod tests {
                     }
                 }
                 vm.invoke(IMPORTS).unwrap();
-                assert_eq!(
-                    vm.profile.as_ref().unwrap().flushes[super::Flush::Import as usize],
-                    u64::from(overlap < count),
-                    "{op} output {overlap}"
-                );
+                assert_eq!(vm.cpu.gpr[4], sp + 8);
             }
         }
     }
 
     #[test]
-    fn unwind_cleanup_flushes_only_on_executable_return_slot() {
+    fn unwind_cleanup_handles_executable_return_slots() {
         for executable in [false, true] {
             let mut vm = crate::tests::vm(&[0xc3]);
             vm.enable_profile();
@@ -1047,10 +962,6 @@ mod tests {
                 frame: 0,
             };
             vm.run_cleanups(stack, vec![action]).unwrap();
-            assert_eq!(
-                vm.profile.as_ref().unwrap().flushes[super::Flush::Store as usize],
-                u64::from(executable)
-            );
         }
     }
 
@@ -1072,25 +983,15 @@ mod tests {
         vm.invoke(IMPORTS).unwrap();
         assert_eq!(vm.invoke(IMPORTS + 8), Ok(addr));
         vm.invoke(IMPORTS + 16).unwrap();
-        assert_eq!(
-            vm.profile.as_ref().unwrap().flushes[super::Flush::Import as usize],
-            0
-        );
         vm.cpu.gpr[1] = addr;
         assert_eq!(vm.invoke(IMPORTS + 24), Ok(1));
-        assert_eq!(
-            vm.profile.as_ref().unwrap().flushes[super::Flush::Import as usize],
-            1
-        );
     }
 
     #[test]
-    fn interface_poll_preserves_links_only_for_data_outputs() {
+    fn interface_poll_preserves_unrelated_links() {
         use crate::pe::IMPORTS;
         for wide in ["W", "A"] {
-            for (teb_code, interface_code, expected) in
-                [(false, false, 0), (false, true, 1), (true, false, 3)]
-            {
+            for (teb_code, interface_code) in [(false, false), (false, true), (true, false)] {
                 let mut vm = crate::tests::vm(&[0xc3]);
                 if teb_code {
                     vm.image.teb = vm.image.entry;
@@ -1123,16 +1024,12 @@ mod tests {
                 assert_eq!(vm.image.read64(vm.image.teb + 0x68).unwrap() as u32, 259);
                 vm.cpu.gpr[1] = set;
                 assert_eq!(vm.invoke(IMPORTS + 16), Ok(1));
-                assert_eq!(
-                    vm.profile.as_ref().unwrap().flushes[super::Flush::Import as usize],
-                    expected
-                );
             }
         }
     }
 
     #[test]
-    fn semaphore_calls_preserve_links_only_for_owned_handles_and_safe_last_error() {
+    fn semaphore_calls_preserve_unrelated_links() {
         use crate::pe::IMPORTS;
         for executable in [true, false] {
             let mut vm = crate::tests::vm(&[0xc3]);
@@ -1152,18 +1049,9 @@ mod tests {
             assert_ne!(handle, 0);
             vm.cpu.gpr[1] = handle;
             assert_eq!(vm.invoke(IMPORTS + 8), Ok(1));
-            let imports = super::Flush::Import as usize;
-            assert_eq!(
-                vm.profile.as_ref().unwrap().flushes[imports],
-                2 * executable as u64
-            );
             vm.cpu.gpr[1] = handle;
             assert_eq!(vm.invoke(IMPORTS + 8), Ok(0));
             assert_eq!(vm.image.read64(vm.image.teb + 0x68).unwrap() as u32, 6);
-            assert_eq!(
-                vm.profile.as_ref().unwrap().flushes[imports],
-                2 * executable as u64 + 1
-            );
         }
     }
 
@@ -1194,17 +1082,13 @@ mod tests {
                 v.sys.sync.wake = true;
                 assert_eq!(v.invoke(IMPORTS), Ok(3));
                 assert!(!v.sys.sync.wake);
-                v.sys.libraries.redirects = vec![v.image.entry];
+                v.sys.libraries.redirects = vec![v.image.entry].into();
                 assert_eq!(v.invoke(IMPORTS), Ok(77));
-                v.sys.libraries.redirects.clear();
+                v.sys.libraries.redirects = Default::default();
                 v.image
                     .imports
                     .insert(IMPORTS, "kernel32.dll!GetCurrentThread".into());
                 assert_eq!(v.invoke(IMPORTS), Ok(u64::MAX - 1));
-                assert_eq!(
-                    v.profile.as_ref().unwrap().flushes[super::Flush::Import as usize],
-                    0
-                );
                 (v.blocks, v.calls, v.returns)
             };
             assert_eq!(run(false), run(true));
@@ -1213,7 +1097,8 @@ mod tests {
         vm.image
             .imports
             .insert(IMPORTS, "other.dll!GetCurrentThreadId".into());
-        assert!(vm.invoke(IMPORTS).is_err());
+        assert_eq!(vm.invoke(IMPORTS), Ok(0));
+        assert_eq!(vm.image.read64(vm.image.teb + 0x68).unwrap() as u32, 127);
     }
 
     #[test]
@@ -1270,8 +1155,6 @@ mod tests {
                 assert_eq!(results[10].0, 0);
                 assert_eq!(results[11].1, 0);
                 assert!(!v.sys.sync.wake && v.sys.sync.pending.is_none());
-                let flushes = v.profile.as_ref().unwrap().flushes[super::Flush::Import as usize];
-                assert_eq!(flushes, if executable { 12 } else { 0 });
                 (results, v.blocks, v.calls, v.returns)
             };
             assert_eq!(run(false), run(true));
@@ -1303,10 +1186,6 @@ mod tests {
             vm.rotate(Some(wait), crate::win::load::Switch::Wait)
                 .unwrap();
             assert_eq!(vm.image.read64(addr), Ok(1));
-            assert_eq!(
-                vm.profile.as_ref().unwrap().flushes[super::Flush::Resume as usize],
-                executable as u64
-            );
         }
     }
 
@@ -1351,11 +1230,15 @@ mod tests {
     #[test]
     fn modifying_a_secondary_target_forces_revalidation() {
         let mut vm = page_alias_loop(true);
+        let page = crate::pe::arena::page_size() as u64;
+        let target = vm.image.base + 0x2000;
+        let writer = vm.image.base + 0x3008;
         assert_eq!(vm.run(), Ok(100));
         let p = vm.profile.as_ref().unwrap();
-        assert_eq!(p.dirty, 1);
+        // The writer retains its links on a separate host page. The modified
+        // target must still be recompiled once on both 4K and 16K hosts.
+        assert_eq!(p.dirty, u64::from(target / page == writer / page));
         assert_eq!(p.changed, 1);
-        assert_eq!(p.flushes[super::Flush::Store as usize], 1);
     }
 
     #[test]
@@ -1394,9 +1277,6 @@ mod tests {
                 assert_eq!(vm.image.read64(vm.image.teb + 0x68).unwrap() as u32, 1460);
                 let slot = if srw { lock } else { lock + 16 };
                 assert_eq!(vm.image.read64(slot), Ok(1));
-                let flushes = vm.profile.as_ref().unwrap().flushes;
-                assert_eq!(flushes[super::Flush::Import as usize], executable as u64);
-                assert_eq!(flushes[super::Flush::Resume as usize], executable as u64);
             }
         }
     }
@@ -1407,6 +1287,7 @@ mod tests {
         let alignment = 16384;
         for realloc in [false, true] {
             let mut vm = crate::tests::vm(&[0xc3]);
+            vm.tier2 = None; // Inspect the baseline dispatch table.
             for (i, name) in [
                 "malloc",
                 "_aligned_malloc",
@@ -1468,9 +1349,6 @@ mod tests {
             assert_eq!(vm.image.read64(code), Ok(0));
             assert_eq!(vm.table.links[slot].target(), None);
             assert!(!vm.table.secondary_hit(code));
-            let flushes = vm.profile.as_ref().unwrap().flushes;
-            assert_eq!(flushes[super::Flush::Import as usize], 0);
-            assert_eq!(flushes[super::Flush::Heap as usize], 1);
         }
     }
 
@@ -1484,10 +1362,6 @@ mod tests {
             .imports
             .insert(crate::pe::IMPORTS, "msvcrt.dll!malloc".into());
         let addr = vm.run().unwrap();
-        assert_eq!(
-            vm.profile.as_ref().unwrap().flushes[super::Flush::Heap as usize],
-            0
-        );
         vm.cpu.gpr[4] = vm.image.stack;
         vm.cpu.gpr[1] = addr;
         vm.cpu.gpr[2] = 16;
@@ -1516,9 +1390,5 @@ mod tests {
         assert_eq!(vm.image.read64(addr), Ok(0));
         assert_ne!(vm.table.links[slot].target(), Some(addr));
         assert!(!vm.table.secondary_hit(addr));
-        assert_eq!(
-            vm.profile.as_ref().unwrap().flushes[super::Flush::Heap as usize],
-            1
-        );
     }
 }

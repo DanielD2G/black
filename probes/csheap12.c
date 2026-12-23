@@ -409,11 +409,21 @@ static int prepare(void) {
         typed.Format = DXGI_FORMAT_UNKNOWN;
         typed.Buffer.StructureByteStride = 4;
 #endif
+#ifdef BLACK_HALF_VIEW
+        // A RWBuffer<float> takes any float format and the view converts.
+        typed.Format = DXGI_FORMAT_R16_FLOAT;
+        typed.Buffer.FirstElement = 128;
+#endif
         ID3D12Device_CreateUnorderedAccessView(dev, dst[i], NULL, &typed, slot);
 #else
         ID3D12Device_CreateUnorderedAccessView(dev, dst[i], NULL, NULL, slot);
 #endif
     }
+#ifdef BLACK_HEAP_OFFSET
+    // A load outside the raw view reads zero, so the last write goes to this null view.
+    D3D12_UNORDERED_ACCESS_VIEW_DESC none = {.Format = OUTPUT, .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D};
+    ID3D12Device_CreateUnorderedAccessView(dev, NULL, NULL, &none, base);
+#endif
 #ifndef BLACK_STATIC
     D3D12_SHADER_RESOURCE_VIEW_DESC view = {.Format = DXGI_FORMAT_R32_TYPELESS,
         .ViewDimension = D3D12_SRV_DIMENSION_BUFFER, .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
@@ -579,7 +589,16 @@ static UINT run(void) {
         UINT v = pixel < WIDTH || pixel % WIDTH + delta >= WIDTH ? 0 :
                  pattern(pairs[pass].src, pixel - WIDTH + delta);
 #else
-        UINT v = pattern(pairs[(i / PIXELS) % 4].src, pixel);
+        UINT image = pairs[(i / PIXELS) % 4].src;
+#ifdef BLACK_HEAP_OFFSET
+        if (i / PIXELS == 3)
+            image = pairs[1].src; // What the second pass left there.
+#elif defined(BLACK_HEAP_ALIGNMENT) || defined(BLACK_HEAP_INDEX) || defined(BLACK_HEAP_VIEW) || defined(BLACK_BAD_SAMPLER)
+        // Direct3D does not say what this pass writes. It must not disturb the others.
+        if (i / PIXELS == 3)
+            continue;
+#endif
+        UINT v = pattern(image, pixel);
 #ifdef BLACK_SPLIT_LINEAR
         if (i / PIXELS >= 3)
             v = pattern(1, pixel);
@@ -620,8 +639,24 @@ static UINT run(void) {
 #else
         float expected = (v & 255) * (4.0f / 255) - 2.0f;
 #endif
+#ifdef BLACK_HALF_VIEW
+        const UINT half = ((const USHORT *)(data + i / PIXELS * PIXELS))[pixel];
+        union { UINT bits; float value; } got = {.bits = (half & 0x8000) << 16 | ((half & 0x7fff) + (112 << 10)) << 13};
+        if (!(got.value >= expected - 0.001f && got.value <= expected + 0.001f)) {
+#else
         union { UINT bits; float value; } got = {.bits = data[i]};
         if (!(got.value >= expected - 0.00001f && got.value <= expected + 0.00001f)) {
+#endif
+#elif defined(BLACK_PAIR_MISMATCH) && !defined(BLACK_TYPED)
+        // The view keeps the component that it has.
+        float expected = (v & 255) * (4.0f / 255) - 2.0f;
+        union { UINT bits; float value; } got = {.bits = data[i]};
+        if (!(got.value >= expected - 0.00001f && got.value <= expected + 0.00001f)) {
+#elif defined(BLACK_SCALAR_MISMATCH)
+        // A typed store repeats a scalar in every component, and UNORM saturates it.
+        int level = (int)(v & 255) * 4 - 510;
+        UINT expected = (level < 0 ? 0 : level > 255 ? 255 : (UINT)level) * 0x01010101u;
+        if (data[i] != expected) {
 #else
         UINT expected = (v & 0xff00ff00u) | ((v & 255) << 16) | ((v >> 16) & 255);
 #ifdef BLACK_CONDITIONAL

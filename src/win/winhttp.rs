@@ -1,4 +1,5 @@
 use super::*;
+mod wininet;
 
 const INVALID_HANDLE: u32 = 6;
 const NOT_SUPPORTED: u32 = 50;
@@ -19,6 +20,8 @@ pub(super) fn exports(op: &str) -> bool {
     matches!(
         op,
         "WinHttpOpen"
+            | "WinHttpGetIEProxyConfigForCurrentUser"
+            | "WinHttpGetProxyForUrl"
             | "WinHttpConnect"
             | "WinHttpOpenRequest"
             | "WinHttpCloseHandle"
@@ -192,6 +195,36 @@ impl Client {
                 .map_err(|_| NO_ACCESS)
         };
         match op {
+            "WinHttpGetIEProxyConfigForCurrentUser" => {
+                if a == 0 {
+                    return Err(INVALID_PARAMETER);
+                }
+                let p = img.writable(a, 32).map_err(|_| NO_ACCESS)?;
+                img.mem[p..p + 32].fill(0);
+                img.mem[p] = 1; // default automatic detection, no configured PAC URL
+                Ok(1)
+            }
+            "WinHttpGetProxyForUrl" => {
+                self.handle(a, Kind::Session)?;
+                if b == 0 || c == 0 || d == 0 {
+                    return Err(INVALID_PARAMETER);
+                }
+                let flags = dword(img, c)?;
+                img.offset(c, 32).map_err(|_| NO_ACCESS)?;
+                if flags & 3 == 0
+                    || flags & 1 != 0 && dword(img, c + 4)? == 0
+                    || flags & 2 != 0 && img.read64(c + 8).map_err(|_| NO_ACCESS)? == 0
+                {
+                    return Err(INVALID_PARAMETER);
+                }
+                if flags & 0x200 != 0 {
+                    let p = img.writable(d, 24).map_err(|_| NO_ACCESS)?;
+                    img.mem[p..p + 24].fill(0);
+                    img.mem[p] = 1;
+                    return Ok(1);
+                }
+                Err(if flags & 2 != 0 { 12167 } else { 12180 })
+            }
             "WinHttpOpen" => {
                 if arg(40)? as u32 != 0 || matches!(b as u32, 3 | 4) {
                     return Err(NOT_SUPPORTED);

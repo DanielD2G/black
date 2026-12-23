@@ -91,7 +91,7 @@ impl Format {
         }
         if tag == 3 {
             let fmt = img.offset(ptr, 18).ok()?;
-            if word(&img.mem, fmt + 16) != 0 {
+            if word(&img.mem[fmt + 16..], 0) != 0 {
                 return None;
             }
         }
@@ -167,6 +167,10 @@ impl Format {
 }
 
 impl State {
+    pub(super) fn failed_open(&mut self, handle: u64) {
+        self.devices.remove(&handle);
+        self.notices.retain(|notice| notice.device != handle);
+    }
     pub(super) fn attach(&self, cap: &mut capture::Loopback) {
         for dev in self.devices.values().filter(|dev| dev.running) {
             cap.attach(dev.endpoint, &dev.output.ring);
@@ -213,13 +217,14 @@ fn caps(ep: Endpoint, img: &mut Image, ptr: u64, size: u32, wide: bool) -> u64 {
     };
     data[end..end + 4].copy_from_slice(&formats.to_le_bytes());
     data[end + 4..end + 6].copy_from_slice(&ep.channels.to_le_bytes());
+    data[end + 8] = if ep.channels == 2 { 12 } else { 4 }; // WAVECAPS_VOLUME | WAVECAPS_LRVOLUME
     img.mem[at..at + n].copy_from_slice(&data[..n]);
     0
 }
 
 fn flags(img: &mut Image, ptr: u64, set: u32, clear: u32) -> Result<()> {
     let at = img.writable(ptr, 48)? + 24;
-    let value = (dword(&img.mem, at) | set) & !clear;
+    let value = (dword(&img.mem[at..], 0) | set) & !clear;
     img.mem[at..at + 4].copy_from_slice(&value.to_le_bytes());
     Ok(())
 }
@@ -235,19 +240,17 @@ impl Device {
         img: &mut Image,
         notices: &mut VecDeque<Notice>,
         all: bool,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let played = self.played();
-        let mut flush = false;
         while let Some(&(ptr, end)) = self.queue.front() {
             if !all && end > played {
                 break;
             }
             flags(img, ptr, DONE, IN_QUEUE)?;
-            flush |= img.touches_code(ptr + 24, 4, u64::MAX);
             self.queue.pop_front();
             self.callback.post(notices, handle, WOM_DONE, ptr);
         }
-        Ok(flush)
+        Ok(())
     }
     fn header(
         &mut self,
@@ -263,9 +266,9 @@ impl Device {
         let Ok(at) = img.writable(ptr, 48) else {
             return Ok(BAD_PARAM);
         };
-        let data = qword(&img.mem, at);
-        let bytes = dword(&img.mem, at + 8);
-        let f = dword(&img.mem, at + 24);
+        let data = qword(&img.mem[at..], 0);
+        let bytes = dword(&img.mem[at + 8..], 0);
+        let f = dword(&img.mem[at + 24..], 0);
         if op == "waveOutPrepareHeader" {
             if self.prepared.contains_key(&ptr) {
                 return Ok(0);
@@ -316,7 +319,15 @@ impl Device {
         }
         if frames != 0 {
             captures.before_write();
-            self.format.push(ring, &img.mem[src..src + bytes as usize]);
+            let input = &img.mem[src..src + bytes as usize];
+            if work::recording() {
+                let format = self.format;
+                let ring = ring.clone();
+                let data = input.to_vec();
+                work::push(move |_| format.push(&ring, &data));
+            } else {
+                self.format.push(ring, input);
+            }
             if !self.paused && !self.running {
                 if !captures.start_output(self.endpoint, &self.output) {
                     ring.lost.store(true, std::sync::atomic::Ordering::Release);
@@ -342,7 +353,7 @@ impl Device {
             return BAD_PARAM;
         };
         let frames = self.played() as u32;
-        let (kind, value) = if dword(&img.mem, at) == 2 {
+        let (kind, value) = if dword(&img.mem[at..], 0) == 2 {
             (2u32, frames)
         } else {
             (4, frames.wrapping_mul(self.format.stride() as u32))
@@ -381,7 +392,7 @@ impl System {
         if id != 0 && id != u32::MAX {
             return Ok(BAD_ID);
         }
-        let Some(ep) = host::output() else {
+        let Some(ep) = self.audio.endpoint() else {
             return Ok(NO_DRIVER);
         };
         let Some(format) = Format::read(img, p, ep) else {
@@ -428,13 +439,14 @@ impl System {
         let [h, b, c] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8]];
         let state = &mut self.audio.wave;
         match op {
-            "waveOutGetNumDevs" => return Ok(u64::from(host::output().is_some())),
+            "waveOutGetVolume" if b == 0 => return Ok(BAD_PARAM),
+            "waveOutGetNumDevs" => return Ok(u64::from(self.audio.endpoint().is_some())),
             "waveOutGetDevCapsA" | "waveOutGetDevCapsW" => {
                 if b == 0 {
                     return Ok(BAD_PARAM);
                 }
                 let ep = if h == 0 || h as u32 == u32::MAX {
-                    let Some(ep) = host::output() else {
+                    let Some(ep) = self.audio.endpoint() else {
                         return Ok(if h == 0 { BAD_ID } else { NO_DRIVER });
                     };
                     ep
@@ -484,6 +496,25 @@ impl System {
             "waveOutPrepareHeader" | "waveOutUnprepareHeader" | "waveOutWrite" => {
                 dev.header(op, img, b, c as u32, &mut self.audio.captures)?
             }
+            "waveOutSetVolume" => {
+                dev.output
+                    .ring
+                    .volume
+                    .store(b as u32, std::sync::atomic::Ordering::Relaxed);
+                0
+            }
+            "waveOutGetVolume" => {
+                let volume = dev
+                    .output
+                    .ring
+                    .volume
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if put32(img, b, volume)? == 0 {
+                    0
+                } else {
+                    BAD_PARAM
+                }
+            }
             "waveOutGetID" => {
                 if put32(img, b, 0)? == 0 {
                     0
@@ -502,7 +533,12 @@ impl System {
                 if !dev.paused {
                     dev.collect(h, img, &mut state.notices, true)?;
                     if !lost {
-                        dev.output.ring.reset();
+                        if work::recording() {
+                            let ring = dev.output.ring.clone();
+                            work::push(move |_| ring.reset());
+                        } else {
+                            dev.output.ring.reset();
+                        }
                     }
                     dev.submitted = 0;
                 }
@@ -535,33 +571,56 @@ impl System {
     pub(crate) fn wave_playing(&self) -> bool {
         self.audio.wave.playing
     }
-    #[inline]
-    pub(crate) fn wave_changed(&self) -> bool {
-        self.audio.wave.changed || self.xaudio_pending()
+    /// How long the outputs go on before they need the next pass.
+    pub(crate) fn wave_due(&self) -> std::time::Duration {
+        let soon = std::time::Duration::from_millis(1);
+        let state = &self.audio;
+        if state.pcm[pcm::Channel::DirectSound as usize].is_some()
+            || state.wave.devices.values().any(|d| !d.queue.is_empty())
+        {
+            return soon;
+        }
+        state
+            .pcm_spare(pcm::Channel::XAudio)
+            .map_or(soon, |spare| spare.max(soon))
     }
 
-    pub(crate) fn poll_wave(&mut self, img: &mut Image) -> Result<bool> {
-        if self.audio.pcm[pcm::Channel::DirectSound as usize].is_some() {
+    #[inline]
+    pub(crate) fn wave_changed(&self) -> bool {
+        self.audio.wave.changed
+            || self.xaudio_pending()
+            || self.interface_pending()
+            || self.gaming_pending()
+            || self.mf_pending()
+    }
+
+    pub(crate) fn poll_wave(&mut self, img: &mut Image) -> Result<()> {
+        if self.audio.flight.is_some() {
+            return Ok(());
+        }
+        if !self.audio.parallel && self.audio.pcm[pcm::Channel::DirectSound as usize].is_some() {
             self.dsound_poll(img);
         }
-        if self.audio.pcm[pcm::Channel::XAudio as usize].is_some() {
+        if !self.audio.parallel && self.audio.pcm[pcm::Channel::XAudio as usize].is_some() {
             self.xaudio_poll(img);
         }
         let state = &mut self.audio.wave;
-        let mut flush = false;
         state.playing = self.audio.pcm.iter().any(Option::is_some);
         state.changed = false;
         for (&handle, dev) in &mut state.devices {
             if !dev.queue.is_empty() {
                 let lost = dev.output.ring.lost.load(Acquire);
-                flush |= dev.collect(handle, img, &mut state.notices, lost)?;
+                dev.collect(handle, img, &mut state.notices, lost)?;
                 state.playing |= dev.running && !dev.queue.is_empty();
             }
         }
-        Ok(flush)
+        Ok(())
     }
 
-    pub(crate) fn next_wave(&mut self, img: &mut Image) -> Result<Option<[u64; 5]>> {
+    pub(crate) fn next_wave(&mut self, img: &mut Image) -> Result<Option<[u64; 6]>> {
+        if self.audio.flight.is_some() {
+            return Ok(None);
+        }
         while let Some(n) = self.audio.wave.notices.pop_front() {
             let cb = n.cb;
             match cb.kind {
@@ -585,6 +644,7 @@ impl System {
                         n.message,
                         cb.instance,
                         n.header,
+                        0,
                     ]));
                 }
                 5 => {
@@ -593,7 +653,13 @@ impl System {
                 _ => unreachable!(),
             }
         }
-        Ok(self.xaudio_next(img))
+        if self.interface_pending()
+            && let Some(event) = self.next_interface(img)?
+        {
+            return Ok(Some(event));
+        }
+        let next = self.gaming_next(img).or_else(|| self.mf_next(img));
+        Ok(next.map(|[proc, a, b, c, d]| [proc, a, b, c, d, 0]))
     }
 }
 

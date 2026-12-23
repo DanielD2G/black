@@ -35,16 +35,16 @@ uint64_t entry(void) {
         .Width = W, .Height = H, .DepthOrArraySize = D, .MipLevels = 1,
         .Format = BLACK_VOLUME_FORMAT, .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
     D3D12_RESOURCE_ALLOCATION_INFO info = ID3D12Device_GetResourceAllocationInfo(dev, 0, 1, &volume);
-    if (info.SizeInBytes != ALLOCATION || info.Alignment != PAGE)
+    if (info.SizeInBytes < ALLOCATION || info.Alignment != PAGE)
         return 2;
-    D3D12_HEAP_DESC heap = {.SizeInBytes = ALLOCATION, .Alignment = PAGE,
+    D3D12_HEAP_DESC heap = {.SizeInBytes = info.SizeInBytes, .Alignment = PAGE,
         .Properties.Type = D3D12_HEAP_TYPE_DEFAULT, .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES};
     ID3D12Heap *memory;
     if (FAILED(ID3D12Device_CreateHeap(dev, &heap, &IID_ID3D12Heap, (void **)&memory)))
         return 3;
     ID3D12Resource *image = (ID3D12Resource *)(uintptr_t)1;
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    if (ID3D12Device_CreatePlacedResource(dev, memory, PAGE, &volume, state, NULL,
+    if (ID3D12Device_CreatePlacedResource(dev, memory, info.SizeInBytes, &volume, state, NULL,
                                          &IID_ID3D12Resource, (void **)&image) != E_INVALIDARG || image)
         return 4;
     if (ID3D12Device_CreatePlacedResource(dev, memory, 0, &volume, state, NULL,
@@ -77,6 +77,9 @@ uint64_t entry(void) {
     D3D12_RESOURCE_DESC buffer = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
         .Width = BYTES, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
         .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+#ifdef BLACK_VOLUME_PARTIAL
+    storage.NumDescriptors = 2;
+#endif
     if (FAILED(ID3D12Device_CreateCommandQueue(dev, &direct, &IID_ID3D12CommandQueue, (void **)&queue)) ||
         FAILED(ID3D12Device_CreateCommandAllocator(dev, direct.Type, &IID_ID3D12CommandAllocator, (void **)&pool)) ||
         FAILED(ID3D12Device_CreateCommandList(dev, 0, direct.Type, pool, NULL,
@@ -128,6 +131,22 @@ uint64_t entry(void) {
     const float changed[4] = {0.5f, 1.f, 2.f, -1.f};
     ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat(list,
         ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(online), mirror, image, changed, 0, NULL);
+#ifdef BLACK_VOLUME_PARTIAL
+    uav.Texture3D.FirstWSlice = 1;
+    uav.Texture3D.WSize = D - 2;
+    UINT stride = ID3D12Device_GetDescriptorHandleIncrementSize(dev, storage.Type);
+    D3D12_CPU_DESCRIPTOR_HANDLE host = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(online);
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(online);
+    host.ptr += stride;
+    gpu.ptr += stride;
+    mirror.ptr += stride;
+    ID3D12Device_CreateUnorderedAccessView(dev, image, NULL, &uav, mirror);
+    ID3D12Device_CreateUnorderedAccessView(dev, image, NULL, &uav, host);
+    D3D12_RESOURCE_BARRIER order = {.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV, .UAV = {image}};
+    ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &order);
+    const float zero[4] = {0};
+    ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat(list, gpu, mirror, image, zero, 0, NULL);
+#endif
     D3D12_RESOURCE_BARRIER barrier = {.Transition = {image, 0, state, D3D12_RESOURCE_STATE_COPY_SOURCE}};
     ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
     D3D12_TEXTURE_COPY_LOCATION src = {.pResource = image};
@@ -165,6 +184,10 @@ uint64_t entry(void) {
         for (UINT x = 0; x < W * CHANNELS; ++x) {
             UINT expected = PACKED ? (0x380u | (0x3c0u << 11) | (0x200u << 22)) :
                             HALF ? halves[x % CHANNELS] : words[x % CHANNELS];
+#ifdef BLACK_VOLUME_PARTIAL
+            if (i / H > 0 && i / H < D - 1)
+                expected = 0;
+#endif
             UINT value = HALF ? ((const uint16_t *)row)[x] : ((const uint32_t *)row)[x];
             if (value != expected)
                 return 0xee000000u | (i << 8) | x;

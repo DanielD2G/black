@@ -35,6 +35,7 @@ macro_rules! method {
     ($object:expr,$index:expr,$signature:ty) => {{ std::mem::transmute::<*mut c_void, $signature>((*$object).add($index).read()) }};
 }
 
+mod netutils;
 mod sockets;
 
 impl steam_init::Client for Session {
@@ -338,7 +339,7 @@ impl System {
                         arg as i32,
                         &mut id,
                         &mut available,
-                        image.mem.as_mut_ptr().add(buf).cast(),
+                        image.mem[buf..buf + cap as usize].as_mut_ptr().cast(),
                         cap,
                     );
                     if ok {
@@ -357,8 +358,11 @@ impl System {
                         apps,
                         15,
                         unsafe extern "C" fn(Interface, *mut c_char, i32) -> bool
-                    )(apps, image.mem.as_mut_ptr().add(p).cast(), cap)
-                        as u64)
+                    )(
+                        apps,
+                        image.mem[p..p + cap as usize].as_mut_ptr().cast(),
+                        cap,
+                    ) as u64)
                 }
                 17 => {
                     let cap = d as u32;
@@ -462,6 +466,25 @@ impl System {
                 }
                 "ISteamUser023.12" => {
                     Ok(method!(user, 12, unsafe extern "C" fn(Interface) -> u32)(user) as u64)
+                }
+                "ISteamUser023.14" => {
+                    // Steam answers with callback 168. Its layout is the same on Windows.
+                    let text = if out == 0 {
+                        None
+                    } else {
+                        Some(byte_string(image, out, 1024, None)?)
+                    };
+                    Ok(method!(
+                        user,
+                        14,
+                        unsafe extern "C" fn(Interface, *const c_char) -> u32
+                    )(
+                        user, text.map_or(std::ptr::null(), |t| t.as_ptr().cast())
+                    ) as u64)
+                }
+                "ISteamUser023.17" => {
+                    method!(user, 17, unsafe extern "C" fn(Interface, u32))(user, out as u32);
+                    Ok(0)
                 }
                 "ISteamUser023.19" => {
                     Ok(method!(user, 19, unsafe extern "C" fn(Interface) -> bool)(user) as u64)
@@ -684,6 +707,30 @@ impl System {
     }
 }
 
+/// With BLACK_STEAM_GAPS=1 a Steam call or interface Black does not have answers zero, as when
+/// Steam cannot do it, instead of ending the game. Tests leave it off to find what is missing.
+pub(super) fn gaps() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("BLACK_STEAM_GAPS").is_some_and(|v| v == "1"));
+    *ON
+}
+
+pub(super) fn allow_gap(result: Result<u64>) -> Result<u64> {
+    match result {
+        Err(error) if gaps() && error.starts_with("unsupported ") => {
+            static SEEN: std::sync::Mutex<BTreeSet<String>> =
+                std::sync::Mutex::new(BTreeSet::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 512 && !seen.contains(&error) {
+                eprintln!("Steam gap: {error}");
+                seen.insert(error);
+            }
+            Ok(0)
+        }
+        other => other,
+    }
+}
+
 impl System {
     pub(super) fn extra_steam_interface(
         &mut self,
@@ -705,7 +752,7 @@ impl System {
             "SteamNetworking006" => 22,
             "SteamNetworkingMessages002" => 6,
             sockets::VERSION => 47,
-            "SteamNetworkingUtils004" => 41,
+            netutils::VERSION => netutils::METHODS,
             "SteamMatchGameSearch001" => 14,
             "STEAMMUSICREMOTE_INTERFACE_VERSION001" => 32,
             "STEAMMUSIC_INTERFACE_VERSION001" => 9,
@@ -718,6 +765,7 @@ impl System {
             "STEAMREMOTEPLAY_INTERFACE_VERSION002" => 8,
             "STEAMUSERSTATS_INTERFACE_VERSION012" => 45,
             "SteamInput006" | "SteamController008" => 64,
+            _ if gaps() => 128,
             _ => return Err(format!("Steam guest interface {name}")),
         };
         let s = self.steam.as_ref().ok_or("no Steam user")?;
@@ -740,6 +788,9 @@ impl System {
             }
         };
         if native.is_null() {
+            if gaps() {
+                return Ok(0);
+            }
             return Err(format!("Steam does not provide {name}"));
         }
         let object = self.steam_object(image, &format!("Valve.{name}"), count)?;
@@ -754,7 +805,7 @@ impl System {
     pub(super) fn extra_steam_call(
         &mut self,
         image: &mut Image,
-        cpu: &Cpu,
+        cpu: &mut Cpu,
         op: &str,
     ) -> Result<u64> {
         let (name, n) = op
@@ -771,7 +822,12 @@ impl System {
         unsafe {
             match (name, slot) {
                 (sockets::VERSION, _) if session.initialized => {
-                    session.groups.call(native, slot, arg, image)
+                    session
+                        .groups
+                        .call(native, slot, [arg, cpu.gpr[8], cpu.gpr[9]], image)
+                }
+                (netutils::VERSION, _) if session.initialized => {
+                    netutils::call(native, slot, cpu, image)
                 }
                 ("SteamUtils011", 0..=3 | 8 | 14 | 20 | 37 | 38) => {
                     Ok(
@@ -788,6 +844,8 @@ impl System {
                             as u64,
                     )
                 }
+                // SetWarningMessageHook: debug text only, and the client cannot call guest code.
+                ("SteamUtils011", 15) => Ok(0),
                 ("SteamUtils011", 9) if arg as u32 <= 3 => {
                     method!(native, 9, unsafe extern "C" fn(Interface, u32))(native, arg as u32);
                     Ok(0)
@@ -802,7 +860,7 @@ impl System {
                         std::ptr::null_mut()
                     } else {
                         let start = image.writable(cpu.gpr[8], len as usize)?;
-                        image.mem.as_mut_ptr().add(start)
+                        image.mem[start..start + len as usize].as_mut_ptr()
                     };
                     let mut fields = [std::ptr::null_mut(); 4];
                     for (i, field) in fields.iter_mut().enumerate() {
@@ -816,7 +874,7 @@ impl System {
                                 return Err("unaligned Steam output".into());
                             }
                             let offset = image.writable(addr, 4)?;
-                            *field = image.mem.as_mut_ptr().add(offset).cast::<u32>();
+                            *field = image.mem[offset..offset + 4].as_mut_ptr().cast::<u32>();
                         }
                     }
                     // Steam writes directly to the requesting game's memory.

@@ -10,11 +10,15 @@ typedef struct ComputeProgram {
 struct Compute11 {
     ComputeProgram *programs[VARIANT_BUCKETS], *retired;
     uint32_t count;
-    VkPipelineCache cache;
     uint64_t batch;
+    VkCommandBuffer cmd;
     VkPipeline bound;
     VkDescriptorSet descriptors;
     uint32_t offsets[MAX_BINDINGS];
+    // Ranges written since the last barrier, and whether a draw may have read
+    // buffers since the last one.
+    VkDescriptorBufferInfo written[32];
+    uint32_t writes, reads;
 };
 
 static void discard_compute11(Gpu *g, ComputeProgram **list) {
@@ -39,7 +43,7 @@ void black_gpu_retire_compute11(Gpu *g, uint32_t program) {
         *link = item->next;
         item->next = c->retired;
         c->retired = item;
-        if (!g->recording && !g->pending)
+        if (idle(g))
             discard_compute11(g, &c->retired);
     }
 }
@@ -51,11 +55,10 @@ static void free_compute11(Gpu *g) {
     for (uint32_t i = 0; i < VARIANT_BUCKETS; ++i)
         discard_compute11(g, &c->programs[i]);
     discard_compute11(g, &c->retired);
-    vkDestroyPipelineCache(g->device, c->cache, NULL);
     free(c);
 }
 
-static VkSubgroupFeatureFlags compute_subgroups(const Gpu *g) {
+static VkSubgroupFeatureFlags stage_subgroups(const Gpu *g, VkShaderStageFlagBits stage) {
     if (!g->catalog->api11)
         return 0;
     VkPhysicalDeviceProperties basic;
@@ -67,7 +70,8 @@ static VkSubgroupFeatureFlags compute_subgroups(const Gpu *g) {
     VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
                                               .pNext = &subgroup};
     vkGetPhysicalDeviceProperties2(g->physical, &properties);
-    if (!(subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
+    black_profile_subgroups(&subgroup);
+    if (!(subgroup.supportedStages & stage) ||
         subgroup.subgroupSize < 4 || subgroup.subgroupSize > 128)
         return 0;
     return subgroup.supportedOperations;
@@ -98,7 +102,7 @@ static int compute_local_size(const Gpu *g, const uint32_t *words,
                     return 0;
                 remaining /= dim;
             }
-            return !required || (compute_subgroups(g) & required) == required;
+            return !required || (stage_subgroups(g, VK_SHADER_STAGE_COMPUTE_BIT) & required) == required;
         }
         i += length;
     }
@@ -108,6 +112,9 @@ static int compute_local_size(const Gpu *g, const uint32_t *words,
 int black_gpu_maximal12(const Gpu *g, const uint32_t *words, size_t bytes) {
     return g && g->device && g->maximal && compute_local_size(g, words, bytes);
 }
+
+static VkResult fixed_compute12(Gpu *g, const VkComputePipelineCreateInfo *info, VkPipeline *out,
+                                const uint32_t *words, size_t bytes);
 
 static int compute_pipeline(Gpu *g, uint32_t program, const uint32_t *words, size_t bytes,
                             const Binding *bindings, uint32_t count, LayoutKind kind,
@@ -134,14 +141,10 @@ static int compute_pipeline(Gpu *g, uint32_t program, const uint32_t *words, siz
     CHECK(material_layout(g, bindings, count, kind, &layout));
     if (!layout->pipeline)
         CHECK(pipeline_layout(g, layout, &layout->pipeline));
-    if (!c->cache) {
-        VkPipelineCacheCreateInfo cache = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-        CHECK(vkCreatePipelineCache(g->device, &cache, NULL, &c->cache));
-    }
     VkShaderModuleCreateInfo module = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = bytes, .pCode = words};
     VkShaderModule shader;
-    CHECK(vkCreateShaderModule(g->device, &module, NULL, &shader));
+    CHECK(create_shader_module(g, &module, &shader));
     VkComputePipelineCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -150,7 +153,7 @@ static int compute_pipeline(Gpu *g, uint32_t program, const uint32_t *words, siz
                   .pName = "main"},
         .layout = layout->pipeline};
     VkPipeline pipeline;
-    VkResult status = vkCreateComputePipelines(g->device, c->cache, 1, &info, NULL, &pipeline);
+    VkResult status = fixed_compute12(g, &info, &pipeline, words, bytes);
     vkDestroyShaderModule(g->device, shader, NULL);
     if (status != VK_SUCCESS)
         return status;
@@ -165,15 +168,29 @@ static int compute_pipeline(Gpu *g, uint32_t program, const uint32_t *words, siz
     return VK_SUCCESS;
 }
 
+static void issue_dispatch12(Gpu *g, uint32_t x, uint32_t y, uint32_t z) {
+    const IndirectCommands12 *a = &g->indirect;
+    if (skipped12(0))
+        return;
+    if (!a->args) {
+        vkCmdDispatch(g->cmd, x, y, z);
+        return;
+    }
+    for (uint32_t i = 0; i < a->rows; ++i)
+        vkCmdDispatchIndirect(g->cmd, a->args, a->offset + (uint64_t)i * a->stride);
+}
+
 static void dispatch_compute(Gpu *g, ComputeProgram *item, Descriptors *descriptors,
                              const uint32_t *offsets, uint32_t x, uint32_t y, uint32_t z) {
     DescriptorLayout *layout = item->layout;
     descriptors->batch = g->batch;
     struct Compute11 *c = g->compute11;
-    if (c->batch != g->batch || c->bound != item->pipeline) {
+    if (c->batch != g->batch || c->cmd != g->cmd || c->bound != item->pipeline) {
+        ++g->stats.frame.pipelines;
         vkCmdBindPipeline(g->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, item->pipeline);
         c->bound = item->pipeline;
         c->batch = g->batch;
+        c->cmd = g->cmd;
         c->descriptors = VK_NULL_HANDLE;
     }
     size_t bytes = layout->dynamic_count * sizeof(*offsets);
@@ -182,11 +199,70 @@ static void dispatch_compute(Gpu *g, ComputeProgram *item, Descriptors *descript
         c->descriptors = VK_NULL_HANDLE;
     }
     if (c->descriptors != descriptors->set) {
+        forget_sets12(g);
         vkCmdBindDescriptorSets(g->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout->pipeline,
                                 0, 1, &descriptors->set, layout->dynamic_count, offsets);
         c->descriptors = descriptors->set;
     }
-    vkCmdDispatch(g->cmd, x, y, z);
+    issue_dispatch12(g, x, y, z);
+}
+
+// Independent dispatches, such as one per skinned mesh, run together. A barrier
+// waits until a later command touches a range that one of them wrote.
+static void order_buffers11(Gpu *g, const DescriptorLayout *layout, const uint32_t *ids) {
+    struct Compute11 *c = g->compute11;
+    VkDescriptorBufferInfo used[MAX_BINDINGS];
+    uint32_t count = 0, writes = 0, conflict = 0;
+    for (unsigned pass = 0; pass < 2; ++pass)
+        for (uint32_t i = 0; i < layout->slots; ++i) {
+            if (layout->bindings[i].descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                (storage_bind11(layout, i) == 0x80) == pass)
+                continue;
+            const Resource *r = &g->material->objects[ids[i]];
+            storage_range11(g, layout, i, r, &used[count]);
+            writes += !pass;
+            if (r->key.kind == GEOMETRY_ALIAS11) {
+                GeometryBuffer *b = geometry_buffer(g, r->source);
+                b->page->used = g->batch;
+                b->shader_written |= !pass;
+                if (!pass)
+                    b->content = b->version = ++g->geometry->version;
+            }
+            for (uint32_t j = 0; j < c->writes; ++j)
+                conflict |= used[count].buffer == c->written[j].buffer &&
+                            used[count].offset < c->written[j].offset + c->written[j].range &&
+                            c->written[j].offset < used[count].offset + used[count].range;
+            ++count;
+        }
+    if (conflict || (writes && c->reads) || c->writes + writes > 32) {
+        VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                   .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                                   .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                                    VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                                                    VK_ACCESS_INDEX_READ_BIT};
+        VkPipelineStageFlags stages = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | g->adapter->shader_stages;
+        vkCmdPipelineBarrier(g->cmd, stages, stages, 0, 1, &barrier, 0, NULL, 0, NULL);
+        c->writes = c->reads = 0;
+    }
+    memcpy(c->written + c->writes, used, writes * sizeof(*used));
+    c->writes += writes;
+}
+
+static void finish_buffers11(Gpu *g) {
+    struct Compute11 *c = g->compute11;
+    if (!c)
+        return;
+    c->reads = 1;
+    if (!c->writes)
+        return;
+    VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                               .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                               .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                                VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT};
+    vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | g->adapter->shader_stages,
+                         0, 1, &barrier, 0, NULL, 0, NULL);
+    c->writes = 0;
 }
 
 int black_gpu_compute11(Gpu *g, uint32_t program, const uint32_t *words, size_t size_bytes,
@@ -209,12 +285,14 @@ int black_gpu_compute11(Gpu *g, uint32_t program, const uint32_t *words, size_t 
     if (descriptors->sampled_depth11)
         CHECK(prepare_depth_reads11(g, descriptors));
 
+    order_buffers11(g, layout, ids);
+    uint32_t buffers = g->compute11->writes;
     VkImageMemoryBarrier write[8];
     uint32_t writes = prepare_storage11(g, layout, ids, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, write);
     dispatch_compute(g, item, descriptors, NULL, x, y, z);
     // Consecutive dispatches keep the same UAVs in GENERAL until the last write.
     for (uint32_t i = 1; i < repeats; ++i) {
-        if (writes) {
+        if (writes || buffers) {
             VkMemoryBarrier dependency = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                                           .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
                                           .dstAccessMask = VK_ACCESS_SHADER_READ_BIT |

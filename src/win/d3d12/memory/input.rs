@@ -32,10 +32,10 @@ pub(super) struct Checks(Vec<(Span, Option<[u32; 2]>)>);
 impl Checks {
     fn register(&mut self, span: Span) -> Result<()> {
         if let Err(i) = self.0.binary_search_by_key(&span, |r| r.0) {
-            if self.0.len() >= 512 {
-                return Err("too many D3D12 index ranges per buffer".into());
+            // Ranges past the limit stay unknown to the CPU.
+            if self.0.len() < 512 {
+                self.0.insert(i, (span, None));
             }
-            self.0.insert(i, (span, None));
         }
         Ok(())
     }
@@ -101,7 +101,7 @@ impl Memory {
         size: u32,
         align: u32,
     ) -> Option<(Reference, u32)> {
-        let (&base, &handle) = self.addresses.range(..=addr).next_back()?;
+        let (base, handle) = self.address_range(addr, size.into())?;
         let r = self.regions.get(&handle)?;
         let off = addr - base;
         if self.blocks[&r.block].desc.props[0] != DEFAULT
@@ -137,7 +137,15 @@ impl Memory {
     ) -> Result<()> {
         let state = if index.is_some() { 2 } else { 1 };
         let (h, r) = self.access(id, state, state, false)?;
-        let indices = index.map(|span| r.checks.indices(span)).transpose()?;
+        let indices = index.map(|span| {
+            // The GPU can fill an index buffer. An empty range tells the draw
+            // to rely on robust access instead of the CPU's check.
+            r.checks.indices(span).unwrap_or(Indices {
+                span,
+                min: 1,
+                max: 0,
+            })
+        });
         vk(
             unsafe {
                 black_heap_input12(

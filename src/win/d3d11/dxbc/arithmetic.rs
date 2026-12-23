@@ -1,3 +1,5 @@
+include!("ranges.rs");
+
 const BOOL: u32 = CUBE_PTR + 1;
 const CONDITIONS: u32 = BOOL + 1;
 const BITS: u32 = CONDITIONS + 1;
@@ -57,6 +59,7 @@ struct Register {
     written: u8,
     uniform: u8,
     local_index: u8,
+    ceiling: Ceiling,
 }
 
 impl Register {
@@ -66,6 +69,7 @@ impl Register {
             written: 15,
             uniform: 15,
             local_index: 0,
+            ceiling: Ceiling::default(),
         }
     }
 
@@ -98,9 +102,17 @@ impl Builder {
         }
         let op = token & 0x7fff_ffff;
         let mut result = if op == 0x4002 {
-            Register::all(self.literal([take(src)?, take(src)?, take(src)?, take(src)?]))
+            let value = [take(src)?, take(src)?, take(src)?, take(src)?];
+            Register {
+                ceiling: Ceiling::exact(value),
+                ..Register::all(self.literal(value))
+            }
         } else if op == 0x4001 {
-            Register::all(self.literal([take(src)?; 4]))
+            let value = [take(src)?; 4];
+            Register {
+                ceiling: Ceiling::exact(value),
+                ..Register::all(self.literal(value))
+            }
         } else if op & !0xffc == 0x208002 {
             let value = self.constant(src)?;
             self.swizzle(op, Register::all(value))?
@@ -139,6 +151,7 @@ impl Builder {
         };
         if modifier != 0 {
             result.local_index = 0;
+            result.ceiling = Ceiling::default();
         }
         if integer && modifier != 0 {
             if modifier != 1 {
@@ -183,6 +196,7 @@ impl Builder {
             written: mask(reg.written),
             uniform: mask(reg.uniform),
             local_index: mask(reg.local_index),
+            ceiling: reg.ceiling.pick(lane),
         })
     }
 
@@ -214,11 +228,14 @@ impl Builder {
         };
         let written = old.written | lanes;
         if file == 0 {
+            let mut ceiling = old.ceiling;
+            ceiling.write(lanes, Ceiling::default());
             self.temps[index] = Register {
                 value,
                 written,
                 uniform: old.uniform & !lanes,
                 local_index: old.local_index & !lanes,
+                ceiling,
             };
         } else {
             self.outputs[index] = value;
@@ -246,13 +263,22 @@ impl Builder {
         }
     }
 
-    fn bitwise(&mut self, opcode: u32, a: u32, src: &mut &[u32], lanes: u8) -> Result<u32> {
+    fn bitwise(
+        &mut self,
+        opcode: u32,
+        a: Register,
+        src: &mut &[u32],
+        lanes: u8,
+    ) -> Result<(u32, Ceiling)> {
         self.math.masks = true;
-        let lhs = self.op(124, BITS, &[a]);
+        let mut ceiling = Ceiling::default();
+        let lhs = self.op(124, BITS, &[a.value]);
         let bits = if opcode == 59 {
             self.op(200, BITS, &[lhs])
         } else {
-            let b = self.typed_operand(src, opcode == 30)?.read(lanes)?;
+            let b = self.typed_operand(src, opcode == 30)?;
+            ceiling = Ceiling::binary(opcode, a.ceiling, b.ceiling);
+            let b = b.read(lanes)?;
             let mut rhs = self.op(124, BITS, &[b]);
             if opcode == 41 {
                 let mask = self.literal([31; 4]);
@@ -268,7 +294,7 @@ impl Builder {
             };
             self.op(code, BITS, &[lhs, rhs])
         };
-        Ok(self.op(124, VECTOR, &[bits]))
+        Ok((self.op(124, VECTOR, &[bits]), ceiling))
     }
 
     fn paired(&mut self, op: u32, src: &mut &[u32], declared: u32) -> Result<()> {
@@ -330,16 +356,20 @@ impl Builder {
     fn integer_math(&mut self, opcode: u32, src: &mut &[u32], declared: u32) -> Result<()> {
         let dst = target(src)?;
         let ty = self.integer_vector(matches!(opcode, 33 | 35..=37 | 40 | 42 | 43));
-        let a = self.typed_operand(src, true)?.read(dst.2)?;
+        let first = self.typed_operand(src, true)?;
+        let a = first.read(dst.2)?;
         let a = self.op(124, ty, &[a]);
+        let mut ceiling = Ceiling::default();
         let value = if opcode == 40 {
             let value = self.op(126, ty, &[a]);
             self.op(124, VECTOR, &[value])
         } else if opcode == 43 {
             self.op(111, VECTOR, &[a])
         } else {
-            let b = self.typed_operand(src, true)?.read(dst.2)?;
+            let second = self.typed_operand(src, true)?;
+            let b = second.read(dst.2)?;
             let b = self.op(124, ty, &[b]);
+            ceiling = Ceiling::binary(opcode, first.ceiling, second.ceiling);
             let result = match opcode {
                 32 | 33 | 39 | 79 | 80 => {
                     self.math.masks = true;
@@ -377,7 +407,9 @@ impl Builder {
                 }
                 140 => {
                     let insert = self.typed_operand(src, true)?.read(dst.2)?;
-                    let base = self.typed_operand(src, true)?.read(dst.2)?;
+                    let base = self.typed_operand(src, true)?;
+                    ceiling = Ceiling::insert(first.ceiling, second.ceiling, base.ceiling);
+                    let base = base.read(dst.2)?;
                     let insert = self.op(124, BITS, &[insert]);
                     let base = self.op(124, BITS, &[base]);
                     self.bitfield_insert(a, b, insert, base)
@@ -386,7 +418,11 @@ impl Builder {
             };
             self.op(124, VECTOR, &[result])
         };
-        self.write(dst, value, declared)
+        self.write(dst, value, declared)?;
+        if dst.0 == 0 {
+            self.temps[dst.1].ceiling.write(dst.2, ceiling);
+        }
+        Ok(())
     }
 
     fn bitfield_insert(&mut self, width: u32, offset: u32, insert: u32, base: u32) -> u32 {
@@ -425,6 +461,7 @@ impl Builder {
             _ => dst.2,
         };
         let source = self.typed_operand(src, opcode == 30)?;
+        let mut ceiling = Ceiling::default();
         let mut value = if matches!(opcode, 69 | 71..=74 | 109 | 126) {
             self.sample(source, opcode, src, dimension)?
         } else if opcode == 45 {
@@ -432,8 +469,15 @@ impl Builder {
         } else {
             let a = source.read(lanes)?;
             match opcode {
-                54 => a,
-                1 | 30 | 41 | 59 | 60 | 87 => self.bitwise(opcode, a, src, lanes)?,
+                54 => {
+                    ceiling = source.ceiling;
+                    a
+                }
+                1 | 30 | 41 | 59 | 60 | 87 => {
+                    let value;
+                    (value, ceiling) = self.bitwise(opcode, source, src, lanes)?;
+                    value
+                }
                 11 => self.op(207, VECTOR, &[a]), // OpDPdx
                 12 => self.op(208, VECTOR, &[a]), // OpDPdy
                 122..=125 => {
@@ -477,8 +521,12 @@ impl Builder {
             let zero = self.literal([0; 4]);
             let one = self.literal([1.0f32.to_bits(); 4]);
             value = self.op(12, VECTOR, &[GLSL, 81, value, zero, one]);
+            ceiling = Ceiling::default();
         }
         self.write(dst, value, declared)?;
+        if dst.0 == 0 {
+            self.temps[dst.1].ceiling.write(dst.2, ceiling);
+        }
         if matches!(opcode, 27 | 28 | 54) && dst.0 == 0 {
             self.temps[dst.1].uniform |= source.uniform & dst.2;
             if opcode == 54 && !saturate {

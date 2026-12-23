@@ -266,6 +266,20 @@ class CheckStaged(unittest.TestCase):
         self.assertTrue((workspace / ".local").samefile(self.root / ".local"))
         self.assertIn(f"verified_workspace={workspace}", self.output.getvalue())
 
+    def test_keep_isolates_aot_scratch_before_linking_recovery(self):
+        def verify(workspace, *_):
+            cycles = workspace / ".local/cycles"
+            cycles.mkdir(parents=True)
+            (cycles / "scratch").write_text("private")
+            return True
+
+        with mock.patch.object(staged, "verify", side_effect=verify):
+            self.assertEqual(self.run_check(["--keep"]), 0)
+        workspace, = (self.root / "target").glob("verify-*")
+        self.assertEqual((workspace / ".suite-local/cycles/scratch").read_text(), "private")
+        self.assertTrue((workspace / ".local").samefile(self.root / ".local"))
+        self.assertFalse((self.root / ".local/cycles").exists())
+
     def test_legion_apk_builds_in_isolation_and_checks_both_results(self):
         key = self.root / ".local/black-display.keystore"
         key.parent.mkdir()

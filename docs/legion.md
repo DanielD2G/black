@@ -1130,6 +1130,54 @@ for frames in 6381:7042 5585:5921 7211:7365; do
 done
 ```
 
+## Tiempo de GPU de Hades II y compresión de destinos
+
+17 de diciembre de 2026. Hades II en Érebo, al comienzo de una partida nueva, a 3040 × 1904 y 165 Hz, sin MSAA. La escena se comprobó con capturas en cada pasada. Cada valor resume 2.400 cuadros.
+
+Con `BLACK_GPU_STATS=1`, cada pase emite también `compat gpu_gap`. Esa línea da el tiempo de GPU previo al pase y lo grabado en ese intervalo: barreras, uniones de etapas, transiciones de imagen, copias, despachos y limpiezas. La línea con `pass=0` cubre el resto del lote. Los huecos y los pases suman `gpu_ns`, y `tools/check-gpu-time` lo comprueba. Cada destino de color o profundidad de al menos 65.536 píxeles emite `compat gpu_image` con el formato DXGI, el formato de Vulkan, el uso y las opciones de creación.
+
+En Hades II los 24 pases ocupan todo el tiempo de GPU: los huecos suman 0,013 ms por cuadro. Las barreras no limitaban. Los destinos de color del juego son `B8G8R8A8_TYPELESS` y `R16G16B16A16_TYPELESS`, y se creaban con `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` sin lista de formatos. Ahora `create_image12` agrega `VkImageFormatListCreateInfo` con los miembros de la familia DXGI que acepta `compatible_view12`. Con Vulkan 1.2 o superior la lista está activa. `BLACK_FORMAT_LIST12=0` la desactiva.
+
+| Pasada | FPS | ms por cuadro | GPU media por cuadro |
+| --- | --- | --- | --- |
+| Sin lista (cuatro pasadas) | 108,5–110,3 | 9,07–9,21 | 8,85 ms |
+| Con lista | 120,3 | 8,31 | 7,58 ms |
+| Con lista, repetición | 123,3 | 8,11 | 7,63 ms |
+
+La mejora se concentra en los pases a resolución completa. El pase 1 pasó de 1,57 a 1,30 ms y el 12, de 0,72 a 0,49 ms. Esto es compatible con que el controlador de Adreno conserve la compresión UBWC cuando conoce todos los formatos de vista, aunque esa compresión no se midió directamente. También se probó una lista en la imagen compartida de presentación. No cambió el último pase, que siguió en unos 0,65 ms, y se descartó.
+
+### Contenido de los pases y caminos descartados
+
+Con `BLACK_GPU_STATS=1`, cada línea `compat gpu_pass` informa también los dibujos del pase y cuántos de ellos prueban o escriben profundidad o stencil. Incluye además cuántos dibujos usan todavía el pipeline de bibliotecas sin optimizar y los vértices emitidos. En Hades II, a 3040 × 1904 y con la lista de formatos, la GPU tarda unos 7,6 ms por cuadro, repartidos así:
+
+- seis pases de sprites, de 36 a 317 dibujos: 3,8 ms;
+- seis pases de un solo dibujo a pantalla completa (posproceso y composición final): unos 2,6 ms, entre 0,27 y 0,68 ms cada uno;
+- el resto, pases pequeños.
+
+Solo los cuatro primeros pases escriben profundidad. Ningún dibujo usa el pipeline sin optimizar.
+
+Se midieron otras tres opciones, sin mejora:
+
+| Prueba | FPS | GPU media por cuadro |
+| --- | --- | --- |
+| `BLACK_TILE_READ12`, `COPY12`, `DEPTH12` y `SCOPE12` juntos | 114,9 | 8,2 ms (40 pases) |
+| Guardado `VK_ATTACHMENT_STORE_OP_NONE` de la profundidad en pases sin escritura, con corte de pase ante un dibujo que escribe | 120,6 | 7,57 ms |
+| Lista de formatos en la imagen de presentación | 123,3 | 7,63 ms |
+
+El guardado `NONE` se aplicó en todos los pases de solo prueba, pero no redujo el tiempo de GPU, así que se retiró. Las tres pasadas se comprobaron con capturas en la partida.
+
+Cada línea `compat gpu_pass` incluye además los cuatro primeros bytes del PSO del primer y del último dibujo (`pso_first`, `pso_last`) y el número de cambios de PSO (`psos`). Con `BLACK_SHADER_DUMP12=1`, `tools/steam-test` guarda el SPIR-V de cada PSO nuevo en `shaders/` dentro del directorio del ciclo. En Hades II, las copias a pantalla completa (un muestreo y una escritura) ocupan cinco pases, que suman unos 1,6 ms, y el sombreador de sprites, unos 2,5 ms. El pase 1 es un prepase de profundidad con descarte por alfa. La traducción no añade cálculo apreciable: el costo es de relleno y ancho de banda a 3040 × 1904.
+
+El driver de Adreno decide por pase entre renderizado por mosaicos (GMEM) y renderizado directo a memoria (FlexRender). Dos pruebas muestran que esa elección ya es buena:
+
+| Prueba | FPS | GPU mediana por cuadro | Pase final |
+| --- | --- | --- | --- |
+| Referencia (contadores activos) | 122,9 | 8,03 ms | 0,59 ms |
+| Borrar el búfer trasero `FLIP_DISCARD` en vez de cargarlo | 112,5 | 8,58 ms | 1,05 ms |
+| `VK_QCOM_tile_shading` en todos los pases dinámicos (TBDR forzado) | 104,1 | 9,19 ms | 1,04 ms |
+
+Que el borrado cueste más que la carga indica que el pase final se renderiza directo a memoria. Con mosaicos forzados, las copias ganan unos 0,02 ms cada una, pero los pases pequeños pasan de 0,01–0,06 ms a 0,04–0,23 ms. Ambos cambios se retiraron.
+
 ## Pruebas históricas de compatibilidad en la Legion
 
 | Juego | Última prueba física documentada | Siguiente comprobación |

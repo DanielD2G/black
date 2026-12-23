@@ -1,9 +1,13 @@
+mod calls;
 use std::time::{Duration, Instant};
+mod world;
 
 #[cfg(any(target_os = "android", black_mac_vulkan, test))]
 mod cpu;
 #[cfg(any(target_os = "android", black_mac_vulkan, test))]
 pub(crate) mod frame;
+#[cfg(any(target_os = "android", black_mac_vulkan, test))]
+pub(crate) mod replay;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Switch {
@@ -32,7 +36,15 @@ const FIRST: u64 = INTERVAL / 4;
 const SLOTS: usize = 65;
 
 pub(crate) struct Load {
-    started: Instant,
+    pub(crate) calls: calls::Calls,
+    pub(crate) world: world::Contention,
+    pub(crate) started: Instant,
+    /// Count every import and sample blocks. Both keep optimized code from
+    /// embedding imports and cut its flights short, so frame reports alone
+    /// must not turn them on.
+    pub(crate) detail: bool,
+    #[cfg(any(target_os = "android", black_mac_vulkan, test))]
+    pub(crate) replay: Option<replay::Replay>,
     wall: Instant,
     cpu: Option<Duration>,
     host: [u64; 2],
@@ -46,13 +58,15 @@ pub(crate) struct Load {
     schedule: Schedule,
     #[cfg(any(target_os = "android", black_mac_vulkan, test))]
     threads: Option<Box<cpu::Threads>>,
+    /// Clock every dispatcher turn. Costs two system calls under the lock.
+    pub(crate) turns: bool,
     #[cfg(any(target_os = "android", black_mac_vulkan, test))]
     pub(crate) frame12: frame::Frames<12>,
     #[cfg(any(target_os = "android", black_mac_vulkan, test))]
     pub(crate) frame11: frame::Frames<11>,
 }
 
-fn thread_cpu() -> Option<Duration> {
+pub(crate) fn thread_cpu() -> Option<Duration> {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -62,10 +76,20 @@ fn thread_cpu() -> Option<Duration> {
 }
 
 impl Load {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let started = Instant::now();
+        let turns = std::env::var_os("BLACK_LOAD_THREADS").is_none_or(|v| v != "0");
+        eprintln!(
+            "compat load_processors logical={}",
+            crate::win::logical_processors()
+        );
         Self {
+            calls: Default::default(),
+            world: Default::default(),
             started,
+            detail: cfg!(test) || std::env::var_os("BLACK_LOAD_DETAIL").is_some_and(|v| v == "1"),
+            #[cfg(any(target_os = "android", black_mac_vulkan, test))]
+            replay: None,
             wall: started,
             cpu: thread_cpu(),
             host: [0; 2],
@@ -78,8 +102,8 @@ impl Load {
             switches: 0,
             schedule: Schedule::default(),
             #[cfg(any(target_os = "android", black_mac_vulkan, test))]
-            threads: (std::env::var_os("BLACK_LOAD_THREADS").is_some_and(|s| s == "1"))
-                .then(|| Box::new(cpu::Threads::new())),
+            threads: turns.then(|| Box::new(cpu::Threads::new())),
+            turns,
             #[cfg(any(target_os = "android", black_mac_vulkan, test))]
             frame12: frame::Frames::default(),
             #[cfg(any(target_os = "android", black_mac_vulkan, test))]
@@ -88,8 +112,12 @@ impl Load {
     }
 
     pub(super) fn read(&mut self, n: usize) {
-        self.reads += 1;
-        self.bytes += n as u64;
+        self.reads(1, n);
+    }
+
+    pub(crate) fn reads(&mut self, count: usize, bytes: usize) {
+        self.reads += count as u64;
+        self.bytes += bytes as u64;
     }
 
     pub(crate) fn slept(&mut self, elapsed: Duration) {
@@ -121,7 +149,15 @@ impl Load {
     }
 
     #[cfg(any(target_os = "android", black_mac_vulkan, test))]
+    pub(crate) fn worker_cpu(&mut self, tid: u32) {
+        if let Some(threads) = self.threads.as_mut() {
+            threads.charge(tid, thread_cpu());
+        }
+    }
+
+    #[cfg(any(target_os = "android", black_mac_vulkan, test))]
     pub(crate) fn close_cpu(&mut self, api: u8, count: u64, tid: u32) {
+        self.world.frame(api, count, tid);
         if let Some(threads) = self.threads.as_mut() {
             let time = if api == 11 {
                 self.frame11.boundary_cpu()
@@ -134,9 +170,7 @@ impl Load {
 
     pub(crate) fn sample(&mut self, tid: u32, blocks: u64, cause: Option<Switch>, host: [u64; 2]) {
         #[cfg(any(target_os = "android", black_mac_vulkan, test))]
-        if let Some(threads) = self.threads.as_mut() {
-            threads.charge(tid, thread_cpu());
-        }
+        self.worker_cpu(tid);
         // Slot zero aggregates guest threads beyond the fixed reporting range.
         let slot = if tid < SLOTS as u32 { tid as usize } else { 0 };
         let span = blocks.saturating_sub(self.previous);

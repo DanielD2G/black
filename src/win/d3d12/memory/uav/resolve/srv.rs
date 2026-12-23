@@ -204,12 +204,12 @@ fn srv_state_combines_promoted_reads_but_respects_explicit_transitions() -> Resu
     let image = crate::tests::vm(&[0xc3]).image;
     let mut before = 0;
     for after in [COPY_DEST, 8, 0x80, COPY_SOURCE, 0xc0, GENERIC_READ, 0x40] {
-        let op = m.transition(1, before, after)?;
+        let op = m
+            .transition(1, before, after)?
+            .ok_or("missing transition")?;
         m.execute(std::ptr::null_mut(), &image, &op, 0, std::ptr::null_mut())?;
-        assert_eq!(
-            m.resolve_buffer_uavs(&[read], LIMITS).is_ok(),
-            after & NON_PIXEL_SHADER_RESOURCE != 0
-        );
+        // Like Windows, a read in another explicit state runs and keeps that state.
+        assert!(m.resolve_buffer_uavs(&[read], LIMITS).is_ok());
         assert_eq!(m.regions[&1].state, after);
         before = after;
     }

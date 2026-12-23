@@ -11,6 +11,14 @@ uint64_t entry(void) {
     FAIL(WinHttpOpen(NULL, WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, WINHTTP_FLAG_ASYNC), ERROR_NOT_SUPPORTED);
     HINTERNET s = WinHttpOpen(L"Offline", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
     CHECK(s);
+    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG config;
+    CHECK(WinHttpGetIEProxyConfigForCurrentUser(&config) && config.fAutoDetect && !config.lpszProxy);
+    WINHTTP_AUTOPROXY_OPTIONS options = {0};
+    WINHTTP_PROXY_INFO proxy;
+    options.dwFlags = WINHTTP_AUTOPROXY_AUTO_DETECT;
+    options.dwAutoDetectFlags = WINHTTP_AUTO_DETECT_TYPE_DHCP;
+    FAIL(WinHttpGetProxyForUrl(s, L"https://test.invalid", &options, &proxy), ERROR_WINHTTP_AUTODETECTION_FAILED);
+
     HINTERNET c = WinHttpConnect(s, L"test.invalid", INTERNET_DEFAULT_HTTPS_PORT, 0);
     CHECK(c);
     CHECK(WinHttpSetTimeouts(s, 0, 500, 2000, 3000));

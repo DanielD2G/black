@@ -111,6 +111,10 @@ fn report(image: &mut Image, ov: u64, status: u64) -> bool {
 }
 
 impl Locks {
+    pub(super) fn active(&self, key: &str) -> bool {
+        self.tables.contains_key(key)
+    }
+
     pub(super) fn blocked(
         &self,
         path: &str,
@@ -236,11 +240,19 @@ impl System {
         ov: u64,
         current_thread: bool,
     ) -> Result<u64> {
-        let Some(h) = self.files.handles.get(&id) else {
+        let reads = self.files.io.cancel(
+            id,
+            if current_thread { 0 } else { ov },
+            current_thread.then_some(image.tid),
+            image,
+            &mut self.sync,
+        );
+        let local = &mut *self.files;
+        let Some(h) = local.handles.get(&id) else {
             return failure(image, 6, 0);
         };
         let tid = image.tid;
-        let locks = &mut self.files.locks;
+        let locks = &mut local.locks;
         let mut cancelled = 0;
         if h.overlapped
             && let Some(table) = locks.tables.get_mut(h.data.key(&h.path))
@@ -255,7 +267,7 @@ impl System {
             });
             locks.count -= cancelled;
         }
-        if cancelled == 0 && !current_thread {
+        if cancelled + reads == 0 && !current_thread {
             return failure(image, 1168, 0);
         }
         Ok(1)
@@ -263,7 +275,8 @@ impl System {
 
     pub(super) fn lock_file(&mut self, op: &str, cpu: &Cpu, image: &mut Image) -> Result<u64> {
         let [id, b, c, d, sp] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9], cpu.gpr[4]];
-        let Some(h) = self.files.handles.get(&id) else {
+        let local = &mut *self.files;
+        let Some(h) = local.handles.get(&id) else {
             return failure(image, 6, 0);
         };
         if h.access & (READ | WRITE) == 0 {
@@ -313,7 +326,7 @@ impl System {
             exclusive: flags & EXCLUSIVE != 0,
         };
         let key = h.data.key(&h.path);
-        let locks = &mut self.files.locks;
+        let locks = &mut local.locks;
         if op.starts_with("Unlock") {
             return if locks.release(key, id, Some(region), image, &mut self.sync) {
                 Ok(1)
@@ -380,6 +393,10 @@ impl System {
         out: u64,
         ms: u32,
     ) -> Result<u64> {
+        if let Some(result) = self.files.io.wait(id, ov, out) {
+            put32(image, out, 0)?;
+            return Ok(self.sync.park_file_lock(result, image.teb, ms));
+        }
         let h = &self.files.handles[&id];
         let Some(request) = self
             .files

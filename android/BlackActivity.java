@@ -19,7 +19,9 @@ public final class BlackActivity extends Activity implements SurfaceHolder.Callb
         InputManager.InputDeviceListener {
     private static native void serve();
     private static native void display(Surface surface, int w, int h, int primary, int alternate);
-    private static native void controller(boolean connected, int buttons, short lx, short ly,
+    private static native void refresh(float requested, long period);
+    private static native void vsync(long timestamp);
+    private static native void controller(boolean connected, boolean hasTouch, int buttons, short lx, short ly,
                                           short rx, short ry, int lt, int rt);
     static {
         System.loadLibrary("screen");
@@ -31,7 +33,7 @@ public final class BlackActivity extends Activity implements SurfaceHolder.Callb
     private SurfaceView screen;
     private LinearLayout panel;
     private TextView status;
-    private Button test, probe, triangle, selected;
+    private Button test, cpu, probe, triangle, selected;
 
     private TextView label(String text, int size, int color) {
         TextView v = new TextView(this);
@@ -46,32 +48,78 @@ public final class BlackActivity extends Activity implements SurfaceHolder.Callb
     private final DisplayManager.DisplayListener modes = new DisplayManager.DisplayListener() {
         @Override public void onDisplayChanged(int id) {
             Display d = screen.getDisplay();
-            if (d != null && d.getDisplayId() == id) logMode();
+            if (d != null && d.getDisplayId() == id) updateMode();
         }
         @Override public void onDisplayAdded(int id) {}
         @Override public void onDisplayRemoved(int id) {}
     };
 
-    private void logMode() {
+    private boolean pacing;
+    private int preferredFps;
+    private final Choreographer.FrameCallback clock = new Choreographer.FrameCallback() {
+        @Override public void doFrame(long time) {
+            if (!pacing) return;
+            vsync(time);
+            Choreographer.getInstance().postFrameCallback(this);
+        }
+    };
+
+    private void updateMode() {
         Display d = screen.getDisplay();
         if (d == null) return;
         Display.Mode mode = d.getMode();
         Log.i("BlackScreen", "mode=" + mode.getModeId() + " refresh=" + d.getRefreshRate()
                 + " alternatives=" + java.util.Arrays.toString(mode.getAlternativeRefreshRates()));
+        if (!pacing) return;
+        Display.Mode best = mode;
+        for (Display.Mode candidate : d.getSupportedModes()) {
+            if (candidate.getPhysicalWidth() != mode.getPhysicalWidth() ||
+                    candidate.getPhysicalHeight() != mode.getPhysicalHeight()) continue;
+            float hz = candidate.getRefreshRate(), current = best.getRefreshRate();
+            // Prefer an exact mode, then the lowest mode that can sustain the
+            // request. If none can, keep the highest native-resolution rate.
+            if (preferredFps == 0 || current + 0.5f < preferredFps) {
+                if (hz > current) best = candidate;
+            } else if (hz + 0.5f >= preferredFps && hz < current) best = candidate;
+        }
+        WindowManager.LayoutParams params = getWindow().getAttributes();
+        if (params.preferredDisplayModeId != best.getModeId()) {
+            params.preferredDisplayModeId = best.getModeId();
+            getWindow().setAttributes(params);
+        }
+        // Pace against the mode Android actually grants.
+        refresh(best.getRefreshRate(), Math.round(1e9 / d.getRefreshRate()));
     }
 
-    private static void session(boolean playing) {
+    private void stopPacing() {
+        if (!pacing) return;
+        pacing = false;
+        Choreographer.getInstance().removeFrameCallback(clock);
+        refresh(0, 0);
+        WindowManager.LayoutParams params = getWindow().getAttributes();
+        params.preferredDisplayModeId = 0;
+        getWindow().setAttributes(params);
+    }
+
+    private static void session(boolean playing, boolean local, int preferredFps) {
+        if (local) External.setActive(playing);
         main.post(() -> {
             BlackActivity a = foreground;
             if (a == null) return;
             a.screen.setKeepScreenOn(playing);
             a.panel.setVisibility(playing ? View.GONE : View.VISIBLE);
             DisplayManager dm = a.getSystemService(DisplayManager.class);
+            a.preferredFps = preferredFps;
             if (playing) {
-                a.logMode();
+                if (local && !a.pacing) {
+                    a.pacing = true;
+                    Choreographer.getInstance().postFrameCallback(a.clock);
+                }
+                a.updateMode();
                 dm.registerDisplayListener(a.modes, main);
             } else {
                 dm.unregisterDisplayListener(a.modes);
+                a.stopPacing();
                 a.clearTouch();
                 a.report();
                 a.selected.requestFocus();
@@ -83,13 +131,16 @@ public final class BlackActivity extends Activity implements SurfaceHolder.Callb
         if (panel.getVisibility() != View.VISIBLE || !test.isEnabled() || External.active) return;
         selected = choice;
         test.setEnabled(false);
+        cpu.setEnabled(false);
         probe.setEnabled(false);
         triangle.setEnabled(false);
         ResultReceiver reply = new ResultReceiver(main) {
             @Override protected void onReceiveResult(int code, Bundle data) {
                 if (isDestroyed()) return;
                 status.setText(data.getString("report"));
+                if (code == 1) return;
                 test.setEnabled(true);
+                cpu.setEnabled(true);
                 probe.setEnabled(true);
                 triangle.setEnabled(true);
                 selected.requestFocus();
@@ -97,7 +148,7 @@ public final class BlackActivity extends Activity implements SurfaceHolder.Callb
         };
         startService(new Intent(this, PatternService.class)
                 .putExtra("reply", reply).putExtra("jit", choice != test)
-                .putExtra("interactive", choice == triangle).putExtra("queued", queued));
+                .putExtra("cpu", choice == cpu).putExtra("interactive", choice == triangle).putExtra("queued", queued));
     }
 
     private Button action(String text) {
@@ -126,6 +177,13 @@ public final class BlackActivity extends Activity implements SurfaceHolder.Callb
         status.setPadding(gap, gap, gap, gap);
         selected = test = action("Probar pantalla y mando");
         test.setFocusedByDefault(true);
+        cpu = action("Probar CPU x64 y memoria");
+        if (Probe.CRASH_TEST) {
+            cpu.setOnLongClickListener(v -> {
+                startTest(cpu, false);
+                return true;
+            });
+        }
         probe = action("Ejecutar prueba x64 de Direct3D 12");
         triangle = action("Mover triángulo x64 de Direct3D " + Probe.API);
         triangle.setOnLongClickListener(v -> {
@@ -199,7 +257,7 @@ public final class BlackActivity extends Activity implements SurfaceHolder.Callb
 
     private void report() {
         boolean available = connected || (External.active && hasTouch) || touching;
-        controller(available, keys | hat | touchButtons, touching ? touchX : lx,
+        controller(available, hasTouch, keys | hat | touchButtons, touching ? touchX : lx,
                    touching ? touchY : ly, rx, ry, lt, rt);
     }
 
@@ -264,6 +322,7 @@ public final class BlackActivity extends Activity implements SurfaceHolder.Callb
             foreground = null;
         }
         screen.setKeepScreenOn(false);
+        stopPacing();
         getSystemService(DisplayManager.class).unregisterDisplayListener(modes);
         getSystemService(InputManager.class).unregisterInputDeviceListener(this);
         super.onStop();
@@ -290,7 +349,7 @@ public final class BlackActivity extends Activity implements SurfaceHolder.Callb
             if (e.getKeyCode() != KeyEvent.KEYCODE_BUTTON_A)
                 return super.dispatchKeyEvent(e);
             if (e.getAction() == KeyEvent.ACTION_UP)
-                (triangle.hasFocus() ? triangle : probe.hasFocus() ? probe : test).performClick();
+                (triangle.hasFocus() ? triangle : cpu.hasFocus() ? cpu : probe.hasFocus() ? probe : test).performClick();
             return true;
         }
         int bit;

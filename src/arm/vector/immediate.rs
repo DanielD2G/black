@@ -105,7 +105,7 @@ impl Emit {
             if scalar {
                 self.scalar_source(i, rhs, 1, double)?;
             } else if memory {
-                self.emit(0x3dc001a1 | (half << 10));
+                self.load_half(size, half, 1);
             } else {
                 self.vload(i, rhs, 1, half, size)?;
             }

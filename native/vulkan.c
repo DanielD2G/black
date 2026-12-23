@@ -1,14 +1,37 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // For cpu_set_t.
+#endif
+#include <stdarg.h>
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
+#include "frame_types.h"
 #ifdef BLACK_DISPLAY
 #define VK_USE_PLATFORM_ANDROID_KHR
 #include <android/hardware_buffer.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/sync_file.h>
+#include <poll.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #include "presenter.h"
 #endif
+#ifdef __APPLE__
+#define VK_USE_PLATFORM_METAL_EXT
+#define VK_ENABLE_BETA_EXTENSIONS
+#endif
 #include <vulkan/vulkan.h>
+#ifdef BLACK_DISPLAY
+#include "../android/present_sync.h"
+#include "../android/latency12.h"
+#endif
+#ifdef __APPLE__
+#include "iosurface.h"
+#endif
 #include "dxgi.h"
+#include "gpu_stats.h"
 
 typedef struct {
     VkBuffer buffer;
@@ -20,15 +43,34 @@ typedef struct {
 typedef struct {
     VkImage image;
     VkImageLayout layout;
-    uint32_t levels;
+    // Array slices share one image. This is the layer that belongs to the target.
+    uint32_t levels, attachment_layers, slice;
+    struct Surface12 *named; // the surface, once a bound heap names it
     VkDeviceMemory texture;
-    VkImageView view, srgb_view;
-    VkFramebuffer fb, srgb_fb;
+    VkImageView view, alternate_view;
+    VkFramebuffer fb, alternate_fb;
+#ifdef __APPLE__
+    MetalSlot metal;
+#endif
 #ifdef BLACK_DISPLAY
     AHardwareBuffer *frame;
-    int release_fd;
+    // The compositor knows the image by this number. It moves with the image.
+    int slot;
+    int release_fd, foreign;
+    VkFence present_fence;
 #endif
 } Target;
+
+// Everything derived from one image, so that it can change places with another.
+typedef struct {
+    VkImageView alternate;
+    struct View12 *list;
+    uint32_t srv[2];
+    uint32_t mapped_srv[4], mapped_key[4], mapped_next; // aliases with a component mapping
+    VkImage drawn; // the same memory for passes, without the storage usage
+    VkImageCreateFlags create;
+    int apart; // whether passes may have an image of their own
+} Views12;
 
 typedef struct Surface12 {
     struct Surface12 *next, **prev;
@@ -37,28 +79,112 @@ typedef struct Surface12 {
     VkFormat format;
     VkImageType type;
     VkSampleCountFlagBits samples;
-    uint32_t missing_mips, layers;
-    VkImageView alternate;
-    uint32_t format12, usage, srv[2];
+    uint32_t missing_mips, layers, aliases;
+    Views12 views;
+    uint32_t format12, usage, allocation_heap;
+    VkDeviceSize allocation_size;
+    struct ImageBlock12 *block; // shared memory that holds a small image
+    VkDeviceSize block_offset;
+    struct ImageHeap12 *placed; // the guest heap that holds this image, at block_offset
+    struct Surface12 *beside, **beside_prev; // others in the same heap
+    VkDeviceSize placed_size;
+    int inactive; // another image owns the memory
+    int claimed;  // the guest may use it all the same, without an aliasing barrier
     uint64_t batch;
-    // Arrays only use UNDEFINED and the two TRANSFER layouts, per D3D12 subresource.
+    uint8_t **bc;
+    struct Sparse12 *sparse;
+    struct Slices12 *slices;
+    // A BGRA surface whose texels live in an RGBA display image for now, and one
+    // that must keep its own image because the game needs the bytes in order.
+    uint8_t swizzled, pinned;
+    // Array layouts are tracked per D3D12 subresource.
+    uint32_t resident; // position plus one among the images that a bound heap names
+    uint32_t moved;    // the same among those whose layout has changed
+    int hidden;
     uint8_t layouts[];
 } Surface12;
 
-enum { MAX_COLORS11 = 4, MAX_COLORS12 = 8 };
+// A D3D12 heap that holds textures only. Its images share one allocation at
+// the offsets that the guest chose, so overlapping placements cost no memory.
+// The memory exists from the first image that fits until the last one dies.
+typedef struct ImageHeap12 {
+    struct ImageHeap12 *next, **prev;
+    VkDeviceMemory memory;
+    VkDeviceSize size;
+    uint32_t type, heap, refs;
+    Surface12 *images;
+} ImageHeap12;
+
+enum { MAX_COLORS11 = 4, MAX_COLORS12 = 8, MRT_SETS11 = 256 };
 typedef struct {
     uint32_t count, program;
     Surface12 *targets[MAX_COLORS12];
 } Colors12;
 typedef struct {
-    uint32_t count, ids[MAX_COLORS11];
+    uint32_t count, set, ids[MAX_COLORS11];
     VkFormat formats[MAX_COLORS11];
 } Colors11;
 
+#include "tiles.h"
+#include "skip12.h"
+#include "placement.h"
+#include "prime_device11.h"
+#include "robust.h"
+#include "waves12.h"
+typedef struct {
+    VkBuffer args, counter;
+    VkDeviceSize offset, count_offset;
+    uint32_t rows, stride;
+} IndirectCommands12;
+
+// Pipelines that stay built whether or not something binds them.
+enum { PIPELINE_BUCKETS12 = 16384, KEEP_PIPELINES12 = 1024, LIVE_PIPELINES12 = 4096, IDLE_BATCHES12 = 240 };
+typedef struct {
+    Surface12 *surface;
+    const Surface12 *refused; // the last one reported, never read
+    Target *holder; // the slot that holds the surface's pixels after a trade
+    Target spare;
+    Views12 spare_views, slots[BLACK_FRAMES];
+    int displayable, awaiting, good, misses;
+    uint64_t traded;
+} Exchange12;
+// Long D3D11 passes with a buffer of their own, see record11.h. The batch is
+// before[0], passes[0], before[1], passes[1] and so on until the open buffer.
+enum { SPLITS11 = 32, HOLE_FORMATS11 = 4 };
+enum { EXPIRED12 = 4096 };
+// Submitted batches that may wait for the GPU while the next one records.
+// A pipeline has a set of its own, and one for each kind of D3D12 heap that it indexes.
+enum { HELD12 = 6, MARKS12 = 16, SETS12 = 3 };
+// Vulkan guarantees eight dynamic uniform buffers in a layout.
+enum { MAX_DYNAMIC12 = 8 };
+typedef struct {
+    VkCommandPool pool; // Only the recording thread uses it while a batch is open.
+    VkCommandBuffer before[SPLITS11], passes[SPLITS11], after[SPLITS11];
+    VkCommandBuffer seeds[SPLITS11]; // Between the two, for the slots in `seeded`. See seed11.h.
+    unsigned used, submitted;
+    uint32_t seeded;
+} Splits11;
+
 typedef struct Gpu {
+    TileDevice tiles;
+    PrimeDevice11 prime11;
+    int local_gpu;
+    GpuStats stats;
+    struct Upscale *upscale;
 #ifdef BLACK_DISPLAY
     BlackPresenter *presenter;
+    int display, pending_frames, sync_fd;
+    int fence_fd, completion_fd, deferred;
+    PFN_vkGetFenceFdKHR get_fence_fd;
+    PresentWorker *publisher;
+    PresentLatency *latency;
+    int immediate;
+    uint32_t sync_interval, present_flags;
+    uint64_t presented_ns[16], dropped;
+    unsigned presented_count;
     int previous, waiting, buffered;
+    uint8_t shown[2 * BLACK_SLOTS]; // submitted slots, oldest first
+    unsigned shown_first, shown_count;
     struct {
         int frames;
         int64_t first, last, end, record, submit, send, feedback, gpu;
@@ -73,36 +199,122 @@ typedef struct Gpu {
     uint32_t family;
 #endif
     Catalog *catalog;
-    const Adapter *adapter;
+    Adapter *adapter;
     VkPhysicalDevice physical;
     VkDevice device;
     VkQueue queue;
     VkCommandPool pool;
     VkCommandBuffer cmd;
     VkFence ready;
-    Target targets[3], *current;
+    VkCommandBuffer spare_cmd11;
+    Splits11 splits11;
+    struct Record11 *record11;
+    struct { VkFormat format; VkRenderPass pass; } hole_passes11[HOLE_FORMATS11];
+    VkFence flush_fence11;
+    enum { NO_FLUSH, FLUSH_PENDING, FLUSH_PRESENT } flush11;
+    // Submitted batches before the open one, oldest first. The slots after them are free.
+    struct Deferred12 *prior12[HELD12];
+    uint64_t held_batch12[HELD12];
+    unsigned held12, held_limit12;
+    // Fences of their own for whoever waits without the device.
+    VkFence marks12[MARKS12];
+    unsigned mark_count12;
+    uint64_t wait_ns;
+    Target targets[BLACK_FRAMES], *current;
+    Exchange12 exchange;
     uint32_t target_count;
     uint32_t target_id11;
-    uint32_t depth_id11, depth_face11;
+    uint32_t depth_id11, depth_face11, depth_read11;
     struct DepthPair *depth_pairs;
     VkFormat format11;
     Colors11 colors11;
+    // Every combination of color formats bound so far. Its index names a render pass.
+    VkFormat color_sets11[MRT_SETS11][MAX_COLORS11];
+    uint32_t color_set_count11;
     Colors12 colors12;
     Target *rendering11[MAX_COLORS11];
     int mutable_swap;
 #ifdef __APPLE__
     int lab_pad;
+    mach_port_t display_port;
+    MetalSlot *publish;
 #endif
     HostBuffer readback;
-    struct Heap12 *heaps12;
+    struct Heap12 *heaps12, *retired_heaps12;
+    struct Pool12 *pool12, *parked12;
+    PFN_vkSetDeviceMemoryPriorityEXT set_priority12;
+    unsigned priority_ext12, placed_ext12;
+    VkDeviceSize placed_align12;
+    PFN_vkVoidFunction map_placed12, unmap_placed12;
+    uint64_t allocation_count, pool_bytes12, parked_bytes12;
+    int twin12; // whether placed memory leaves a mapping: 1 yes, -1 no
+    uint32_t pool_count12;
     Surface12 *surfaces12, *retired_surfaces12, *draw_surface, *draw_depth12, *resolve_bgra12;
-    int retired12, host_write12, depth_read12;
+    int requirements2, host_write12, depth_read12;
     struct Draw *draw;
+    struct Direct12 *direct;
+    uint64_t draw_epoch;
+    // The epoch grows whenever a handle that a descriptor set can name is
+    // destroyed. Each slot has the last epoch that ended a handle of its hash,
+    // and the floor ends every handle before it. See live_set12.
+    uint64_t view_epoch12, floor12, expired12[EXPIRED12];
+    int lasting_sets12, keep_sets12, pool_sets12;
+    int secondary12;
+    struct Pipeline12 *pipelines12;
+    VkPipelineCache cache12;
+    struct Store12 *store12; // see store12.h
+    uint32_t keep_pipelines12, live_pipelines12, idle_batches12;
+    int loose_strides12, any_views12; // What a pipeline leaves to its draws.
+    atomic_uint built12; // cold pipelines that the device holds now
+    uint64_t dropped12;
+    struct Pipeline12 *pipeline_index12[PIPELINE_BUCKETS12];
+    uint8_t cache_seed12[32];
+    struct Compiler12 *compiler12;
+    int library_ext12, graphics_library12, pipeline_stats12;
+    _Atomic size_t cache_bytes12;
+    uint64_t cache_submit12;
+    VkPhysicalDeviceDescriptorIndexingFeatures indexing12;
+    VkPhysicalDeviceDescriptorIndexingProperties indexed_limits12;
+    int indexing_ext12;
+    int resident12, resident_writes12, resident_reads12, wait_reads12, tracked_writes12, general_reads12, general_writes12;
+    // Counts what the program has ordered, see shader_access12.
+    uint64_t order12;
+    uint64_t object_epoch12;
+    struct ImageBlock12 *image_blocks12;
+    struct ImageHeap12 *image_heaps12;
+    struct {
+        struct ImageHeap12 *heap;
+        VkDeviceSize offset, limit;
+    } place12; // where the next image goes
+    int robust_access;
+    VkDescriptorSetLayout resident_layout12[2];
+    int one_heap_set12;
+    int share12; // heap indices with the same descriptor share an element
+    int ahead12; // descriptors change without an open batch
+    struct Resident12 *residents12;
+    struct {
+        Surface12 **list;
+        uint32_t count, capacity;
+        uint64_t epoch, seen;
+    } resident_images12[2];
+    Surface12 **moved_images12; // those that may not be in the layout of the heap
+    uint32_t moved_count12, moved_capacity12;
+    // What the commands of a bind point have bound: graphics and compute.
+    struct {
+        VkCommandBuffer cmd;
+        uint64_t batch;
+        VkPipelineLayout layout;
+        VkDescriptorSet sets[SETS12];
+        uint32_t offsets[MAX_DYNAMIC12];
+    } bound12[2];
+    int calibrated;
+    uint32_t geometry12;
+    atomic_uint pipeline_count12; // Only who has the device adds one. Others may read it.
     struct Compute11 *compute11;
     struct Geometry *geometry;
     struct Material *material;
     uint64_t vertex_checked, vertex_supported;
-    uint8_t sample_support[100];
+    uint8_t sample_support[100], color_support[100];
     uint8_t samples_checked12;
     uint16_t sample_formats12;
     uint8_t volumes_checked12;
@@ -111,16 +323,56 @@ typedef struct Gpu {
     VkImageFormatProperties color_limits12[EXTRA_COLORS12][4];
     struct QueryPage *queries, *writing;
     struct Query12 *retired_queries12;
+    VkBool32 precise_occlusion12;
+    VkBool32 draw_parameters12, divisor_start12, first_instance12, multi_draw12, count_ext12, bias_clamp11;
+    PFN_vkCmdDrawIndirectCountKHR draw_count12;
+    PFN_vkCmdDrawIndexedIndirectCountKHR indexed_count12;
+    struct Indirect12 *indirect12;
+    IndirectCommands12 indirect;
     uint64_t tick_mask, tick_hz;
     uint64_t batch;
-    int rendering, layer_output, maximal;
-    uint32_t max_divisor, zero_divisor;
+    Waves12 waves12;
+    int rendering, layer_output, typed_load12, bounded12, flat_map12, direct_samplers12, null12, wave_ext12, maximal, sliced3d, int64_enabled, format_list12;
+    int image_mode12; // 0 until the first heap or shader that needs it, then an image_modes12
+    uint32_t image_elements12; // zero if images always go through the map
+    uint32_t shader_integer_caps12;
+    VkBool32 preserve32, flush32;
+    int sparse_buffer12, sparse_image12, sparse_volume12;
+    struct SliceCopy12 *slice_copies;
+    struct Heap12 *zero_tile12, *plane_heap12;
+    // Bit zero allows minimum and maximum reduction. Bit one allows mirror-once addressing.
+    unsigned sampler_ext12;
+    uint32_t max_divisor, zero_divisor, portability, packed4444, demote, filter_cubic;
     VkExtent3D extent;
     VkFormat target_format;
     size_t offset, pitch;
     int recording, copied, pending, readable;
     VkImageFormatProperties mip_limits12[100];
 } Gpu;
+
+// Whether an earlier batch than the last submitted or open one still waits for its fence.
+static int is_held12(const Gpu *g, uint64_t batch) {
+    for (unsigned i = 0; i < g->held12; ++i)
+        if (g->held_batch12[i] == batch)
+            return 1;
+    return 0;
+}
+
+// The open batch, or a submitted one whose fence is still pending.
+static int in_flight(const Gpu *g, uint64_t batch) {
+    return batch && (is_held12(g, batch) || ((g->recording || g->pending) && batch == g->batch));
+}
+
+// The original APK protocol reads each frame back before the next one.
+static int overlaps11(const Gpu *g) {
+#ifdef BLACK_DISPLAY
+    if (g->display)
+        return g->local_gpu && !g->copied;
+#endif
+    return !g->copied;
+}
+
+static int idle(const Gpu *g) { return !g->recording && !g->pending && !g->held12; }
 
 #define CHECK(expr)                                                                                    \
     do {                                                                                               \
@@ -129,58 +381,147 @@ typedef struct Gpu {
             return result;                                                                             \
     } while (0)
 
-static void free_host_buffer(VkDevice device, HostBuffer *buffer) {
+// Both limits apply to a VkDevice, including buffers, images, sparse pages
+// and imported display images. The device lane serializes these calls.
+static VkResult allocate_device_memory(Gpu *g, const VkMemoryAllocateInfo *info, VkDeviceMemory *out) {
+    if (g->allocation_count >= g->adapter->limits.maxMemoryAllocationCount)
+        return VK_ERROR_TOO_MANY_OBJECTS;
+    if (g->adapter->max_allocation_size && info->allocationSize > g->adapter->max_allocation_size)
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    VkDeviceMemory memory;
+    CHECK(vkAllocateMemory(g->device, info, NULL, &memory));
+    ++g->allocation_count;
+    *out = memory;
+    return VK_SUCCESS;
+}
+
+static void free_device_memory(Gpu *g, VkDeviceMemory memory) {
+    if (memory) {
+        vkFreeMemory(g->device, memory, NULL);
+        --g->allocation_count;
+    }
+}
+
+static void expire_all12(Gpu *g) {
+    g->floor12 = ++g->view_epoch12;
+}
+
+static uint64_t *expired12(Gpu *g, uint64_t handle) {
+    return &g->expired12[handle * UINT64_C(0x9e3779b97f4a7c15) >> 52];
+}
+
+// Call it for every image view, sampler or buffer that a set may name, before
+// Vulkan can hand out the same handle again.
+static void expire12(Gpu *g, uint64_t handle) {
+    if (!g->keep_sets12)
+        expire_all12(g);
+    else if (handle)
+        *expired12(g, handle) = ++g->view_epoch12;
+}
+
+static void free_host_buffer(Gpu *g, HostBuffer *buffer) {
+    expire12(g, (uint64_t)buffer->buffer);
     if (buffer->mapped)
-        vkUnmapMemory(device, buffer->memory);
-    vkDestroyBuffer(device, buffer->buffer, NULL);
-    vkFreeMemory(device, buffer->memory, NULL);
+        vkUnmapMemory(g->device, buffer->memory);
+    vkDestroyBuffer(g->device, buffer->buffer, NULL);
+    free_device_memory(g, buffer->memory);
 }
 
 static void collect_heaps12(Gpu *g, int all);
+static void free_parked12(Gpu *g);
 static void collect_surfaces12(Gpu *g, int all);
+static void discard_slices12(Gpu *g);
 static void collect_queries12(Gpu *g);
+static void free_indirect12(Gpu *g);
 static void free_queries(Gpu *g);
 static void reset_queries(Gpu *g);
 static int collect_queries(Gpu *g);
 static void free_draw(Gpu *g);
+static void stop_record11(Gpu *g);
+static void free_direct12(Gpu *g);
+static void free_upscale(Gpu *g);
+static void free_pipelines12(Gpu *g);
+static void free_residents12(Gpu *g);
+static void release_resident12(Gpu *g, const void *object);
+static void resident_support12(Gpu *g);
 static void free_compute11(Gpu *g);
+static void free_defer12(Gpu *g);
 static void free_geometry(Gpu *g);
 static void free_material(Gpu *g);
+
+static void free_exchange12(Gpu *g);
+static void free_target(Gpu *g, Target *target) {
+#ifdef __APPLE__
+    free_surface(&target->metal);
+#endif
+    vkDestroyImage(g->device, target->image, NULL);
+    free_device_memory(g, target->texture);
+#ifdef BLACK_DISPLAY
+    if (target->frame)
+        AHardwareBuffer_release(target->frame);
+    vkDestroyFence(g->device, target->present_fence, NULL);
+    if (target->release_fd >= 0)
+        close(target->release_fd);
+#endif
+}
 
 void black_gpu_destroy(Gpu *g) {
     if (!g)
         return;
     if (g->device) {
+        stop_record11(g);
         vkDeviceWaitIdle(g->device);
+        vkDestroyCommandPool(g->device, g->splits11.pool, NULL);
+        for (unsigned i = 0; i < HOLE_FORMATS11; ++i)
+            vkDestroyRenderPass(g->device, g->hole_passes11[i].pass, NULL);
+        free_defer12(g);
+        if (g->pending && g->stats.time)
+            gpu_time_complete(g->stats.time);
+        gpu_time_free(g->stats.time);
+#ifdef __APPLE__
+        if (g->publish)
+            send_surface(g->display_port, g->publish);
+        if (g->display_port)
+            mach_port_deallocate(mach_task_self(), g->display_port);
+#endif
 #ifdef BLACK_DISPLAY
+        stop_publisher(g->publisher);
+        if (g->completion_fd >= 0)
+            close(g->completion_fd);
         black_present_close(g->presenter);
+        if (g->latency) {
+            close_latency(g->latency);
+            free(g->latency);
+        }
         vkDestroySemaphore(g->device, g->exported, NULL);
         vkDestroySemaphore(g->device, g->imported, NULL);
 #endif
         vkDestroyFence(g->device, g->ready, NULL);
+        vkDestroyFence(g->device, g->flush_fence11, NULL);
         vkDestroyCommandPool(g->device, g->pool, NULL);
+        free_direct12(g);
         free_queries(g);
         collect_queries12(g);
+        free_indirect12(g);
+        discard_slices12(g);
+        free_exchange12(g);
         collect_surfaces12(g, 1);
+        free_pipelines12(g);
+        free_residents12(g);
         free_draw(g);
+        free_upscale(g);
         free_compute11(g);
         free_geometry(g);
         free_material(g);
         collect_heaps12(g, 1);
-        free_host_buffer(g->device, &g->readback);
-        for (uint32_t i = 0; i < g->target_count; ++i) {
-            Target *target = &g->targets[i];
-            vkDestroyImage(g->device, target->image, NULL);
-            vkFreeMemory(g->device, target->texture, NULL);
-#ifdef BLACK_DISPLAY
-            if (target->frame)
-                AHardwareBuffer_release(target->frame);
-            if (target->release_fd >= 0)
-                close(target->release_fd);
-#endif
-        }
+        free_parked12(g);
+        free_host_buffer(g, &g->readback);
+        for (uint32_t i = 0; i < g->target_count; ++i)
+            free_target(g, &g->targets[i]);
         vkDestroyDevice(g->device, NULL);
+        barrier_device(-1);
     }
+    free_gpu_stats(&g->stats);
     black_catalog_release(g->catalog);
     free(g);
 }
@@ -206,10 +547,53 @@ static const char *input_features(Gpu *g) {
     int divisor = 0, khr = 0;
     if (vkEnumerateDeviceExtensionProperties(physical, NULL, &count, props) == VK_SUCCESS) {
         for (uint32_t i = 0; i < count; ++i) {
+#ifdef BLACK_DISPLAY
+            if (g->display && g->catalog->api11) {
+                if (!strcmp(props[i].extensionName, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME))
+                    g->sync_fd = semaphore_sync_fd(physical);
+                if (!strcmp(props[i].extensionName, VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME))
+                    g->fence_fd = fence_sync_fd(physical);
+            }
+#endif
 #ifdef BLACK_SSBO_DXIL
             if (!strcmp(props[i].extensionName, VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME))
                 g->maximal = 1;
 #endif
+            if (!strcmp(props[i].extensionName, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME))
+                g->library_ext12 |= 1;
+            if (!strcmp(props[i].extensionName, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME))
+                g->library_ext12 |= 2;
+            if (!strcmp(props[i].extensionName, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME))
+                g->priority_ext12 |= 1;
+            if (!strcmp(props[i].extensionName, VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME))
+                g->priority_ext12 |= 2;
+            g->placed_ext12 |= placed_extension12(props[i].extensionName);
+            if (!strcmp(props[i].extensionName, VK_EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION_EXTENSION_NAME))
+                g->demote = 1;
+            if (!strcmp(props[i].extensionName, VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME))
+                g->count_ext12 = 1;
+            if (!strcmp(props[i].extensionName, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME))
+                g->wave_ext12 = 1;
+            if (!strcmp(props[i].extensionName, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME))
+                g->null12 = 1;
+            if (!strcmp(props[i].extensionName, VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME))
+                g->sampler_ext12 |= 1;
+            if (!strcmp(props[i].extensionName, VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME))
+                g->sampler_ext12 |= 2;
+            if (!strcmp(props[i].extensionName, VK_EXT_4444_FORMATS_EXTENSION_NAME))
+                g->packed4444 = 1;
+            if (!strcmp(props[i].extensionName, VK_EXT_FILTER_CUBIC_EXTENSION_NAME)) {
+                const char *mode = getenv("BLACK_UPSCALE");
+                g->filter_cubic = mode && !strcmp(mode, "cubic");
+            }
+            if (!strcmp(props[i].extensionName, "VK_KHR_portability_subset"))
+                g->portability = 1;
+            if (!strcmp(props[i].extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
+                g->calibrated = 1;
+            if (!strcmp(props[i].extensionName, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME))
+                g->indexing_ext12 = 1;
+            if (!strcmp(props[i].extensionName, VK_EXT_IMAGE_SLICED_VIEW_OF_3D_EXTENSION_NAME))
+                g->sliced3d = 1;
             if (!strcmp(props[i].extensionName, VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME))
                 g->layer_output = 1;
             if (!strcmp(props[i].extensionName, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME))
@@ -241,14 +625,44 @@ static const char *input_features(Gpu *g) {
     vkGetPhysicalDeviceProperties2(physical, &properties);
     g->max_divisor = khr ? promoted.maxVertexAttribDivisor : limits.maxVertexAttribDivisor;
     g->zero_divisor = support.vertexAttributeInstanceRateZeroDivisor;
+    g->divisor_start12 = !khr || promoted.supportsNonZeroFirstInstance;
     return khr ? VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME : VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
 }
 
 int black_gpu_input_rate(const Gpu *g, uint32_t rate) {
+    // Non-native rates use a constant vertex binding for each run of instances.
+    return rate <= 1 || g != NULL;
+}
+
+static int native_rate(const Gpu *g, uint32_t rate) {
     return rate <= 1 || (g && (rate == UINT32_MAX ? g->zero_divisor : rate <= g->max_divisor));
 }
 
+int black_null_descriptors12(const Gpu *g) { return g && g->null12; }
+int black_gpu_draw_parameters12(const Gpu *g) { return g && g->draw_parameters12; }
 int black_gpu_layer_output(const Gpu *g) { return g && g->layer_output; }
+int black_gpu_bounded12(const Gpu *g) { return g && g->bounded12; }
+int black_gpu_robust12(const Gpu *g) { return g && g->robust_access; }
+uint32_t black_gpu_constant_wave12(const Gpu *g) { return g ? g->waves12.lanes : 0; }
+uint32_t black_gpu_group_wave12(const Gpu *g) { return g ? group_wave12(&g->waves12, g->tiles.adreno) : 0; }
+
+// Whether shaders read nearby words of a buffer as one vector from any word.
+// BLACK_WORD_RUNS12=0 reads them one by one. Adreno waits for each otherwise.
+int black_gpu_word_runs12(const Gpu *g) {
+    const char *runs = getenv("BLACK_WORD_RUNS12");
+    return g && g->tiles.adreno && g->bounded12 && (!runs || strcmp(runs, "0"));
+}
+int black_gpu_typed_load12(const Gpu *g) { return g && g->typed_load12; }
+
+int black_gpu_local(void) {
+#if defined(BLACK_GAME_DISPLAY) || defined(__APPLE__)
+    const char *local = getenv("BLACK_LOCAL_GPU");
+    const char *offscreen = getenv("BLACK_OFFSCREEN");
+    return (!local || strcmp(local, "0")) && (!offscreen || strcmp(offscreen, "1"));
+#else
+    return 0; // APK renderer and pattern clients use the original display protocol.
+#endif
+}
 
 int black_gpu_create(Gpu **out, Catalog *catalog, uint32_t index, int capabilities_only) {
     if (!catalog || index >= catalog->count)
@@ -260,13 +674,38 @@ int black_gpu_create(Gpu **out, Catalog *catalog, uint32_t index, int capabiliti
     g->target_count = 1;
     g->target_id11 = UINT32_MAX;
     g->depth_id11 = UINT32_MAX;
+    const char *stats = getenv("BLACK_LOAD_STATS");
+    g->stats.enabled = stats && !strcmp(stats, "1");
+    const char *pipeline_stats = getenv("BLACK_PIPELINE_STATS");
+    g->pipeline_stats12 = pipeline_stats && !strcmp(pipeline_stats, "1");
+    // BLACK_SETS12=0 rebuilds D3D12 descriptor sets in every submission.
+    const char *sets = getenv("BLACK_SETS12");
+    g->lasting_sets12 = !sets || strcmp(sets, "0");
+    // BLACK_KEEP_SETS12=0 forgets them all when any view or buffer is destroyed.
+    const char *keep_sets = getenv("BLACK_KEEP_SETS12");
+    g->keep_sets12 = !keep_sets || strcmp(keep_sets, "0");
+    // BLACK_POOL_SETS12=0 allocates each set again after its pool is recycled.
+    const char *pool_sets = getenv("BLACK_POOL_SETS12");
+    g->pool_sets12 = !pool_sets || strcmp(pool_sets, "0");
+    atomic_init(&g->cache_bytes12, 0);
+    g->local_gpu = black_gpu_local();
 #ifdef BLACK_DISPLAY
-    for (size_t i = 0; i < sizeof(g->targets) / sizeof(Target); ++i)
+    g->completion_fd = NO_EXPORT;
+#ifdef BLACK_GAME_DISPLAY
+    g->display = g->local_gpu;
+#else
+    g->display = 1;
+#endif
+    for (int i = 0; i < BLACK_FRAMES; ++i) {
         g->targets[i].release_fd = -1;
+        g->targets[i].slot = i;
+    }
+    g->exchange.spare.release_fd = -1;
+    g->exchange.spare.slot = BLACK_FRAMES;
 #endif
     g->catalog = catalog;
     ++catalog->refs;
-    const Adapter *adapter = &catalog->items[index];
+    Adapter *adapter = &catalog->items[index];
     g->physical = adapter->physical;
     g->adapter = adapter;
     const char *divisor_extension = input_features(g);
@@ -282,32 +721,94 @@ int black_gpu_create(Gpu **out, Catalog *catalog, uint32_t index, int capabiliti
                                  .queueFamilyIndex = family,
                                  .queueCount = 1,
                                  .pQueuePriorities = &priority};
+    VkPhysicalDeviceFeatures supported;
+    vkGetPhysicalDeviceFeatures(g->physical, &supported);
+    black_profile_features(&supported);
+    g->precise_occlusion12 = supported.occlusionQueryPrecise;
+    g->first_instance12 = supported.drawIndirectFirstInstance;
+    g->multi_draw12 = supported.multiDrawIndirect;
+    g->bias_clamp11 = supported.depthBiasClamp;
     VkPhysicalDeviceFeatures enabled = {.textureCompressionBC = adapter->bc,
+                                        .shaderImageGatherExtended = supported.shaderImageGatherExtended,
+                                        .occlusionQueryPrecise = supported.occlusionQueryPrecise,
+                                        .drawIndirectFirstInstance = g->first_instance12,
+                                        .multiDrawIndirect = g->multi_draw12,
+                                        .depthBiasClamp = g->bias_clamp11,
+                                        .robustBufferAccess = supported.robustBufferAccess,
+                                        .pipelineStatisticsQuery = supported.pipelineStatisticsQuery && gpu_fragments(),
                                         .tessellationShader = adapter->tessellation,
                                         .imageCubeArray = adapter->cube_array,
                                         .fragmentStoresAndAtomics = adapter->pixel_store11,
                                         .independentBlend = !!(adapter->d3d12 & INDEPENDENT_BLEND12),
                                         .depthClamp = !!(adapter->d3d12 & DEPTH_CLAMP12),
                                         .samplerAnisotropy = adapter->max_anisotropy > 0};
+    VkPhysicalDeviceProperties sparse_props;
+    vkGetPhysicalDeviceProperties(g->physical, &sparse_props);
+    if ((adapter->queue_flags & VK_QUEUE_SPARSE_BINDING_BIT) && supported.sparseBinding &&
+        sparse_props.sparseProperties.residencyNonResidentStrict) {
+        enabled.sparseBinding = VK_TRUE;
+        enabled.sparseResidencyBuffer = g->sparse_buffer12 = supported.sparseResidencyBuffer;
+        enabled.sparseResidencyImage2D = g->sparse_image12 = supported.sparseResidencyImage2D;
+        enabled.sparseResidencyImage3D = g->sparse_volume12 = supported.sparseResidencyImage3D;
+    }
     VkDeviceCreateInfo device = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                                  .pEnabledFeatures = &enabled,
                                  .queueCreateInfoCount = 1,
                                  .pQueueCreateInfos = &q};
-    const char *extensions[6];
+    const char *extensions[40];
+    g->filter_cubic &= g->catalog->api11 && sparse_props.apiVersion >= VK_API_VERSION_1_1;
+    if (g->filter_cubic)
+        extensions[device.enabledExtensionCount++] = VK_EXT_FILTER_CUBIC_EXTENSION_NAME;
+    if (!g->catalog->api11)
+        g->sampler_ext12 = 0;
+    if (g->sampler_ext12 & 1)
+        extensions[device.enabledExtensionCount++] = VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME;
+    if (g->sampler_ext12 & 2)
+        extensions[device.enabledExtensionCount++] = VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME;
+    if (g->count_ext12 && g->multi_draw12)
+        extensions[device.enabledExtensionCount++] = VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME;
+#ifdef __APPLE__
+    // With the subset enabled, the corresponding feature bits must be
+    // requested explicitly for mutable views, swizzles and zero-stride input.
+    VkPhysicalDevicePortabilitySubsetFeaturesKHR subset = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR};
+    if (g->portability && g->catalog->api11) {
+        VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                              .pNext = &subset};
+        vkGetPhysicalDeviceFeatures2(g->physical, &features);
+        subset.pNext = (void *)device.pNext;
+        device.pNext = &subset;
+    }
+    const char *surface = getenv("BLACK_IOSURFACE");
+    if (g->local_gpu && surface && *surface) {
+        g->display_port = display_port(surface);
+        if (!MACH_PORT_VALID(g->display_port))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        extensions[device.enabledExtensionCount++] = VK_EXT_METAL_OBJECTS_EXTENSION_NAME;
+    }
+#endif
 #ifdef BLACK_DISPLAY
-    extensions[device.enabledExtensionCount++] = VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME;
-    extensions[device.enabledExtensionCount++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
-    extensions[device.enabledExtensionCount++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
-    g->family = family;
+    if (g->display) {
+        extensions[device.enabledExtensionCount++] = VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME;
+        extensions[device.enabledExtensionCount++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
+        if (g->sync_fd)
+            extensions[device.enabledExtensionCount++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
+        else if (g->fence_fd)
+            extensions[device.enabledExtensionCount++] = VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME;
+        g->family = family;
+    }
 #endif
     if (g->layer_output)
         extensions[device.enabledExtensionCount++] = VK_EXT_SHADER_VIEWPORT_INDEX_LAYER_EXTENSION_NAME;
+    if (g->portability)
+        extensions[device.enabledExtensionCount++] = "VK_KHR_portability_subset";
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT divisor = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT,
         .vertexAttributeInstanceRateDivisor = VK_TRUE,
         .vertexAttributeInstanceRateZeroDivisor = g->zero_divisor};
     if (divisor_extension) {
         extensions[device.enabledExtensionCount++] = divisor_extension;
+        divisor.pNext = (void *)device.pNext;
         device.pNext = &divisor;
     }
     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maximal = {
@@ -327,9 +828,265 @@ int black_gpu_create(Gpu **out, Catalog *catalog, uint32_t index, int capabiliti
         }
     }
     g->maximal = maximal.shaderMaximalReconvergence;
+    const char *keep = getenv("BLACK_KEEP_PIPELINES");
+    g->keep_pipelines12 = keep ? (uint32_t)strtoul(keep, NULL, 10) : KEEP_PIPELINES12;
+    // BLACK_LIVE_PIPELINES=COUNT,BATCHES, for tests of what follows.
+    const char *live = getenv("BLACK_LIVE_PIPELINES");
+    g->live_pipelines12 = LIVE_PIPELINES12;
+    g->idle_batches12 = IDLE_BATCHES12;
+    if (live)
+        sscanf(live, "%u,%u", &g->live_pipelines12, &g->idle_batches12);
+    const char *loose = getenv("BLACK_LOOSE_STRIDES12");
+#ifdef __APPLE__
+    g->loose_strides12 = loose && !strcmp(loose, "1"); // Metal rejects overlapping elements in any case.
+#else
+    g->loose_strides12 = !loose || strcmp(loose, "0");
+#endif
+    const char *views = getenv("BLACK_ANY_VIEWS12");
+    g->any_views12 = !views || strcmp(views, "0");
+    // One leaves the processor waiting when a frame needs several submissions.
+    const char *held = getenv("BLACK_HELD12");
+    g->held_limit12 = held && *held >= '1' && *held <= '0' + HELD12 ? (unsigned)(*held - '0') : HELD12;
+    // Request only supported shader features. Descriptor indexing is core from Vulkan 1.2.
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(g->physical, &props);
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT library = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    const char *libraries = getenv("BLACK_PIPELINE_LIBRARY");
+    if (g->library_ext12 == 3 && g->catalog->api11 && props.apiVersion >= VK_API_VERSION_1_1 &&
+        (!libraries || strcmp(libraries, "0"))) {
+        VkPhysicalDeviceFeatures2 f = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                       .pNext = &library};
+        vkGetPhysicalDeviceFeatures2(g->physical, &f);
+        if (library.graphicsPipelineLibrary) {
+            extensions[device.enabledExtensionCount++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME;
+            extensions[device.enabledExtensionCount++] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME;
+            library.pNext = (void *)device.pNext;
+            device.pNext = &library;
+            g->graphics_library12 = 1;
+        }
+    }
+    VkPhysicalDeviceShaderDrawParametersFeatures draw_params = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES};
+    if (g->catalog->api11 && props.apiVersion >= VK_API_VERSION_1_1) {
+        g->requirements2 = 1;
+        if (props.apiVersion >= VK_API_VERSION_1_2 || g->indexing_ext12) {
+            if (props.apiVersion < VK_API_VERSION_1_2)
+                extensions[device.enabledExtensionCount++] = VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME;
+            g->indexed_limits12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+            VkPhysicalDeviceProperties2 indexed = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                                    .pNext = &g->indexed_limits12};
+            vkGetPhysicalDeviceProperties2(g->physical, &indexed);
+            black_profile_indexed(&g->indexed_limits12);
+            g->indexing12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+            draw_params.pNext = &g->indexing12;
+        }
+        VkPhysicalDeviceFeatures2 f = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                       .pNext = &draw_params};
+        vkGetPhysicalDeviceFeatures2(g->physical, &f);
+        black_profile_features(&f.features);
+        // Only the sets that follow a whole D3D12 heap change after binding.
+        VkPhysicalDeviceDescriptorIndexingFeatures *index = &g->indexing12;
+        const VkBool32 late = index->descriptorBindingUniformBufferUpdateAfterBind &&
+            index->descriptorBindingStorageBufferUpdateAfterBind &&
+            index->descriptorBindingUniformTexelBufferUpdateAfterBind &&
+            index->descriptorBindingStorageTexelBufferUpdateAfterBind &&
+            index->descriptorBindingSampledImageUpdateAfterBind &&
+            index->descriptorBindingStorageImageUpdateAfterBind;
+        index->descriptorBindingUniformBufferUpdateAfterBind = late;
+        index->descriptorBindingStorageBufferUpdateAfterBind = late;
+        index->descriptorBindingUniformTexelBufferUpdateAfterBind = late;
+        index->descriptorBindingStorageTexelBufferUpdateAfterBind = late;
+        index->descriptorBindingSampledImageUpdateAfterBind = late;
+        index->descriptorBindingStorageImageUpdateAfterBind = late;
+        enabled.geometryShader = g->geometry12 = f.features.geometryShader;
+        enabled.vertexPipelineStoresAndAtomics = f.features.vertexPipelineStoresAndAtomics;
+        enabled.shaderInt64 = g->int64_enabled = f.features.shaderInt64;
+        enabled.shaderInt16 = f.features.shaderInt16;
+        enabled.shaderFloat64 = f.features.shaderFloat64;
+        enabled.shaderStorageImageExtendedFormats = f.features.shaderStorageImageExtendedFormats;
+        enabled.shaderStorageImageReadWithoutFormat = g->typed_load12 =
+            f.features.shaderStorageImageReadWithoutFormat;
+        enabled.shaderStorageImageWriteWithoutFormat = f.features.shaderStorageImageWriteWithoutFormat;
+        enabled.shaderStorageImageMultisample = f.features.shaderStorageImageMultisample;
+        enabled.shaderUniformBufferArrayDynamicIndexing = f.features.shaderUniformBufferArrayDynamicIndexing;
+        enabled.shaderSampledImageArrayDynamicIndexing = f.features.shaderSampledImageArrayDynamicIndexing;
+        enabled.shaderStorageBufferArrayDynamicIndexing = f.features.shaderStorageBufferArrayDynamicIndexing;
+        enabled.shaderStorageImageArrayDynamicIndexing = f.features.shaderStorageImageArrayDynamicIndexing;
+        enabled.shaderClipDistance = f.features.shaderClipDistance;
+        enabled.shaderCullDistance = f.features.shaderCullDistance;
+        enabled.sampleRateShading = f.features.sampleRateShading;
+        enabled.robustBufferAccess = f.features.robustBufferAccess;
+        g->robust_access = f.features.robustBufferAccess;
+        if (draw_params.pNext)
+            g->indexing12.pNext = (void *)device.pNext;
+        else
+            draw_params.pNext = (void *)device.pNext;
+        device.pNext = &draw_params;
+        g->draw_parameters12 = draw_params.shaderDrawParameters;
+    }
+    // Both features are core in Vulkan 1.2. Only the integer subset is
+    // requested, since enabling native half arithmetic is independent.
+    VkPhysicalDeviceShaderAtomicInt64Features atomic64 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES};
+    VkPhysicalDeviceShaderFloat16Int8Features small = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+        .pNext = &atomic64};
+    if (g->catalog->api11 && props.apiVersion >= VK_API_VERSION_1_2) {
+        // Typeless D3D12 images list their view family. Adreno keeps UBWC
+        // for mutable images only when it can see every view format.
+        const char *list = getenv("BLACK_FORMAT_LIST12");
+        g->format_list12 = !list || strcmp(list, "0");
+        VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                              .pNext = &small};
+        vkGetPhysicalDeviceFeatures2(g->physical, &features);
+        VkPhysicalDeviceFloatControlsProperties floats = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES};
+        VkPhysicalDeviceProperties2 controls = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                                 .pNext = &floats};
+        vkGetPhysicalDeviceProperties2(g->physical, &controls);
+        g->preserve32 = floats.shaderDenormPreserveFloat32 && !black_adreno_profile();
+        g->flush32 = floats.denormBehaviorIndependence != VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE &&
+                     floats.shaderDenormFlushToZeroFloat32;
+        small.shaderFloat16 = VK_FALSE;
+        if (!enabled.shaderInt64)
+            atomic64.shaderBufferInt64Atomics = atomic64.shaderSharedInt64Atomics = VK_FALSE;
+        g->shader_integer_caps12 = (atomic64.shaderBufferInt64Atomics << 4) |
+                                   (small.shaderInt8 << 5) | (atomic64.shaderSharedInt64Atomics << 6);
+        atomic64.pNext = (void *)device.pNext;
+        device.pNext = &small;
+    }
+    VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT sliced = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT};
+    if (g->sliced3d && !black_adreno_profile() && g->catalog->api11 && props.apiVersion >= VK_API_VERSION_1_1) {
+        VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                              .pNext = &sliced};
+        vkGetPhysicalDeviceFeatures2(g->physical, &features);
+        if (sliced.imageSlicedViewOf3D) {
+            extensions[device.enabledExtensionCount++] = VK_EXT_IMAGE_SLICED_VIEW_OF_3D_EXTENSION_NAME;
+            sliced.pNext = (void *)device.pNext;
+            device.pNext = &sliced;
+        }
+    }
+    g->sliced3d = sliced.imageSlicedViewOf3D;
+    tile_features(&g->tiles, g->physical, g->catalog->api11, props.apiVersion, &device, extensions);
+    prime_features11(&g->prime11, g->physical, g->tiles.state.extendedDynamicState, &device, extensions);
     device.ppEnabledExtensionNames = extensions;
+    VkPhysicalDevice4444FormatsFeaturesEXT packed = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT};
+    if (g->packed4444 && g->catalog->api11) {
+        VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                              .pNext = &packed};
+        vkGetPhysicalDeviceFeatures2(g->physical, &features);
+        extensions[device.enabledExtensionCount++] = VK_EXT_4444_FORMATS_EXTENSION_NAME;
+        packed.pNext = (void *)device.pNext;
+        device.pNext = &packed;
+    }
+    g->packed4444 = packed.formatA4R4G4B4;
+    // Reads of an unusable descriptor return zero, as Direct3D 12 null descriptors do.
+    VkPhysicalDeviceRobustness2FeaturesEXT null = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    if (g->null12 && g->catalog->api11 && props.apiVersion >= VK_API_VERSION_1_1) {
+        VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                              .pNext = &null};
+        vkGetPhysicalDeviceFeatures2(g->physical, &features);
+        VkPhysicalDeviceRobustness2PropertiesEXT exact = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 limits = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                              .pNext = &exact};
+        vkGetPhysicalDeviceProperties2(g->physical, &limits);
+        // Direct3D 12 bounds each buffer view. The device does it when its size is exact.
+        const char *bounded = getenv("BLACK_BOUNDED12"); // Zero keeps the guards in every shader.
+        g->bounded12 = (!bounded || strcmp(bounded, "0")) && null.nullDescriptor && null.robustBufferAccess2 && device.pEnabledFeatures &&
+                       device.pEnabledFeatures->robustBufferAccess && exact.robustStorageBufferAccessSizeAlignment &&
+                       exact.robustStorageBufferAccessSizeAlignment <= 4;
+        null.robustBufferAccess2 = g->bounded12;
+        null.robustImageAccess2 = VK_FALSE;
+        if (null.nullDescriptor) {
+            extensions[device.enabledExtensionCount++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+            null.pNext = (void *)device.pNext;
+            device.pNext = &null;
+        }
+    }
+    g->null12 = null.nullDescriptor;
+    VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures demote = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES};
+    if (g->demote && g->catalog->api11) {
+        VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                              .pNext = &demote};
+        vkGetPhysicalDeviceFeatures2(g->physical, &features);
+        if (demote.shaderDemoteToHelperInvocation) {
+            extensions[device.enabledExtensionCount++] = VK_EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION_EXTENSION_NAME;
+            demote.pNext = (void *)device.pNext;
+            device.pNext = &demote;
+        }
+    }
+    g->demote = demote.shaderDemoteToHelperInvocation;
+    VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT};
+    VkPhysicalDeviceMemoryPriorityFeaturesEXT memory_priority = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT, .pNext = &pageable};
+    if (g->priority_ext12 == 3 && !black_adreno_profile() &&
+        g->catalog->api11 && props.apiVersion >= VK_API_VERSION_1_1) {
+        VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                              .pNext = &memory_priority};
+        vkGetPhysicalDeviceFeatures2(g->physical, &features);
+        if (memory_priority.memoryPriority && pageable.pageableDeviceLocalMemory) {
+            extensions[device.enabledExtensionCount++] = VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME;
+            extensions[device.enabledExtensionCount++] = VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME;
+            pageable.pNext = (void *)device.pNext;
+            device.pNext = &memory_priority;
+        }
+    }
+    PlacedFeatures12 placed;
+    if (g->placed_ext12 == 3 && g->catalog->api11 && props.apiVersion >= VK_API_VERSION_1_1 &&
+        (g->placed_align12 = placed_support12(g->physical, &placed))) {
+        extensions[device.enabledExtensionCount++] = "VK_KHR_map_memory2";
+        extensions[device.enabledExtensionCount++] = "VK_EXT_map_memory_placed";
+        placed.pNext = (void *)device.pNext;
+        device.pNext = &placed;
+    }
+    VkPhysicalDeviceSubgroupSizeControlFeatures wave_control = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
+    wave_features12(&g->waves12, g->physical,
+                    g->wave_ext12 && g->catalog->api11 && props.apiVersion >= VK_API_VERSION_1_1, &wave_control,
+                    &device, extensions);
+    int calibrated = 0;
+#ifdef BLACK_DISPLAY
+    if (gpu_time_requested() && g->calibrated) {
+        extensions[device.enabledExtensionCount++] = VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+        calibrated = 1;
+    }
+#endif
+    if (!null.nullDescriptor)
+        null.robustBufferAccess2 = VK_FALSE;
+    robust_features(g->physical, g->catalog->api11, props.apiVersion, &null, &enabled, &device, extensions);
     CHECK(vkCreateDevice(g->physical, &device, NULL, &g->device));
+    barrier_device(1);
+    if (g->placed_align12) {
+        g->map_placed12 = vkGetDeviceProcAddr(g->device, "vkMapMemory2KHR");
+        g->unmap_placed12 = vkGetDeviceProcAddr(g->device, "vkUnmapMemory2KHR");
+        if (!g->map_placed12 || !g->unmap_placed12)
+            g->placed_align12 = 0;
+    }
+    if (memory_priority.memoryPriority && pageable.pageableDeviceLocalMemory)
+        g->set_priority12 = (PFN_vkSetDeviceMemoryPriorityEXT)
+            vkGetDeviceProcAddr(g->device, "vkSetDeviceMemoryPriorityEXT");
+    tile_commands(&g->tiles, g->device);
+    g->tiles.adreno = props.vendorID == 0x5143;
+    prime_commands11(&g->prime11, g->device, g->tiles.state.extendedDynamicState, g->portability);
+    if (g->count_ext12 && g->multi_draw12) {
+        g->draw_count12 = (PFN_vkCmdDrawIndirectCountKHR)
+            vkGetDeviceProcAddr(g->device, "vkCmdDrawIndirectCountKHR");
+        g->indexed_count12 = (PFN_vkCmdDrawIndexedIndirectCountKHR)
+            vkGetDeviceProcAddr(g->device, "vkCmdDrawIndexedIndirectCountKHR");
+        if (!g->indexed_count12)
+            g->draw_count12 = NULL;
+    }
+    g->indexing12.pNext = NULL;
+    resident_support12(g);
     vkGetDeviceQueue(g->device, family, 0, &g->queue);
+    gpu_time_init(&g->stats, g->device, g->tick_mask, adapter->timestamp_ns, calibrated);
     VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                     .queueFamilyIndex = family,
                                     .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT};
@@ -340,6 +1097,10 @@ int black_gpu_create(Gpu **out, Catalog *catalog, uint32_t index, int capabiliti
                                        .commandBufferCount = 1};
     CHECK(vkAllocateCommandBuffers(g->device, &cmd, &g->cmd));
     VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+#ifdef BLACK_DISPLAY
+    if (!g->sync_fd && g->fence_fd)
+        g->get_fence_fd = (PFN_vkGetFenceFdKHR)vkGetDeviceProcAddr(g->device, "vkGetFenceFdKHR");
+#endif
     CHECK(vkCreateFence(g->device, &fence, NULL, &g->ready));
     fprintf(stderr, "Vulkan GPU: %s\n", adapter->info.name);
     return VK_SUCCESS;
@@ -356,7 +1117,7 @@ static int allocate_on_heap(Gpu *g, VkMemoryRequirements req, VkMemoryPropertyFl
                                          .memoryTypeIndex = i};
             if (heap)
                 *heap = props.memoryTypes[i].heapIndex;
-            return vkAllocateMemory(g->device, &info, NULL, out);
+            return allocate_device_memory(g, &info, out);
         }
     }
     return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -392,13 +1153,15 @@ static int mutable_frame(Gpu *g, const VkImageCreateInfo *image) {
 }
 #endif
 
-int black_gpu_target11(Gpu *g, uint32_t width, uint32_t height, uint32_t format) {
+static int create_target(Gpu *g, uint32_t width, uint32_t height, uint32_t format, int storage) {
     if (g->current->image || !width || !height || width > 4096 || height > 4096)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (format != 28 && format != 87)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
 #ifdef BLACK_DISPLAY
-    if (format != 28)
+    // A standalone texture in the game never crosses the process boundary.
+    int shared = g->display && (!g->local_gpu || g->presenter);
+    if (shared && format != 28)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
 #endif
     g->target_format = format == 87 ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
@@ -414,34 +1177,52 @@ int black_gpu_target11(Gpu *g, uint32_t width, uint32_t height, uint32_t format)
                                .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+    if (storage)
+        image.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
 #ifdef BLACK_DISPLAY
     VkExternalMemoryImageCreateInfo external = {
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
-    image.pNext = &external;
+    if (shared) {
+        image.pNext = &external;
+        image.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    }
+#endif
+#ifdef __APPLE__
     image.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    VkExportMetalObjectCreateInfoEXT metal = {
+        .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT,
+        .exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_IOSURFACE_BIT_EXT};
+    if (g->display_port && g->target_count > 1)
+        image.pNext = &metal;
 #endif
     if (g->current == g->targets) {
         g->mutable_swap = format == 28 && g->adapter->color11[1];
 #ifdef BLACK_DISPLAY
-        g->mutable_swap = g->mutable_swap && mutable_frame(g, &image);
+        if (shared)
+            g->mutable_swap = g->mutable_swap && mutable_frame(g, &image);
 #endif
     }
     if (g->mutable_swap)
         image.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-    CHECK(vkCreateImage(g->device, &image, NULL, &g->current->image));
+    CHECK(black_create_image(g->physical, g->device, &image, &g->current->image));
 #ifdef BLACK_DISPLAY
-    return bind_framebuffer(g);
-#else
+    if (shared)
+        return bind_framebuffer(g, storage);
+#endif
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(g->device, g->current->image, &req);
     CHECK(allocate(g, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &g->current->texture));
-    return vkBindImageMemory(g->device, g->current->image, g->current->texture, 0);
+    CHECK(vkBindImageMemory(g->device, g->current->image, g->current->texture, 0));
+#ifdef __APPLE__
+    if (image.pNext == &metal)
+        return export_surface(g->device, g->current->image, &g->current->metal);
 #endif
+    return VK_SUCCESS;
 }
 
-int black_gpu_target(Gpu *g, uint32_t width, uint32_t height) {
-    return black_gpu_target11(g, width, height, 28);
+int black_gpu_target11(Gpu *g, uint32_t width, uint32_t height, uint32_t format) {
+    return create_target(g, width, height, format, 0);
 }
 
 static int host_buffer(Gpu *g, HostBuffer *b, size_t size, VkBufferUsageFlags usage) {
@@ -468,17 +1249,39 @@ int black_gpu_staging(Gpu *g) {
 }
 
 static const VkImageSubresourceRange rgba = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+#ifdef BLACK_DISPLAY
+static int acquire_slot(Gpu *g);
+#endif
 static int begin(Gpu *g) {
     if (g->pending)
         return VK_NOT_READY;
     if (!g->recording) {
+#ifdef __APPLE__
+        CHECK(acquire_surface(&g->current->metal));
+#elif defined(BLACK_DISPLAY)
+        // Keep release waits at the start of recording, before the final filter.
+        if (g->upscale && g->current->frame)
+            CHECK(acquire_slot(g));
+#endif
         CHECK(vkResetCommandPool(g->device, g->pool, 0));
+        if (g->splits11.used)
+            CHECK(vkResetCommandPool(g->device, g->splits11.pool, 0));
+        g->splits11.used = g->splits11.submitted = g->splits11.seeded = 0;
         VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                           .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         CHECK(vkBeginCommandBuffer(g->cmd, &begin));
+        if (g->stats.time)
+            gpu_batch_begin(g->stats.time, g->cmd);
+        if (g->held12) {
+            // Replace the host fence dependency for cross-frame image and buffer reuse.
+            VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+            vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+        }
         ++g->batch;
-        if (g->queries)
-            reset_queries(g);
+        reset_queries(g);
         g->recording = 1;
     }
     return VK_SUCCESS;
@@ -505,7 +1308,7 @@ static VkPipelineStageFlags image_stage(const Gpu *g, VkImageLayout layout) {
     if (layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
         return g->adapter->shader_stages;
     if (layout == VK_IMAGE_LAYOUT_GENERAL)
-        return VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        return VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     return layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
                ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
                : VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -515,6 +1318,9 @@ static VkImageMemoryBarrier image_transition(Target *target, VkImageLayout layou
     VkImageSubresourceRange range = rgba;
     if (target->levels > 1)
         range.levelCount = target->levels;
+    if (target->attachment_layers)
+        range.layerCount = target->attachment_layers;
+    range.baseArrayLayer = target->slice;
     return (VkImageMemoryBarrier){
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .oldLayout = target->layout,
@@ -527,11 +1333,66 @@ static VkImageMemoryBarrier image_transition(Target *target, VkImageLayout layou
         .subresourceRange = range};
 }
 
+static void finish_slices12(Gpu *g);
+static void finish_msaa(Gpu *g);
+static void flush_tiles(Gpu *g);
+static void end_tiles12(Gpu *g);
+static void flush_tile_target(Gpu *g, Target *target);
+static int open_pass11(Gpu *g);
+static int close_pass11(Gpu *g);
+static VkResult finish_record11(Gpu *g);
+static void clear_attachment(Gpu *g, const VkClearAttachment *clear, const VkClearRect *rect);
+static void write_stamp11(Gpu *g, VkQueryPool pool, uint32_t index);
+
+static void end_draw(Gpu *g);
+static void end_untiled12(Gpu *g);
+
+// A pass that stores no depth cannot take a write. The promise may be wrong,
+// the image may not: finish that pass and let the next one store.
+static void write_depth(Gpu *g) {
+    if (g->rendering && g->tiles.depth_kept) {
+        if (g->tiles.idle & DEPTH_TOUCHED12)
+            break_promise12(&g->tiles, DEPTH_TOUCHED12);
+        end_draw(g);
+    }
+}
+
+// Shaders of the pass that just ended read what the next commands may write.
+static void settle_reads12(Gpu *g) {
+    if (!g->wait_reads12)
+        return;
+    g->wait_reads12 = 0;
+    vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         0, 0, NULL, 0, NULL, 0, NULL);
+}
+
 static void end_draw(Gpu *g) {
     if (!g->rendering)
         return;
-    vkCmdEndRenderPass(g->cmd);
+    // Its clears count even when nothing was drawn.
+    int rc = open_pass11(g);
+    if (rc)
+        g->tiles.error = rc;
+    if (g->rendering == 3) {
+        finish_msaa(g);
+        settle_reads12(g);
+        return;
+    }
+    // A pass that failed to open never began, so nothing may end it.
+    if (!rc && !close_pass11(g)) {
+        if (g->rendering == 2) {
+            end_untiled12(g);
+            g->tiles.end(g->cmd);
+        }
+        else
+            vkCmdEndRenderPass(g->cmd);
+        gpu_pass_end(&g->stats, g->cmd);
+    }
     g->rendering = 0;
+    g->tiles.depth_kept = 0;
+    g->tiles.idle = 0;
+    if (g->slice_copies)
+        finish_slices12(g);
     if (g->rendering11[0]) {
         // Material uploads, copies and descriptors share shader-read layout between operations.
         VkImageMemoryBarrier barriers[MAX_COLORS11];
@@ -545,33 +1406,94 @@ static void end_draw(Gpu *g) {
         vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                              g->adapter->shader_stages, 0, 0, NULL, 0, NULL, n, barriers);
     }
+    settle_reads12(g);
 }
 
+#ifdef BLACK_DISPLAY
+static int acquire_frame(Gpu *g);
+
+static int acquire_slot(Gpu *g) {
+    // Only reuse needs the compositor's release fence. Present itself just queues.
+    if (g->local_gpu)
+        CHECK(acquire_frame(g));
+    if (!g->sync_fd && g->current->release_fd >= 0) {
+        CHECK(sync_file_status(g->current->release_fd, 1));
+        close(g->current->release_fd);
+        g->current->release_fd = -1;
+    }
+    return VK_SUCCESS;
+}
+#endif
+
+// Something else binds sets, or runs a secondary command buffer.
+static void forget_sets12(Gpu *g) {
+    g->bound12[0].cmd = g->bound12[1].cmd = VK_NULL_HANDLE;
+}
+
+// Notes that an image of a heap has another layout than the one that shaders expect.
+// The next bind of a heap looks at it again.
+static unsigned resident_tier12(const Surface12 *s);
+static void move_image12(Gpu *g, Surface12 *s) {
+    if (!s || !s->resident)
+        return;
+    ++g->resident_images12[resident_tier12(s)].epoch;
+    if (s->moved)
+        return;
+    g->moved_images12[g->moved_count12++] = s;
+    s->moved = g->moved_count12;
+}
+
+static int touch_exchange12(Gpu *g, const Target *target, VkImageLayout layout);
+static int own_image12(Gpu *g, Surface12 *s);
+static int retire_exchange12(Gpu *g);
 static int prepare_image_range(Gpu *g, Target *target, VkImageLayout layout, int disjoint,
                                uint32_t layer, uint32_t mip) {
 #ifdef BLACK_DISPLAY
-    if (g->exported && !g->presenter)
+    if (!g->presenter && g->current->frame && g->current->layout == VK_IMAGE_LAYOUT_GENERAL)
         return VK_ERROR_INITIALIZATION_FAILED;
 #endif
+    CHECK(touch_exchange12(g, target, layout));
     CHECK(begin(g));
+    if (g->tiles.pending)
+        flush_tile_target(g, target);
+    if (disjoint && target->layout == layout &&
+        (layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || layout == VK_IMAGE_LAYOUT_GENERAL))
+        return VK_SUCCESS;
     end_draw(g);
     if (disjoint && target->layout == layout)
         return VK_SUCCESS;
     VkImageMemoryBarrier barrier = image_transition(target, layout);
-    barrier.subresourceRange.baseArrayLayer = layer;
+    barrier.subresourceRange.baseArrayLayer += layer;
     barrier.subresourceRange.baseMipLevel = mip;
-    VkPipelineStageFlags src_stage = image_stage(g, target->layout);
+    VkPipelineStageFlags src_stage = image_stage(g, target->layout), dst_stage = image_stage(g, layout);
+    // An Adreno 840 may write what shaders stored after a pass has drawn over
+    // it, unless the barrier also waits to read it. Small levels lose blocks.
+    if (target->layout == VK_IMAGE_LAYOUT_GENERAL && layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+        barrier.dstAccessMask |= VK_ACCESS_SHADER_READ_BIT;
+        dst_stage |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    }
 #ifdef BLACK_DISPLAY
-    if (target->frame && target->layout == VK_IMAGE_LAYOUT_GENERAL) {
+    // Storage writes also use GENERAL. A capture after compute still owns
+    // the image locally until black_gpu_export releases it.
+    if (target->foreign) {
+        if (!g->upscale)
+            CHECK(acquire_slot(g));
         src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
         barrier.srcAccessMask = 0;
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
         barrier.dstQueueFamilyIndex = g->family;
+        target->foreign = 0;
     }
 #endif
-    vkCmdPipelineBarrier(g->cmd, src_stage, image_stage(g, layout), 0, 0,
+    vkCmdPipelineBarrier(g->cmd, src_stage, dst_stage, 0, 0,
                          NULL, 0, NULL, 1, &barrier);
     target->layout = layout;
+    move_image12(g, target->named);
+    ++g->resident_images12[0].epoch;
+    if (layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL || layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+        ++g->resident_images12[1].epoch;
+    else if (layout == VK_IMAGE_LAYOUT_GENERAL)
+        g->tracked_writes12 = 1;
     return VK_SUCCESS;
 }
 
@@ -585,6 +1507,12 @@ static int prepare_image(Gpu *g, Target *target, VkImageLayout layout) {
 
 static int prepare(Gpu *g, VkImageLayout layout) {
     return prepare_image(g, g->current, layout);
+}
+
+// A pass or a clear leaves its first level defined, so no read has to zero it.
+static void define_level12(Surface12 *s) {
+    if (s->type != VK_IMAGE_TYPE_3D)
+        s->missing_mips &= ~1u;
 }
 
 static int selected_color12(const Gpu *g, const Surface12 *s) {
@@ -607,9 +1535,17 @@ static void select_surface(Gpu *g, Surface12 *surface, Surface12 *depth) {
 }
 
 static const VkImageSubresourceRange depth_range12 = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+static int depth_image12(const Surface12 *s) {
+    return s->format == VK_FORMAT_D32_SFLOAT || s->format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+           s->format == VK_FORMAT_D24_UNORM_S8_UINT || s->format == VK_FORMAT_D16_UNORM;
+}
+
 static VkImageSubresourceRange dsv_range12(const Surface12 *s) {
     VkImageSubresourceRange range = depth_range12;
-    if (s->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+    if (s->target.attachment_layers)
+        range.layerCount = s->target.attachment_layers;
+    range.baseArrayLayer = s->target.slice;
+    if (s->format == VK_FORMAT_D32_SFLOAT_S8_UINT || s->format == VK_FORMAT_D24_UNORM_S8_UINT)
         range.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
     return range;
 }
@@ -624,12 +1560,21 @@ int black_surface_clear_depth12(Gpu *g, Surface12 *s, float depth);
 #include "compute11.h"
 
 static void clear_rendering(Gpu *g, VkClearValue value) {
+    if (join_color11(g, 0, value))
+        return;
     VkClearAttachment attachment = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .clearValue = value};
     VkClearRect rect = {.rect = g->draw->area, .layerCount = 1};
-    vkCmdClearAttachments(g->cmd, 1, &attachment, 1, &rect);
+    clear_attachment(g, &attachment, &rect);
 }
 
 static int clear_target(Gpu *g, Surface12 *surface, const float *color) {
+    // The open pass does not store an image that none of its draws touches.
+    if (g->rendering && g->tiles.idle & 1 && g->draw_surface == surface) {
+        break_promise12(&g->tiles, 1);
+        end_draw(g);
+    }
+    if (!surface && !g->format11 && g->depth_id11 == UINT32_MAX && !g->rendering && g->current->image)
+        return queue_color(g, NULL, color);
     Target *target = surface ? &surface->target : g->current;
     select_surface(g, surface, g->rendering && g->draw_surface == surface ? g->draw_depth12 : NULL);
     if (!target->image)
@@ -642,8 +1587,7 @@ static int clear_target(Gpu *g, Surface12 *surface, const float *color) {
     }
     VkFormat format = surface ? surface->format : g->target_format;
     if (g->draw && (!surface || target->view) &&
-        (format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM ||
-         format == VK_FORMAT_R16G16B16A16_SFLOAT || extra_color12(format) != EXTRA_COLORS12) &&
+        color_index(format) != COLOR_FORMATS &&
         g->draw->clear[pass_index(g, format)])
         return begin_draw(g, &value);
     CHECK(prepare_image(g, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
@@ -671,6 +1615,10 @@ static int clear_selected11(Gpu *g, const float *color) {
 int black_gpu_clear_target11(Gpu *g, uint32_t id, uint32_t format, const float *color) {
     if (!g || !color || format == UINT32_MAX || (id == UINT32_MAX && !g->current->image))
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (g->colors11.count && id != UINT32_MAX) {
+        int rc = clear_mrt11(g, id, format, color);
+        if (rc != VK_NOT_READY) return rc;
+    }
     Colors11 colors = g->colors11;
     Colors12 colors12 = g->colors12;
     uint32_t previous = g->target_id11;
@@ -740,18 +1688,28 @@ static void copy_rows(void *out, const void *in, size_t offset, size_t pitch, Vk
 
 #include "memory12.h"
 #include "query12.h"
+#include "indirect12.h"
 static void free_id12(struct Material *m, uint32_t id);
+static void clear_exchange12(Gpu *g, Surface12 *s);
+static void leave_exchange12(Gpu *g);
 #include "surfaces12.h"
+#include "regions12.h"
 #include "bind12.h"
 #include "lab12.h"
 #include "compute12.h"
+#include "pipeline12.h"
+#include "capture12.h"
+#include "descriptors12.h"
 
 int black_gpu_copy_placed(Gpu *g, uint64_t offset, uint32_t pitch) {
+    if (g->tiles.pending)
+        flush_tile_target(g, g->current);
     if (!g->current->image || g->current->layout == VK_IMAGE_LAYOUT_UNDEFINED || g->copied)
         return VK_ERROR_INITIALIZATION_FAILED;
     VkBufferImageCopy copy;
     CHECK(placed(&g->readback, offset, pitch, g->extent, (TexelBlock){4, 1}, &copy));
     CHECK(prepare(g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
+    ++g->stats.frame.full_copies;
     vkCmdCopyImageToBuffer(g->cmd, g->current->image, g->current->layout, g->readback.buffer, 1, &copy);
     g->offset = offset;
     g->pitch = pitch;
@@ -761,6 +1719,16 @@ int black_gpu_copy_placed(Gpu *g, uint64_t offset, uint32_t pitch) {
 
 int black_gpu_copy(Gpu *g) { return black_gpu_copy_placed(g, 0, g->extent.width * 4); }
 
+#include "upscale.h"
+
+int black_gpu_target(Gpu *g, uint32_t width, uint32_t height);
+#include "exchange12.h"
+
+int black_gpu_target(Gpu *g, uint32_t width, uint32_t height) {
+    return upscale_target(g, width, height);
+}
+
+enum { EXPORT_FRAME = 2 };
 int black_gpu_submit12(Gpu *g, int target) {
 #ifndef BLACK_DISPLAY
     (void)target;
@@ -768,6 +1736,10 @@ int black_gpu_submit12(Gpu *g, int target) {
     if (!g->recording || g->pending)
         return VK_ERROR_INITIALIZATION_FAILED;
     end_draw(g);
+    if (capture_dir12())
+        CHECK(capture_images12(g, "last"));
+    end_tiles12(g);
+    CHECK(g->tiles.error);
     g->colors12.count = 0;
     g->draw_surface = NULL;
     g->draw_depth12 = NULL;
@@ -779,60 +1751,171 @@ int black_gpu_submit12(Gpu *g, int target) {
         vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
                              &ready, 0, NULL, 0, NULL);
     }
+    gpu_batch_end(g->stats.time, g->cmd);
     CHECK(vkEndCommandBuffer(g->cmd));
+    // The command buffer has ended even when a recorded pass failed.
     g->recording = 0;
+    CHECK(finish_record11(g));
+    VkFence ready = g->ready;
+    int release = -1;
+    VkCommandBuffer buffers[3 * SPLITS11 + 1];
+    uint32_t count = 0;
+    Splits11 *splits = &g->splits11;
+    for (; splits->submitted < splits->used; ++splits->submitted) {
+        buffers[count++] = splits->before[splits->submitted];
+        if (splits->seeded & UINT32_C(1) << splits->submitted)
+            buffers[count++] = splits->seeds[splits->submitted];
+        buffers[count++] = splits->passes[splits->submitted];
+    }
+    buffers[count++] = g->cmd;
+    // The buffer that began the batch stays the main one of its pool.
+    g->cmd = buffers[0];
     VkSubmitInfo submit = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &g->cmd};
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = count, .pCommandBuffers = buffers};
 #ifdef BLACK_DISPLAY
     VkPipelineStageFlags wait_at = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    if (target && g->current->release_fd >= 0) {
+    // A mid-frame flush only touches the private logical backbuffer when scaling.
+    if (target && (!g->upscale || target == EXPORT_FRAME) && g->sync_fd && g->current->release_fd >= 0) {
         VkImportSemaphoreFdInfoKHR info = {
             .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
             .semaphore = g->imported,
             .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
             .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
             .fd = g->current->release_fd};
+        if (g->stats.time)
+            release = fcntl(info.fd, F_DUPFD_CLOEXEC, 0);
         CHECK(g->import_fd(g->device, &info));
         g->current->release_fd = -1;
         submit.waitSemaphoreCount = 1;
         submit.pWaitSemaphores = &g->imported;
         submit.pWaitDstStageMask = &wait_at;
     }
-    if (target && g->current->layout == VK_IMAGE_LAYOUT_GENERAL && g->exported) {
+    if (target == EXPORT_FRAME && g->exported) {
         submit.signalSemaphoreCount = 1;
         submit.pSignalSemaphores = &g->exported;
     }
+    // Keep exported payloads separate from ordinary submissions (uploads,
+    // readbacks and Flush). Reuse only after the display slot returns.
+    if (target == EXPORT_FRAME && g->get_fence_fd) {
+        VkFence *f = &g->current->present_fence;
+        if (!*f) {
+            VkExportFenceCreateInfo sync = {.sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
+                                             .handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT};
+            VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .pNext = &sync};
+            CHECK(vkCreateFence(g->device, &info, NULL, f));
+        } else {
+            CHECK(vkResetFences(g->device, 1, f));
+        }
+        ready = *f;
+    }
 #endif
-    CHECK(vkQueueSubmit(g->queue, 1, &submit, g->ready));
+    gpu_batch_submit(g->stats.time, release);
+#ifdef BLACK_DISPLAY
+    if (release >= 0)
+        close(release);
+#endif
+    CHECK(vkQueueSubmit(g->queue, 1, &submit, ready));
+    if (g->pipeline_stats12)
+        report_compiler12(g, ++g->cache_submit12);
+    if (!(g->batch % (g->idle_batches12 / 4 + 1)))
+        drop_idle12(g, g->live_pipelines12);
+    ++g->stats.frame.submits;
     g->pending = 1;
     return VK_SUCCESS;
 }
 
 int black_gpu_submit(Gpu *g) { return black_gpu_submit12(g, 1); }
 
+// A group of lists may have left everything it recorded in an earlier batch.
+int black_gpu_open12(Gpu *g) { return begin(g); }
+
 int black_gpu_device_status(Gpu *g) {
+#ifdef BLACK_DISPLAY
+    if (g->completion_fd != NO_EXPORT)
+        return sync_file_status(g->completion_fd, 0);
+#endif
     return vkGetFenceStatus(g->device, g->ready);
 }
 
+uint64_t black_gpu_take_wait_ns(Gpu *g) {
+    if (!g->stats.time)
+        report_gpu(&g->stats);
+    uint64_t elapsed = g->wait_ns;
+    g->wait_ns = 0;
+    return elapsed;
+}
+
+static uint64_t fence_clock(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec;
+}
+
+// A local D3D11 Flush may be followed by more rendering or directly by
+// Present. Reserve the original fence for the final submission in both cases.
+static void swap_flush_fence11(Gpu *g) {
+    VkFence f = g->ready;
+    g->ready = g->flush_fence11;
+    g->flush_fence11 = f;
+}
+
+static int submission_status(Gpu *g, int wait) {
+#ifdef BLACK_DISPLAY
+    if (g->deferred)
+        return finish_publish(g->publisher, wait);
+    if (g->completion_fd != NO_EXPORT)
+        return sync_file_status(g->completion_fd, wait);
+#endif
+    return wait ? vkWaitForFences(g->device, 1, &g->ready, VK_TRUE, 5000000000ULL)
+                : vkGetFenceStatus(g->device, g->ready);
+}
+
+#include "defer12.h"
+
 int black_gpu_complete(Gpu *g, int wait) {
+    while (g->held12)
+        CHECK(black_gpu_prior12(g, wait));
     if (!g->pending)
         return VK_SUCCESS;
-    if (wait) {
-        CHECK(vkWaitForFences(g->device, 1, &g->ready, VK_TRUE, 5000000000ULL));
-    } else {
-        CHECK(vkGetFenceStatus(g->device, g->ready));
+    uint64_t start = wait ? fence_clock() : 0;
+    CHECK(submission_status(g, wait));
+    if (wait)
+        g->wait_ns += fence_clock() - start;
+#ifdef __APPLE__
+    if (g->publish) {
+        MetalSlot *slot = g->publish;
+        g->publish = NULL;
+        CHECK(send_surface(g->display_port, slot));
     }
+#endif
     if (g->queries)
         CHECK(collect_queries(g));
-    CHECK(vkResetFences(g->device, 1, &g->ready));
+#ifdef BLACK_DISPLAY
+    g->deferred = 0;
+    if (g->completion_fd != NO_EXPORT) {
+        if (g->completion_fd >= 0)
+            close(g->completion_fd);
+        g->completion_fd = NO_EXPORT; // SYNC_FD export already reset the fence.
+    } else
+#endif
+        CHECK(vkResetFences(g->device, 1, &g->ready));
+    if (g->flush11 != NO_FLUSH) {
+        if (g->flush11 == FLUSH_PENDING)
+            swap_flush_fence11(g);
+        else
+            CHECK(vkResetFences(g->device, 1, &g->flush_fence11));
+        g->flush11 = NO_FLUSH;
+    }
     g->pending = 0;
+    if (g->stats.time)
+        gpu_time_complete(g->stats.time);
     if (g->material && g->material->retired_count)
         collect_material(g);
     if (g->draw && g->draw->retired)
         discard_variants(g, &g->draw->retired);
     if (g->compute11 && g->compute11->retired)
         discard_compute11(g, &g->compute11->retired);
-    if (g->retired12)
+    if (g->retired_heaps12)
         collect_heaps12(g, 0);
     if (g->retired_surfaces12)
         collect_surfaces12(g, 0);
@@ -843,7 +1926,21 @@ int black_gpu_complete(Gpu *g, int wait) {
     return VK_SUCCESS;
 }
 
+// Submits what is recorded. Present may still append to the same batch.
+static int flush_batch11(Gpu *g) {
+    if (g->target_count > 1 && overlaps11(g)) {
+        if (!g->flush_fence11) {
+            VkFenceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            CHECK(vkCreateFence(g->device, &info, NULL, &g->flush_fence11));
+        }
+        swap_flush_fence11(g);
+        g->flush11 = FLUSH_PENDING;
+    }
+    return black_gpu_submit(g);
+}
+
 #include "query11.h"
+#include "trial11.h"
 
 int black_gpu_readback(Gpu *g, void *out, size_t length) {
     if (!g->readable || g->pending || g->copied || length != g->readback.size)
@@ -852,14 +1949,40 @@ int black_gpu_readback(Gpu *g, void *out, size_t length) {
     return VK_SUCCESS;
 }
 
+int black_gpu_pending11(const Gpu *g) { return g->pending; }
+
 int black_gpu_flush11(Gpu *g, int *pending) {
     if (g->recording)
-        CHECK(black_gpu_submit(g));
+        CHECK(flush_batch11(g));
     *pending = g->pending;
     return VK_SUCCESS;
 }
 
 int black_gpu_resume11(Gpu *g, int present) {
+    if (present && g->pending && g->flush11 == FLUSH_PENDING) {
+        // Append capture, scaling and release on the same queue. Keep this
+        // batch's pool, queries and resources alive until the final fence.
+        if (!g->spare_cmd11) {
+            VkCommandBufferAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                                .commandPool = g->pool,
+                                                .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                                .commandBufferCount = 1};
+            CHECK(vkAllocateCommandBuffers(g->device, &info, &g->spare_cmd11));
+        }
+        VkCommandBufferBeginInfo info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        CHECK(vkBeginCommandBuffer(g->spare_cmd11, &info));
+        VkCommandBuffer flushed = g->cmd;
+        g->cmd = g->spare_cmd11;
+        g->spare_cmd11 = flushed;
+        swap_flush_fence11(g);
+        g->flush11 = FLUSH_PRESENT;
+        if (g->stats.time)
+            gpu_batch_begin(g->stats.time, g->cmd);
+        g->pending = 0;
+        g->recording = 1;
+        return VK_SUCCESS;
+    }
     CHECK(black_gpu_complete(g, 1));
     return present ? begin(g) : VK_SUCCESS;
 }
@@ -886,26 +2009,46 @@ static int export_semaphore(Gpu *g) {
 }
 
 int black_gpu_export(Gpu *g, AHardwareBuffer **buffer, int *fence) {
-    if (!g || !g->current->frame || g->current->layout == VK_IMAGE_LAYOUT_UNDEFINED ||
-        g->current->layout == VK_IMAGE_LAYOUT_GENERAL)
+    if (!g || !g->current->frame)
         return VK_ERROR_INITIALIZATION_FAILED;
-    CHECK(black_gpu_complete(g, 1));
-    if (!g->exported)
+    if (!g->local_gpu)
+        CHECK(black_gpu_complete(g, 1));
+    if (g->sync_fd && !g->exported)
         CHECK(export_semaphore(g));
     CHECK(begin(g));
     end_draw(g);
+    flush_tile_target(g, g->current);
+    CHECK(g->tiles.error);
+    if (g->current->layout == VK_IMAGE_LAYOUT_UNDEFINED || g->current->layout == VK_IMAGE_LAYOUT_GENERAL)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Target *output = g->current;
+    if (g->upscale) {
+        CHECK(record_upscale(g));
+        output = &g->upscale->output[g->current - g->targets];
+    }
     VkImageMemoryBarrier release = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                                    .srcAccessMask = image_access(g->current->layout),
-                                    .oldLayout = g->current->layout,
+                                    .srcAccessMask = image_access(output->layout),
+                                    .oldLayout = output->layout,
                                     .newLayout = VK_IMAGE_LAYOUT_GENERAL,
                                     .srcQueueFamilyIndex = g->family,
                                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
-                                    .image = g->current->image,
+                                    .image = output->image,
                                     .subresourceRange = rgba};
-    vkCmdPipelineBarrier(g->cmd, image_stage(g, g->current->layout),
+    vkCmdPipelineBarrier(g->cmd, image_stage(g, output->layout),
                          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &release);
-    g->current->layout = VK_IMAGE_LAYOUT_GENERAL;
-    CHECK(black_gpu_submit(g));
+    output->layout = VK_IMAGE_LAYOUT_GENERAL;
+    output->foreign = 1;
+    CHECK(black_gpu_submit12(g, EXPORT_FRAME));
+    if (!g->sync_fd) {
+        *fence = -1;
+        if (g->get_fence_fd)
+            CHECK(export_ready(g->get_fence_fd, g->device, g->current->present_fence,
+                               &g->completion_fd, fence));
+        else if (!g->local_gpu)
+            CHECK(black_gpu_complete(g, 1)); // Standalone APK has no publication worker.
+        *buffer = g->current->frame;
+        return VK_SUCCESS;
+    }
     VkSemaphoreGetFdInfoKHR info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
                                     .semaphore = g->exported,
                                     .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
@@ -914,12 +2057,17 @@ int black_gpu_export(Gpu *g, AHardwareBuffer **buffer, int *fence) {
     return VK_SUCCESS;
 }
 
-#include "../android/swap.h"
-#else
+void black_gpu_present_policy(Gpu *g, uint32_t sync_interval, uint32_t flags) {
+    g->sync_interval = sync_interval;
+    g->present_flags = flags;
+}
+#endif
+
 // Offscreen D3D12 can expose a logical BGRA swap chain backed by an RGBA image.
 const uint8_t *black_gpu_frame12(Gpu *g, uint32_t w, uint32_t h, int *bgra) {
+    VkExtent3D extent = output_extent(g);
     if (!g->readable || g->pending || g->copied || g->offset || g->pitch != (size_t)w * 4 ||
-        w != g->extent.width || h != g->extent.height || g->readback.size != (size_t)w * h * 4 ||
+        w != extent.width || h != extent.height || g->readback.size != (size_t)w * h * 4 ||
         (g->target_format != VK_FORMAT_R8G8B8A8_UNORM && g->target_format != VK_FORMAT_B8G8R8A8_UNORM))
         return NULL;
     *bgra = g->target_format == VK_FORMAT_B8G8R8A8_UNORM;
@@ -944,6 +2092,8 @@ static int offscreen_chain(Gpu *g, uint32_t width, uint32_t height, uint32_t cou
 
 static int offscreen_submit(Gpu *g, int *fd) {
     *fd = -1;
+    if (g->upscale)
+        CHECK(record_upscale(g));
     return black_gpu_submit(g);
 }
 
@@ -953,6 +2103,12 @@ static int offscreen_advance(Gpu *g, int fd, void *pad, int *connected) {
         return VK_ERROR_INITIALIZATION_FAILED;
     *connected = 0;
 #ifdef __APPLE__
+    if (g->display_port) {
+        if (g->pending)
+            g->publish = &g->current->metal;
+        else
+            CHECK(send_surface(g->display_port, &g->current->metal));
+    }
     if (g->lab_pad && pad) {
         // BlackPad with A pressed and the left stick tilted right.
         const int16_t state[6] = {0x1000, 16384};
@@ -960,6 +2116,7 @@ static int offscreen_advance(Gpu *g, int fd, void *pad, int *connected) {
         *connected = 1;
     }
 #endif
+    gpu_time_present(&g->stats);
     g->current = &g->targets[(g->current - g->targets + 1) % g->target_count];
     return VK_SUCCESS;
 }
@@ -973,10 +2130,28 @@ static int offscreen_drain(Gpu *g, double *fps, int *queued) {
 }
 
 static int offscreen_flip11(Gpu *g, void *pad, int *connected) {
+    if (g->upscale)
+        CHECK(record_upscale(g));
     if (g->recording)
         CHECK(black_gpu_submit(g));
-    CHECK(black_gpu_complete(g, 1));
+    CHECK(finish_frame11(g));
     return offscreen_advance(g, -1, pad, connected);
+}
+
+#ifdef BLACK_DISPLAY
+#include "../android/swap.h"
+#else
+int black_local_input(BlackPad *pad) {
+    (void)pad;
+    return -1;
+}
+
+int black_gpu_present_stats(Gpu *g, uint64_t *ns, uint32_t capacity, uint64_t *dropped) {
+    (void)g;
+    (void)ns;
+    (void)capacity;
+    (void)dropped;
+    return -1;
 }
 
 static const struct {

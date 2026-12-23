@@ -52,7 +52,7 @@ fn scanset<const N: usize>(
         .count())
 }
 
-fn integer<const N: usize>(bytes: &[[u8; N]], op: u8) -> Option<(usize, u64)> {
+pub(crate) fn integer<const N: usize>(bytes: &[[u8; N]], op: u8) -> Option<(usize, u64)> {
     let sign = bytes.first().map(ascii);
     let neg = sign == Some(b'-');
     let mut i = usize::from(neg || sign == Some(b'+'));
@@ -144,7 +144,7 @@ pub(super) fn scan<const N: usize>(img: &mut Image, cpu: &Cpu) -> Result<u64> {
         while let Some(d) = fmt.next_if(|c| ascii(c).is_ascii_digit()).map(ascii) {
             width = width.saturating_mul(10).saturating_add((d - b'0') as usize);
         }
-        let modifier = fmt.next_if(|c| b"hljztIw".contains(&ascii(c))).map(ascii);
+        let modifier = fmt.next_if(|c| b"hljztIwL".contains(&ascii(c))).map(ascii);
         let size = match modifier {
             Some(b'h') => {
                 if fmt.next_if(|c| ascii(c) == b'h').is_some() {
@@ -252,6 +252,28 @@ pub(super) fn scan<const N: usize>(img: &mut Image, cpu: &Cpu) -> Result<u64> {
                 img.mem[p..p + width].copy_from_slice(&value.to_le_bytes()[..width]);
             }
             pos += n;
+        } else if matches!(modifier, None | Some(b'l' | b'L')) && b"aefgAEFG".contains(&op) {
+            // The width can cut a number short, so parse a terminated copy
+            // of the characters that could belong to one.
+            let mut text: Vec<u8> = field
+                .iter()
+                .map(ascii)
+                .take_while(|c| c.is_ascii_alphanumeric() || b"+-._()".contains(c))
+                .collect();
+            text.push(0);
+            let single = modifier.is_none();
+            let (value, n, _) = super::convert::parse_float::<1>(&text, single)?;
+            if n == 0 {
+                break;
+            }
+            if !skip {
+                let width = if single { 4 } else { 8 };
+                let dst = img.read64(args)?;
+                args += 8;
+                let p = img.writable(dst, width)?;
+                img.mem[p..p + width].copy_from_slice(&value.to_le_bytes()[..width]);
+            }
+            pos += n;
         } else {
             return Err(format!("unsupported scanf conversion {op:#x}"));
         }
@@ -291,6 +313,44 @@ fn scan_respects_width_suppression_and_output_sizes() {
     assert_eq!(scan::<1>(img, cpu), Ok(2));
     cpu.gpr[8] = 2;
     assert_eq!(scan::<1>(img, cpu), Ok(u32::MAX as u64));
+}
+
+#[test]
+fn scan_reads_floats_with_width_suppression_and_both_sizes() {
+    fn check<const N: usize>() {
+        let mut v = crate::tests::vm(&[0xc3]);
+        let img = &mut v.image;
+        let cpu = &mut v.cpu;
+        let sp = img.stack - 1024;
+        let (src, pattern, args, out) = (sp + 128, sp + 320, sp + 512, sp + 640);
+        cpu.gpr[4] = sp;
+        cpu.gpr[2] = src;
+        cpu.gpr[8] = u64::MAX;
+        cpu.gpr[9] = pattern;
+        img.put64(sp + 48, args).unwrap();
+        for i in 0..3 {
+            img.put64(args + 8 * i, out + 8 * i).unwrap();
+        }
+        let mut run = |text: &str, fmt: &str| {
+            for i in 0..3 {
+                img.put64(out + 8 * i, u64::MAX).unwrap();
+            }
+            paths::write(img, src, text, N == 2, text.len()).unwrap();
+            paths::write(img, pattern, fmt, N == 2, fmt.len()).unwrap();
+            let n = scan::<N>(img, cpu).unwrap();
+            (n, [0, 1, 2].map(|i| img.read64(out + 8 * i).unwrap()))
+        };
+        let single = |v: f32| 0xffff_ffff_0000_0000 | u64::from(v.to_bits());
+        let (n, v) = run(" 1.5,-2e3 0.1", "%f,%lf %*f");
+        assert_eq!((n, v[0], v[1]), (2, single(1.5), (-2000f64).to_bits()));
+        let (n, v) = run("12.75", "%4f%d");
+        assert_eq!((n, v[0], v[1] as u32), (2, single(12.7), 5));
+        let (n, v) = run("7 x", "%g %e");
+        assert_eq!((n, v[0], v[1]), (1, single(7.0), u64::MAX));
+        assert_eq!(run("", "%f").0, u64::from(u32::MAX));
+    }
+    check::<1>();
+    check::<2>();
 }
 
 #[test]

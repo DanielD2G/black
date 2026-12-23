@@ -1,10 +1,23 @@
 #[cfg(not(target_arch = "aarch64"))]
 compile_error!("Black emits AArch64. Build on ARM64 or cross-compile for aarch64-linux-android.");
 mod arm;
+#[cfg(any(target_os = "android", black_mac_vulkan))]
+mod dxil;
+#[cfg(any(target_os = "android", black_mac_vulkan))]
+mod dxil_spirv;
+mod hash;
+mod jit2;
+pub use jit2::aot::{AotProgress, set_aot_progress};
 mod native;
+pub use native::perf;
 pub mod pe;
+mod timeline;
+mod trial;
+mod tso;
 pub mod vm;
 mod win;
+#[cfg(feature = "import-audit")]
+pub use win::dll::audit::Inspector;
 
 #[cfg(all(black_mac_vulkan, feature = "lab", feature = "apk"))]
 pub use win::mac_lab_receiver;
@@ -38,6 +51,7 @@ pub fn run(
                 .ok()
                 .filter(|&n| n > 0)
                 .ok_or("invalid BLACK_MAX_BLOCKS")?,
+            Err(_) if vm.tier2.is_some() && linked => u64::MAX,
             Err(_) => 500_000_000,
         };
     }
@@ -58,7 +72,7 @@ pub fn run(
         vm.disable_parallel();
     }
     let t = std::time::Instant::now();
-    let result = vm.run();
+    let result = jit2::aot::measure_guest(|| vm.run());
     println!(
         "elapsed_us={} host_dispatches={} compiled_blocks={} linked={} split_stores={} mappings={}",
         t.elapsed().as_micros(),
@@ -80,7 +94,13 @@ pub fn run(
             "phase={} ip={:#x} translated_instructions={} compiled_blocks={} dispatches={} imports_called={}",
             vm.phase, vm.ip, vm.steps, vm.compiled, vm.blocks, vm.calls
         );
+        if result.is_err()
+            && let Some(name) = vm.image.imports.get(&vm.ip)
+        {
+            println!("stopped in {name}");
+        }
     }
+    vm.perf_symbols();
     if let Some(report) = vm.profile_report() {
         print!("{report}");
     }

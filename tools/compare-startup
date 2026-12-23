@@ -16,6 +16,18 @@ build() {
     local target="$1/target/mac/release" vk
     local core=("$target"/deps/libblack-*.rlib)
     local sha=("$target"/deps/libsha2-*.rlib)
+    # Older trees have only RSA's SHA-2. With both versions present, use
+    # the ARM-accelerated crate and retain the ambiguity check below.
+    if (( ${#sha[@]} > 1 )); then
+        local lib name accelerated=()
+        for lib in "${sha[@]}"; do
+            name=${lib##*/lib}
+            if grep -q '/sha2-0\.11\.[0-9][0-9]*/src/lib.rs' "$target/deps/${name%.rlib}.d"; then
+                accelerated+=("$lib")
+            fi
+        done
+        sha=("${accelerated[@]}")
+    fi
     local obj=("$target"/build/black-*/out/vulkan.o)
     if [[ ! -s "$1/.verified-tree" || ${#core[@]} != 1 || ${#sha[@]} != 1 || ${#obj[@]} != 1 ]]; then
         echo "Expected one verified Mac release build in $1" >&2

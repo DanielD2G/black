@@ -20,7 +20,7 @@ struct Stream {
 }
 
 impl Stream {
-    fn compile(ip: u64, bytes: &[u8], count: u64) -> Option<Vec<u32>> {
+    fn compile(ip: u64, bytes: &[u8], count: u64, tso: bool) -> Option<Emit> {
         if !(5..=32).contains(&count) {
             return None;
         }
@@ -72,7 +72,10 @@ impl Stream {
             counter,
             delta,
             double,
-            setup: Emit::default(),
+            setup: Emit {
+                tso,
+                ..Default::default()
+            },
             body: Emit::default(),
             retry: Vec::new(),
             pointer: A,
@@ -115,7 +118,7 @@ impl Stream {
         let base = i.memory_base();
         let index = i.memory_index();
         let width = if self.double { 8 } else { 4 };
-        // x5..x10 survive all subsequent span guards. Each stream has its own post-index.
+        // x5..x10 survive the speculative probes. Each stream has its own post-index.
         if self.pointer > 10
             || i.memory_size().size() != width
             || !matches!(base, R::RIP | R::None) && !base.is_gpr64()
@@ -133,14 +136,7 @@ impl Stream {
         }
         self.advances |= stride != 0;
         self.setup.address(i, true).ok()?;
-        let miss = self
-            .setup
-            .memory_guard::<false, false, true>(span, store, 1, true, None);
-        self.retry.push(miss);
-        if store {
-            self.setup.rr(0xeb000000, 31, VA, STORE_END);
-            self.retry_if(0x54000003);
-        }
+        self.setup.probe(span, store);
         self.setup.mov(self.pointer, PTR);
         let op = if store { 0xbc000000 } else { 0xbc400000 };
         let offset = if stride == 0 {
@@ -148,8 +144,17 @@ impl Stream {
         } else {
             0x400 | (stride << 12)
         };
+        // Only the probes go through Emit::access. Order the post-indexed
+        // operations in the loop itself, including across the back edge.
+        let full = self.setup.tso && diagnostic_fences();
+        if full {
+            self.body.emit(order::ISH);
+        }
         self.body
             .emit(op | (u32::from(self.double) << 30) | offset | (self.pointer << 5) | v);
+        if full {
+            self.body.emit(order::ISH);
+        }
         self.pointer += 1;
         Some(())
     }
@@ -217,7 +222,7 @@ impl Stream {
         Some(())
     }
 
-    fn finish(mut self, count: u32) -> Option<Vec<u32>> {
+    fn finish(mut self, count: u32) -> Option<Emit> {
         if !self.advances {
             return None;
         }
@@ -284,18 +289,23 @@ impl Stream {
                 e.words[site] |= delta << 5;
             }
         }
-        Some(std::mem::take(&mut e.words))
+        e.retry_at(0, end);
+        Some(self.setup)
     }
 }
 
 impl Emit {
     pub(in crate::arm) fn scalar_loop(&mut self, offset: usize, bytes: &[u8]) {
-        if let Some(mut prefix) = Stream::compile(self.entry, bytes, self.count) {
-            let size = prefix.len();
-            for (site, _, _) in &mut self.misses {
-                *site += size;
+        if let Some(mut prefix) = Stream::compile(self.entry, bytes, self.count, self.tso) {
+            let size = prefix.words.len();
+            for site in &mut self.faults {
+                site.word += size;
             }
-            self.words.append(&mut prefix);
+            for site in &mut prefix.faults {
+                site.word += offset;
+            }
+            self.faults.append(&mut prefix.faults);
+            self.words.append(&mut prefix.words);
             self.words[offset..].rotate_right(size);
         }
     }
@@ -304,7 +314,7 @@ impl Emit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{pe::Window, tests::vm};
+    use crate::tests::vm;
 
     fn filter(double: bool, dec: &[u8]) -> Vec<u8> {
         let s = if double { 0xf2 } else { 0xf3 };
@@ -323,7 +333,39 @@ mod tests {
         let count = Decoder::with_ip(64, bytes, 0, DecoderOptions::NONE)
             .into_iter()
             .count();
-        Stream::compile(0, bytes, count as u64).is_some()
+        Stream::compile(0, bytes, count as u64, false).is_some()
+    }
+
+    #[test]
+    fn only_full_mode_fences_vector_streams() {
+        for double in [false, true] {
+            let code = filter(double, &[0xff, 0xcb]);
+            let bytes = &code[..code.len() - 1];
+            let count = Decoder::with_ip(64, bytes, 0, DecoderOptions::NONE)
+                .into_iter()
+                .count() as u64;
+            for mode in 0..=2 {
+                let e = crate::tso::with_mode(mode, || Stream::compile(0, bytes, count, mode != 0))
+                    .unwrap();
+                let mut accesses = Vec::new();
+                for (at, &word) in e.words.iter().enumerate() {
+                    // Unscaled or post-indexed LDR/STR S/D through x5..x10.
+                    if word & 0xbfa00000 != 0xbc000000 || !(5..=10).contains(&(word >> 5 & 31)) {
+                        continue;
+                    }
+                    let load = word & (1 << 22) != 0;
+                    accesses.push(load);
+                    if mode == 2 {
+                        assert_eq!(e.words[at - 1], order::ISH);
+                        assert_eq!(e.words[at + 1], order::ISH);
+                    } else {
+                        assert_ne!(e.words[at + 1], 0xd50339bf);
+                        assert_ne!(e.words[at - 1], order::ISH);
+                    }
+                }
+                assert_eq!(accesses, [true, true, false]);
+            }
+        }
     }
 
     #[test]
@@ -351,15 +393,8 @@ mod tests {
                     let mut v = vm(&code);
                     v.chain = chain;
                     v.limit = limit;
-                    let base = 0x6700_0000_0000;
-                    let offset = v.image.mem.len();
-                    v.image.mem.resize(offset + 4096, 0);
-                    v.image.windows.push(Window {
-                        start: base,
-                        size: 4096,
-                        offset,
-                        protection: 4,
-                    });
+                    let base = crate::arm::TEST_PAGE;
+                    let offset = crate::arm::test_region(&mut v.image, base, 4096, 4, 0);
                     for i in 0..100 {
                         let x = (i as f32 - 33.0) / 128.0;
                         let bits = if double {
@@ -418,20 +453,10 @@ mod tests {
             let run = |chain| {
                 let mut v = vm(&code);
                 v.chain = chain;
-                let base = 0x6700_0000_0000;
+                let base = crate::arm::TEST_PAGE;
                 let dest = base + 0x10000;
-                let offset = v.image.mem.len();
-                v.image.mem.resize(offset + 8192, 0);
-                for (start, offset, protection) in
-                    [(base, offset, 4), (dest, offset + 4096, protection)]
-                {
-                    v.image.windows.push(Window {
-                        start,
-                        size: 4096,
-                        offset,
-                        protection,
-                    });
-                }
+                let offset = crate::arm::test_region(&mut v.image, base, 4096, 4, 0);
+                let out = crate::arm::test_region(&mut v.image, dest, 4096, protection, 0);
                 v.image.mem[offset..offset + 4096]
                     .as_chunks_mut::<4>()
                     .0
@@ -460,7 +485,7 @@ mod tests {
                     v.cpu,
                     v.blocks,
                     v.steps,
-                    v.image.mem[offset..].to_vec(),
+                    v.image.mem[out..].to_vec(),
                 )
             };
             assert_eq!(run(true), run(false), "{input} {output} {protection}");
@@ -474,13 +499,11 @@ mod tests {
             let run = |chain| {
                 let mut v = vm(&code);
                 v.chain = chain;
-                let input = v.image.base + 0x20000;
+                let input = v.image.base + 0x2f000;
                 let boundary = input + 4096;
                 let output = boundary - 4 * valid;
-                v.image.permissions[32] = 4;
-                v.image.permissions[33] = 2;
-                v.image.readonly_end = boundary + 4096;
-                v.image.mem[0x20000..0x22000].fill(0x35);
+                v.image.mem[0x2f000..0x31000].fill(0x35);
+                v.image.protect_pages(boundary, boundary + 65536, 2);
                 v.cpu.gpr[3] = 64;
                 v.cpu.gpr[5] = output - input;
                 v.cpu.gpr[6] = input;
@@ -488,8 +511,8 @@ mod tests {
                 assert!(v.run().is_err());
                 assert_eq!(v.cpu.fault, boundary);
                 assert_eq!(v.cpu.gpr[3], 64 - valid);
-                assert_eq!(&v.image.mem[0x21000..0x21004], &[0x35; 4]);
-                (v.ip, v.cpu, v.steps, v.image.mem[0x20000..0x22000].to_vec())
+                assert_eq!(&v.image.mem[0x30000..0x30004], &[0x35; 4]);
+                (v.ip, v.cpu, v.steps, v.image.mem[0x2f000..0x31000].to_vec())
             };
             assert_eq!(run(true), run(false));
         }

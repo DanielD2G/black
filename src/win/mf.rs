@@ -4,6 +4,7 @@ use std::rc::{Rc, Weak};
 
 mod attributes;
 mod avi;
+mod startup;
 pub(super) use avi::Video;
 mod riff;
 mod track;
@@ -71,7 +72,10 @@ pub(super) fn arg(img: &Image, cpu: &Cpu, n: u64) -> Hr {
 #[derive(Default)]
 pub(super) struct State {
     startups: u32,
-    tables: [u64; 8],
+    tables: [u64; 12],
+    queue: startup::Queue,
+    codecs: wave::acm::Codecs,
+    next_token: u32,
     objects: BTreeMap<u64, Object>,
     files: Vec<Weak<File>>,
     blob_bytes: usize,
@@ -94,6 +98,10 @@ enum Kind {
     Stream(Stream),
     Resolver,
     Source(Option<Vec<Track>>),
+    Async(startup::Async),
+    Manager(u32),
+    Allocator(u32),
+    Sync(Vec<Track>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,6 +114,10 @@ enum Interface {
     Stream,
     Resolver,
     Source,
+    Async,
+    Manager,
+    Allocator,
+    Sync,
 }
 
 impl Kind {
@@ -119,6 +131,10 @@ impl Kind {
             Self::Stream(_) => Interface::Stream,
             Self::Resolver => Interface::Resolver,
             Self::Source(_) => Interface::Source,
+            Self::Async(_) => Interface::Async,
+            Self::Manager(_) => Interface::Manager,
+            Self::Allocator(_) => Interface::Allocator,
+            Self::Sync(_) => Interface::Sync,
         }
     }
 }
@@ -142,6 +158,10 @@ impl Interface {
             Self::Reader => guid(0x70ae66f2_c809_4e4f_8915_bdcb406b7993),
             Self::Stream => guid(0xad4c1b00_4bf7_422f_9175_756693d9130d),
             Self::Resolver => guid(0xfbe5a32d_a497_4b61_bb85_97b1a848a6e3),
+            Self::Async => guid(0xac6b7889_0740_4d51_8619_905994a55cc6),
+            Self::Manager => guid(0xeb533d5d_2db6_40f8_97a9_494692014f07),
+            Self::Allocator => startup::EXT_ALLOCATOR,
+            Self::Sync => guid(0x9397f121_7705_4dc9_b049_98b698188414),
             Self::Source => guid(0x279a808d_aec7_40c8_9c6b_a6b492c78a66),
         }
     }
@@ -160,6 +180,10 @@ impl Interface {
             Self::Stream => source::STREAM,
             Self::Resolver => source::RESOLVER,
             Self::Source => source::SOURCE,
+            Self::Async => startup::ASYNC,
+            Self::Manager => startup::DXGI,
+            Self::Allocator => startup::ALLOCATOR,
+            Self::Sync => startup::SYNC,
         }
     }
 
@@ -184,6 +208,10 @@ pub(super) fn exports(dll: &str, op: &str) -> bool {
                 source::STREAM,
                 source::RESOLVER,
                 source::SOURCE,
+                startup::ASYNC,
+                startup::DXGI,
+                startup::ALLOCATOR,
+                startup::SYNC,
             ]
             .iter()
             .any(|methods| methods.contains(&method)),
@@ -195,6 +223,12 @@ pub(super) fn exports(dll: &str, op: &str) -> bool {
         PLATFORM => matches!(
             op,
             "MFStartup"
+                | "MFAverageTimePerFrameToFrameRate"
+                | "MFCreateAsyncResult"
+                | "MFInvokeCallback"
+                | "MFTEnumEx"
+                | "MFCreateDXGIDeviceManager"
+                | "MFCreateVideoSampleAllocatorEx"
                 | "MFShutdown"
                 | "MFGetSystemTime"
                 | "MFCreateAttributes"
@@ -212,11 +246,16 @@ pub(super) fn exports(dll: &str, op: &str) -> bool {
         ),
         READWRITE => matches!(
             op,
-            "MFCreateSourceReaderFromURL"
+            "MFCreateSinkWriterFromURL"
+                | "MFCreateSourceReaderFromURL"
                 | "MFCreateSourceReaderFromByteStream"
                 | "MFCreateSourceReaderFromMediaSource"
         ),
-        "mf.dll" => matches!(op, "MFCreateSourceResolver" | "MFShutdownObject"),
+        "mf.dll" => matches!(
+            op,
+            "MFGetService" | "MFCreateSourceResolver" | "MFShutdownObject"
+        ),
+        "wmvcore.dll" => op == "WMCreateSyncReader",
         _ => false,
     }
 }
@@ -241,6 +280,7 @@ impl State {
         let interface = self.get(ptr)?.kind.interface();
         if iid != UNKNOWN
             && iid != interface.iid()
+            && !(iid == startup::BASE_ALLOCATOR && interface == Interface::Allocator)
             && !(iid == ATTRIBUTES && interface.has_attributes())
         {
             return Err(NO_INTERFACE);
@@ -328,6 +368,15 @@ impl System {
                     }
                     Kind::Sample(s) => pending.extend(s.buffers),
                     Kind::Reader(reader) => pending.extend(reader.source),
+                    Kind::Async(result) => {
+                        for p in [result.object, result.state, result.callback] {
+                            if self.mf.objects.contains_key(&p) {
+                                pending.push(p);
+                            } else {
+                                self.async_ref(p, false)?;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             } else if current == ptr {
@@ -367,6 +416,10 @@ impl System {
                     Interface::Stream => self.mf.stream_mut(a)?.call(img, cpu, method),
                     Interface::Resolver => self.mf_resolve(img, cpu, method),
                     Interface::Source => self.mf.source_call(img, a, b, method),
+                    Interface::Async
+                    | Interface::Manager
+                    | Interface::Allocator
+                    | Interface::Sync => self.mf_startup_method(img, cpu, method),
                     Interface::Attributes => Err(NOT_IMPL),
                 },
             };
@@ -419,7 +472,10 @@ impl System {
             "MFCreateFile" => self.mf_file(img, cpu),
             "MFInitMediaTypeFromWaveFormatEx" => self.mf_init_type(img, a, b, c as u32),
             "MFCreateWaveFormatExFromMFMediaType" => self.mf_wave_format(img, a, b, c, d as u32),
-            _ => self.mf_open_reader(img, op, a, b, c),
+            "MFCreateSourceReaderFromURL"
+            | "MFCreateSourceReaderFromByteStream"
+            | "MFCreateSourceReaderFromMediaSource" => self.mf_open_reader(img, op, a, b, c),
+            _ => self.mf_startup_api(img, cpu, op),
         }
     }
 }

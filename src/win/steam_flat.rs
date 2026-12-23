@@ -61,6 +61,8 @@ pub(super) fn lookup(symbol: &str) -> Option<Export> {
         "SteamAPI_ISteamUser_BLoggedOn" => User("ISteamUser023.1"),
         "SteamAPI_ISteamUser_GetSteamID" => User("ISteamUser023.2"),
         "SteamAPI_ISteamUser_GetVoiceOptimalSampleRate" => User("ISteamUser023.12"),
+        "SteamAPI_ISteamUser_GetAuthTicketForWebApi" => User("ISteamUser023.14"),
+        "SteamAPI_ISteamUser_CancelAuthTicket" => User("ISteamUser023.17"),
         "SteamAPI_ISteamUser_BIsBehindNAT" => User("ISteamUser023.19"),
         "SteamAPI_ISteamUser_GetPlayerSteamLevel" => User("ISteamUser023.24"),
         "SteamAPI_ISteamFriends_GetPersonaName" => Friends("ISteamFriends017.0"),

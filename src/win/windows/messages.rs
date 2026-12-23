@@ -375,7 +375,7 @@ impl Windows {
             return Ok(0);
         };
         match id {
-            0x81 | 0x84 => Ok(1),
+            0x81 | 0x84 | 0x86 => Ok(1),
             0x10 => {
                 self.destroy(img, hwnd)?;
                 Ok(0)
@@ -701,6 +701,14 @@ impl System {
                     }
                 };
                 if let Some(value) = self.message_ready(img, img.tid, filter)? {
+                    if !wait && let Some(&(_, proc)) = self.windows.get_message_hooks.get(&img.teb)
+                    {
+                        // WH_GETMESSAGE may edit MSG, but its result never replaces the API return.
+                        self.windows.pending = Some(Callback::Locales(vec![Call {
+                            proc,
+                            args: [0, filter.remove as u64, a, 0],
+                        }]));
+                    }
                     return Ok(Some(value));
                 }
                 if blocking {

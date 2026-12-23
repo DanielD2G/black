@@ -133,15 +133,8 @@ fn memory_permutations_fault_before_any_destination_write() {
         &[0xc4, 0xe3, 0x79, 5, 3, 0],
     ] {
         let mut v = vm(&[bytes, &[0xc3]].concat());
-        let start = 0x6d01_0020_0000;
-        let offset = v.image.mem.len();
-        v.image.mem.resize(offset + 4096, 0);
-        v.image.windows.push(crate::pe::Window {
-            start,
-            size: 4096,
-            offset,
-            protection: 4,
-        });
+        let start = crate::arm::TEST_PAGE;
+        crate::arm::test_region(&mut v.image, start, 4096, 4, 0);
         let n = if bytes[2] & 4 != 0 { 32 } else { 16 };
         v.cpu.gpr[3] = start + 4097 - n;
         v.cpu.ymm[0] = pack(data(3));

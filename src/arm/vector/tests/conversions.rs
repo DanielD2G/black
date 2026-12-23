@@ -164,15 +164,8 @@ fn memory_conversions_guard_the_entire_source_before_committing() {
         (0x72, 0x7e, 32),
     ] {
         let mut v = vm(&[0xc4, 0xe2, prefix, op, 3, 0xc3]);
-        let p = v.image.mem.len();
-        v.image.mem.resize(p + 4096, 0);
-        let page = 0x6f40_0010_0000;
-        v.image.windows.push(crate::pe::Window {
-            start: page,
-            size: 4096,
-            offset: p,
-            protection: 2,
-        });
+        let page = crate::arm::TEST_PAGE;
+        crate::arm::test_region(&mut v.image, page, 4096, 2, 0);
         v.cpu.gpr[3] = page + 4096 - width;
         v.cpu.ymm[0] = [u64::MAX; 4];
         v.run().unwrap();

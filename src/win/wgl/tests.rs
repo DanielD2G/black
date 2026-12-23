@@ -146,7 +146,7 @@ fn extensions_have_only_guest_addresses_and_need_a_context() {
     for (op, available) in [
         ("glVertex3f", true),
         ("glBlendColorEXT", false),
-        ("glBindTexture", false),
+        ("glBindTexture", true),
         ("wglCreateContextAttribsARB", false),
     ] {
         assert_eq!(

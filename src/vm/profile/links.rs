@@ -5,11 +5,15 @@ pub(super) struct Window {
     total: u64,
     full: u64,
     dropped: u64,
+    causes: HashMap<&'static str, (u64, u64)>,
     sites: HashMap<(u32, &'static str, u64), (u64, u64)>,
 }
 
 impl Window {
     fn record(&mut self, key: (u32, &'static str, u64), full: bool) {
+        let cause = self.causes.entry(key.1).or_default();
+        cause.0 += 1;
+        cause.1 += u64::from(full);
         self.total += 1;
         self.full += u64::from(full);
         if self.sites.len() == FLUSH_LIMIT && !self.sites.contains_key(&key) {
@@ -26,6 +30,9 @@ impl Window {
             "compat links{api} count={count} total={} full={} dropped={}",
             self.total, self.full, self.dropped
         );
+        for (reason, (n, full)) in self.causes.drain() {
+            eprintln!("compat flush_count{api} count={count} reason={reason} n={n} full={full}");
+        }
         let mut sites: Vec<_> = self.sites.drain().collect();
         sites.sort_unstable_by_key(|&(key, (n, all))| (std::cmp::Reverse((all, n)), key));
         for ((tid, reason, pc), (n, all)) in sites.into_iter().take(4) {
@@ -41,30 +48,11 @@ impl Window {
 }
 
 impl Vm<'_> {
-    pub(super) fn record_flush(&mut self, why: Flush, full: bool) {
+    pub(super) fn record_flush(&mut self, full: bool) {
         let Some(window) = self.samples.links.as_deref_mut() else {
             return;
         };
-        let mut pc = 0;
-        let reason = match why {
-            Flush::Import => {
-                pc = self.image.read64(self.cpu.gpr[4]).unwrap_or(0);
-                self.image
-                    .imports
-                    .get(&self.ip)
-                    .or_else(|| self.sys.functions.get(&self.ip))
-                    .map_or("other", |name| category(name))
-            }
-            Flush::Stdio => "stdio",
-            Flush::Pad => "input",
-            Flush::Sort => "sort",
-            Flush::String => "string",
-            Flush::Store => "store",
-            Flush::Unload => "unload",
-            Flush::Resume => "resume",
-            Flush::Heap => "heap_write",
-        };
-        window.record((self.image.tid, reason, pc), full);
+        window.record((self.image.tid, "unload", self.ip), full);
     }
 
     pub(super) fn close_flushes(&mut self, api: u8, count: u64) {
@@ -72,9 +60,7 @@ impl Vm<'_> {
             window.close(api, count, |pc| {
                 self.sys.module_site(&self.image, pc).map(|s| s.0)
             });
-        } else if self.samples.next == u64::MAX
-            && std::env::var_os("BLACK_LOAD_THREADS").is_some_and(|v| v == "1")
-        {
+        } else {
             self.samples.links = Some(Box::default());
         }
     }

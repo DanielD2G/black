@@ -65,6 +65,133 @@ impl Kernel {
         Ok(())
     }
 
+    /// Raw and structured loads and stores. The resource operand tells buffers
+    /// from group memory: the first one of a store, the last one of a load.
+    pub(super) fn buffer_access(
+        &mut self,
+        op: u32,
+        args: &mut &[u32],
+        dimension: Option<u32>,
+    ) -> Result<()> {
+        let store = matches!(op, 166 | 168);
+        let structured = op >= 167;
+        let operand = if store {
+            args.first()
+        } else {
+            args.len().checked_sub(2).map(|i| &args[i])
+        };
+        match (operand.map(|token| token >> 12 & 255), structured) {
+            (Some(31), true) => return self.shared_access(store, args),
+            (Some(7), true) if !store && args.len() >= 4 && args[args.len() - 4] == 0x4001 => {
+                return self.b.structured_load(args, 0, dimension);
+            }
+            (Some(7), _) if !store => {}
+            (Some(30), _) => {}
+            _ => return Err("unsupported DXBC compute memory operand".into()),
+        }
+        let dst = target(args)?;
+        let address = self.b.unsigned(args)?;
+        let field = if structured {
+            Some(self.b.unsigned(args)?)
+        } else {
+            None
+        };
+        let (token, slot) = if store {
+            (0, dst.1 as u32)
+        } else {
+            (take(args)?, take(args)?)
+        };
+        let unordered = store || token >> 12 & 255 == 30;
+        let expected = if unordered { 0x11e006 } else { 0x107006 };
+        if !store && token & !0xff0 != expected || slot >= if unordered { 8 } else { SAMPLER_BASE }
+        {
+            return Err("invalid DXBC compute memory operand".into());
+        }
+        let b = &mut self.b;
+        let number = slot + if unordered { STAGE_SLOTS } else { 0 };
+        let stride = b
+            .bindings
+            .iter()
+            .find(|b| b.number == number && b.layers == Binding::RAW)
+            .ok_or("undeclared DXBC compute buffer")?
+            .vectors;
+        if (stride != 0) != structured {
+            return Err("DXBC raw access to a structured buffer, or the reverse".into());
+        }
+        let (buffer, pointer) = b.resources[&number];
+        let length = b.op(68, UINT, &[buffer, 0]);
+        let two = b.uint(2);
+        let (first, inside) = if let Some(field) = field {
+            // Check the element before the product, so an overflow cannot reach another one.
+            let words = b.uint(stride);
+            let count = b.op(134, UINT, &[length, words]);
+            let element = b.op(176, BOOL, &[address, count]);
+            let field = b.op(194, UINT, &[field, two]);
+            let start = b.op(132, UINT, &[address, words]);
+            (
+                b.op(128, UINT, &[start, field]),
+                Some((element, field, words)),
+            )
+        } else {
+            (b.op(194, UINT, &[address, two]), None)
+        };
+        let lanes = if store {
+            u32::from(dst.2)
+        } else {
+            (0..4)
+                .filter(|i| dst.2 & 1 << i != 0)
+                .fold(0, |bits, i| bits | 1 << (token >> (4 + 2 * i) & 3))
+        };
+        let data = if store {
+            let value = b.typed_operand(args, true)?.read(dst.2)?;
+            Some(b.op(124, BITS, &[value]))
+        } else {
+            None
+        };
+        let mut values = [ZERO; 4];
+        for lane in (0..4).filter(|i| lanes & 1 << i != 0) {
+            let b = &mut self.b;
+            let step = b.uint(lane);
+            let index = b.op(128, UINT, &[first, step]);
+            let mut valid = b.op(176, BOOL, &[index, length]);
+            if let Some((element, field, words)) = inside {
+                let word = b.op(128, UINT, &[field, step]);
+                let within = b.op(176, BOOL, &[word, words]);
+                valid = b.op(167, BOOL, &[valid, element]);
+                valid = b.op(167, BOOL, &[valid, within]);
+            }
+            if let Some(data) = data {
+                let value = b.op(81, UINT, &[data, lane]);
+                let write = b.id();
+                let next = b.id();
+                emit(&mut b.body, 247, &[next, 0]);
+                emit(&mut b.body, 250, &[valid, write, next]);
+                emit(&mut b.body, 248, &[write]);
+                let ptr = b.op(65, pointer, &[buffer, ZERO, index]);
+                emit(&mut b.body, 62, &[ptr, value]);
+                emit(&mut b.body, 249, &[next]);
+                emit(&mut b.body, 248, &[next]);
+                self.label = next;
+            } else {
+                let safe = b.op(169, UINT, &[valid, index, ZERO]);
+                let ptr = b.op(65, pointer, &[buffer, ZERO, safe]);
+                let word = if unordered {
+                    b.op(61, UINT, &[ptr])
+                } else {
+                    let word = b.op(61, FLOAT, &[ptr]);
+                    b.op(124, UINT, &[word])
+                };
+                values[lane as usize] = b.op(169, UINT, &[valid, word, ZERO]);
+            }
+        }
+        if !store {
+            let bits = word_vector(&mut self.b, values);
+            let value = self.b.swizzle(token, Register::all(bits))?.value;
+            self.b.write(dst, value, 0)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn shared_access(&mut self, store: bool, args: &mut &[u32]) -> Result<()> {
         let dst = target(args)?;
         let operand = self.b.operand(args)?;
@@ -145,7 +272,18 @@ impl Kernel {
     }
 }
 
+fn word_vector(b: &mut Builder, words: [u32; 4]) -> u32 {
+    let bits = b.op(80, BITS, &words);
+    b.op(124, VECTOR, &[bits])
+}
+
 impl Builder {
+    fn unsigned(&mut self, args: &mut &[u32]) -> Result<u32> {
+        let value = self.typed_operand(args, true)?.read(1)?;
+        let bits = self.op(124, BITS, &[value]);
+        Ok(self.op(81, UINT, &[bits, 0]))
+    }
+
     fn storage_binding(&mut self, slot: u32, dimension: u32, lanes: u32) -> (u32, u32) {
         let (ty, pointer) = if lanes == 1 {
             (STORAGE_R32, STORAGE_R32_PTR)

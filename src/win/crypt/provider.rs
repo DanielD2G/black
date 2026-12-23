@@ -1,3 +1,4 @@
+mod aes_key;
 use super::*;
 use sha2::{Sha256, Sha384, Sha512, digest::DynDigest};
 
@@ -22,6 +23,7 @@ pub(super) struct Providers {
     next: u32,
     handles: BTreeMap<u64, Provider>,
     hashes: BTreeMap<u64, Hash>,
+    keys: BTreeMap<u64, aes_key::Key>,
 }
 
 struct Provider {
@@ -36,7 +38,7 @@ struct Hash {
 }
 
 enum HashState {
-    Active(Box<dyn DynDigest>),
+    Active(Box<dyn DynDigest + Send>),
     Finished(Box<[u8]>),
 }
 
@@ -132,7 +134,9 @@ impl Providers {
         if self.hashes.len() >= 4096 || self.next == u32::MAX {
             return fail(img, 8);
         }
-        let digest: Box<dyn DynDigest> = match (context.kind, algorithm) {
+        let digest: Box<dyn DynDigest + Send> = match (context.kind, algorithm) {
+            (1 | 12 | RSA_AES, 0x8003) => Box::<md5::Md5>::default(),
+            (1 | 12 | RSA_AES, 0x8004) => Box::<sha1::Sha1>::default(),
             (RSA_AES, 0x800c) => Box::<Sha256>::default(),
             (RSA_AES, 0x800d) => Box::<Sha384>::default(),
             (RSA_AES, 0x800e) => Box::<Sha512>::default(),
@@ -231,6 +235,20 @@ impl System {
             "CryptAcquireContextW" | "CryptAcquireContextA" => {
                 return providers.acquire(img, cpu, op.ends_with('W'));
             }
+            "CryptImportKey" => return providers.import(img, cpu),
+            "CryptDestroyKey" => {
+                return if providers.keys.remove(&a).is_some() {
+                    Ok(1)
+                } else {
+                    fail(img, INVALID)
+                };
+            }
+            "CryptEncrypt" | "CryptDecrypt" => {
+                let Some(key) = providers.keys.get_mut(&a) else {
+                    return fail(img, BAD_KEY);
+                };
+                return key.cipher(img, cpu, op == "CryptEncrypt");
+            }
             "CryptCreateHash" => return providers.create_hash(img, cpu),
             "CryptDestroyHash" => {
                 return if providers.hashes.remove(&a).is_some() {
@@ -273,6 +291,7 @@ impl System {
                 if context.refs == 0 {
                     providers.handles.remove(&a);
                     providers.hashes.retain(|_, hash| hash.provider != a);
+                    providers.keys.retain(|_, key| key.provider != a);
                 }
                 if b as u32 != 0 {
                     return fail(img, BAD_FLAGS);

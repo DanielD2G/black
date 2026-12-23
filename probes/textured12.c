@@ -1,13 +1,17 @@
 #include "pipeline12.h"
 #include <dxgi1_5.h>
 #include "pad12.h"
+#include "textured12.h"
 
 #ifndef BLACK_FRAMES
 #define BLACK_FRAMES 8
 #endif
 _Static_assert(BLACK_FRAMES >= 8 && BLACK_FRAMES < 65536, "frame count outside probe range");
 
-#ifdef BLACK_LARGE_DRAW
+#ifdef BLACK_BENCH_DRAW
+#define BLACK_LARGE_DRAW
+enum { FIRST = 0, INDEX_COUNT = 6, INDEX_START = 1, GEOMETRY_BYTES = 782 };
+#elif defined(BLACK_LARGE_DRAW)
 enum { FIRST = 0, INDEX_COUNT = 38169, INDEX_START = 3,
        GEOMETRY_BYTES = 768 + (INDEX_COUNT + INDEX_START) * 2 };
 #elif defined(BLACK_GRID)
@@ -23,9 +27,6 @@ static const DXGI_SWAP_CHAIN_DESC1 display = {
 static const D3D12_VIEWPORT viewport = {0, 0, WIDTH, HEIGHT, 0, 1};
 static const D3D12_RECT clip = {0, 0, WIDTH, HEIGHT};
 static const float clear[] = {1, 0, 1, 0};
-static const D3D12_INPUT_ELEMENT_DESC layout[] = {
-    {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
-    {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
 static const float quad[][6] = {
     {-1, 1, 0, 1, 0, 0}, {1, 1, 0, 1, 1, 0}, {1, -1, 0, 1, 1, 1},
     {1, -1, 0, 1, 1, 1}, {-1, -1, 0, 1, 0, 1}, {-1, 1, 0, 1, 0, 0}};
@@ -35,45 +36,8 @@ static const D3D12_DESCRIPTOR_RANGE ranges[] = {
 static const D3D12_ROOT_PARAMETER table = {
     .ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
     .DescriptorTable = {2, ranges}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL};
-static const D3D12_STATIC_SAMPLER_DESC point = {
-    .AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP, .AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-    .AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP, .MaxAnisotropy = 1,
-    .ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER, .MaxLOD = 16, .ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL};
 static const D3D12_ROOT_SIGNATURE_DESC signature = {
     1, &table, 1, &point, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
-static ID3D12Device *dev;
-static ID3D12CommandQueue *queue;
-static ID3D12CommandAllocator *pool;
-static ID3D12GraphicsCommandList *list;
-static ID3D12Fence *fence;
-static UINT64 serial;
-
-static int submit(IDXGISwapChain3 *swap) {
-    if (FAILED(ID3D12GraphicsCommandList_Close(list)))
-        return 0;
-    ID3D12CommandList *batch[] = {(ID3D12CommandList *)list};
-    ID3D12CommandQueue_ExecuteCommandLists(queue, 1, batch);
-    ++serial;
-    if (FAILED(ID3D12CommandQueue_Signal(queue, fence, serial)))
-        return 0;
-    if (swap && FAILED(IDXGISwapChain3_Present(swap, 1, 0)))
-        return 0;
-    return SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, serial, NULL));
-}
-
-static int reset(ID3D12PipelineState *pso) {
-    return SUCCEEDED(ID3D12CommandAllocator_Reset(pool)) && SUCCEEDED(ID3D12GraphicsCommandList_Reset(list, pool, pso));
-}
-
-static HRESULT upload_buffer(UINT bytes, ID3D12Resource **buffer) {
-    D3D12_HEAP_PROPERTIES cpu = {.Type = D3D12_HEAP_TYPE_UPLOAD};
-    D3D12_RESOURCE_DESC storage = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes,
-        .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
-        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-    return ID3D12Device_CreateCommittedResource(dev, &cpu, 0, &storage, D3D12_RESOURCE_STATE_GENERIC_READ,
-                                                 NULL, &IID_ID3D12Resource, (void **)buffer);
-}
-
 static int upload_textures(ID3D12Resource *staging, ID3D12Resource **src, int refresh) {
     const UINT count = refresh ? 1 : 2;
     void *mapped;
@@ -102,8 +66,12 @@ static int upload_textures(ID3D12Resource *staging, ID3D12Resource **src, int re
         ID3D12GraphicsCommandList_CopyTextureRegion(list, &to, 0, 0, 0, &from, NULL);
         transition(list, src[i], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
-    return submit(NULL);
+    return submit_frames(NULL, 0);
 }
+
+#ifdef BLACK_BENCH_DRAW
+#include "../tools/bench/draw12.h"
+#endif
 
 uint64_t entry(void) {
     D3D12_COMMAND_QUEUE_DESC direct = {.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
@@ -206,6 +174,11 @@ uint64_t entry(void) {
             return 11;
         if (!read_pad(&events))
             return 12;
+#ifdef BLACK_BENCH_DRAW
+        if (!benchmark_draws(swap, targets[n], rtv[n], pso, root, bindings, first, stride, frame, &vb, &ib))
+            return 15;
+        continue;
+#endif
         D3D12_GPU_DESCRIPTOR_HANDLE gpu_table = first;
         gpu_table.ptr += (frame & 3) * 2 * stride;
         transition(list, targets[n], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -236,7 +209,7 @@ uint64_t entry(void) {
         ID3D12GraphicsCommandList_DrawInstanced(list, 6, 1, FIRST, 0);
 #endif
         transition(list, targets[n], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
-        if (!submit(swap))
+        if (!submit_frames(swap, 1))
             return 13;
     }
     UINT frames;

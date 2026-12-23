@@ -89,10 +89,6 @@ impl GeometryCache {
     }
 }
 
-fn bounds(values: impl Iterator<Item = u32>) -> (u32, u32) {
-    values.fold((u32::MAX, 0), |(lo, hi), i| (lo.min(i), hi.max(i)))
-}
-
 pub(super) fn record(
     ranges: &mut Vec<Range<u64>>,
     state: &State,
@@ -101,50 +97,11 @@ pub(super) fn record(
     img: &Image,
     buffers: &Uploads,
 ) -> Result<()> {
-    // Indirect arguments and mapped indices can both change after Close.
-    let (first, last) = if args.indexed {
-        let index = state.index;
-        let span = args.span(index);
-        let len = (span.count * span.width) as usize;
-        let start = (u64::from(index.id) << 32) + u64::from(span.start);
-        ranges.push(start..start + len as u64);
-        if slots == 0 {
-            return Ok(());
-        }
-        let buffer = buffers.get(index.id)?;
-        if span.start as usize + len > buffer.size {
-            return Err("D3D12 index range outside allocation".into());
-        }
-        let p = img.offset(buffer.address + u64::from(span.start), len)?;
-        let data = &img.mem[p..p + len];
-        let (lo, hi) = if span.width == 2 {
-            bounds(
-                data.as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&v| u16::from_le_bytes(v) as u32),
-            )
-        } else {
-            bounds(
-                data.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&v| u32::from_le_bytes(v)),
-            )
-        };
-        (
-            i64::from(lo) + i64::from(args.base),
-            i64::from(hi) + i64::from(args.base),
-        )
-    } else {
-        if slots == 0 {
-            return Ok(());
-        }
-        (
-            i64::from(args.first),
-            i64::from(args.first) + i64::from(args.count) - 1,
-        )
-    };
+    let (first, last) = super::super::geometry::vertices(ranges, state, args, slots, img, buffers)?;
+    // A shader using only SV_VertexID can still consume an index range.
+    if slots == 0 {
+        return Ok(());
+    }
     // Lab accepts only per-vertex stream zero, with every attribute inside the stride.
     let s = state.streams[0];
     let base = u64::from(s.id) << 32;
@@ -343,6 +300,7 @@ mod tests {
             uploads.add(
                 id,
                 Buffer {
+                    handle: 0,
                     address: img.base + 8192 + (id - 1) * SIZE as u64,
                     size,
                     srv_serial: None,

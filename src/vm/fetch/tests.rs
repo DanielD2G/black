@@ -1,8 +1,8 @@
 use super::*;
-use crate::pe::{IMPORTS, Window};
+use crate::pe::IMPORTS;
 use crate::tests::vm;
 
-const EDGE: u64 = 0x6200_0000_1000;
+const EDGE: u64 = 0x6_2000_1000;
 const SKIP: &[u8] = &[
     0x48, 0x89, 0xb2, 248, 0, 0, 0, // mov [rdx+248],rsi
     0xb8, 0xff, 0xff, 0xff, 0xff, 0xc3,
@@ -27,15 +27,7 @@ fn guest(handler: &[u8]) -> Vm<'static> {
 }
 
 fn page(v: &mut Vm, base: u64, protection: u64) -> usize {
-    let offset = v.image.mem.len() + 4096;
-    v.image.mem.resize(offset + 4096, 0);
-    v.image.windows.push(Window {
-        start: base,
-        size: 4096,
-        offset,
-        protection,
-    });
-    offset
+    crate::tests::map(&mut v.image, base, 4096, protection)
 }
 
 fn record(v: &Vm, pc: u64, status: u64) -> u64 {
@@ -133,6 +125,7 @@ fn adjacent_executable_views_check_both_halves_of_a_cached_instruction() {
     assert_eq!(v.compiled, count + 1);
     assert_eq!(v.image.read64(v.cpu.gpr[7]), Ok(0));
     v.image.windows.last_mut().unwrap().protection = 4;
+    v.image.protect_pages(EDGE, EDGE + 4096, 4);
     v.table.sync(&v.image);
     assert_eq!(v.invoke(v.image.entry), Ok(0x04030901));
     execute_fault(&v, EDGE - 2, EDGE);
@@ -227,6 +220,7 @@ fn cache_reuses_only_decoded_ranges_across_an_unreadable_gap() {
     for protection in [None, Some(1)] {
         for chain in [false, true] {
             let mut v = vm(&[0xc3]);
+            v.tier2 = None; // Inspect baseline cache entries and native links.
             v.chain = chain;
             let first = EDGE - 10;
             let second = EDGE + 4096;

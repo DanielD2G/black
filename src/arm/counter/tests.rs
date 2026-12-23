@@ -1,4 +1,4 @@
-use crate::{pe::Window, tests::vm};
+use crate::tests::vm;
 
 #[test]
 fn branch_forms_preserve_status_and_select_the_address_size() {
@@ -128,15 +128,8 @@ fn load_and_repeat_respect_direction_count_and_register_width() {
 #[test]
 fn repeat_stops_at_first_inaccessible_element_and_xlat_wraps() {
     let mut v = vm(&[0x4c, 0x89, 0xc1, 0xf3, 0xad, 0xc3]);
-    let base = 0x5700_0000_0000;
-    let offset = v.image.mem.len();
-    v.image.mem.resize(offset + 4096, 0x13);
-    v.image.windows.push(Window {
-        start: base,
-        size: 4096,
-        offset,
-        protection: 4,
-    });
+    let base = crate::arm::TEST_PAGE;
+    crate::arm::test_region(&mut v.image, base, 4096, 4, 0x13);
     v.cpu.gpr[6] = base + 4088;
     v.cpu.gpr[8] = 4;
     assert!(v.run().unwrap_err().contains("memory access"));
@@ -162,15 +155,7 @@ fn repeat_stops_at_first_inaccessible_element_and_xlat_wraps() {
 }
 
 fn stos_page(v: &mut crate::vm::Vm<'_>, start: u64, protection: u64) -> usize {
-    let offset = v.image.mem.len();
-    v.image.mem.resize(offset + 4096, 0xa5);
-    v.image.windows.push(Window {
-        start,
-        size: 4096,
-        offset,
-        protection,
-    });
-    offset
+    crate::arm::test_region(&mut v.image, start, 4096, protection, 0xa5)
 }
 
 #[test]
@@ -263,7 +248,7 @@ fn stos32_empty_repeat_skips_memory_and_first_fault_preserves_full_registers() {
     for prefix in [0xf2, 0xf3] {
         for count in [0, 1] {
             let mut v = vm(&[0x4c, 0x89, 0xc1, 0x67, prefix, 0xab, 0xc3]);
-            let base = 0x1100_0000;
+            let base = 0x1101_0000 - 4096;
             let p = stos_page(&mut v, base, 4);
             let dest = base + 4094;
             let upper = 0x1234_0000_0000;

@@ -77,7 +77,10 @@ static UINT verify(UINT step) {
     static const D3D12_RANGE reads = {BASE, BYTES}, no_writes = {0, 0};
     static const UINT colors[][3] = {
         {0, 0xff00ffff, 0}, {0xff0000ff, 0xff00ffff, 0}, {0xff00ff00, 0xff00ffff, 0xffff0000}};
-    void *data;
+    static void *data;
+#ifdef BLACK_MAPPED
+    if (step != 2)
+#endif
     if (FAILED(ID3D12Resource_Map(readback, 0, &reads, &data)))
         return 20 + step;
     for (UINT slot = 0; slot < 3; ++slot) {

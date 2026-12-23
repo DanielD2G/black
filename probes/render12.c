@@ -171,7 +171,7 @@ uint64_t entry(void) {
                 D3D12_VIEWPORT vp = {(width(i) - W) / 2 + frame * 8, (height(i) - H) / 2, W, H, 0, 1};
                 ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
                 ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &clip);
-#if !defined(BLACK_RTV_STATE) && !defined(BLACK_RTV_STALE)
+#ifndef BLACK_RTV_STALE
                 if (!part)
                     ID3D12GraphicsCommandList_ClearRenderTargetView(list, rtv[i],
                                                                     clear[(i + frame) % 3], 0, NULL);

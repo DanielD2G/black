@@ -10,7 +10,9 @@ struct Guest {
 
 impl Guest {
     fn new(dll: &str, channels: usize) -> Self {
-        let img = crate::tests::vm(&[0xc3; 16]).image;
+        let mut code = [0xc3; 16];
+        code[8..15].fill(0x90);
+        let img = crate::tests::vm(&code).image;
         let mut sys = System::new(&img);
         sys.audio.test_pcm(XAudio, 48000, channels);
         let p = img.stack - 32768;
@@ -118,15 +120,34 @@ impl Guest {
         self.sys.audio.take_pcm(XAudio, n)
     }
 
+    /// A receiver whose methods return at once.
     fn callback(&mut self) -> u64 {
-        let cb = self.p + 256;
+        self.receiver(256, 0)
+    }
+
+    /// A receiver whose methods do something.
+    fn listener(&mut self) -> u64 {
+        self.receiver(384, 8)
+    }
+
+    fn receiver(&mut self, at: u64, code: u64) -> u64 {
+        let cb = self.p + at;
         self.img.put64(cb, cb + 8).unwrap();
         for i in 0..7 {
             self.img
-                .put64(cb + 8 * (1 + i), self.img.entry + i)
+                .put64(cb + 8 * (1 + i), self.img.entry + code + i)
                 .unwrap();
         }
         cb
+    }
+
+    /// Delivers what is pending as (slot, argument) pairs.
+    fn events(&mut self) -> Vec<(u64, u64)> {
+        let mut events = Vec::new();
+        while let Some([proc, _, arg, _, _]) = self.sys.xaudio_next(&self.img) {
+            events.push(((proc - self.img.entry) % 8, arg));
+        }
+        events
     }
 }
 
@@ -243,7 +264,7 @@ fn callbacks_see_their_buffer_context_and_stream_reset() {
     g.poll();
     assert_eq!(g.take(7), [0.25, 0.5, 0., 0.25, 0.5, 0.75, -1.]);
     let mut events = Vec::new();
-    while let Some([proc, receiver, arg, _, _]) = g.sys.next_wave(&mut g.img).unwrap() {
+    while let Some([proc, receiver, arg, _, _]) = g.sys.xaudio_next(&g.img) {
         assert_eq!(receiver, cb);
         let slot = proc - g.img.entry;
         if slot == 3 {
@@ -276,7 +297,118 @@ fn callbacks_see_their_buffer_context_and_stream_reset() {
     g.ok(src, 22, &[]);
     assert!(g.sys.wave_changed());
     g.ok(src, 18, &[]);
-    assert_eq!(g.sys.next_wave(&mut g.img).unwrap(), None);
+    assert_eq!(g.sys.xaudio_next(&g.img), None);
+}
+
+#[test]
+fn a_started_voice_asks_for_data_while_its_queue_is_empty() {
+    let mut g = Guest::new("xaudio2_9.dll", 2);
+    let cb = g.listener();
+    let s = g.source(1, 1, 48000, 16, cb);
+    g.ok(s, 19, &[0, 0]);
+    assert!(g.sys.xaudio.active);
+    // Two dry passes: each one asks for the 480 samples of the next.
+    for _ in 0..2 {
+        g.poll();
+        assert_eq!(g.events(), [(0, 960), (1, 0)]);
+        assert_eq!(g.take(480), vec![0.; 960]);
+    }
+    // Exactly what was asked for plays without a gap, and is asked for again.
+    for i in 0..3 {
+        g.submit(s, &[0, 64].repeat(480), i);
+        g.poll();
+        assert_eq!(g.events(), [(0, 960), (3, i), (4, i), (1, 0)]);
+        assert_eq!(g.take(480), vec![0.5; 960]);
+    }
+    // Data for later passes leaves nothing to ask for.
+    g.submit(s, &[0, 64].repeat(1200), 9);
+    g.poll();
+    assert_eq!(g.events(), [(0, 0), (3, 9), (1, 0)]);
+    g.take(480);
+    g.poll();
+    assert_eq!(g.events(), [(0, 480), (1, 0)]);
+    g.take(480);
+    g.ok(s, 20, &[0, 0]);
+    g.poll();
+    assert!(!g.sys.xaudio.active && g.events().is_empty());
+}
+
+#[test]
+fn a_resampled_voice_asks_for_input_samples() {
+    let mut g = Guest::new("xaudio2_9.dll", 2);
+    let cb = g.listener();
+    let s = g.source(1, 2, 24000, 16, cb);
+    g.ok(s, 19, &[0, 0]);
+    g.poll();
+    assert_eq!(g.events(), [(0, 960), (1, 0)]);
+}
+
+#[test]
+fn an_engine_callback_follows_the_passes_without_voices() {
+    let mut g = Guest::new("xaudio2_9.dll", 2);
+    let cb = g.listener();
+    g.ok(g.engine, 3, &[cb]);
+    assert!(g.sys.xaudio.active);
+    g.poll();
+    assert_eq!(g.events(), [(0, 0), (1, 0)]);
+    assert_eq!(g.take(480), vec![0.; 960]);
+    g.ok(g.engine, 9, &[]);
+    g.poll();
+    assert!(!g.sys.xaudio.active && g.events().is_empty());
+    g.sys.audio.test_pcm(XAudio, 48000, 2);
+    g.ok(g.engine, 8, &[]);
+    assert!(g.sys.xaudio.active);
+    g.ok(g.engine, 4, &[cb]);
+    g.poll();
+    assert!(!g.sys.xaudio.active);
+}
+
+#[test]
+fn only_the_thread_of_a_callback_sees_its_event() {
+    let mut g = Guest::new("xaudio2_9.dll", 2);
+    let cb = g.listener();
+    let s = g.source(1, 1, 48000, 16, cb);
+    g.submit(s, &[0; 20], 1);
+    g.ok(s, 19, &[0, 0]);
+    g.poll();
+    assert!(g.sys.xaudio_called() && !g.sys.xaudio_called());
+    let own = std::mem::replace(&mut g.img.tid, 9);
+    g.sys.xaudio_next(&g.img).unwrap();
+    assert_eq!(g.state(s), (1, 1, 0));
+    g.img.tid = own;
+    assert_eq!(g.state(s), (0, 0, 10));
+    // Freeing the voice waits for the callback, but never for itself.
+    let drains = |g: &Guest, op: &str, id: u64, receiver: u64, tid: u32| {
+        let mut cpu = Cpu::default();
+        (cpu.gpr[1], cpu.gpr[2]) = (id, receiver);
+        g.sys
+            .xaudio_drains(&format!("xaudio2_9.dll!XA::{op}"), &cpu, tid)
+    };
+    let engine = g.engine;
+    for (op, id) in [
+        ("DestroyVoice", s),
+        ("Release", engine),
+        ("StopEngine", engine),
+    ] {
+        assert!(drains(&g, op, id, 0, own));
+        assert!(!drains(&g, op, id, 0, 9));
+        assert!(!drains(&g, op, id + 8, 0, own));
+    }
+    assert!(!drains(&g, "UnregisterForCallbacks", engine, cb, own));
+    assert!(!drains(&g, "Stop", s, 0, own));
+    g.img.tid = 9;
+    while g.sys.xaudio_next(&g.img).is_some() {}
+    assert!(!drains(&g, "DestroyVoice", s, 0, own));
+}
+
+#[test]
+fn an_empty_callback_never_keeps_the_device_awake() {
+    let mut g = Guest::new("xaudio2_9.dll", 2);
+    let cb = g.callback();
+    g.ok(g.engine, 3, &[cb]);
+    let s = g.source(1, 1, 48000, 16, cb);
+    g.ok(s, 19, &[0, 0]);
+    assert!(!g.sys.xaudio.active);
 }
 
 #[test]
@@ -421,10 +553,10 @@ fn endpoint_loss_invalidates_the_engine_and_notifies_once() {
     g.sys.xaudio_poll(&g.img);
     g.sys.xaudio_poll(&g.img);
     assert_eq!(
-        g.sys.next_wave(&mut g.img).unwrap(),
+        g.sys.xaudio_next(&g.img),
         Some([g.img.entry + 2, cb, DEVICE_LOST, 0, 0])
     );
-    assert_eq!(g.sys.next_wave(&mut g.img).unwrap(), None);
+    assert_eq!(g.sys.xaudio_next(&g.img), None);
     assert_eq!(g.slot(g.engine, 8, &[]), DEVICE_LOST);
     assert_eq!(g.state(s), (1, 1, 0));
 }
@@ -484,5 +616,86 @@ fn linear_stereo_matches_rational_reference_at_loop_and_quantum_edges() {
             }
             assert_eq!(g.state(src).2, (block as u64 + 1) * u64::from(rate) / 100);
         }
+    }
+}
+
+#[test]
+fn detached_mixer_preserves_resampling_queue_and_order() {
+    fn render(rate: u32, parallel: bool) -> (Vec<f32>, (u64, u32, u64)) {
+        let mut g = Guest::new("xaudio2_9.dll", 2);
+        let src = g.source(1, 2, rate, 16, 0);
+        let pcm = (0..226)
+            .flat_map(|v| ((v * 193 - 20000) as i16).to_le_bytes())
+            .collect::<Vec<_>>();
+        assert_eq!(g.buffer(src, &pcm, 7, [0, 0, 0, 0, 255], false), 0);
+        g.ok(src, 19, &[0, 0]);
+        let mut data = Vec::new();
+        for _ in 0..3 {
+            if parallel {
+                let job = g.sys.prepare_mixer(&g.img).unwrap();
+                assert!(g.sys.prepare_mixer(&g.img).is_none());
+                let run = std::thread::spawn(job);
+                let wait = g
+                    .sys
+                    .prepare_audio(
+                        "xaudio2_9.dll",
+                        "XA::DestroyVoice",
+                        &Cpu::default(),
+                        &mut g.img,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let waiter = std::thread::spawn(wait);
+                let done = run.join().unwrap();
+                assert_eq!(done(&mut g.sys, &mut g.img), Ok(None));
+                assert_eq!(waiter.join().unwrap()(&mut g.sys, &mut g.img), Ok(None));
+                assert!(g.sys.prepare_mixer(&g.img).is_none());
+            } else {
+                g.poll();
+            }
+            data.extend(g.take(480));
+        }
+        (data, g.state(src))
+    }
+    for rate in [48000, 44100, 96000] {
+        assert_eq!(render(rate, true), render(rate, false));
+    }
+}
+
+#[test]
+#[ignore = "ARM64 timing of detached 10 ms PCM batches"]
+fn detached_mixer_cost() {
+    use std::time::Instant;
+    for rate in [48000, 44100] {
+        let mut g = Guest::new("xaudio2_9.dll", 2);
+        let pcm = [0, 1, 0, 254].repeat(480);
+        for _ in 0..32 {
+            let src = g.source(1, 2, rate, 16, 0);
+            assert_eq!(g.buffer(src, &pcm, 0, [0, 0, 0, 0, 255], false), 0);
+            g.ok(src, 19, &[0, 0]);
+        }
+        let mut timings = [[0; 3]; 250];
+        let expected = [0.25, -0.5].repeat(480);
+        for sample in &mut timings {
+            let start = Instant::now();
+            let job = g.sys.prepare_mixer(&g.img).unwrap();
+            let prepared = Instant::now();
+            let done = job();
+            let mixed = Instant::now();
+            assert_eq!(done(&mut g.sys, &mut g.img), Ok(None));
+            let published = Instant::now();
+            sample[0] = (prepared - start).as_nanos();
+            sample[1] = (mixed - prepared).as_nanos();
+            sample[2] = (published - mixed).as_nanos();
+            assert_eq!(g.take(480), expected);
+        }
+        let [prepare, host, complete] = [0, 1, 2].map(|stage| {
+            let mut values = timings.map(|sample| sample[stage]);
+            values.sort_unstable();
+            values[125]
+        });
+        eprintln!(
+            "XAudio2 32 stereo i16 voices {rate} -> 48000 Hz ns/10ms prepare={prepare} host={host} complete={complete}"
+        );
     }
 }

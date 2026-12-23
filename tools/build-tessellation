@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
-"""Build the static DXIL hull/domain compiler once per target."""
+"""Build the static DXIL graphics and compute compiler once per target.
+
+The Android archive does not depend on the checkout path, so worktrees with the
+same sources share it through BLACK_CACHE_DIR. An empty value turns that off.
+"""
 import argparse
 import fcntl
+import hashlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import tempfile
 
 parser = argparse.ArgumentParser()
 parser.add_argument("platform", choices=("mac", "android"))
 platform = parser.parse_args().platform
 root = Path(__file__).resolve().parents[1]
+source = root / "native/tessellation"
 out = root / "target/tessellation" / platform
+lib = out / "libblack_tess.a"
 out.mkdir(parents=True, exist_ok=True)
 if platform == "android":
     sdk = Path(os.environ.get("ANDROID_HOME", Path.home() / "Library/Android/sdk"))
@@ -21,15 +30,72 @@ if platform == "android":
     ]
 else:
     options = ["-DCMAKE_OSX_ARCHITECTURES=arm64", "-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0"]
+
+
+def digest():
+    """Everything that decides the bytes of the Android archive."""
+    h = hashlib.sha256()
+    files = [Path(__file__).resolve(), ndk / "source.properties",
+             *sorted(p for p in source.rglob("*") if p.is_file() and p.name != ".DS_Store")]
+    for file in files:
+        data = file.read_bytes()
+        name = file.relative_to(root) if file.is_relative_to(root) else file.name
+        h.update(f"{name}\0{len(data)}\0".encode() + data)
+    # CMake reads compiler flags from the environment on a fresh configure.
+    for name in ("CFLAGS", "CXXFLAGS", "CC", "CXX"):
+        h.update(f"{name}={os.environ.get(name)}\0".encode())
+    return h.hexdigest()
+
+
+def store(saved):
+    # Several worktrees may build the same sources at once: publish by rename.
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=saved.parent)
+    os.close(fd)
+    shutil.copyfile(lib, temporary)
+    os.replace(temporary, saved)
+    for old in sorted(saved.parent.glob("*.a"), key=lambda p: p.stat().st_mtime)[:-8]:
+        old.unlink(missing_ok=True)
+
+
 with (out / ".build.lock").open("w") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
+    # The archive in this checkout, and where it came from.
+    stamp = out / ".key"
+    current = stamp.read_text().split() if stamp.exists() else []
+    saved = None
+    if platform == "android":
+        key = digest()
+        if lib.exists() and current[:1] == [key]:
+            raise SystemExit
+        cache = os.environ.get("BLACK_CACHE_DIR", str(Path.home() / ".cache/black"))
+        saved = Path(cache) / "tessellation" / f"{key}.a" if cache else None
+        if saved and saved.exists():
+            stamp.unlink(missing_ok=True)
+            temporary = out / ".restored"
+            shutil.copyfile(saved, temporary)
+            os.utime(saved)
+            os.replace(temporary, lib)
+            stamp.write_text(f"{key} cache")
+            raise SystemExit
+        if current[1:] == ["cache"]:
+            # Ninja did not make this archive, so it must not judge it by its date.
+            lib.unlink(missing_ok=True)
+        stamp.unlink(missing_ok=True)
     config = out / ".options"
-    flags = "\n".join(options)
+    # A copied folder still names the sources of the checkout that it came from.
+    flags = "\n".join(["Release", str(source), *options])
     if not (out / "build.ninja").exists() or not config.exists() or config.read_text() != flags:
-        subprocess.run(["cmake", "--fresh", "-G", "Ninja", "-S", root / "native/tessellation",
-                        "-B", out, "-DCMAKE_BUILD_TYPE=MinSizeRel", "-DBLACK_TESS_TESTS=ON",
+        subprocess.run(["cmake", "--fresh", "-G", "Ninja", "-S", source,
+                        "-B", out, "-DCMAKE_BUILD_TYPE=Release", "-DBLACK_TESS_TESTS=ON",
                         *options], check=True)
         config.write_text(flags)
-    subprocess.run(["cmake", "--build", out, "--parallel", os.environ.get("CARGO_BUILD_JOBS", "5"),
+    subprocess.run(["cmake", "--build", out, "--parallel", os.environ.get("CARGO_BUILD_JOBS", "4"),
                     "--target", "tess_test" if platform == "mac" else "black_tess"],
                    check=True, env=dict(os.environ, ZERO_AR_DATE="1"))
+    if platform == "android":
+        # Sources edited during the build belong to the next one.
+        if digest() == key:
+            stamp.write_text(f"{key} built")
+            if saved:
+                store(saved)

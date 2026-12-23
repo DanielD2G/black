@@ -14,6 +14,8 @@ mod wire;
 pub(in crate::win) use wire::{Link, MAX};
 
 mod commands;
+#[cfg(black_mac_vulkan)]
+mod profile;
 #[cfg(feature = "apk")]
 mod render;
 pub(super) use commands::Client;

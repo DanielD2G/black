@@ -3,9 +3,16 @@
 #include <stdint.h>
 
 uint64_t entry(void) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    const uintptr_t limit = (uintptr_t)si.lpMaximumApplicationAddress + 1;
     BYTE *base = (BYTE *)(uintptr_t)0x400000010000ULL;
     const SIZE_T size = 0x20000;
     const DWORD both = MEM_COMMIT | MEM_RESERVE;
+    if ((uintptr_t)base >= limit) {
+        if (VirtualAlloc(base, size, both, PAGE_READWRITE)) return 6;
+        base = (BYTE *)(limit - 0x40000);
+    }
     if (VirtualAlloc(base, size, MEM_RESERVE, PAGE_READWRITE) != base ||
         VirtualAlloc(base, size, MEM_COMMIT, PAGE_READWRITE) != base)
         return 1;

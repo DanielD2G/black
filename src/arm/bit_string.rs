@@ -31,26 +31,44 @@ impl Emit {
         }
         self.add_segment(i);
         if write {
-            self.memory_guard::<false, true, false>(1, true, 1, false, None);
+            if lock {
+                self.pointer();
+            }
             self.imm(8, 1);
             self.rr(0x9ac02000, 8, 8, B);
-            self.emit(if lock { 0x085ffda5 } else { 0x394001a5 });
-            let op = match i.mnemonic() {
-                M::Bts => 0xaa000000,
-                M::Btr => 0x8a200000,
-                M::Btc => 0xca000000,
-                _ => unreachable!(),
-            };
-            self.rr(op, OUT, A, 8);
-            if lock {
-                self.words
-                    .extend_from_slice(&[0x0809fda7, 0x35ffffa9, 0xd5033bbf]);
+            if lock && exchange::lse() {
+                // The signed bit address has already selected a single byte.
+                // All three return its previous value for the carry flag.
+                self.access(match i.mnemonic() {
+                    M::Bts => 0x38e831a5, // ldsetalb w8,w5,[x13]
+                    M::Btr => 0x38e811a5, // ldclralb
+                    M::Btc => 0x38e821a5, // ldeoralb
+                    _ => unreachable!(),
+                });
+                self.emit(0xd5033bbf);
             } else {
-                self.emit(0x390001a7);
+                if lock {
+                    self.access(0x085ffda5);
+                } else {
+                    self.mem(A, 1, true);
+                }
+                let op = match i.mnemonic() {
+                    M::Bts => 0xaa000000,
+                    M::Btr => 0x8a200000,
+                    M::Btc => 0xca000000,
+                    _ => unreachable!(),
+                };
+                self.rr(op, OUT, A, 8);
+                if lock {
+                    self.access(0x0809fda7);
+                    self.words.extend_from_slice(&[0x35ffffa9, 0xd5033bbf]);
+                } else {
+                    self.mem(OUT, 1, false);
+                }
             }
             self.wrote = true;
         } else {
-            self.scalar_read_at(i, 1, 0x38606805);
+            self.indexed(0x38606805);
         }
         self.rr(0x9ac02400, 9, A, B);
         self.rr(0xaa200000, 9, 31, 9);

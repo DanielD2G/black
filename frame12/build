@@ -1,0 +1,11 @@
+#!/bin/sh
+# Builds the recorder and the program that repeats a frame.
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p target/frame12
+flags="-O2 -fno-tree-vectorize -fno-strict-aliasing -Wall -Wextra -Werror -nostdlib"
+x86_64-w64-mingw32-gcc $flags -shared -o target/frame12/frame12.dll frame12/record.c frame12/record.def \
+    -Wl,--entry,entry,--no-insert-timestamp -ld3d12 -ldxgi -lmsvcrt -lkernel32 -lgcc
+[ ! -f frame12/repeat.c ] ||
+    x86_64-w64-mingw32-gcc $flags -o target/frame12/repeat.exe frame12/repeat.c \
+        -Wl,--entry,entry,--no-insert-timestamp -ld3d12 -ldxgi -lmsvcrt -luser32 -lkernel32 -lgcc

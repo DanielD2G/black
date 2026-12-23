@@ -57,6 +57,19 @@ const UNORM16X4_SAMPLE: u64 = 1 << 54;
 const UNORM16X4_BLEND: u64 = 1 << 55;
 const UNORM16X4_STORAGE: u64 = 1 << 56;
 
+// Low bits from black_gpu_shader_caps12. The next byte holds the subgroup
+// size when both fragment and compute have the required wave operations.
+const INDEXED: u32 = 1;
+const INT64: u32 = 2;
+const INT16: u32 = 4;
+const FLUSH_TO_ZERO32: u32 = 8;
+const ATOMIC_BUFFER64: u32 = 16;
+const INT8: u32 = 32;
+const ATOMIC_SHARED64: u32 = 64;
+const DEMOTE: u32 = 128;
+const RAW_BUFFER_ALIGNMENT: u32 = 1 << 16;
+const FULL_HEAP_LIMITS: u32 = 1 << 17;
+
 // Bit order matches array_storage_formats12 in native/dxgi.h.
 pub(super) fn array_storage_bit(format: u32) -> u64 {
     match format {
@@ -71,15 +84,20 @@ unsafe extern "C" {
     fn black_gpu_sample_formats12(raw: *mut c_void) -> u32;
     fn black_gpu_volume_formats12(raw: *mut c_void) -> u32;
     fn black_gpu_depth_supported12(raw: *mut c_void) -> u32;
+    fn black_gpu_shader_caps12(raw: *mut c_void) -> u32;
+    fn black_gpu_bounded12(raw: *mut c_void) -> i32;
+    fn black_gpu_robust12(raw: *const c_void) -> i32;
+    fn black_preload12(raw: *mut c_void, seed: &[u8; 32]);
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Caps {
     pub(super) index: u32,
     flags: u64,
     samples: u32,
     extended_colors: u64,
     volumes: u32,
+    shader: u32,
     experiment: bool,
 }
 
@@ -116,6 +134,7 @@ impl Caps {
             && (!blend || self.flags & RGBA16_BLEND != 0)
     }
 
+    #[cfg(test)]
     pub(super) fn array_storage(&self, format: u32) -> bool {
         self.flags & array_storage_bit(format) != 0
     }
@@ -283,8 +302,59 @@ impl Caps {
         }
     }
 
+    pub(super) fn custom_heap(&self, kind: u32) -> [u32; 5] {
+        let local = if self.flags & UMA != 0 { 1 } else { 2 };
+        let (page, pool) = match kind {
+            1 => (1, local),
+            2 => (2, 1),
+            3 => (3, 1),
+            5 => (2, local),
+            _ => (0, 0),
+        };
+        [4, page, pool, 1, 1]
+    }
+
     fn permits(&self, level: u32, experiment: bool) -> bool {
         level == LEVEL_11 || (level == LEVEL_12 && experiment && self.flags & EXPERIMENTAL != 0)
+    }
+
+    fn wave_width(&self) -> u32 {
+        let lanes = (self.shader >> 8) & 255;
+        if self.shader & INT16 != 0 && (4..=128).contains(&lanes) {
+            lanes
+        } else {
+            0
+        }
+    }
+
+    fn shader_model(&self) -> u32 {
+        // DXIL direct heaps are independent of feature-level 12's geometry
+        // shader requirement. In the opt-in compiler profile validate each
+        // shader's optional capabilities when creating its actual pipeline.
+        if self.experiment
+            && (self.flags & EXPERIMENTAL != 0
+                || (self.shader & INDEXED != 0
+                    && self.wave_width() != 0
+                    && std::env::var("BLACK_EXPERIMENTAL_SM66").as_deref() == Ok("1")))
+        {
+            return 0x66;
+        }
+        if self.wave_width() == 0 {
+            return 0x51;
+        }
+        // Optional features such as DXR are negotiated separately. DXIL
+        // compute derivatives use subgroup quad operations. FP32 defaults
+        // to flushing denormals. An explicit preserve mode is checked on
+        // the shader module because not all Vulkan drivers provide it.
+        if self.shader & (FLUSH_TO_ZERO32 | INDEXED) != FLUSH_TO_ZERO32 | INDEXED {
+            return 0x60;
+        }
+        const SM66: u32 = INT64 | ATOMIC_BUFFER64 | INT8 | DEMOTE;
+        if self.shader & SM66 == SM66 {
+            0x66
+        } else {
+            0x65
+        }
     }
 
     pub(super) fn check(&self, img: &mut Image, feature: u32, ptr: u64, size: u32) -> u64 {
@@ -296,10 +366,10 @@ impl Caps {
             img.mem[p + off..p + off + 4].copy_from_slice(&v.to_le_bytes())
         };
         match (feature, size) {
-            (0, 60) if self.experiment && self.flags & EXPERIMENTAL != 0 => {
-                // Only the opt-in profile negotiates the lowest binding and heap tiers.
+            (0, 60) => {
                 img.mem[p..p + 60].fill(0);
-                write(img, 16, 1);
+                let full = INDEXED | FULL_HEAP_LIMITS;
+                write(img, 16, if self.shader & full == full { 2 } else { 1 });
                 write(img, 36, 26);
                 write(img, 56, 1);
             }
@@ -346,41 +416,32 @@ impl Caps {
                     };
                 write(img, 12, u32::from(supported));
             }
-            (5, 8) if matches!(read(0), 19 | 20) => img.mem[p + 4] = 2,
-            (5, 8)
-                if matches!(
-                    read(0),
-                    RGBA32_FLOAT
-                        | RG32_FLOAT
-                        | 9
-                        | 10
-                        | RGBA16_UNORM
-                        | R10G10B10A2_UNORM
-                        | R11G11B10_FLOAT
-                        | 27
-                        | RGBA8
-                        | 29
-                        | 39..=41 | R16_UNORM | BGRA8 | 90 | 91
-                ) || layout::sample_family(read(0)).is_some() =>
-            {
-                img.mem[p + 4] = 1
+            (6, 8) => {
+                write(img, 0, 26);
+                write(img, 4, 40);
             }
-            (7, 4)
-                if self.experiment
-                    && self.flags & EXPERIMENTAL != 0
-                    && matches!(read(0), 0x51 | 0x60..=0x66) =>
-            {
-                eprintln!(
-                    "experimental D3D12 shader profile {:#x}, partial vertex/pixel support",
-                    read(0)
-                );
+            (5, 8) if matches!(read(0), 19..=22 | 44..=47 | 103..=105 | 130) => img.mem[p + 4] = 2,
+            (5, 8) if matches!(read(0), 1..=115 | 191) => img.mem[p + 4] = 1,
+            (7, 4) if matches!(read(0), 0x51 | 0x60..=0x66) => {
+                let highest = read(0).min(self.shader_model());
+                write(img, 0, highest);
+            }
+            (8, 24) => {
+                let lanes = self.wave_width();
+                write(img, 0, u32::from(lanes != 0));
+                write(img, 4, lanes);
+                write(img, 8, lanes);
+                // Same fallback as vkd3d-proton without vendor core counts.
+                write(img, 12, lanes * 32);
+                write(img, 16, 0);
+                write(img, 20, u32::from(self.shader & INT64 != 0));
             }
             (12, 4) if (1..=3).contains(&read(0)) => {
                 let highest = read(0).min(2);
                 write(img, 0, highest);
             }
             (20, 12) => {
-                let normal = read(0) == 0 && read(4) == 0;
+                let normal = matches!(read(0), 0 | 2 | 3) && matches!(read(4), 0 | 100);
                 write(img, 8, u32::from(normal));
             }
             (10 | 24 | 33, 8) if read(0) == 0 => write(img, 4, 0),
@@ -388,7 +449,35 @@ impl Caps {
                 img.mem[p..p + 20].fill(0);
                 write(img, 8, 1);
             }
-            (8, 24) | (18 | 25 | 32, 8) | (19 | 22 | 36, 4) | (30, 20) | (23 | 27, 12) => {
+            (19, 4) => write(img, 0, 7), // Single PSO, library and in-process cache.
+            (34, 16) if read(0) == 0 && read(4) == 0 => {}
+            (48, 40) => {
+                img.mem[p..p + 40].fill(0);
+                write(img, 24, 2048);
+                write(img, 28, 2048);
+                write(img, 32, 1_000_000);
+            }
+            (53, 16) => {
+                img.mem[p..p + 16].fill(0);
+                write(img, 4, 10);
+            }
+            (37, 24) => {
+                img.mem[p..p + 24].fill(0);
+                write(img, 12, u32::from(self.shader & ATOMIC_SHARED64 != 0));
+            }
+            (40, 4) => {
+                const HEAP_ATOMIC64: u32 = INDEXED | ATOMIC_BUFFER64 | RAW_BUFFER_ALIGNMENT;
+                write(
+                    img,
+                    0,
+                    u32::from(self.shader & HEAP_ATOMIC64 == HEAP_ATOMIC64),
+                );
+            }
+            (42, 24)
+            | (18 | 25 | 32 | 39 | 44..=46 | 49, 8)
+            | (22 | 36 | 47, 4)
+            | (30, 20)
+            | (23 | 27 | 41 | 43, 12) => {
                 img.mem[p..p + size as usize].fill(0);
             }
             _ => return INVALID,
@@ -417,7 +506,7 @@ impl System {
         let Ok(p) = img.offset(iid, 16) else {
             return Ok(INVALID);
         };
-        if !Device.interface(u128::from_le_bytes(img.mem[p..p + 16].try_into().unwrap())) {
+        if !Device.supports(u128::from_le_bytes(img.mem[p..p + 16].try_into().unwrap())) {
             return Ok(0x80004002);
         }
         let Some((index, flags)) = self.dxgi.capabilities12(adapter)? else {
@@ -426,10 +515,8 @@ impl System {
         let caps = Caps {
             index,
             flags,
-            samples: 0,
-            extended_colors: 0,
-            volumes: 0,
             experiment: experimental,
+            ..Default::default()
         };
         let g = &mut self.gpu12;
         let accepted =
@@ -472,7 +559,20 @@ impl System {
         g.capabilities.extended_colors = unsafe { black_gpu_extended_colors12(raw) };
         g.capabilities.samples = unsafe { black_gpu_sample_formats12(raw) };
         g.capabilities.volumes = unsafe { black_gpu_volume_formats12(raw) };
+        let remote = cfg!(feature = "lab") && std::env::var_os("BLACK_LAB_DIR").is_some();
+        crate::dxil_spirv::set_bounded(!remote && unsafe { black_gpu_bounded12(raw) } != 0);
+        // Nobody checks the indices of a draw that did not see the device.
+        if !remote && unsafe { black_gpu_robust12(raw) } != 0 {
+            g.converter.start();
+        }
+        if !remote && let Some(seed) = crate::dxil_spirv::cache::preload_seed() {
+            unsafe { black_preload12(raw, &seed) };
+        }
+        if !remote && std::env::var("BLACK_DXIL").as_deref() != Ok("black") {
+            g.capabilities.shader = unsafe { black_gpu_shader_caps12(raw) };
+        }
         self.create12(img, Device, iid, out)?;
+        self.gpu12.equip();
         Ok(0)
     }
 }
@@ -818,12 +918,8 @@ fn opt_in_preserves_feature_level_and_checks_shader_profile() {
     let p = img.stack - 512;
     for flags in [0, RGBA_TARGET, RGBA_TARGET | UMA | EXPERIMENTAL] {
         let caps = Caps {
-            index: 0,
-            samples: 0,
-            extended_colors: 0,
-            volumes: 0,
             flags,
-            experiment: false,
+            ..Default::default()
         };
         assert!(caps.permits(LEVEL_11, false));
         assert!(!caps.permits(LEVEL_12, false));
@@ -846,22 +942,126 @@ fn opt_in_preserves_feature_level_and_checks_shader_profile() {
         );
         assert_eq!(caps.check(&mut img, 3, p, 8), INVALID);
         assert_eq!(caps.check(&mut img, 3, 0, 12), INVALID);
-        assert_eq!(caps.check(&mut img, 0, p, 60), INVALID);
+        assert_eq!(caps.check(&mut img, 0, p, 60), 0);
         img.put64(p, 0x66).unwrap();
-        assert_eq!(caps.check(&mut img, 7, p, 4), INVALID);
+        assert_eq!(caps.check(&mut img, 7, p, 4), 0);
+        assert_eq!(img.read64(p).unwrap(), 0x51);
         let test = Caps {
             experiment: true,
             ..caps
         };
+        img.put64(p, 0x66).unwrap();
+        assert_eq!(test.check(&mut img, 7, p, 4), 0);
         assert_eq!(
-            test.check(&mut img, 7, p, 4),
+            img.read64(p).unwrap(),
             if flags & EXPERIMENTAL != 0 {
-                0
+                0x66
             } else {
-                INVALID
+                0x51
             }
         );
         img.put64(p, 0x67).unwrap();
         assert_eq!(test.check(&mut img, 7, p, 4), INVALID);
     }
+}
+
+#[test]
+fn shader_model_clamps_requests_and_reports_enabled_wave_ops() -> Result<()> {
+    let mut img = crate::tests::vm(&[0xc3]).image;
+    let p = img.stack - 128;
+    let wave = (64 << 8) | INT16;
+    let full = wave | FLUSH_TO_ZERO32 | INDEXED | INT64 | INT8 | ATOMIC_BUFFER64 | DEMOTE;
+    for (shader, max, lanes, tier) in [
+        (0, 0x51, 0, 1),
+        ((64 << 8) | INT64, 0x51, 0, 1),
+        (INT16 | INT64, 0x51, 0, 1),
+        (wave | INDEXED, 0x60, 64, 1),
+        (wave | FLUSH_TO_ZERO32, 0x60, 64, 1),
+        (wave | FLUSH_TO_ZERO32 | INDEXED | INT64, 0x65, 64, 1),
+        (full & !ATOMIC_BUFFER64, 0x65, 64, 1),
+        (full & !INT8, 0x65, 64, 1),
+        (full & !DEMOTE, 0x65, 64, 1),
+        (full, 0x66, 64, 1),
+        (full | RAW_BUFFER_ALIGNMENT | ATOMIC_SHARED64, 0x66, 64, 1),
+        (full | FULL_HEAP_LIMITS, 0x66, 64, 2),
+        (full | FULL_HEAP_LIMITS | ATOMIC_SHARED64, 0x66, 64, 2),
+        ((full | FULL_HEAP_LIMITS) & !INDEXED, 0x60, 64, 1),
+    ] {
+        let caps = Caps {
+            shader,
+            ..Default::default()
+        };
+        for requested in [0x51, 0x60, 0x64, 0x65, 0x66] {
+            img.put64(p, requested)?;
+            assert_eq!(caps.check(&mut img, 7, p, 4), 0);
+            assert_eq!(img.read64(p)?, requested.min(max));
+        }
+        assert_eq!(caps.check(&mut img, 0, p, 60), 0);
+        assert_eq!(words::<1>(&img, p + 16)?, [tier]);
+        assert_eq!(caps.check(&mut img, 8, p, 20), INVALID);
+        assert_eq!(caps.check(&mut img, 37, p, 24), 0);
+        assert_eq!(
+            words::<6>(&img, p)?,
+            [0, 0, 0, u32::from(shader & ATOMIC_SHARED64 != 0), 0, 0]
+        );
+        assert_eq!(caps.check(&mut img, 40, p, 4), 0);
+        assert_eq!(
+            words::<1>(&img, p)?,
+            [u32::from(shader & RAW_BUFFER_ALIGNMENT != 0)]
+        );
+        assert_eq!(caps.check(&mut img, 8, p, 24), 0);
+        assert_eq!(
+            words::<6>(&img, p)?,
+            [
+                u32::from(lanes > 0),
+                lanes,
+                lanes,
+                32 * lanes,
+                0,
+                u32::from(shader & INT64 != 0),
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn query_modern_options_without_raytracing_mesh_or_variable_shading() -> Result<()> {
+    let mut img = crate::tests::vm(&[0xc3]).image;
+    let p = img.stack - 128;
+    let caps = Caps::default();
+    for (feature, size) in [
+        (27, 12),
+        (30, 20),
+        (32, 8),
+        (37, 24),
+        (39, 8),
+        (40, 4),
+        (41, 12),
+        (42, 24),
+        (43, 12),
+        (44, 8),
+        (45, 8),
+        (46, 8),
+        (47, 4),
+        (49, 8),
+    ] {
+        let start = img.writable(p, 64)?;
+        img.mem[start..start + 64].fill(0xff);
+        assert_eq!(caps.check(&mut img, feature, p, size - 1), INVALID);
+        assert_eq!(caps.check(&mut img, feature, p, size), 0);
+        assert!(
+            img.mem[start..start + size as usize]
+                .iter()
+                .all(|&x| x == 0)
+        );
+        assert_eq!(img.mem[start + size as usize], 255);
+    }
+    assert_eq!(caps.check(&mut img, 48, p, 40), 0);
+    assert_eq!(words::<3>(&img, p + 24)?, [2048, 2048, 1_000_000]);
+    assert_eq!(caps.check(&mut img, 6, p, 8), 0);
+    assert_eq!(words::<2>(&img, p)?, [26, 40]);
+    assert_eq!(caps.custom_heap(1), [4, 1, 2, 1, 1]);
+    assert_eq!(Caps { flags: UMA, ..caps }.custom_heap(1), [4, 1, 1, 1, 1]);
+    Ok(())
 }

@@ -1,4 +1,4 @@
-use crate::{pe::Window, tests::vm};
+use crate::tests::vm;
 
 fn code(n: u32, action: u8, lock: bool, imm: Option<u8>) -> Vec<u8> {
     let mut out = Vec::new();
@@ -66,15 +66,8 @@ fn signed_bit_offsets_and_masked_immediates_update_only_the_selected_bit() {
 fn protected_bit_string_write_preserves_flags_on_fault() {
     for action in 0..=3 {
         let mut v = vm(&code(64, action, action != 0, None));
-        let base = 0x5100_0000_0000;
-        let offset = v.image.mem.len();
-        v.image.mem.resize(offset + 4096, 0x80);
-        v.image.windows.push(Window {
-            start: base,
-            size: 4096,
-            offset,
-            protection: 2,
-        });
+        let base = crate::arm::TEST_PAGE;
+        let offset = crate::arm::test_region(&mut v.image, base, 4096, 2, 0x80);
         v.cpu.gpr[3] = base + 4096;
         v.cpu.gpr[6] = u64::MAX;
         v.cpu.set_flags(0x8d4);

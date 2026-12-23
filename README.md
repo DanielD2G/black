@@ -2,7 +2,7 @@
 
 Traductor experimental para ejecutar programas Windows x86-64 directamente en Android ARM64. El cargador PE, el generador de instrucciones AArch64, el despachador y las funciones de Windows están en este repositorio. [iced-x86](https://github.com/icedland/iced) decodifica instrucciones y muestra diagnósticos. Black genera y ejecuta el código ARM64. Usa libc para las páginas nativas y el reloj. En Android hay soporte inicial para traducir Direct3D 11 y 12 a Vulkan. Black funciona sin ejecutar Wine, Proton, FEX, DXVK ni VKD3D. Para [teselación DXIL](native/tessellation/README.md) enlaza una selección de dxil-spirv de forma estática. Su compilación requiere CMake 3.24 o posterior, Ninja y Python 3.
 
-[Pruebas en Apple Silicon](docs/mac.md) · [Compilación para Android](android/README.md) · [Inventario de compatibilidad](docs/inventory/README.md) · [Licencia MIT](LICENSE)
+[Pruebas en Apple Silicon](docs/mac.md) · [Compilación para Android](android/README.md) · [Partidas guardadas](docs/saves.md) · [Interruptores](docs/switches.md) · [Inventario de compatibilidad](docs/inventory/README.md) · [Licencia MIT](LICENSE)
 
 ## Compatibilidad general
 
@@ -67,6 +67,15 @@ La ejecución normal tiene un límite de 500 millones de bloques. Se puede cambi
 
 ## Cobertura estática
 
+`tools/check-imports` comprueba por separado la tabla de importaciones y las cargas diferidas con la CRT predeterminada y con `BLACK_NATIVE_CRT=0`. Pasale el ejecutable primero y todas las DLL locales de la aplicación. Para comprobar nombres construidos en memoria, usá una traza privada de `BLACK_LOG=1` o el registro de importaciones fallidas y marcá las exportaciones necesarias con `--require`.
+
+```sh
+tools/check-imports --static-only --trace .local/cycles/arranque.log \
+    --require 'msvcrt.dll!vsprintf' .local/app/programa.exe .local/app/*.dll
+```
+
+Las consultas observadas en `GetProcAddress` pueden ser opcionales. Se informan en `lookup` y solo son obligatorias si se indican con `--require`. Sin `--static-only`, se buscan también referencias literales con los archivos de Wine en `.local/ref/wine`. Una referencia `possible` puede ser solo una cadena. Las filas `session` requieren una sesión conectada y `sdk-fallback` identifica la respuesta de Black cuando falta el proveedor. La auditoría no ejecuta código invitado.
+
 `tools/check-coverage archivo.exe motor.dll` mide la emisión AArch64 para instrucciones individuales de funciones x64 con tablas de excepciones. Usa los módulos en disco sin ejecutarlos. Descarta rangos no ejecutables, solapados o con errores de decodificación, y omite NOP e INT3. Los huecos incluyen instrucciones que el despachador ejecuta fuera del emisor. El análisis omite código generado durante el arranque, funciones sin metadatos y dependencias que no se le indiquen.
 
 La cuenta de nombres de API busca cadenas literales en los fuentes para orientar el trabajo. Puede incluir un símbolo con otra DLL o con argumentos que todavía no se admiten. El porcentaje de instrucciones aceptadas no permite inferir la proporción de trabajo restante ni validar la corrección del código emitido.
@@ -106,7 +115,7 @@ Black se ejecuta directamente como binario Android ARM64 y comprueba que el iden
 
 La variable `BLACK_GAME_ARGS` pasa argumentos al proceso de Windows durante esa prueba. Por ejemplo, `BLACK_GAME_ARGS=-nolauncher` solicita el arranque directo en los juegos que ofrecen esa opción.
 
-Para medir las salidas del código traducido se puede anteponer `BLACK_PROFILE=1` a la prueba. El perfil añade trabajo en el despachador. Desactivarlo para medir tiempos de arranque. `BLACK_TEST_LOOP=1` permite recompilar con Enter y terminar con q. El bucle se cierra tras 90 segundos sin interacción.
+Para ver en qué se va la CPU, los cuadros y la GPU de una corrida, usar `tools/prof` (ver [docs/prof.md](docs/prof.md)). Para repetir un mismo cuadro de Direct3D 12 sin el juego, usar `tools/frame12` (ver [docs/frame12.md](docs/frame12.md)). `BLACK_PERF=1` cuesta menos del 1 % y el resumen informa su propio costo. Para medir las salidas del código traducido se puede anteponer `BLACK_PROFILE=1` a la prueba. El perfil añade trabajo en el despachador. Desactivarlo para medir tiempos de arranque. `BLACK_TEST_LOOP=1` permite recompilar con Enter y terminar con q. El bucle se cierra tras 90 segundos sin interacción.
 
 `BLACK_TEST_CRT` acepta una carpeta local con DLL x64 del redistribuible de Visual C++ de la instalación propia. La herramienta transfiere las DLL conocidas al directorio temporal de la prueba. El cargador da prioridad a los archivos del juego y traduce las bibliotecas como código invitado. Los binarios comerciales se mantienen fuera del repositorio.
 
@@ -129,6 +138,12 @@ Cada ejecución individual tiene un presupuesto de 500 millones de bloques por d
 
 El segundo comando reproduce en la Mac la validación de los estados fijos de Direct3D 12 rechazados durante una prueba. Usa el mismo código Rust que el traductor, agrupa estados idénticos y enumera los campos pendientes. Requiere un registro con líneas `compat pso12-v1`. Un resultado aceptado cubre el estado fijo. La compilación de shaders, la ejecución en la GPU y la entrada se verifican por separado. Con el diagnóstico activado, un rechazo en el shader de vértices permite detectar también el primer error del shader de píxeles en el mismo lanzamiento. En fallos de lectura o escritura, el resumen conserva el módulo y el desplazamiento si se conocen. El registro privado identifica el hilo de cada llamada reciente.
 
+### Compilar para probar un cambio
+
+`tools/android-fast` hace la compilación rápida para Android y escribe en la última línea de la salida estándar la ruta del binario sin símbolos, `target/lab/aarch64-linux-android/iterate/black-stripped`. Incluye lo mismo que `BLACK_TEST_DISPLAY=1 tools/android-build`, con el perfil `iterate`: incremental y sin optimizar entre unidades. Usarlo para comprobar arreglos. Para medir FPS y para publicar, usar la compilación de siempre, que deja su binario en `release`.
+
+El primer uso en un worktree toma las dependencias ya compiladas de otro, sin ocupar disco de más. `BLACK_BUILD_SEED=0` lo evita. `tools/build-tessellation` guarda el compilador de shaders de Android en `~/.cache/black`, según el contenido de sus fuentes, y lo comparte entre worktrees. `BLACK_CACHE_DIR` cambia el lugar, y vacío lo desactiva.
+
 Mientras la tablet está ocupada, `tools/android-build --lint` ejecuta Clippy con el NDK del proyecto y `tools/android-build --tests --no-run` prepara los binarios de prueba sin acceder al dispositivo. Ejecutar `tools/android-unit "$SERIAL"` una vez reservado. Para probar el coordinador sin dispositivo, ejecutar `python3 -m unittest discover -s tools/tests`.
 
 ## Inventario de compatibilidad
@@ -137,7 +152,7 @@ El [inventario de FEX, Wine y Proton](docs/inventory/README.md) reúne prioridad
 
 ## Licencia y contribuciones
 
-El código propio de Black se distribuye bajo la [licencia MIT](LICENSE). Las dependencias y los materiales de terceros conservan sus licencias. La [selección de dxil-spirv](native/tessellation/README.md) incluye los [avisos originales](native/tessellation/licenses/). El inventario identifica las revisiones de FEX, Wine y Proton usadas para comparar comportamientos.
+El código propio de Black se distribuye bajo la [licencia MIT](LICENSE). Las dependencias y los materiales de terceros conservan sus licencias. La [selección de dxil-spirv](native/tessellation/README.md) incluye los [avisos originales](native/tessellation/licenses/). El [decodificador BC](native/bcdec.h) conserva su [licencia MIT](native/tessellation/licenses/bcdec.MIT). El inventario identifica las revisiones de FEX, Wine y Proton usadas para comparar comportamientos.
 
 Para proponer una mejora, acompañá el cambio con una prueba reproducible y el resultado esperado. Si afecta al rendimiento, incluí la carga de trabajo, la plataforma y una medición de referencia. Mantené las credenciales, trazas, ejecutables comerciales y archivos de juegos fuera de Git. Las pruebas propias pueden usar `.local/` para los datos privados.
 

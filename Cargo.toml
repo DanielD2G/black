@@ -7,6 +7,7 @@ repository = "https://github.com/DanielD2G/black"
 publish = false
 
 [features]
+import-audit = []
 apk = []
 guarded-dxil = []
 wave-dxil = []
@@ -15,15 +16,23 @@ ssbo-dxil = []
 lab = ["dep:snow", "dep:zeroize", "guarded-dxil", "wave-dxil", "typed-dxil", "ssbo-dxil"]
 
 [dependencies]
+aes = "0.8"
+base64 = "0.22"
 cms = { version = "0.2.3", default-features = false, features = ["alloc"] }
 der = { version = "0.7.10", default-features = false, features = ["alloc", "oid"] }
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
+jiff = { version = "0.2.46", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-concatenated"] }
 libc = "0.2"
+md-5 = "0.10"
 rsa = { version = "0.9.10", default-features = false, features = ["u64_digit", "sha2"] }
 rustls-pki-types = { version = "1.16.0", default-features = false, features = ["alloc"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["alloc"] }
+sha1 = "0.10"
 sha2 = { version = "0.10.9", default-features = false, features = ["oid"] }
+# RSA uses digest 0.10. Cache and pipeline keys need the ARM SHA2 backend from 0.11.
+sha2_aot = { package = "sha2", version = "0.11.3", default-features = false }
 snow = { version = "0.10.3", optional = true, default-features = false, features = ["std", "ring-accelerated"] }
+socket2 = { version = "0.6", features = ["all"] }
 x509-cert = { version = "0.2.5", default-features = false }
 zeroize = { version = "1", optional = true }
 
@@ -34,5 +43,14 @@ debug = 1
 inherits = "release"
 incremental = true
 debug = 0
-codegen-units = 64
+# Fewer units pack more modules together, and an edit compiles whole units again.
+codegen-units = 256
 lto = "off"
+
+[build-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
+quote = "1"
+
+[[example]]
+name = "check-imports"
+required-features = ["import-audit"]

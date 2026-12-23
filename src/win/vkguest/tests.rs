@@ -50,8 +50,9 @@ fn lookup_returns_only_guest_trampolines_in_scope() {
         cpu.gpr[2] = invalid;
         assert_eq!(sys.vkguest_call("vkGetInstanceProcAddr", &cpu, &mut img), 0);
     }
-    assert!(!exports("vkCmdDraw"));
-    assert!(!exports("vkCreateSwapchainKHR"));
+    assert!(exports("vkCmdDraw"));
+    assert!(exports("vkCreateSwapchainKHR"));
+    assert!(!exports("vkUnknownKHR"));
 }
 
 #[test]

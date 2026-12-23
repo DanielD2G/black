@@ -73,91 +73,85 @@ impl Emit {
         } else {
             self.address(i, true)?;
         }
-        let boundary = self.span_guard::<false>(size as usize, write, 1, true);
+        // On a page boundary even a full mask uses the lane path, for an
+        // exact fault address and to avoid partial multi-register stores.
+        let boundary = self.crosses_page(size);
         let mixed = self.words.len();
         self.emit(0);
         if write {
             self.emit(0xad400400 | (slot << 15));
-            self.emit(if size == 32 { 0xad0005a0 } else { 0x3d8001a0 });
+            if size == 32 {
+                self.pointer();
+                self.access(0xad0005a0);
+            } else {
+                self.indexed(0x3ca06800);
+            }
         } else {
             if size == 32 {
-                self.emit(0xad4005a0);
+                self.pointer();
+                self.access(0xad4005a0);
             } else {
-                self.words.extend_from_slice(&[0x3dc001a0, 0x4f00e401]);
+                self.indexed(0x3ce06800);
+                self.emit(0x4f00e401);
             }
             self.emit(0xad000400 | (slot << 15));
         }
         let full_done = self.words.len();
         self.emit(0);
+        self.forward_mask(boundary, 0x54000008);
+        if write {
+            self.mov(11, VA);
+            self.masked_lanes(size, lane, slot, true, true);
+            self.mov(VA, 11);
+        }
         self.forward_mask(mixed, 0xb6f80009);
         self.masked_lanes(size, lane, slot, write, false);
-        let mixed_done = self.words.len();
-        self.emit(0);
-        self.forward_mask(empty, 0xb6f8000a);
-        if write {
-            self.mov(VA, 31);
-            self.mov(STORE_END, 31);
-        } else {
-            self.clear_masked(slot);
-        }
-        let empty_done = self.words.len();
-        self.emit(0);
-
-        // The common span failed. Check only selected lanes, staging their backing
-        // addresses in v0..v7 so a later fault never partially commits the move.
-        let guard = self.words.len();
-        self.guard(lane as usize, write);
-        if write {
-            self.words
-                .extend_from_slice(&[0xeb11019f, 0x9a9f27eb, 0xaa0b0129]);
-        }
-        self.emit(0xd61f0140); // br x10, a local continuation produced by ADR below
-        self.forward_mask(boundary, 0);
-        if write {
-            self.mov(9, 31);
-        }
-        for j in 0..size / lane {
-            if j != 0 {
-                self.emit(0x9100018c | (lane << 10));
-            }
-            let skip = self.words.len();
+        if !write {
+            let done = self.words.len();
             self.emit(0);
-            self.emit(0x1000004a); // adr x10, .+8
-            self.emit(
-                0x14000000 | ((guard as u32).wrapping_sub(self.words.len() as u32) & 0x3ffffff),
-            );
-            self.emit(0x4e081da0 | ((j & 1) << 20) | (j / 2));
-            self.forward_mask(skip, tbz(j * lane + lane - 1));
+            self.forward_mask(empty, 0xb6f8000a);
+            self.clear_masked(slot);
+            self.forward_mask(done, 0);
+        } else {
+            self.forward_mask(empty, 0xb6f8000a);
         }
-        if write {
-            // The normal store exit compares VA < STORE_END to invalidate code links.
-            self.mov(VA, 31);
-            self.mov(STORE_END, 9);
-        }
-        self.masked_lanes(size, lane, slot, write, true);
-        for at in [empty_done, full_done, mixed_done] {
-            self.forward_mask(at, 0);
-        }
+        self.forward_mask(full_done, 0);
         Ok(())
     }
 
-    fn masked_lanes(&mut self, size: u32, lane: u32, slot: u32, write: bool, staged: bool) {
+    pub(in crate::arm) fn crosses_page(&mut self, size: u32) -> usize {
+        self.emit(0x92402d8b); // and x11, x12, #4095
+        self.emit(0xf100017f | ((4096 - size) << 10));
+        self.emit(0);
+        self.words.len() - 1
+    }
+
+    fn masked_lanes(&mut self, size: u32, lane: u32, slot: u32, write: bool, probe: bool) {
         if !write {
-            self.clear_masked(slot);
+            self.words.extend_from_slice(&[0x4f00e400, 0x4f00e401]);
         }
-        let word = 0x39000009 | (lane.ilog2() << 30);
         for j in 0..size / lane {
+            if j != 0 {
+                self.adjust_va(i64::from(lane));
+            }
             let skip = self.words.len();
             self.emit(0);
-            if staged {
-                self.emit(0x4e083c0d | ((j & 1) << 20) | ((j / 2) << 5));
+            if probe {
+                self.probe(lane as usize, true);
+            } else if write {
+                self.emit(0x39400009 | lane.ilog2() << 30 | ((slot * 16 / lane + j) << 10));
+                self.mem(9, lane as usize, false);
+            } else {
+                // Stage active lanes until every load has retired. INS takes
+                // the lane number within a single 128-bit vector.
+                self.mem(9, lane as usize, true);
+                let off = j * lane;
+                self.emit(0x4e001d20 | (((off % 16) * 2 + lane) << 16) | (off / 16));
             }
-            let mem = word | (PTR << 5) | if staged { 0 } else { j << 10 };
-            let reg = word | ((slot * 16 / lane + j) << 10);
-            let (from, to) = if write { (reg, mem) } else { (mem, reg) };
-            self.emit(from | 0x400000);
-            self.emit(to);
             self.forward_mask(skip, tbz(j * lane + lane - 1));
+        }
+        if !write {
+            self.emit(0xad000400 | (slot << 15));
         }
     }
 }
@@ -221,15 +215,8 @@ mod tests {
                 assert_eq!(v.cpu.ymm[0], bits(&data));
                 assert_eq!(v.cpu.ymm[1], mask(1, active));
             }
-            let p = v.image.mem.len();
-            v.image.mem.resize(p + 4096, 0x55);
-            let page = 0x6f40_0010_0000;
-            v.image.windows.push(crate::pe::Window {
-                start: page,
-                size: 4096,
-                offset: p,
-                protection: 4,
-            });
+            let page = crate::arm::TEST_PAGE;
+            let p = crate::arm::test_region(&mut v.image, page, 4096, 4, 0x55);
             v.cpu.gpr[7] = page + 4083;
             v.cpu.ymm[1] = mask(1, 0x1001);
             v.run().unwrap();
@@ -301,27 +288,28 @@ mod tests {
 
     #[test]
     fn disabled_lanes_skip_either_protected_page_without_partial_commit() {
-        let page = 0x6f40_0010_0000;
+        let page = crate::arm::TEST_PAGE;
         for lane in [4, 8] {
             for store in [false, true] {
                 for prefix in [false, true] {
                     for fault in [false, true] {
                         let mut v = vm(&instruction(0x8c, lane, 32, store));
-                        let offset = v.image.mem.len();
-                        v.image.mem.resize(offset + 8192, 0x55);
+                        let offset = v.image.mem.offset(page);
                         for i in 0..2 {
-                            v.image.windows.push(crate::pe::Window {
-                                start: page + i * 4096,
-                                size: 4096,
-                                offset: offset + i as usize * 4096,
-                                protection: if (i == 0) == prefix {
-                                    4
-                                } else if store {
-                                    2
-                                } else {
-                                    1
-                                },
-                            });
+                            let prot = if (i == 0) == prefix {
+                                4
+                            } else if store {
+                                2
+                            } else {
+                                1
+                            };
+                            crate::arm::test_region(
+                                &mut v.image,
+                                page + i * 4096,
+                                4096,
+                                prot,
+                                0x55,
+                            );
                         }
                         let n = 16 / lane;
                         let first = (1 << n) - 1;
@@ -351,6 +339,7 @@ mod tests {
                                 }
                             }
                         }
+                        v.image.protect_pages(page, page + 8192, 4);
                         assert_eq!(&v.image.mem[p..p + 32], &expected);
                         assert_eq!(v.cpu.ymm[0], if store || fault { initial } else { loaded });
                     }

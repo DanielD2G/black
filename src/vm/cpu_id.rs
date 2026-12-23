@@ -28,57 +28,60 @@ impl Vm<'_> {
 
     pub(super) fn cpuid(&mut self) {
         let id = self.processor_id() as u32;
-        let cores = crate::win::logical_processors();
         let g = &mut self.cpu.gpr;
-        let sub = g[1] as u32;
-        let result = match g[0] as u32 {
-            0 => [0xd, 0x756e6547, 0x6c65746e, 0x49656e69],
-            1 => {
-                let topology = u32::from(cores > 1) << 28;
-                let (ecx, edx) = if self.avx {
-                    (0x3c00_0000, 0x0600_0000)
-                } else {
-                    (0, 0)
-                };
-                [
-                    0x600,
-                    id << 24 | cores << 16,
-                    ecx | (1 << 23) | (1 << 30),
-                    edx | topology | (1 << 24) | (1 << 4),
-                ]
-            }
-            4 => crate::win::CACHES
-                .get(sub as usize)
-                .map_or([0; 4], |&(level, ty, kib)| {
-                    // Windows numbers unified/instruction/data as 0/1/2. CPUID uses 3/2/1.
-                    [
-                        (cores - 1) << 26 | (1 << 8) | u32::from(level) << 5 | (3 - ty),
-                        (7 << 22) | 63,
-                        2 * kib - 1,
-                        0,
-                    ]
-                }),
-            7 if sub == 0 => [0, 1, 1 << 22, 0],
-            0xb => match sub {
-                0 => [0, 1, 1 << 8, id],
-                1 => [
-                    cores.next_power_of_two().trailing_zeros(),
-                    cores,
-                    (2 << 8) | 1,
-                    id,
-                ],
-                _ => [0, 0, sub & 255, id],
-            },
-            0xd if self.avx => match sub {
-                0 => [7, 832, 832, 0],
-                2 => [256, 576, 0, 0],
-                _ => [0; 4],
-            },
-            0x80000000 => [0x80000001, 0, 0, 0],
-            0x80000001 => [0, 0, 1 | (1 << 5), (1 << 29) | (1 << 27)],
-            _ => [0; 4],
-        };
+        let result = cpuid_result(g[0] as u32, g[1] as u32, id, self.avx);
         [g[0], g[3], g[1], g[2]] = result.map(u64::from);
+    }
+}
+
+pub(crate) fn cpuid_result(leaf: u32, sub: u32, id: u32, avx: bool) -> [u32; 4] {
+    let cores = crate::win::logical_processors();
+    match leaf {
+        0 => [0xd, 0x756e6547, 0x6c65746e, 0x49656e69],
+        1 => {
+            let topology = u32::from(cores > 1) << 28;
+            let (ecx, edx) = if avx {
+                (0x3c00_0000, 0x0600_0000)
+            } else {
+                (0, 0)
+            };
+            [
+                0x600,
+                id << 24 | cores << 16,
+                ecx | (1 << 23) | (1 << 30),
+                edx | topology | (1 << 24) | (1 << 4),
+            ]
+        }
+        4 => crate::win::CACHES
+            .get(sub as usize)
+            .map_or([0; 4], |&(level, ty, kib)| {
+                // Windows numbers unified/instruction/data as 0/1/2. CPUID uses 3/2/1.
+                [
+                    (cores - 1) << 26 | (1 << 8) | u32::from(level) << 5 | (3 - ty),
+                    (7 << 22) | 63,
+                    2 * kib - 1,
+                    0,
+                ]
+            }),
+        7 if sub == 0 => [0, 1, 1 << 22, 0],
+        0xb => match sub {
+            0 => [0, 1, 1 << 8, id],
+            1 => [
+                cores.next_power_of_two().trailing_zeros(),
+                cores,
+                (2 << 8) | 1,
+                id,
+            ],
+            _ => [0, 0, sub & 255, id],
+        },
+        0xd if avx => match sub {
+            0 => [7, 832, 832, 0],
+            2 => [256, 576, 0, 0],
+            _ => [0; 4],
+        },
+        0x80000000 => [0x80000001, 0, 0, 0],
+        0x80000001 => [0, 0, 1 | (1 << 5), (1 << 29) | (1 << 27)],
+        _ => [0; 4],
     }
 }
 
@@ -216,6 +219,7 @@ mod tests {
                 v.cpu.gpr[1] = out;
                 v.invoke(crate::pe::IMPORTS).unwrap();
                 assert_eq!(v.image.read64(out).unwrap() as u16, 9);
+                assert_eq!(v.image.read64(out + 16), Ok(v.image.jit_len() as u64 - 1));
                 assert_eq!(v.image.read64(out + 32), Ok(cores | (8664 << 32)));
                 assert_eq!((v.image.read64(out + 40).unwrap() >> 32) & 0xffff, family);
             }
@@ -289,15 +293,9 @@ mod tests {
             }
             code.extend([0x0f, 0x01, 0xfc, 0x0f, 0x01, 0xe8, 0x66, 0x0f, 0xc8, 0xc3]);
             let mut v = vm(&code);
-            let start = if short { 0x1234_0000 } else { 0x6f40_0010_0000 };
-            let p = v.image.mem.len();
-            v.image.mem.resize(p + 4096, 0xaa);
-            v.image.windows.push(crate::pe::Window {
-                start,
-                size: 4096,
-                offset: p,
-                protection: 4,
-            });
+            let start = if short { 0x1234_3000 } else { 0x6_4010_3000 };
+            let p = crate::tests::map(&mut v.image, start, 4096, 4);
+            v.image.mem[p..p + 4096].fill(0xaa);
             let value = start + 127 + if short { 1 << 40 } else { 0 };
             v.cpu.gpr[0] = value;
             v.cpu.set_flags(0xcd5);

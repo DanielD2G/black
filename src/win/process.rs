@@ -1,3 +1,4 @@
+pub(super) mod jobs;
 mod shell;
 
 use super::*;
@@ -123,6 +124,7 @@ impl Drop for Child {
 
 struct Launch {
     mount: content::Mount,
+    saves: Option<Arc<files::saves::Link>>,
     file: content::Entry,
     cwd: String,
     command: String,
@@ -155,6 +157,9 @@ impl Launch {
             image.put64(image.teb + 0x48, u64::from(self.identity.tid))?;
             sys.windows.child_ids = Some((self.identity.pid, self.identity.tid));
             sys.files.mount = Some(self.mount);
+            if let Some(link) = self.saves {
+                sys.index_saves(link).map_err(|e| format!("saves: {e}"))?;
+            }
             sys.sync.import_handles(self.handles);
             sys.files.set_directory(self.cwd);
             sys.launch.command(self.command);
@@ -434,6 +439,7 @@ impl System {
             command,
             environment,
             avx: self.process_avx,
+            saves: self.files.save_link(),
             identity,
             handles: input,
         };

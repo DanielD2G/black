@@ -47,7 +47,7 @@ struct Kernel {
 }
 
 pub(crate) fn compile_compute(bytes: &[u8]) -> Result<ComputeShader> {
-    dxbc_shader(parts(bytes)?)
+    dxbc_shader(parts(bytes)?, bytes)
 }
 
 pub(crate) fn compile_compute12(
@@ -57,7 +57,7 @@ pub(crate) fn compile_compute12(
 ) -> Result<ComputeShader> {
     let data = as_parts(check_features(scan_chunks(bytes)?, Some(5))?)?;
     if !data.dxil {
-        return dxbc_shader(data);
+        return dxbc_shader(data, bytes);
     }
     if !matches!(word(data.code, 0)?, 0x50060..=0x50066)
         || data.code.len() < 24
@@ -572,7 +572,7 @@ fn guarded_compute_requires_matching_roots_and_a_complete_heap_map() -> Result<(
     Ok(())
 }
 
-fn dxbc_shader(parts: Parts<'_>) -> Result<ComputeShader> {
+fn dxbc_shader(parts: Parts<'_>, _bytes: &[u8]) -> Result<ComputeShader> {
     if parts.dxil
         || word(parts.code, 0)? != 0x50050
         || word(parts.code, 4)? as usize * 4 != parts.code.len()
@@ -581,6 +581,12 @@ fn dxbc_shader(parts: Parts<'_>) -> Result<ComputeShader> {
         || !signature(parts.outputs, false, Interface::Other)?.is_empty()
     {
         return Err("expected a DXBC compute shader 5.0".into());
+    }
+    #[cfg(any(black_mac_vulkan, target_os = "android"))]
+    let cached = crate::dxil_spirv::cache::dxbc(_bytes, 5, false);
+    #[cfg(any(black_mac_vulkan, target_os = "android"))]
+    if let Some(shader) = cached.as_ref().and_then(cache::compute) {
+        return Ok(shader);
     }
     let tokens = parts.code[8..]
         .as_chunks::<4>()
@@ -595,7 +601,18 @@ fn dxbc_shader(parts: Parts<'_>) -> Result<ComputeShader> {
     if kernel.block(&mut stream, 0)? != 62 || !stream.is_empty() {
         return Err("invalid DXBC compute return".into());
     }
-    Ok(kernel.finish())
+    let shader = kernel.finish();
+    #[cfg(any(black_mac_vulkan, target_os = "android"))]
+    if let Some(entry) = cached
+        && !shader.partition
+        && shader.sum_pitch.is_none()
+        && shader.scatter.is_none()
+        && shader.linear.is_none()
+        && shader.window.is_none()
+    {
+        cache::write(&entry, &shader.bindings, &[], &shader.words);
+    }
+    Ok(shader)
 }
 
 impl ComputeShader {
@@ -680,13 +697,31 @@ fn dxil_compute_ids_reject_other_stages_and_invalid_lanes() {
     assert!(b.variables.is_empty());
 }
 
+fn resource_slot(kind: u32, args: &mut &[u32]) -> Result<u32> {
+    if take(args)? != kind {
+        return Err("invalid DXBC compute buffer declaration".into());
+    }
+    take(args)
+}
+
+fn element_size(args: &mut &[u32]) -> Result<u32> {
+    let stride = take(args)?;
+    if !(4..=2048).contains(&stride) || !stride.is_multiple_of(4) {
+        return Err("invalid DXBC structured stride".into());
+    }
+    Ok(stride)
+}
+
 impl Kernel {
     fn new() -> Self {
+        let mut b = Builder {
+            bound: STORAGE_3D_PTR + 1,
+            ..Default::default()
+        };
+        // Compute modules always declare the signed types.
+        b.math.signed = SIGNED;
         Kernel {
-            b: Builder {
-                bound: STORAGE_3D_PTR + 1,
-                ..Default::default()
-            },
+            b,
             threads: [0; 3],
             label: LABEL,
             entry: vec![5, MAIN, 0x6e69616d, 0],
@@ -703,7 +738,10 @@ impl Kernel {
 
     fn declarations(&mut self, stream: &mut &[u32]) -> Result<()> {
         while let Some(&token) = stream.first() {
-            if !matches!(token & 2047, 88..=90 | 95 | 104 | 106 | 155 | 156 | 160) {
+            if !matches!(
+                token & 2047,
+                88..=90 | 95 | 104 | 106 | 155..=158 | 160..=162
+            ) {
                 break;
             }
             let (op, flags, _, mut args) = instruction(stream)?;
@@ -731,6 +769,28 @@ impl Kernel {
                     self.threads = [x, y, z];
                 }
                 (160, 0) => self.group_array(&mut args)?,
+                (161 | 162, 0) => {
+                    let slot = resource_slot(0x107000, &mut args)?;
+                    let stride = if op == 162 {
+                        element_size(&mut args)?
+                    } else {
+                        0
+                    };
+                    dxil::raw_buffer(&mut self.b, slot, stride)?;
+                }
+                // Global coherence asks for no more than Vulkan already gives a dispatch.
+                (157 | 158, 0 | 0x20) => {
+                    let slot = resource_slot(0x11e000, &mut args)?;
+                    if slot >= 8 || self.storage[slot as usize].0 != 0 {
+                        return Err("invalid or duplicate DXBC compute buffer".into());
+                    }
+                    let stride = if op == 158 {
+                        element_size(&mut args)?
+                    } else {
+                        0
+                    };
+                    dxil::storage_block(&mut self.b, STAGE_SLOTS + slot, stride, true)?;
+                }
                 _ => {
                     return Err(format!(
                         "unsupported DXBC compute declaration {op}, flags {flags:#x}"
@@ -741,7 +801,7 @@ impl Kernel {
                 return Err("extra DXBC compute declaration operands".into());
             }
         }
-        if self.threads[0] == 0 || self.storage.iter().all(|&(id, _)| id == 0) {
+        if self.threads[0] == 0 || self.b.bindings.iter().all(|b| b.number < STAGE_SLOTS) {
             return Err("DXBC compute requires a group size and output".into());
         }
         Ok(())
@@ -784,6 +844,7 @@ impl Kernel {
             written,
             uniform: if kind == 33 { written } else { 0 },
             local_index: if kind == 36 { written } else { 0 },
+            ceiling: Ceiling::default(),
         };
         Ok(())
     }

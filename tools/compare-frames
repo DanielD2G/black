@@ -129,7 +129,7 @@ def read_run(lines, frames, hz, swap_log=None):
                 desc = re.fullmatch(r"compat DXGI D3D11 chain1 \[([0-9a-f]+(?:, [0-9a-f]+){11})\] "
                                     r"mode=.+ output=false valid=true busy=false", line.strip())
                 chain = [int(n, 16) for n in desc[1].split(", ")] if desc else None
-            if line.startswith("compat display11 "):
+            if line.startswith("compat display11 ") and not line.startswith("compat display11 count="):
                 mode = display11(line, chain)
                 if display not in (None, mode) or api not in (None, 11):
                     raise ValueError("expected a single display configuration")

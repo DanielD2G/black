@@ -88,21 +88,6 @@ pub(super) fn upper(img: &mut Image, ptr: u64) -> Result<u64> {
     Ok(ptr)
 }
 
-pub(crate) fn preserves_code(img: &Image, cpu: &Cpu, op: &str) -> bool {
-    let [a, b, n] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8]];
-    let data = |ptr, size| !img.touches_code(ptr, size, cpu.watch_end);
-    match op {
-        "wcsncmp" => true,
-        "_wcsicmp" | "_wcsnicmp" => a != 0 && b != 0 || data(img.teb + 0x6050, 4),
-        "wcsncpy" => data(a, n.saturating_mul(2)),
-        "_wcsupr" if a == 0 => data(img.teb + 0x6050, 4),
-        "_wcsupr" => {
-            data(a, u64::MAX) || span(img, a, usize::MAX).is_ok_and(|(_, n)| data(a, n as u64))
-        }
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,21 +228,5 @@ mod tests {
         assert_eq!(span(&img, ptr, 3), Ok((offset + 4096, 4)));
         assert_eq!(upper(&mut img, ptr), Ok(ptr));
         assert_eq!(img.read64(ptr), Ok(0x00420041));
-    }
-
-    #[test]
-    fn wide_writes_track_code_ranges_in_bytes() {
-        let mut v = crate::tests::vm(&[0x61, 0, 0, 0]);
-        v.cpu.gpr[1] = v.image.entry - 2;
-        v.cpu.gpr[8] = 1;
-        assert!(preserves_code(&v.image, &v.cpu, "wcsncpy"));
-        v.cpu.gpr[8] = 2;
-        assert!(!preserves_code(&v.image, &v.cpu, "wcsncpy"));
-        v.cpu.gpr[1] = v.image.entry;
-        assert!(preserves_code(&v.image, &v.cpu, "wcsncmp"));
-        assert!(!preserves_code(&v.image, &v.cpu, "_wcsupr"));
-        v.cpu.gpr[1] = v.image.stack - 32;
-        assert!(preserves_code(&v.image, &v.cpu, "_wcsupr"));
-        assert!(preserves_code(&v.image, &v.cpu, "wcsncpy"));
     }
 }

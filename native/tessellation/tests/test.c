@@ -82,10 +82,40 @@ static void check_args(struct shader s) {
     black_tess_free(NULL);
 }
 
+static void check_dxil(struct shader s, const char *path, int typed) {
+    struct black_dxil_shader out;
+    CHECK(black_dxil_compile(s.data, s.size, s.stage, NULL) == BLACK_TESS_ARGUMENT);
+    CHECK(black_dxil_compile(s.data, s.size, s.stage ^ 1, &out) == BLACK_TESS_STAGE);
+    CHECK(!out.words && !out.word_count && !out.bindings && !out.binding_count && !out.uav_components);
+    CHECK(black_dxil_compile(s.data, s.size - 1, s.stage, &out) == BLACK_TESS_CONTAINER);
+    int rc = typed ? black_dxil_compile_typed_uav(s.data, s.size, s.stage, &out)
+                   : black_dxil_compile(s.data, s.size, s.stage, &out);
+    CHECK(rc == BLACK_TESS_OK);
+    CHECK(out.words && out.word_count >= 5 && out.words[0] == 0x07230203);
+    printf("%u\n", out.uav_components);
+    for (size_t i = 0; i < out.binding_count; ++i) {
+        const struct black_dxil_binding *b = &out.bindings[i];
+        CHECK(b->stage == s.stage && b->count);
+        printf("%u %u %u %u %u %u %u\n", b->kind, b->space, b->reg, b->binding,
+               b->count, b->heap, b->descriptor);
+    }
+    FILE *file = fopen(path, "wb");
+    CHECK(file && fwrite(out.words, sizeof(uint32_t), out.word_count, file) == out.word_count);
+    CHECK(!fclose(file));
+    black_dxil_free(&out);
+    CHECK(!out.words && !out.word_count && !out.bindings && !out.binding_count && !out.uav_components);
+    black_dxil_free(&out);
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 5);
     unsigned stage = (unsigned)atoi(argv[2]);
     struct shader s = load(argv[1], stage);
+    if (!strcmp(argv[4], "dxil") || !strcmp(argv[4], "typed")) {
+        check_dxil(s, argv[3], !strcmp(argv[4], "typed"));
+        free(s.data);
+        return 0;
+    }
     int count = atoi(argv[4]);
     if (count < 0) {
         reject(s.data, s.size, stage, count);

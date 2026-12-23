@@ -1,10 +1,12 @@
 use super::*;
 #[cfg(target_os = "android")]
 mod android;
+mod avrt;
 mod capture;
 mod host;
 #[cfg(target_os = "macos")]
 mod mac;
+pub(crate) mod packets;
 pub(super) mod pcm;
 mod ring;
 mod stream;
@@ -12,6 +14,7 @@ mod stream;
 mod tests;
 mod wave;
 pub(super) mod winmm;
+pub(super) mod work;
 use host::Endpoint;
 
 type Guid = [u8; 16];
@@ -21,6 +24,7 @@ const fn guid(n: u128) -> Guid {
 }
 pub(super) const CLASS: Guid = guid(0xbcde0395_e52f_467c_8e3d_c4579291692e);
 const UNKNOWN: Guid = guid(0x00000000_0000_0000_c000_000000000046);
+const FACTORY: Guid = guid(0x00000001_0000_0000_c000_000000000046);
 const ENUMERATOR: Guid = guid(0xa95664d2_9614_4f35_a746_de8db63617e6);
 const COLLECTION: Guid = guid(0x0bd7a1be_7a1a_44db_8397_cc5392387b5e);
 const DEVICE: Guid = guid(0xd666063f_1587_4e43_81f1_b948e807363f);
@@ -50,11 +54,14 @@ enum Kind {
     Render,
     Capture,
     Clock,
+    Factory,
+    XAudioFactory,
 }
 
 impl Kind {
     fn interface(self) -> (Guid, &'static [&'static str]) {
         match self {
+            Self::Factory | Self::XAudioFactory => (FACTORY, &["CreateInstance", "LockServer"]),
             Self::Enumerator => (
                 ENUMERATOR,
                 &[
@@ -113,9 +120,16 @@ struct Object {
 
 #[derive(Default)]
 pub(super) struct Devices {
-    tables: [u64; 9],
+    endpoint: Option<Option<Endpoint>>,
+    flight: Option<std::sync::Arc<work::Fence>>,
+    parallel: bool,
+    mix: work::Mix,
+    tables: [u64; 11],
+    locks: [u32; 2],
     wave: wave::State,
+    tasks: avrt::Tasks,
     pcm: [Option<Box<pcm::Sink>>; 2],
+    ports: packets::Ports,
     streams: BTreeMap<u64, stream::Stream>,
     captures: capture::Captures,
     active: usize,
@@ -133,6 +147,25 @@ fn put32(img: &mut Image, p: u64, v: u32) -> Result<u64> {
     };
     img.mem[at..at + 4].copy_from_slice(&v.to_le_bytes());
     Ok(0)
+}
+
+impl Devices {
+    pub(super) fn device_details(&self, data: &mut [u8]) -> Option<()> {
+        let ep = self.endpoint()?;
+        data.fill(0);
+        for (at, text) in [(0, ep.key().as_str()), (512, ep.name)] {
+            for (ch, dst) in text
+                .encode_utf16()
+                .take(255)
+                .zip(data[at..at + 512].as_chunks_mut::<2>().0)
+            {
+                *dst = ch.to_le_bytes();
+            }
+        }
+        data[1024] = 15;
+        data[1028..].copy_from_slice(&ep.format());
+        Some(())
+    }
 }
 
 impl Endpoint {
@@ -211,6 +244,47 @@ impl System {
         img.put64(out, obj)?;
         Ok(0)
     }
+    pub(super) fn audio_server(
+        &mut self,
+        dll: &str,
+        op: &str,
+        cpu: &Cpu,
+        img: &mut Image,
+    ) -> Result<u64> {
+        let legacy = dll == xaudio::LEGACY;
+        if op == "DllCanUnloadNow" {
+            return Ok(u64::from(
+                self.audio.locks[usize::from(legacy)] != 0
+                    || legacy && self.xaudio_legacy_live()
+                    || self
+                        .audio
+                        .objects
+                        .values()
+                        .any(|obj| (obj.kind == Kind::XAudioFactory) == legacy),
+            ));
+        }
+        let [class, iid, out] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8]];
+        if img.put64(out, 0).is_err() {
+            return Ok(INVALID_ARG);
+        }
+        if !matches!(read_guid(img, iid), Ok(UNKNOWN | FACTORY)) {
+            return Ok(NO_INTERFACE);
+        }
+        if read_guid(img, class) != Ok(if legacy { xaudio::CLASS } else { CLASS }) {
+            return Ok(0x80040111);
+        }
+        self.audio_object(
+            img,
+            if legacy {
+                Kind::XAudioFactory
+            } else {
+                Kind::Factory
+            },
+            None,
+            out,
+        )
+    }
+
     pub(super) fn audio_enumerator(
         &mut self,
         img: &mut Image,
@@ -224,7 +298,7 @@ impl System {
         if !matches!(read_guid(img, iid)?, UNKNOWN | ENUMERATOR) {
             return Ok(NO_INTERFACE);
         }
-        let endpoint = host::output();
+        let endpoint = self.audio.endpoint();
         if self.guest_debug {
             eprintln!("compat audio endpoint={endpoint:?}");
         }
@@ -247,6 +321,7 @@ impl System {
     }
 
     pub(super) fn audio_call(&mut self, op: &str, cpu: &Cpu, img: &mut Image) -> Result<u64> {
+        self.audio.retire_ports();
         let [this, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         // Each 16-byte object carries its primary interface and an optional IMMEndpoint at +8.
         let base = this & !8;
@@ -286,6 +361,27 @@ impl System {
             _ => (),
         }
         match (kind, op) {
+            (Kind::Factory | Kind::XAudioFactory, "Audio::CreateInstance") => {
+                if img.put64(d, 0).is_err() || c == 0 {
+                    return Ok(POINTER);
+                }
+                if b != 0 {
+                    return Ok(0x80040110);
+                }
+                if kind == Kind::XAudioFactory {
+                    return Ok(self.xaudio_legacy_instance(img, 1, c, d));
+                }
+                self.audio_enumerator(img, 1, c, d)
+            }
+            (Kind::Factory | Kind::XAudioFactory, "Audio::LockServer") => {
+                let locks = &mut self.audio.locks[usize::from(kind == Kind::XAudioFactory)];
+                *locks = if b as u32 != 0 {
+                    locks.saturating_add(1)
+                } else {
+                    locks.saturating_sub(1)
+                };
+                Ok(0)
+            }
             (Kind::Enumerator, "Audio::EnumAudioEndpoints") => {
                 if img.put64(d, 0).is_err() {
                     return Ok(POINTER);

@@ -77,17 +77,9 @@ struct Module<'a> {
 }
 
 impl<'a> Module<'a> {
-    fn new(img: &'a Image, base: u64) -> Result<Self> {
-        let size = if base == img.base {
-            img.gs.checked_sub(base).ok_or(BAD)?
-        } else {
-            img.windows
-                .iter()
-                .find(|w| w.start == base)
-                .ok_or(BAD)?
-                .size
-        };
-        base.checked_add(size).ok_or(BAD)?;
+    fn new(img: &'a Image, base: u64, end: u64) -> Result<Self> {
+        // A library spans one region per page protection, so its size comes from the caller.
+        let size = end.checked_sub(base).ok_or(BAD)?;
         let len = usize::try_from(size).map_err(|_| BAD)?;
         let start = img.offset(base, len).map_err(|_| BAD)?;
         let data = img.mem.get(start..).and_then(|b| b.get(..len)).ok_or(BAD)?;
@@ -238,12 +230,12 @@ impl<'a> Module<'a> {
 
 pub(super) fn parse(
     img: &Image,
-    base: u64,
+    module: std::ops::Range<u64>,
     function: u32,
     pc: u32,
     descriptor: u32,
 ) -> Result<Plan> {
-    let module = Module::new(img, base)?;
+    let module = Module::new(img, module.start, module.end)?;
     module.code(function)?;
     if pc < function || pc as usize >= module.data.len() {
         return Err(BAD.into());
@@ -322,8 +314,17 @@ mod tests {
 
     fn fixture() -> Image {
         let mut img = Image::parse(&crate::tests::pe(&[0xc3])).unwrap();
+        fill(&mut img, 0);
+        img
+    }
+
+    fn main(img: &Image) -> std::ops::Range<u64> {
+        img.base..img.gs
+    }
+
+    fn fill(img: &mut Image, start: usize) {
         let mut put = |addr: usize, bytes: &[u8]| {
-            img.mem[addr..addr + bytes.len()].copy_from_slice(bytes);
+            img.mem[start + addr..start + addr + bytes.len()].copy_from_slice(bytes);
         };
         put(
             0x1500,
@@ -353,14 +354,13 @@ mod tests {
             ],
         );
         put(0x1730, b".?AVTest@@\0");
-        img
     }
 
     #[test]
     fn nested_try_scopes_and_cleanup_order() {
         let img = fixture();
         let b = img.base;
-        let at = |pc| parse(&img, b, 0x1000, pc, 0x1500).unwrap();
+        let at = |pc| parse(&img, main(&img), 0x1000, pc, 0x1500).unwrap();
         assert!(at(0x1007).catches.is_empty());
         let p = at(0x1008);
         assert!(!p.noexcept);
@@ -411,26 +411,30 @@ mod tests {
         img.mem[0x16a0..0x16b1].copy_from_slice(&[
             4, 0x10, 0x10, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0x80, 0x16, 0, 0,
         ]);
-        let p = parse(&img, img.base, 0x1000, 0x1008, 0x1500).unwrap();
+        let p = parse(&img, main(&img), 0x1000, 0x1008, 0x1500).unwrap();
         assert!(p.noexcept);
         assert_eq!(p.catches.len(), 2);
-        assert!(parse(&img, img.base, 0x1001, 0x1008, 0x1500).is_err());
+        assert!(parse(&img, main(&img), 0x1001, 0x1008, 0x1500).is_err());
     }
 
     #[test]
     fn dll_relative_addresses_and_nonconsecutive_unwind_states() {
         let mut img = fixture();
-        let base = 0x1_8000_0000;
-        img.windows.push(crate::pe::Window {
-            start: base,
-            size: 0x2000,
-            offset: 0,
-            protection: 4,
-        });
+        let base = 0x2000_0000;
+        let mut file = crate::tests::pe(&[0xc3]);
+        file[0x97] |= 0x20;
+        file[0x98 + 70] |= 0x40;
+        let module = crate::pe::dll::Module::install(&mut img, &file, base, 1).unwrap();
+        let start = img.offset(base, 1).unwrap();
+        let end = base + module.size as u64;
+        // The headers and the code live in regions with different protections.
+        assert!(img.windows.iter().filter(|w| w.start >= base).count() > 1);
+        img.protect_pages(base, end, 4);
+        fill(&mut img, start);
         img.exec.push(base + 0x1000..base + 0x1200);
         // State 3 skips the pointer cleanup in state 2 and links to state 1.
-        img.mem[0x160e] = (7 << 2) << 1;
-        let p = parse(&img, base, 0x1000, 0x1008, 0x1500).unwrap();
+        img.mem[start + 0x160e] = (7 << 2) << 1;
+        let p = parse(&img, base..end, 0x1000, 0x1008, 0x1500).unwrap();
         assert_eq!(p.cleanups.len(), 2);
         assert_eq!(p.cleanups[1].callback, base + 0x1100);
         assert_eq!(p.catches[1].cleanup_count, 1);
@@ -441,8 +445,7 @@ mod tests {
     #[test]
     fn malformed_tables_and_non_executable_callbacks_are_rejected() {
         let mut img = fixture();
-        let b = img.base;
-        let check = |img: &Image| parse(img, b, 0x1000, 0x1008, 0x1500);
+        let check = |img: &Image| parse(img, main(img), 0x1000, 0x1008, 0x1500);
         for (at, bad) in [
             (0x1500, 0x39), // Catch frame requires a parent frame.
             (0x1503, 0x20), // Out-of-module unwind table.
@@ -458,8 +461,8 @@ mod tests {
             assert!(check(&img).is_err(), "bad field at {at:#x}");
             img.mem[at] = saved;
         }
-        assert!(parse(&img, b, 0x1000, 0x1008, 0x1fff).is_err());
-        assert!(parse(&img, b, 0x1000, 0xfff, 0x1500).is_err());
-        assert!(parse(&img, u64::MAX, 0x1000, 0x1008, 0x1500).is_err());
+        assert!(parse(&img, main(&img), 0x1000, 0x1008, 0x1fff).is_err());
+        assert!(parse(&img, main(&img), 0x1000, 0xfff, 0x1500).is_err());
+        assert!(parse(&img, u64::MAX - 1..u64::MAX, 0x1000, 0x1008, 0x1500).is_err());
     }
 }

@@ -85,7 +85,6 @@ impl Vm<'_> {
 
     fn crt_callback(&mut self, frame: u64, callback: u64, arg: u64) -> Result<u32> {
         self.image.code(callback)?;
-        self.clear_links(profile::Flush::Import);
         self.image.put64(frame, RETURN)?;
         self.image.put64(frame + 40, 0)?;
         let sp = self.cpu.gpr[4];
@@ -187,7 +186,6 @@ impl Vm<'_> {
         }
         let handled = self.crt_callback(frame, self.sys.math_handler, rec)?;
         if handled == 0 && kind != 4 {
-            self.clear_links(profile::Flush::Import);
             let p = self.image.writable(errno, 4)?;
             self.image.mem[p..p + 4]
                 .copy_from_slice(&(if kind == 1 { 33u32 } else { 34 }).to_le_bytes());

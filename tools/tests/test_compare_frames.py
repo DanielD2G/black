@@ -95,6 +95,7 @@ class CompareFrames(unittest.TestCase):
                  .replace("execute_cpu_us", "publish_cpu_us") for line in sample("1920x1080", "4231820")]
         lines[1] = "compat display11 buffers=2 slots=3 width=1920 height=1080 format=28"
         lines.insert(-2, "compat frame11 count=3 elapsed_us=2100 publish_us=10")
+        lines.append("compat display11 count=3 n=2 graphics_cpu_us=300 gpu_wait_us=0 dropped=1 us=[16667]")
         new = read(lines, (2, 3), 120)
         self.assertEqual(new.metrics["publish_cpu_ms_frame"], 0.2)
         self.assertEqual(new.metrics["audio_missing"], 4)

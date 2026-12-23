@@ -81,28 +81,38 @@ uint64_t entry(void) {
     sample.SampleCount=2;
     sample.NumQualityLevels=UINT_MAX;
     if(CHECK(dev,MULTISAMPLE_QUALITY_LEVELS,sample)!=S_OK||sample.NumQualityLevels)return 47;
-    D3D12_FEATURE_DATA_D3D12_OPTIONS1 opt={.WaveOps=1};
-    if(CHECK(dev,D3D12_OPTIONS1,opt)!=S_OK||opt.WaveOps||opt.Int64ShaderOps)return 21;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 opt={.WaveOps=-1, .Int64ShaderOps=-1};
+    if(CHECK(dev,D3D12_OPTIONS1,opt)!=S_OK || (UINT)opt.WaveOps>1 || (UINT)opt.Int64ShaderOps>1)return 21;
+    if(opt.WaveOps) {
+        if(opt.WaveLaneCountMin<4 || opt.WaveLaneCountMin>opt.WaveLaneCountMax ||
+           opt.WaveLaneCountMax>128 || opt.TotalLaneCount<opt.WaveLaneCountMax)return 48;
+    } else if(opt.WaveLaneCountMin||opt.WaveLaneCountMax||opt.TotalLaneCount)return 49;
     LUID luid=ID3D12Device_GetAdapterLuid(dev);
     if(luid.LowPart!=1 || luid.HighPart)return 30;
-    D3D12_FEATURE_DATA_SHADER_MODEL sm={D3D_SHADER_MODEL_6_0};
+    D3D12_FEATURE_DATA_SHADER_MODEL sm={(D3D_SHADER_MODEL)0x66};
+    if(CHECK(dev,SHADER_MODEL,sm)!=S_OK)return 22;
+    UINT highest=sm.HighestShaderModel;
 #ifdef EXPECT_EXPERIMENT
-    if(CHECK(dev,SHADER_MODEL,sm)!=S_OK || sm.HighestShaderModel!=D3D_SHADER_MODEL_6_0)return 22;
-    sm.HighestShaderModel=(D3D_SHADER_MODEL)0x66;
-    if(CHECK(dev,SHADER_MODEL,sm)!=S_OK || sm.HighestShaderModel!=0x66)return 28;
-    sm.HighestShaderModel=(D3D_SHADER_MODEL)0x67;
+    if(highest!=0x66)return 28;
+#else
+    if(opt.WaveOps ? (highest!=0x60 && highest!=0x65 && highest!=0x66) : highest!=0x51)return 28;
+    if(highest==0x66 && !opt.Int64ShaderOps)return 51;
 #endif
+    const UINT models[]={0x51,0x60,0x64,0x65,0x66};
+    for(UINT i=0;i<sizeof(models)/sizeof(*models);++i) {
+        sm.HighestShaderModel=(D3D_SHADER_MODEL)models[i];
+        if(CHECK(dev,SHADER_MODEL,sm)!=S_OK ||
+           (UINT)sm.HighestShaderModel!=(models[i]<highest?models[i]:highest))return 50;
+    }
+    sm.HighestShaderModel=(D3D_SHADER_MODEL)0x67;
     if(CHECK(dev,SHADER_MODEL,sm)!=E_INVALIDARG)return 29;
     if(ID3D12Device_CheckFeatureSupport(dev,D3D12_FEATURE_FORMAT_INFO,&fmt,1)!=E_INVALIDARG)return 23;
     if(ID3D12Device_CheckFeatureSupport(dev,D3D12_FEATURE_FORMAT_INFO,NULL,sizeof(info))!=E_INVALIDARG)return 24;
     D3D12_FEATURE_DATA_D3D12_OPTIONS caps = {0};
-#ifdef EXPECT_EXPERIMENT
     if(CHECK(dev,D3D12_OPTIONS,caps)!=S_OK || caps.ResourceHeapTier!=D3D12_RESOURCE_HEAP_TIER_1 ||
-       caps.ResourceBindingTier!=D3D12_RESOURCE_BINDING_TIER_1 || caps.DoublePrecisionFloatShaderOps ||
+       (caps.ResourceBindingTier!=D3D12_RESOURCE_BINDING_TIER_1 &&
+        caps.ResourceBindingTier!=D3D12_RESOURCE_BINDING_TIER_2) || caps.DoublePrecisionFloatShaderOps ||
        caps.MaxGPUVirtualAddressBitsPerResource!=26) return 26;
-#else
-    if(CHECK(dev,D3D12_OPTIONS,caps)!=E_INVALIDARG)return 27;
-#endif
     if(ID3D12Device_GetDeviceRemovedReason(dev)!=S_OK)return 28;
     if(ID3D12Device_Release(dev))return 25;
     return 42;

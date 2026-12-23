@@ -95,15 +95,8 @@ fn packed_sse_reads_check_last_fifteen_addresses_after_a_scalar_hit() {
         0x0f, 0x10, 0x0f, // movups xmm1,[rdi]
         0xc3,
     ]);
-    let start = 0x6700_0000_0000;
-    let offset = v.image.mem.len();
-    v.image.mem.resize(offset + 131072, 5);
-    v.image.windows.push(crate::pe::Window {
-        start,
-        size: 131072,
-        offset,
-        protection: 4,
-    });
+    let start = 0x6_0000_0000;
+    super::test_region(&mut v.image, start, 131072, 4, 5);
     for available in (1..=16).rev() {
         v.cpu.gpr[7] = start + 131072 - available;
         v.cpu.ymm[1] = [1, 2, 3, 4];
@@ -123,7 +116,7 @@ fn packed_sse_reads_check_last_fifteen_addresses_after_a_scalar_hit() {
 }
 
 #[test]
-fn scalar_hints_keep_main_priority_at_a_sparse_overlap() {
+fn scalar_reads_span_main_and_adjacent_committed_bytes() {
     for indexed in [false, true] {
         let ops = if indexed {
             &[
@@ -139,12 +132,6 @@ fn scalar_hints_keep_main_priority_at_a_sparse_overlap() {
         let edge = v.image.base + offset as u64;
         v.image.mem[offset - 16..].fill(11);
         v.image.mem.resize(offset + 65536, 22);
-        v.image.windows.push(crate::pe::Window {
-            start: edge & !65535,
-            size: 65536,
-            offset,
-            protection: 4,
-        });
         for available in 0..=4 {
             v.cpu.gpr[3] = 7;
             v.cpu.gpr[7] = edge - available - if indexed { 7 } else { 0 };
@@ -152,11 +139,11 @@ fn scalar_hints_keep_main_priority_at_a_sparse_overlap() {
             assert_eq!(v.cpu.gpr[1], 0x0b0b0b0b);
             assert_eq!(
                 v.cpu.ymm[2][0],
-                if available == 4 {
-                    0x0b0b0b0b
+                u32::from_le_bytes(std::array::from_fn(|j| if j < available as usize {
+                    11
                 } else {
-                    0x16161616
-                }
+                    22
+                })) as u64
             );
         }
     }
@@ -171,19 +158,11 @@ fn scalar_pointer_and_double_reads_use_all_eight_bytes() {
         0x0f, 0xb6, 0x17, // movzx edx,byte [rdi]
         0xc3,
     ]);
-    let start = 0x6700_0000_0000;
-    let offset = v.image.mem.len();
-    v.image.mem.resize(offset + 131072, 11);
-    v.image.mem.resize(offset + 196608, 22);
+    let start = 0x6_0000_0000;
+    super::test_region(&mut v.image, start, 131072, 2, 11);
+    let end = start + 131072;
     for available in 1..=8 {
-        v.cpu.gpr[7] = start + 131072 - available;
-        v.image.windows = vec![crate::pe::Window {
-            start,
-            size: 131072,
-            offset,
-            protection: 2,
-        }]
-        .into();
+        v.cpu.gpr[7] = end - available;
         v.cpu.ymm[2] = [1, 2, 3, 4];
         if available < 8 {
             assert!(v.run().unwrap_err().contains("memory access"));
@@ -194,27 +173,22 @@ fn scalar_pointer_and_double_reads_use_all_eight_bytes() {
             assert_eq!(v.cpu.ymm[2], [1, 2, 3, 4]);
             v.cpu.trap = 0;
         }
-        v.image.windows.push(crate::pe::Window {
-            start: start + 131072 - 4096,
-            size: 65536,
-            offset: offset + 131072,
-            protection: 4,
-        });
-        let word = if available == 8 {
-            0x0b0b0b0b0b0b0b0b
-        } else {
-            0x1616161616161616
-        };
+        v.image.protect_pages(end, end + 65536, 4);
+        let p = v.image.mem.offset(end);
+        v.image.mem[p..p + 65536].fill(22);
+        let word = u64::from_le_bytes(std::array::from_fn(|j| {
+            if j < available as usize { 11 } else { 22 }
+        }));
         assert_eq!(v.run(), Ok(0x0b0b));
         assert_eq!(v.cpu.gpr[1], word);
         assert_eq!(v.cpu.ymm[2], [word, 0, 3, 4]);
         assert_eq!(v.cpu.gpr[2], 11);
+        v.image.unmap_pages(end, 65536);
     }
 }
 
 #[test]
-fn scalar_read_hints_respect_partial_aliases_in_both_directions() {
-    use crate::pe::Window;
+fn scalar_reads_use_backing_bytes_across_shared_views() {
     let mut v = vm(&[
         0x0f, 0xb6, 0x47, 0xfc, // movzx eax,byte [rdi-4]
         0xf3, 0x0f, 0x10, 0x17, // movss xmm2,[rdi]
@@ -223,34 +197,20 @@ fn scalar_read_hints_respect_partial_aliases_in_both_directions() {
         0x0f, 0xb6, 0x57, 0xfc, // movzx edx,byte [rdi-4]
         0xc3,
     ]);
-    let start = 0x6700_0000_0000;
-    let offset = v.image.mem.len();
-    v.image.mem.resize(offset + 65536, 11);
-    v.image.mem.resize(offset + 3 * 65536, 22);
-    v.image.windows.extend([
-        Window {
-            start,
-            size: 4096,
-            offset,
-            protection: 2,
-        },
-        Window {
-            start,
-            size: 131072,
-            offset: offset + 65536,
-            protection: 4,
-        },
-    ]);
+    let start = 0x6_0000_0000;
+    let alias = start + 0x40000;
+    v.image
+        .test_shared_views(&[(start, 0, 131072, 2), (alias, 0, 131072, 4)]);
+    let offset = v.image.mem.offset(alias);
     for edge in [4096, 4097, 4098, 4112, 65536] {
-        v.image.windows[0].size = edge;
+        v.image.mem[offset..offset + edge as usize].fill(11);
+        v.image.mem[offset + edge as usize..offset + 131072].fill(22);
         for available in 1..=4 {
             v.cpu.gpr[7] = start + edge - available;
             v.cpu.ymm[2] = [1, 2, 3, 4];
-            let value = if available == 4 {
-                0x0b0b0b0b
-            } else {
-                0x16161616
-            };
+            let value = u32::from_le_bytes(std::array::from_fn(|j| {
+                if j < available as usize { 11 } else { 22 }
+            })) as u64;
             assert_eq!(v.run(), Ok(11));
             assert_eq!(v.cpu.ymm[2], [value, 0, 3, 4]);
             assert_eq!(
@@ -262,21 +222,14 @@ fn scalar_read_hints_respect_partial_aliases_in_both_directions() {
 }
 
 #[test]
-fn scalar_read_hints_keep_faulting_sse_load_precise() {
+fn scalar_reads_keep_faulting_sse_load_precise() {
     let mut v = vm(&[
         0x8b, 0x44, 0x1f, 0xfc, // mov eax,[rdi+rbx-4]
         0xf3, 0x0f, 0x59, 0x14, 0x1f, // mulss xmm2,[rdi+rbx]
         0xc3,
     ]);
-    let start = 0x6700_0000_0000;
-    let offset = v.image.mem.len();
-    v.image.mem.resize(offset + 4096 + 4, 5);
-    v.image.windows.push(crate::pe::Window {
-        start,
-        size: 4096,
-        offset,
-        protection: 2,
-    });
+    let start = super::TEST_PAGE;
+    super::test_region(&mut v.image, start, 4096, 2, 5);
     for available in 0..=3 {
         v.cpu.gpr[7] = start;
         v.cpu.gpr[3] = 4096 - available;
@@ -294,9 +247,9 @@ fn scalar_read_hints_keep_faulting_sse_load_precise() {
 }
 
 #[test]
-fn byte_read_hints_preserve_first_alias_across_edges_and_reentry() {
-    use crate::pe::Window;
-    let base = 0x6600_0000_0000;
+fn byte_reads_observe_shared_alias_writes_across_edges_and_reentry() {
+    let base = 0x6_0000_0000;
+    let alias = base + 0x40000;
     for edge in [1u64, 16, 4096, 65536] {
         for indexed in [true, false] {
             let ops = if indexed {
@@ -305,51 +258,29 @@ fn byte_read_hints_preserve_first_alias_across_edges_and_reentry() {
                 &[0x0f, 0xb6, 7, 0x0f, 0xb6, 0x4f, 1, 0xc3][..]
             };
             let mut v = vm(ops);
-            let offset = v.image.mem.len();
-            v.image.mem.resize(offset + 3 * 65536, 0);
-            v.image.windows.extend([
-                Window {
-                    start: base + edge,
-                    size: 65536,
-                    offset: offset + 2 * 65536,
-                    protection: 2,
-                },
-                Window {
-                    start: base,
-                    size: 2 * 65536,
-                    offset,
-                    protection: 4,
-                },
-            ]);
+            v.image
+                .test_shared_views(&[(base, 0, 131072, 2), (alias, 0, 131072, 4)]);
+            let offset = v.image.mem.offset(alias);
             v.image.mem[offset + edge as usize - 1] = 3;
-            v.image.mem[offset + edge as usize] = 4;
-            v.image.mem[offset + 2 * 65536] = 5;
             let addr = base + edge - 1;
             for expected in [5, 4] {
+                v.image.mem[offset + edge as usize] = expected as u8;
                 v.cpu.gpr[3] = 123;
                 v.cpu.gpr[7] = if indexed { addr - 123 } else { addr };
                 assert_eq!(v.run(), Ok(3));
                 assert_eq!(v.cpu.gpr[1], expected);
-                v.image.windows.swap(0, 1);
             }
         }
     }
 }
 
 #[test]
-fn byte_read_hints_check_full_addresses_after_a_hash_collision() {
+fn byte_reads_distinguish_addresses_with_equal_low_dwords() {
     let mut v = vm(&[0x0f, 0xb6, 7, 0x0f, 0xb6, 0x0e, 0xc3]);
-    let first = 0x6600_0000_0000;
-    let second = first + (1 << 38);
+    let first = super::TEST_PAGE;
+    let second = first + (1 << 32);
     for (start, byte) in [(first, 11), (second, 23)] {
-        let offset = v.image.mem.len();
-        v.image.mem.resize(offset + 4096, byte);
-        v.image.windows.push(crate::pe::Window {
-            start,
-            size: 4096,
-            offset,
-            protection: 2,
-        });
+        super::test_region(&mut v.image, start, 4096, 2, byte);
     }
     v.cpu.gpr[7] = first;
     v.cpu.gpr[6] = second;
@@ -358,43 +289,29 @@ fn byte_read_hints_check_full_addresses_after_a_hash_collision() {
 }
 
 #[test]
-fn byte_read_hints_reload_values_and_respect_unmapping() {
+fn byte_reads_reload_values_and_respect_unmapping() {
     let mut v = vm(&[
         0x0f, 0xb6, 7, // movzx eax,byte ptr [rdi]
         0xc6, 7, 11, // mov byte ptr [rdi],11
         0x0f, 0xb6, 0x0f, // movzx ecx,byte ptr [rdi]
         0xc3,
     ]);
-    let offset = v.image.mem.len();
-    let start = 0x6700_0000_0000;
-    v.image.mem.resize(offset + 4096, 7);
-    v.image.windows.push(crate::pe::Window {
-        start,
-        size: 4096,
-        offset,
-        protection: 4,
-    });
+    let start = super::TEST_PAGE;
+    super::test_region(&mut v.image, start, 4096, 4, 7);
     v.cpu.gpr[7] = start + 127;
     assert_eq!(v.run(), Ok(7));
     assert_eq!(v.cpu.gpr[1], 11);
-    v.image.windows[0].protection = 1;
+    v.image.unmap_pages(start, 4096);
     assert!(v.run().unwrap_err().contains("memory access"));
     assert_eq!((v.cpu.fault, v.cpu.completed), (start + 127, 0));
 }
 
 #[test]
-fn byte_read_hints_do_not_cross_sparse_ends_or_change_flags_on_fault() {
+fn byte_reads_do_not_cross_sparse_ends_or_change_flags_on_fault() {
     for size in [4096u64, 4097, 65536] {
         let mut v = vm(&[0x0f, 0xb6, 7, 0x0f, 0xb6, 0x4f, 1, 0xc3]);
-        let offset = v.image.mem.len();
-        let start = 0x6800_0000_0000;
-        v.image.mem.resize(offset + size as usize + 1, 77);
-        v.image.windows.push(crate::pe::Window {
-            start,
-            size,
-            offset,
-            protection: 2,
-        });
+        let start = 0x6_0000_0000 - size;
+        super::test_region(&mut v.image, start, size, 2, 77);
         v.cpu.gpr[7] = start + size - 1;
         v.cpu.set_flags(0x8d5);
         assert!(v.run().unwrap_err().contains("memory access"));
@@ -738,7 +655,8 @@ fn shift_aliases_cover_register_memory_and_implicit_counts() {
 fn memory_shift_checks_write_access_before_committing_flags() {
     for count in [1, 32] {
         let mut v = vm(&[0xb1, count, 0xd3, 0x23, 0xc3]);
-        let target = v.image.base + 0x80;
+        let target = super::TEST_PAGE;
+        super::test_region(&mut v.image, target, 4096, 2, 0x5a);
         let before = v.image.read64(target).unwrap();
         v.cpu.gpr[3] = target;
         v.cpu.set_flags(0x8d5);
@@ -976,10 +894,11 @@ fn memory_alu_matches_register_result_and_status_at_all_widths() {
 
 #[test]
 fn memory_alu_checks_both_pages_before_committing_flags() {
-    for (start, page) in [(0x100, 0), (0x1ffd, 2)] {
+    for (start, page) in [(0x20100, 32), (0x2fffd, 48)] {
         let mut v = vm(&[0x90, 0x48, 0x83, 0x13, 2, 0xc3]); // adc qword ptr [rbx],2
         let target = v.image.base + start;
-        v.image.permissions[page] = 2;
+        let ro = v.image.base + page * 4096;
+        v.image.protect_pages(ro, ro + 65536, 2);
         v.image.readonly_end = v.image.gs + 4096;
         let before = v.image.read64(target).unwrap();
         v.cpu.gpr[3] = target;
@@ -995,52 +914,26 @@ fn memory_alu_checks_both_pages_before_committing_flags() {
 }
 
 #[test]
-fn memory_alu_rechecks_sparse_aliases_and_preserves_the_first_writable_view() {
-    use crate::pe::Window;
+fn memory_alu_rechecks_protection_after_writes_through_a_shared_view() {
     let mut v = vm(&[0x08, 0x64, 0xb3, 0xf8, 0xc3]); // or byte ptr [rbx+rsi*4-8],ah
-    let offset = v.image.mem.len();
-    v.image.mem.resize(offset + 8192, 0);
-    let start = 0x6900_0000_0000;
-    let data = Window {
-        start,
-        size: 4096,
-        offset,
-        protection: 4,
-    };
-    let other = Window {
-        offset: offset + 4096,
-        ..data
-    };
-    let collision = Window {
-        start: start + 8192,
-        protection: 2,
-        ..other
-    };
+    let start = 0x6_0000_0000;
+    let alias = start + 65536;
+    v.image
+        .test_shared_views(&[(start, 0, 65536, 4), (alias, 0, 65536, 2)]);
+    let offset = v.image.mem.offset(alias);
     v.cpu.gpr[0] = 0x5400;
     v.cpu.gpr[6] = 2;
     v.cpu.gpr[3] = start;
-    v.image.windows.extend([collision, data, other]);
     v.run().unwrap();
-    assert_eq!((v.image.mem[offset], v.image.mem[offset + 4096]), (0x54, 0));
+    assert_eq!(v.image.mem[offset], 0x54);
     for protection in [1, 2, 0x20] {
-        for first in [true, false] {
-            let blocked = Window {
-                protection,
-                ..other
-            };
-            v.image.windows = if first {
-                vec![collision, blocked, data]
-            } else {
-                vec![collision, data, blocked]
-            }
-            .into();
-            v.cpu.gpr[0] = 0xab00;
-            v.cpu.set_flags(0x8d5);
-            assert!(v.run().is_err());
-            assert_eq!((v.ip, v.cpu.fault), (v.image.entry, start));
-            assert_eq!(v.cpu.flags(), 0xad7);
-            assert_eq!((v.image.mem[offset], v.image.mem[offset + 4096]), (0x54, 0));
-        }
+        v.image.protect_pages(start, start + 65536, protection);
+        v.cpu.gpr[0] = 0xab00;
+        v.cpu.set_flags(0x8d5);
+        assert!(v.run().is_err());
+        assert_eq!((v.ip, v.cpu.fault), (v.image.entry, start));
+        assert_eq!(v.cpu.flags(), 0xad7);
+        assert_eq!(v.image.mem[offset], 0x54);
     }
 }
 
@@ -1112,16 +1005,9 @@ fn indexed_sse_reads_alternate_views_without_crossing_their_end() {
         bytes.extend_from_slice(prefix);
         bytes.extend_from_slice(&[0x0f, 0x10, 0x14, 0x1f, 0xf3, 0x0f, 0x10, 0x1c, 0x1e, 0xc3]);
         let mut v = vm(&bytes);
-        let start = 0x6700_0000_0000;
-        let offset = v.image.mem.len();
+        let start = super::TEST_PAGE;
         for (i, value) in [0x11, 0x22].into_iter().enumerate() {
-            v.image.windows.push(crate::pe::Window {
-                start: start + i as u64 * 65536,
-                size: 4096,
-                offset: offset + i * 4096,
-                protection: 2,
-            });
-            v.image.mem.resize(offset + (i + 1) * 4096, value);
+            super::test_region(&mut v.image, start + i as u64 * 65536, 4096, 2, value);
         }
         for available in (1..=17).rev() {
             v.cpu.gpr[7] = start;
@@ -1162,16 +1048,9 @@ fn alternating_indexed_integer_reads_use_exact_width_and_fault_ip() {
             let mut v = vm(&[
                 0x8b, 7, 0x8b, 0x0c, 0x1e, rex, op, 0x04, 0x1f, 0x8b, 0x14, 0x1e, 0xc3,
             ]);
-            let start = 0x6700_0000_0000;
-            let offset = v.image.mem.len();
+            let start = super::TEST_PAGE;
             for (i, value) in [0x11, 0x22].into_iter().enumerate() {
-                v.image.windows.push(crate::pe::Window {
-                    start: start + i as u64 * 65536,
-                    size: 4096,
-                    offset: offset + i * 4096,
-                    protection: 2,
-                });
-                v.image.mem.resize(offset + (i + 1) * 4096, value);
+                super::test_region(&mut v.image, start + i as u64 * 65536, 4096, 2, value);
             }
             for available in [17, 16, 15, width, width - 1] {
                 v.cpu.gpr[7] = start;
@@ -1201,39 +1080,30 @@ fn alternating_indexed_integer_reads_use_exact_width_and_fault_ip() {
 }
 
 #[test]
-fn pointer_reads_leave_the_secondary_range_to_indexed_operands() {
-    use iced_x86::{Decoder, DecoderOptions};
-    let pointer = &[0x48, 0x8b, 0x0e][..]; // mov rcx,[rsi]
-    let direct = &[0xf3, 0x0f, 0x10, 0x01][..]; // movss xmm0,[rcx]
-    let other = &[0xf3, 0x0f, 0x59, 0x46, 8][..]; // mulss xmm0,[rsi+8]
-    let indexed = &[0xf3, 0x0f, 0x59, 0x04, 0x9f][..]; // mulss xmm0,[rdi+rbx*4]
-    let reads = |parts: &[&[u8]]| {
-        let bytes = parts.concat();
-        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::NONE);
-        let mut hints = super::PointerReads::default();
-        let mut selected = Vec::new();
-        for (n, part) in parts.iter().enumerate() {
-            let i = decoder.decode();
-            let end = decoder.position();
-            assert_eq!(i.len(), part.len());
-            if hints.secondary(&i, &mut decoder, n as u64) {
-                selected.push(n);
-            }
-            assert_eq!((decoder.position(), decoder.ip()), (end, i.next_ip()));
-        }
-        selected
-    };
-    assert_eq!(reads(&[pointer, direct, other, direct]), [1, 3]);
-    assert_eq!(reads(&[pointer, direct, &[0x75, 0], indexed]), [1]);
-    assert!(reads(&[direct, other]).is_empty());
-    assert!(reads(&[pointer, direct, indexed]).is_empty());
-    assert!(reads(&[indexed, pointer, direct]).is_empty());
-    assert!(reads(&[&[0x8b, 0x0e], direct]).is_empty());
+fn direct_reads_record_absolute_word_and_guest_progress() {
+    let bytes = [
+        0x48, 0x8b, 0x0e, 0xf3, 0x0f, 0x10, 0x01, 0xf3, 0x0f, 0x59, 0x04, 0x9f,
+    ];
+    let mut e = super::Emit::default();
+    e.words.resize(17, 0);
+    for i in iced_x86::Decoder::with_ip(64, &bytes, 0x1000, 0) {
+        e.ip = i.ip();
+        e.instruction(&i, &[]).unwrap();
+        e.count += 1;
+    }
+    assert_eq!(e.faults.len(), 3);
+    for (j, fault) in e.faults.iter().enumerate() {
+        assert_eq!(
+            (fault.ip, fault.completed),
+            ([0x1000, 0x1003, 0x1007][j], j as u64)
+        );
+        assert!(fault.word >= 17);
+        assert_eq!(e.words[fault.word] & 0x001f03e0, 12 << 16 | 27 << 5);
+    }
 }
 
 #[test]
 fn indirect_scalar_fault_commits_the_pointer_and_previous_lane() {
-    use crate::pe::Window;
     for (prefix, width) in [(0xf3, 4), (0xf2, 8)] {
         let mut v = vm(&[
             0x48, 0x8b, 0x0e, // mov rcx,[rsi]
@@ -1243,15 +1113,8 @@ fn indirect_scalar_fault_commits_the_pointer_and_previous_lane() {
             prefix, 0x0f, 0x59, 0x00, // muls[sd] xmm0,[rax]
             0xc3,
         ]);
-        let start = 0x6700_0000_0007u64;
-        let offset = v.image.mem.len();
-        v.image.mem.resize(offset + 8192, 0);
-        v.image.windows.push(Window {
-            start,
-            size: 4096,
-            offset,
-            protection: 2,
-        });
+        let start = super::TEST_PAGE;
+        let offset = super::test_region(&mut v.image, start, 4096, 2, 0);
         let bits = |x: f64| {
             if width == 4 {
                 u64::from((x as f32).to_bits())
@@ -1267,7 +1130,10 @@ fn indirect_scalar_fault_commits_the_pointer_and_previous_lane() {
         for available in 0..=width {
             let addr = start + 4096 - available;
             let pos = offset + 4096 - available as usize;
-            v.image.mem[pos..pos + 8].copy_from_slice(&bits(3.).to_le_bytes());
+            let n = available as usize;
+            if n != 0 {
+                v.image.mem[pos..pos + n].copy_from_slice(&bits(3.).to_le_bytes()[..n]);
+            }
             v.image.mem[fields + 8..fields + 16].copy_from_slice(&addr.to_le_bytes());
             v.cpu.gpr[6] = ptr;
             v.cpu.ymm[0] = [bits(1.) | high, 7, 8, 9];
@@ -1304,15 +1170,8 @@ fn pop_return_commits_only_the_readable_stack_prefix() {
                     let mut v = vm(&code);
                     v.split_stores = split;
                     let end = if sparse {
-                        let start = 0x6700_0000_0000;
-                        let offset = v.image.mem.len();
-                        v.image.mem.resize(offset + 4096, 0);
-                        v.image.windows.push(crate::pe::Window {
-                            start,
-                            size: 4096,
-                            offset,
-                            protection: 4,
-                        });
+                        let start = super::TEST_PAGE;
+                        super::test_region(&mut v.image, start, 4096, 4, 0);
                         start + 4096
                     } else {
                         v.image.base + v.image.main_len as u64
@@ -1370,20 +1229,13 @@ fn pop_rsp_redirects_the_return_stack_even_after_two_pops() {
 }
 
 #[test]
-fn pop_return_resolves_each_stack_slot_across_overlapping_views() {
+fn pop_return_resolves_each_stack_slot_across_adjacent_views() {
     for split in [false, true] {
         let mut v = vm(&[0x48, 0x89, 0xf4, 0x58, 0x59, 0x5a, 0xc3]);
         v.split_stores = split;
-        let base = 0x6700_0000_0000;
-        for start in [base, base + 4096] {
-            let offset = v.image.mem.len();
-            v.image.mem.resize(offset + 8192, 0);
-            v.image.windows.push(crate::pe::Window {
-                start,
-                size: 8192,
-                offset,
-                protection: 4,
-            });
+        let base = super::TEST_PAGE - 4096;
+        for start in [base, base + 8192] {
+            super::test_region(&mut v.image, start, 8192, 4, 0);
         }
         let stack = base + 8192 - 16;
         v.cpu.gpr[6] = stack;

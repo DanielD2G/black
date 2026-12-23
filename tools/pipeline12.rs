@@ -1,3 +1,6 @@
+#[cfg(black_mac_vulkan)]
+use super::super::state;
+#[cfg(not(black_mac_vulkan))]
 #[allow(dead_code)]
 #[path = "../src/win/d3d12/pipeline/state.rs"]
 mod state;
@@ -6,12 +9,12 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead};
 
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct Record {
-    fixed: State,
-    colors: Vec<(u32, [u32; 10])>,
+pub struct Record {
+    pub fixed: State,
+    pub colors: Vec<(u32, [u32; 10])>,
 }
 
-fn parse(text: &str) -> Result<Option<Record>, String> {
+pub fn parse(text: &str) -> Result<Option<Record>, String> {
     let text = text.trim();
     let (raw, len, mrt) = if let Some(raw) = text.strip_prefix("compat pso12-v4 ") {
         (raw, 45, true)
@@ -66,6 +69,31 @@ fn parse(text: &str) -> Result<Option<Record>, String> {
     }))
 }
 
+impl Record {
+    pub fn missing(&self) -> Option<&'static str> {
+        if self.fixed.0[41..43] == [u32::MAX; 2] {
+            Some("depth state (write mask and comparison unavailable)")
+        } else if self.fixed.0[31] != 0 && self.fixed.0[43] == 0 {
+            Some("stencil state (operations and masks unavailable)")
+        } else if (2..=8).contains(&self.fixed.0[34]) && self.colors.is_empty() {
+            Some("MRT state (secondary formats and blend unavailable)")
+        } else {
+            None
+        }
+    }
+
+    pub fn corroborates(&self, older: &Record) -> bool {
+        let len = if older.fixed.0[41..43] == [u32::MAX; 2] {
+            41
+        } else if older.fixed.0[31] != 0 && older.fixed.0[43] == 0 {
+            43
+        } else {
+            45
+        };
+        self.missing().is_none() && self.fixed.0[..len] == older.fixed.0[..len]
+    }
+}
+
 fn main() -> Result<std::process::ExitCode, String> {
     let mut unique = BTreeMap::<Record, Vec<usize>>::new();
     for (n, line) in io::stdin().lock().lines().enumerate() {
@@ -86,14 +114,21 @@ fn main() -> Result<std::process::ExitCode, String> {
         }
         let state = record.fixed;
         print!("state={} repeats={repeats} ", index + 1);
-        if state.0[41..43] == [u32::MAX; 2] {
-            println!("incomplete depth state (write mask and comparison unavailable)");
-            failures += 1;
-            continue;
-        }
-        if state.0[31] != 0 && state.0[43] == 0 {
-            println!("incomplete stencil state (operations and masks unavailable)");
-            failures += 1;
+        if let Some(reason) = record.missing() {
+            // Old traces cannot identify one particular completion. Only report
+            // coverage when every matching full capture passed independently.
+            let mut matching = unique
+                .keys()
+                .filter(|other| other.corroborates(record))
+                .peekable();
+            if matching.peek().is_some()
+                && matching.all(|r| r.fixed.validate_colors(&r.colors).is_ok())
+            {
+                println!("accepted captured variants of incomplete {reason}");
+            } else {
+                println!("incomplete {reason}");
+                failures += 1;
+            }
             continue;
         }
         match state
@@ -193,6 +228,12 @@ fn mrt_replay_distinguishes_the_last_slot_and_missing_legacy_fields() {
     let old = parse(&legacy.replace("v4", "v3")).unwrap().unwrap();
     assert_eq!(old.fixed, full.fixed);
     assert!(old.colors.is_empty());
+    assert!(old.missing().is_some());
+    assert!(full.corroborates(&old));
+    assert!(!old.corroborates(&full));
+    let mut different = parse(&text).unwrap().unwrap();
+    different.fixed.0[34] -= 1;
+    assert!(!different.corroborates(&old));
     let mut unique = std::collections::BTreeSet::from([old, full]);
     for p in [444, 416, 608] {
         desc[p] += 1;

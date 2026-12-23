@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 pub(in crate::win::d3d11) struct Client {
     link: Link,
+    #[cfg(black_mac_vulkan)]
+    profile: Option<Box<profile::Profile>>,
     batch: Vec<u8>,
     sequence: u32,
     draws: usize,
@@ -80,6 +82,8 @@ impl Client {
         append(&mut batch, [BATCH, 1]);
         let client = Box::new(Self {
             link,
+            #[cfg(black_mac_vulkan)]
+            profile: profile::Profile::open(),
             batch,
             sequence: 1,
             draws: 0,
@@ -107,11 +111,24 @@ impl Client {
         Ok((client, pad))
     }
 
+    fn send(&mut self, payload: Option<&[u8]>) -> Result<()> {
+        let bytes = payload.unwrap_or(&self.batch);
+        #[cfg(black_mac_vulkan)]
+        let start = self.profile.as_ref().map(|_| Instant::now());
+        self.link
+            .send(bytes)
+            .map_err(|e| format!("display send: {e}"))?;
+        #[cfg(black_mac_vulkan)]
+        if let (Some(p), Some(start)) = (&mut self.profile, start) {
+            p.send += start.elapsed();
+            p.bytes += bytes.len();
+        }
+        Ok(())
+    }
+
     fn send_batch(&mut self, tag: u32) -> Result<()> {
         put(&mut self.batch, 0, tag);
-        self.link
-            .send(&self.batch)
-            .map_err(|e| format!("display send: {e}"))?;
+        self.send(None)?;
         self.last_dispatch = 0;
         self.batch.truncate(8);
         put(&mut self.batch, 0, BATCH);
@@ -123,6 +140,17 @@ impl Client {
         args: &[u32],
         payload: &[u8],
     ) -> Result<()> {
+        #[cfg(black_mac_vulkan)]
+        let start = self.profile.as_ref().map(|p| (Instant::now(), p.send));
+        let result = self.encode(op, args, payload);
+        #[cfg(black_mac_vulkan)]
+        if let (Some(p), Some((start, sent))) = (&mut self.profile, start) {
+            p.encode += start.elapsed().saturating_sub(p.send - sent);
+        }
+        result
+    }
+
+    fn encode(&mut self, op: u32, args: &[u32], payload: &[u8]) -> Result<()> {
         if args.len() > MAX_ARGS || payload.len() > MAX_PAYLOAD {
             return Err("D3D11 display command exceeds limits".into());
         }
@@ -137,7 +165,7 @@ impl Client {
                 words(&mut self.batch, args);
                 self.send_batch(LARGE)?;
                 for chunk in payload.chunks(MAX) {
-                    self.link.send(chunk).map_err(|e| e.to_string())?;
+                    self.send(Some(chunk))?;
                 }
                 return Ok(());
             }
@@ -417,7 +445,7 @@ impl Client {
     }
     fn timed_frame(
         &mut self,
-        queries: &mut super::super::query::Queries,
+        mut cache: impl FnMut(u64, u32, [u64; 2]) -> Result<()>,
     ) -> Result<Option<BlackPad>> {
         let count = self.frame_queries.len();
         if self.batch.len() + 4 * (count + 1) > MAX {
@@ -429,7 +457,13 @@ impl Client {
         append(&mut self.batch, [count as u32]);
         self.send_batch(TIMED_FRAME)?;
         let mut reply = [0; 24 + FRAME_QUERIES * 16];
+        #[cfg(black_mac_vulkan)]
+        let start = self.profile.as_ref().map(|_| Instant::now());
         let n = self.link.recv(&mut reply).map_err(|e| e.to_string())?;
+        #[cfg(black_mac_vulkan)]
+        if let (Some(p), Some(start)) = (&mut self.profile, start) {
+            p.wait += start.elapsed();
+        }
         if n != 24 + 16 * count {
             return Err("invalid timed frame response".into());
         }
@@ -443,7 +477,7 @@ impl Client {
                 u64::from_le_bytes(data[..8].try_into().unwrap()),
                 u64::from_le_bytes(data[8..].try_into().unwrap()),
             ];
-            queries.cache(ptr, id, ticks)?;
+            cache(ptr, id, ticks)?;
         }
         self.prefetched += count as u64;
         Ok(pad)
@@ -451,14 +485,26 @@ impl Client {
 
     pub(in crate::win::d3d11) fn present(
         &mut self,
-        queries: &mut super::super::query::Queries,
+        cache: impl FnMut(u64, u32, [u64; 2]) -> Result<()>,
     ) -> Result<Option<BlackPad>> {
         let pad = if self.frame_queries.is_empty() {
             self.send_batch(FRAME)?;
-            read_ack(&mut self.link, self.sequence)?
+            #[cfg(black_mac_vulkan)]
+            let start = self.profile.as_ref().map(|_| Instant::now());
+            let pad = read_ack(&mut self.link, self.sequence)?;
+            #[cfg(black_mac_vulkan)]
+            if let (Some(p), Some(start)) = (&mut self.profile, start) {
+                p.wait += start.elapsed();
+            }
+            pad
         } else {
-            self.timed_frame(queries)?
+            self.timed_frame(cache)?
         };
+        #[cfg(black_mac_vulkan)]
+        if let Some(p) = &mut self.profile {
+            p.draws += self.draws;
+            p.frame();
+        }
         self.sequence = self.sequence.checked_add(1).ok_or("display sequence")?;
         put(&mut self.batch, 4, self.sequence);
         self.draws = 0;
@@ -467,6 +513,10 @@ impl Client {
     }
     pub(in crate::win::d3d11) fn finish(&mut self) -> Result<String> {
         let n = self.sequence - 1;
+        #[cfg(black_mac_vulkan)]
+        if let Some(p) = &self.profile {
+            p.report("guest", n);
+        }
         let fps = match self.first {
             Some(first) => f64::from(n - 1) / first.elapsed().as_secs_f64(),
             None if self.reads > 0 || self.ready > 0 => 0.,

@@ -1,4 +1,13 @@
+mod arguments;
+mod creation;
 mod layout;
+mod library;
+mod pages;
+mod pipelines;
+pub(in crate::win) use creation::Drafts;
+pub(super) use creation::Kit;
+pub(super) use pages::{Copies, Seen};
+pub(super) use pipelines::PsoTable;
 mod sampling;
 use super::*;
 use layout::{Layout, Parameter};
@@ -6,8 +15,40 @@ use layout::{Layout, Parameter};
 pub(super) use sampling::buffer_uav::StoragePlan;
 #[cfg(all(feature = "lab", feature = "apk"))]
 pub(super) use sampling::sampler as validate_sampler;
+pub(super) use sampling::spirv::Resource as SpirvResource;
 pub(super) use sampling::{ClearView, RawView, Sample, SamplingPlan, Tables};
-use std::{collections::HashMap, rc::Rc};
+use crate::hash::Numbers;
+use std::{
+    collections::HashMap,
+    hash::{BuildHasherDefault, Hasher},
+    sync::{
+        Arc, PoisonError, RwLock,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
+};
+
+// Every bound descriptor looks its heap up by guest address. The keys come
+// from Black's own allocator, so they need no defense against collisions.
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl Hasher for AddressHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(byte.into());
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        // The table reads both ends of the hash. Fold the mixed high half down.
+        let mixed = (self.0 ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = mixed ^ mixed >> 32;
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 
 const ARG: u64 = 0x80070057;
 const POINTER: u64 = 0x80004003;
@@ -18,10 +59,20 @@ const CHILD: u128 = 0x57a39eca642bf59d4140a00c905db94b;
 const PAGEABLE: u128 = 0xd6f062ce08f0da864835126863ee58fb;
 const SIGNATURE: u128 = 0x149242a146a9e58b4ee872dfc54a6b66;
 const PIPELINE: u128 = 0x45246248e9ac28a84c6ff624765a30f3;
+const LIBRARY: u128 = 0x4f41f79ffb53ccb446af9201c64226a8;
+const LIBRARY1: u128 = 0xc31d96867fc382bd4e5e256880eabf42;
 const BLOB: u128 = 0x02013a9c980d58ac40e251958ba5fb08;
 use crate::win::DESCRIPTOR_BYTES12 as STRIDE;
 const STORAGE: usize = 128 << 20;
+/// Descriptors in the largest heap of views that shaders could index so far.
+pub(super) static LARGEST_HEAP: AtomicU32 = AtomicU32::new(0);
+/// The shader component mapping that keeps every component in place.
+pub(super) const IDENTITY: u32 = 0x1688;
 const GPU: u64 = 1 << 62;
+
+pub(super) fn check_sampler(data: &[u32; 13]) -> Result<()> {
+    layout::sampler(data, 11)
+}
 
 fn iid(img: &Image, ptr: u64) -> Result<u128> {
     let start = img.offset(ptr, 16)?;
@@ -50,19 +101,25 @@ impl ShaderHeap {
 
 enum Contents {
     Blob { base: u64, len: usize },
-    Signature(Rc<Layout>),
-    Pipeline(pipeline::Pso),
+    Signature(Arc<Layout>),
+    Pipeline((pipeline::Pso, library::Key)),
+    Library(library::Archive),
     Descriptors(ShaderHeap),
 }
 use Contents::*;
 
 impl Contents {
+    fn is_pipeline(id: u128) -> bool {
+        matches!(id, OBJECT | CHILD | PAGEABLE | PIPELINE | UNKNOWN)
+    }
+
     fn supports(&self, id: u128) -> bool {
         if id == UNKNOWN {
             return true;
         }
         match self {
             Blob { .. } => id == BLOB,
+            Library(_) => matches!(id, OBJECT | CHILD | LIBRARY | LIBRARY1),
             Pipeline(_) => matches!(id, OBJECT | CHILD | PAGEABLE | PIPELINE),
             Signature(_) => matches!(id, OBJECT | CHILD | SIGNATURE),
             Descriptors(_) => matches!(id, OBJECT | CHILD | PAGEABLE) || id == Heap.iid(),
@@ -73,7 +130,6 @@ impl Contents {
 struct Item {
     refs: u32,
     contents: Contents,
-    name: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -83,8 +139,8 @@ struct HeapKey {
 }
 
 struct Bound {
-    samples: std::cell::RefCell<Option<Rc<Tables>>>,
-    layout: Rc<Layout>,
+    samples: sampling::TableCache,
+    layout: Arc<Layout>,
     constants: [u32; 64],
     values: [u64; 64],
 }
@@ -94,18 +150,90 @@ pub(super) struct Bindings {
     heaps: [HeapKey; 2],
     bound: [Option<Box<Bound>>; 2],
 }
+/// What threads without the device need of the objects here.
+#[derive(Default)]
+pub(super) struct Shared {
+    heaps: RwLock<Numbers<u64, ShaderHeap>>,
+    layouts: RwLock<Numbers<u64, Arc<Layout>>>,
+    pipelines: RwLock<Numbers<u64, pipeline::Pso>>,
+}
+
+impl Shared {
+    fn find<T: Clone>(map: &RwLock<Numbers<u64, T>>, ptr: u64) -> Option<T> {
+        let map = map.read().unwrap_or_else(PoisonError::into_inner);
+        map.get(&ptr).cloned()
+    }
+
+    fn add(&self, ptr: u64, contents: &Contents) {
+        fn insert<T>(map: &RwLock<Numbers<u64, T>>, ptr: u64, value: T) {
+            let mut map = map.write().unwrap_or_else(PoisonError::into_inner);
+            map.insert(ptr, value);
+        }
+        match contents {
+            Descriptors(heap) => insert(&self.heaps, ptr, *heap),
+            Signature(layout) => insert(&self.layouts, ptr, Arc::clone(layout)),
+            Pipeline((pso, _)) => insert(&self.pipelines, ptr, pso.clone()),
+            Blob { .. } | Library(_) => {}
+        }
+    }
+
+    fn remove(&self, ptr: u64, contents: &Contents) {
+        fn remove<T>(map: &RwLock<Numbers<u64, T>>, ptr: u64) {
+            let mut map = map.write().unwrap_or_else(PoisonError::into_inner);
+            map.remove(&ptr);
+        }
+        match contents {
+            Descriptors(_) => remove(&self.heaps, ptr),
+            Signature(_) => remove(&self.layouts, ptr),
+            Pipeline(_) => remove(&self.pipelines, ptr),
+            Blob { .. } | Library(_) => {}
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Roots {
+    // Set where the objects themselves are out of reach.
+    pub(super) index: Option<Arc<convert::Converter>>,
+    pub(super) pipelines: Arc<PsoTable>,
     serial: u64,
-    objects: HashMap<u64, Item>,
+    objects: HashMap<u64, Item, BuildHasherDefault<AddressHasher>>,
     ranges: BTreeMap<u64, ShaderHeap>,
-    vtables: [u64; 4],
+    written: BTreeMap<u64, Arc<pages::Written>>,
+    copies: std::sync::OnceLock<Arc<Copies>>,
+    vtables: [u64; 5],
     heaps: [HeapKey; 2],
     bound: [Option<Box<Bound>>; 2],
     pub(super) bytes: usize,
 }
 
-pub(super) struct InputSignature(Rc<Layout>);
+#[derive(Clone)]
+pub(super) struct InputSignature(Arc<Layout>);
+
+/// The root signature that a pipeline names, if there is such an object.
+#[derive(Clone, Default)]
+pub(super) struct Named(Option<Arc<Layout>>);
+
+impl Named {
+    pub(super) fn graphics(&self, has_layout: bool) -> Result<InputSignature> {
+        match &self.0 {
+            Some(layout) if layout.words[5] & 0x80 == 0 => {
+                if has_layout && layout.words[5] & 1 == 0 {
+                    return Err("D3D12 input layout requires IA enabled".into());
+                }
+                Ok(InputSignature(Arc::clone(layout)))
+            }
+            _ => Err("D3D12 graphics requires a global root signature".into()),
+        }
+    }
+
+    pub(super) fn compute(&self) -> Result<InputSignature> {
+        match &self.0 {
+            Some(layout) if layout.words[5] & 0x80 == 0 => Ok(InputSignature(Arc::clone(layout))),
+            _ => Err("D3D12 compute requires a global root signature".into()),
+        }
+    }
+}
 
 #[test]
 fn graphics_requires_ia_flag_only_for_nonempty_input_layouts() {
@@ -116,12 +244,11 @@ fn graphics_requires_ia_flag_only_for_nonempty_input_layouts() {
             1,
             Item {
                 refs: 1,
-                contents: Signature(Rc::new(layout)),
-                name: None,
+                contents: Signature(Arc::new(layout)),
             },
         );
-        assert_eq!(roots.input_signature(1, false).is_ok(), flags != 0x80);
-        assert_eq!(roots.input_signature(1, true).is_ok(), flags == 1);
+        assert_eq!(roots.named(1).graphics(false).is_ok(), flags != 0x80);
+        assert_eq!(roots.named(1).graphics(true).is_ok(), flags == 1);
     }
 }
 
@@ -133,42 +260,45 @@ impl std::hash::Hash for InputSignature {
 
 impl PartialEq for InputSignature {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0) || self.0.words == other.0.words
+        Arc::ptr_eq(&self.0, &other.0) || self.0.words == other.0.words
     }
 }
 
 impl Roots {
+    fn shared(&self) -> Option<&Shared> {
+        Some(&self.index.as_ref()?.index.roots)
+    }
+
+    /// Whether this is the last reference to something that a recording can name.
+    pub(super) fn names(&self, ptr: u64) -> bool {
+        self.objects.get(&ptr).is_some_and(|item| {
+            item.refs < 2 && !matches!(item.contents, Blob { .. } | Library(_))
+        })
+    }
+
     pub fn pipeline(&self, ptr: u64) -> Result<pipeline::Pso> {
         match self.objects.get(&ptr).map(|o| &o.contents) {
-            Some(Pipeline(pso)) => Ok(pso.clone()),
-            _ => Err("Unknown D3D12 pipeline".into()),
+            Some(Pipeline((pso, _))) => Ok(pso.clone()),
+            _ => (self.shared())
+                .and_then(|shared| Shared::find(&shared.pipelines, ptr))
+                .ok_or_else(|| format!("Unknown D3D12 pipeline {ptr:#x}")),
         }
     }
 
-    pub fn input_signature(&self, ptr: u64, has_layout: bool) -> Result<InputSignature> {
+    fn named(&self, ptr: u64) -> Named {
         match self.objects.get(&ptr).map(|o| &o.contents) {
-            Some(Signature(layout)) if layout.words[5] & 0x80 == 0 => {
-                if has_layout && layout.words[5] & 1 == 0 {
-                    return Err("D3D12 input layout requires IA enabled".into());
-                }
-                Ok(InputSignature(Rc::clone(layout)))
-            }
-            _ => Err("D3D12 graphics requires a global root signature".into()),
+            Some(Signature(layout)) => Named(Some(Arc::clone(layout))),
+            _ => Named(None),
         }
     }
 
     pub fn compute_signature(&self, ptr: u64) -> Result<InputSignature> {
-        match self.objects.get(&ptr).map(|o| &o.contents) {
-            Some(Signature(layout)) if layout.words[5] & 0x80 == 0 => {
-                Ok(InputSignature(Rc::clone(layout)))
-            }
-            _ => Err("D3D12 compute requires a global root signature".into()),
-        }
+        self.named(ptr).compute()
     }
 
     pub fn matches(&self, signature: &InputSignature, compute: bool) -> bool {
         self.bound[usize::from(compute)].as_ref().is_some_and(|b| {
-            Rc::ptr_eq(&b.layout, &signature.0) || b.layout.words == signature.0.words
+            Arc::ptr_eq(&b.layout, &signature.0) || b.layout.words == signature.0.words
         })
     }
 
@@ -184,17 +314,29 @@ impl Roots {
         self.objects.contains_key(&ptr)
     }
 
-    pub(super) fn descriptor_heap(&self, ptr: u64) -> bool {
-        matches!(
-            self.objects.get(&ptr).map(|item| &item.contents),
-            Some(Descriptors(_))
-        )
+    /// How often the program still holds a descriptor heap.
+    pub(super) fn heap_references(&self, ptr: u64) -> Option<u32> {
+        let item = self.objects.get(&ptr)?;
+        matches!(item.contents, Descriptors(_)).then_some(item.refs)
+    }
+
+    pub(super) fn heap_start(&self, address: u64, gpu: bool) -> Result<u64> {
+        let h = self.heap(address)?;
+        Ok(if !gpu {
+            h.base
+        } else if h.visible {
+            h.base | GPU
+        } else {
+            0
+        })
     }
 
     fn heap(&self, address: u64) -> Result<ShaderHeap> {
         match self.objects.get(&address).map(|o| &o.contents) {
             Some(Descriptors(heap)) => Ok(*heap),
-            _ => Err("Unknown D3D12 shader descriptor heap".into()),
+            _ => (self.shared())
+                .and_then(|shared| Shared::find(&shared.heaps, address))
+                .ok_or_else(|| "Unknown D3D12 shader descriptor heap".into()),
         }
     }
     pub(super) fn dsv(&self, ptr: u64) -> Result<u64> {
@@ -217,7 +359,19 @@ impl Roots {
             .filter(|h| h.kind == kind && h.range(ptr, count))
             .ok_or_else(|| "D3D12 CPU descriptor handle out of range".into())
     }
-    fn copy_descriptors(&self, img: &mut Image, cpu: &Cpu) -> Result<()> {
+    pub(super) fn clear_buffer_view(&self, img: &Image, gpu: u64, host: u64) -> Result<[u32; 16]> {
+        self.cpu_range(0, host, 1)?;
+        let addr = gpu ^ GPU;
+        if gpu & GPU == 0 || !self.live_heap(self.heaps[0], 0)?.range(addr, 1) {
+            return Err("invalid D3D12 GPU clear descriptor".into());
+        }
+        let view = words::<16>(img, host)?;
+        if words::<16>(img, addr)? != view {
+            return Err("D3D12 UAV clear descriptor mismatch".into());
+        }
+        Ok(view)
+    }
+    fn copy_descriptors(&mut self, img: &mut Image, cpu: &Cpu) -> Result<()> {
         let dst_count = cpu.gpr[2] as u32 as usize;
         let sp = cpu.gpr[4];
         let src_count = img.read64(sp + 40)? as u32 as usize;
@@ -237,7 +391,7 @@ impl Roots {
             &mut spill[..]
         };
         let (dest, source) = ranges.split_at_mut(dst_count);
-        let read =
+        let mut read =
             |runs: &mut [(usize, usize)], starts: u64, sizes: u64, src: bool| -> Result<usize> {
                 if runs.is_empty() {
                     return Ok(0);
@@ -257,7 +411,9 @@ impl Roots {
                         continue;
                     }
                     let addr = img.read64(starts + 8 * i as u64)?;
-                    if self.cpu_range(kind, addr, n)?.visible && src {
+                    if !src {
+                        self.destination(kind, addr, n)?;
+                    } else if self.cpu_range(kind, addr, n)?.visible {
                         return Err("Cannot read back shader-visible descriptors".into());
                     }
                     let len = n as usize * STRIDE as usize;
@@ -294,16 +450,22 @@ impl Roots {
         }
         Ok(())
     }
-    fn set_heaps(&mut self, img: &Image, count: u32, ptr: u64) -> Result<()> {
+    pub(super) fn set_heaps(&mut self, img: &Image, count: u32, ptr: u64) -> Result<()> {
         if count > 2 {
             return Err("Too many D3D12 descriptor heaps".into());
         }
-        let mut heaps = [HeapKey::default(); 2];
+        let mut addresses = [0; 2];
         if count > 0 {
             img.offset(ptr, count as usize * 8)?;
         }
         for i in 0..count {
-            let address = img.read64(ptr + 8 * i as u64)?;
+            addresses[i as usize] = img.read64(ptr + 8 * i as u64)?;
+        }
+        self.bind_heaps(&addresses[..count as usize])
+    }
+    pub(super) fn bind_heaps(&mut self, addresses: &[u64]) -> Result<()> {
+        let mut heaps = [HeapKey::default(); 2];
+        for &address in addresses {
             let h = self.heap(address)?;
             if !h.visible || h.kind > 1 || heaps[h.kind as usize].handle != 0 {
                 return Err("D3D12 requires distinct shader-visible heaps".into());
@@ -315,7 +477,7 @@ impl Roots {
         }
         if heaps != self.heaps {
             for state in self.bound.iter_mut().flatten() {
-                *state.samples.get_mut() = None;
+                state.samples = Default::default();
                 for (i, p) in state.layout.parameters.iter().enumerate() {
                     if matches!(p, Parameter::Table { .. }) {
                         state.values[i] = 0;
@@ -332,19 +494,22 @@ impl Roots {
             self.bound[stage] = None;
             return Ok(());
         }
-        let Some(Signature(layout)) = self.objects.get(&ptr).map(|o| &o.contents) else {
-            return Err("Unknown D3D12 root signature".into());
+        let layout = match self.objects.get(&ptr).map(|o| &o.contents) {
+            Some(Signature(layout)) => Arc::clone(layout),
+            _ => (self.shared())
+                .and_then(|shared| Shared::find(&shared.layouts, ptr))
+                .ok_or("Unknown D3D12 root signature")?,
         };
         if layout.words[5] & 0x80 != 0 {
             return Err("Local root signature on a direct command list".into());
         }
         if !self.bound[stage]
             .as_ref()
-            .is_some_and(|old| Rc::ptr_eq(layout, &old.layout))
+            .is_some_and(|old| Arc::ptr_eq(&layout, &old.layout))
         {
             self.bound[stage] = Some(Box::new(Bound {
                 samples: Default::default(),
-                layout: Rc::clone(layout),
+                layout,
                 constants: [0; 64],
                 values: [0; 64],
             }));
@@ -353,53 +518,84 @@ impl Roots {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Root {
+    Signature,
+    DescriptorTable,
+    Constant,
+    Constants,
+    ConstantBufferView,
+    ShaderResourceView,
+    UnorderedAccessView,
+}
+
+impl Method {
+    pub(super) fn root(self) -> Option<(usize, Root)> {
+        Some(match self {
+            Method::SetComputeRootSignature => (1, Root::Signature),
+            Method::SetGraphicsRootSignature => (0, Root::Signature),
+            Method::SetComputeRootDescriptorTable => (1, Root::DescriptorTable),
+            Method::SetGraphicsRootDescriptorTable => (0, Root::DescriptorTable),
+            Method::SetComputeRoot32BitConstant => (1, Root::Constant),
+            Method::SetGraphicsRoot32BitConstant => (0, Root::Constant),
+            Method::SetComputeRoot32BitConstants => (1, Root::Constants),
+            Method::SetGraphicsRoot32BitConstants => (0, Root::Constants),
+            Method::SetComputeRootConstantBufferView => (1, Root::ConstantBufferView),
+            Method::SetGraphicsRootConstantBufferView => (0, Root::ConstantBufferView),
+            Method::SetComputeRootShaderResourceView => (1, Root::ShaderResourceView),
+            Method::SetGraphicsRootShaderResourceView => (0, Root::ShaderResourceView),
+            Method::SetComputeRootUnorderedAccessView => (1, Root::UnorderedAccessView),
+            Method::SetGraphicsRootUnorderedAccessView => (0, Root::UnorderedAccessView),
+            _ => return None,
+        })
+    }
+}
+
 impl Graphics {
     pub(super) fn gpu_address(&self, addr: u64, len: u64, align: u64) -> bool {
-        self.memory.locate(addr, len, align)
+        match &self.roots.index {
+            Some(shared) => shared.index.buffers.locate(addr, len, align),
+            None => self.memory.locate(addr, len, align),
+        }
     }
 
-    pub(super) fn bind_root(&mut self, img: &Image, cpu: &Cpu, method: &str) -> Result<()> {
+    pub(super) fn bind_from_image(&mut self, img: &Image, cpu: &Cpu, method: Method) -> Result<()> {
+        self.bind_root(
+            Some((img, cpu.gpr[4])),
+            [cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]],
+            method,
+        )
+    }
+
+    pub(super) fn bind_root(
+        &mut self,
+        img: Option<(&Image, u64)>,
+        [b, c, d]: [u64; 3],
+        method: Method,
+    ) -> Result<()> {
         if !self.recording {
             return Err("D3D12 root binding on closed list".into());
         }
-        let [b, c, d] = [cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
-        if method == "SetDescriptorHeaps" {
-            return self.roots.set_heaps(img, b as u32, c);
-        }
-        let (stage, op) = if let Some(name) = method.strip_prefix("SetGraphicsRoot") {
-            (0, name)
-        } else {
-            (
-                1,
-                method
-                    .strip_prefix("SetComputeRoot")
-                    .ok_or("Invalid D3D12 root call")?,
-            )
-        };
-        if op == "Signature" {
+        let (stage, op) = method.root().ok_or("invalid D3D12 root method")?;
+        if op == Root::Signature {
             return self.roots.set_signature(stage, b);
         }
         let slot = b as u32 as usize;
+        if op == Root::DescriptorTable {
+            return self.roots.bind_table(stage, slot, c);
+        }
         let param = self.roots.bound[stage]
             .as_ref()
             .and_then(|s| s.layout.parameters.get(slot))
             .ok_or("Missing D3D12 root signature or invalid parameter index")?;
         let value = match (op, param) {
-            ("DescriptorTable", Parameter::Table { heap, span, .. }) => {
-                let h = self
-                    .roots
-                    .live_heap(self.roots.heaps[*heap as usize], *heap)?;
-                if c & GPU == 0 || !h.range(c ^ GPU, *span) {
-                    return Err("D3D12 GPU descriptor table out of range".into());
-                }
-                c
-            }
-            ("32BitConstant" | "32BitConstants", Parameter::Constants { first, count, .. }) => {
-                let single = op == "32BitConstant";
+            (Root::Constant | Root::Constants, Parameter::Constants { first, count, .. }) => {
+                let single = op == Root::Constant;
                 let (offset, length) = if single {
                     (d as u32, 1)
                 } else {
-                    (img.read64(cpu.gpr[4] + 40)? as u32, c as u32)
+                    let (img, sp) = img.ok_or("missing D3D12 constants")?;
+                    (img.read64(sp + 40)? as u32, c as u32)
                 };
                 if offset > *count || length > *count - offset {
                     return Err("D3D12 root constant range".into());
@@ -412,6 +608,7 @@ impl Graphics {
                     changed = output[0] != c as u32;
                     output[0] = c as u32;
                 } else if length != 0 {
+                    let (img, _) = img.ok_or("missing D3D12 constants")?;
                     let start = img.offset(d, output.len() * 4)?;
                     for (dst, src) in output.iter_mut().zip(
                         img.mem[start..start + length as usize * 4]
@@ -428,11 +625,18 @@ impl Graphics {
                 }
                 return Ok(());
             }
-            ("ConstantBufferView", Parameter::Address(2, _)) if self.gpu_address(c, 1, 256) => c,
-            ("ShaderResourceView", Parameter::Address(3, _)) if self.gpu_address(c, 4, 4) => c,
+            (Root::ConstantBufferView, Parameter::Address(2, _)) if self.gpu_address(c, 1, 256) => {
+                c
+            }
+            (Root::ShaderResourceView, Parameter::Address(3, _))
+            | (Root::UnorderedAccessView, Parameter::Address(4, _))
+                if self.gpu_address(c, 4, 4) =>
+            {
+                c
+            }
             _ => {
                 return Err(format!(
-                    "D3D12 root parameter {slot} incompatible with {op} or address"
+                    "D3D12 root parameter {slot} incompatible with {op:?} or address"
                 ));
             }
         };
@@ -444,7 +648,7 @@ impl Graphics {
         Ok(())
     }
 
-    fn descriptor_write(&self, img: &mut Image, cpu: &Cpu, method: &str) -> Result<()> {
+    fn descriptor_write(&mut self, img: &mut Image, cpu: &Cpu, method: &str) -> Result<()> {
         let [b, c, d] = [cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         let sp = cpu.gpr[4];
         if method == "CopyDescriptors" {
@@ -456,7 +660,7 @@ impl Graphics {
             if n == 0 {
                 return Ok(());
             }
-            self.roots.cpu_range(kind, c, n)?;
+            self.roots.destination(kind, c, n)?;
             if self.roots.cpu_range(kind, d, n)?.visible {
                 return Err("Cannot read back shader-visible descriptors".into());
             }
@@ -466,6 +670,64 @@ impl Graphics {
             img.mem.copy_within(src..src + len, dst);
             return Ok(());
         }
+        let (dst, encoded) = self.encode_descriptor(img, cpu, method)?;
+        let start = img.writable(dst, encoded.len())?;
+        img.mem[start..start + encoded.len()].copy_from_slice(&encoded);
+        Ok(())
+    }
+
+    /// Lets every thread repeat this answer while the resource lives.
+    fn learn_view(
+        &self,
+        img: &dyn Guest,
+        [handle, counter]: [u64; 2],
+        uav: bool,
+        desc: u64,
+        encoded: [u8; STRIDE as usize],
+    ) -> Result<()> {
+        let desc = (desc != 0).then(|| words::<10>(img, desc)).transpose()?;
+        let target = if uav {
+            directory::Use::Write
+        } else {
+            directory::Use::Read
+        };
+        let key = directory::Key::new(target, desc).counted(counter);
+        self.directory.views.learn(handle, key, encoded);
+        Ok(())
+    }
+
+    /// The same for a color or depth view, read back from its descriptor.
+    pub(super) fn learn_output(
+        &self,
+        img: &Image,
+        handle: u64,
+        target: directory::Use,
+        desc: u64,
+        view: u64,
+    ) -> Result<()> {
+        let desc = (desc != 0).then(|| words::<6>(img, desc)).transpose()?;
+        let key = directory::Key::new(target, desc.map(directory::padded));
+        let mut encoded = [0; STRIDE as usize];
+        for (out, word) in encoded
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(words::<8>(img, view)?)
+        {
+            *out = word.to_le_bytes();
+        }
+        self.directory.views.learn(handle, key, encoded);
+        Ok(())
+    }
+
+    pub(super) fn encode_descriptor(
+        &mut self,
+        img: &dyn Guest,
+        cpu: &Cpu,
+        method: &str,
+    ) -> Result<(u64, [u8; STRIDE as usize])> {
+        let [b, c, d] = [cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
+        let sp = cpu.gpr[4];
         let mut encoded = [0u8; STRIDE as usize];
         if matches!(
             method,
@@ -477,19 +739,18 @@ impl Graphics {
                 return Err("D3D12 texture UAV cannot have a counter".into());
             }
             let (desc, dst) = if uav {
-                (d, img.read64(sp + 40)?)
+                (d, img.read64(sp.checked_add(40).ok_or("D3D12 UAV stack")?)?)
             } else {
                 (c, d)
             };
-            self.roots.cpu_range(0, dst, 1)?;
+            self.roots.destination(0, dst, 1)?;
             surface.shader_descriptor(self.raw, img, desc, uav, &mut encoded)?;
-            let start = img.writable(dst, encoded.len())?;
-            img.mem[start..start + encoded.len()].copy_from_slice(&encoded);
-            return Ok(());
+            self.learn_view(img, [b, 0], uav, desc, encoded)?;
+            return Ok((dst, encoded));
         }
         let (kind, dst) = match method {
             "CreateConstantBufferView" => {
-                encoded[0] = 3;
+                let mut view = None;
                 if b != 0 {
                     let [lo, hi, len] = words(img, b)?;
                     let va = lo as u64 | (hi as u64) << 32;
@@ -504,9 +765,14 @@ impl Graphics {
                             va.is_multiple_of(256)
                         ));
                     }
-                    encoded[8..16].copy_from_slice(&va.to_le_bytes());
-                    encoded[16..20].copy_from_slice(&len.to_le_bytes());
+                    if va != 0
+                        && let Some((base, size, handle)) = self.memory.covering(va, len.into())
+                    {
+                        self.directory.views.learn_buffer(base, size, handle);
+                    }
+                    view = Some((va, len));
                 }
+                encoded = directory::constants(view);
                 (0, c)
             }
             "CreateShaderResourceView" => {
@@ -544,10 +810,14 @@ impl Graphics {
                 for (dst, w) in encoded[16..].as_chunks_mut::<4>().0.iter_mut().zip(desc) {
                     dst.copy_from_slice(&w.to_le_bytes())
                 }
+                if !target {
+                    self.learn_view(img, [b, 0], false, c, encoded)?;
+                }
                 (0, d)
             }
             "CreateUnorderedAccessView" if b != 0 && d != 0 => {
                 encoded = self.memory.buffer_uav(b, c, words(img, d)?)?;
+                self.learn_view(img, [b, c], true, d, encoded)?;
                 (0, img.read64(sp.checked_add(40).ok_or("D3D12 UAV stack")?)?)
             }
             "CreateUnorderedAccessView" => {
@@ -566,23 +836,19 @@ impl Graphics {
                 for (dst, w) in encoded[16..].as_chunks_mut::<4>().0.iter_mut().zip(desc) {
                     dst.copy_from_slice(&w.to_le_bytes())
                 }
-                (0, img.read64(sp + 40)?)
+                self.learn_view(img, [0; 2], true, d, encoded)?;
+                (0, img.read64(sp.checked_add(40).ok_or("D3D12 UAV stack")?)?)
             }
             "CreateSampler" => {
                 let data = words::<13>(img, b)?;
-                layout::sampler(&data, 11)?;
-                encoded[0] = 4;
-                for (dst, w) in encoded[4..].as_chunks_mut::<4>().0.iter_mut().zip(data) {
-                    dst.copy_from_slice(&w.to_le_bytes())
-                }
+                check_sampler(&data)?;
+                encoded = directory::sampler(&data);
                 (1, c)
             }
             _ => return Err("Unsupported D3D12 descriptor".into()),
         };
-        self.roots.cpu_range(kind, dst, 1)?;
-        let start = img.writable(dst, encoded.len())?;
-        img.mem[start..start + encoded.len()].copy_from_slice(&encoded);
-        Ok(())
+        self.roots.destination(kind, dst, 1)?;
+        Ok((dst, encoded))
     }
 }
 
@@ -694,12 +960,23 @@ impl System {
     fn root_object(&mut self, img: &mut Image, contents: Contents, out: u64) -> Result<()> {
         let (kind, methods): (usize, &[(u64, &str)]) = match &contents {
             Blob { .. } => (0, &[(3, "GetBufferPointer"), (4, "GetBufferSize")]),
-            Pipeline(_) => (3, &[(6, "SetName"), (7, "GetDevice"), (8, "GetCachedBlob")]),
-            Signature(_) => (1, &[(6, "SetName"), (7, "GetDevice")]),
+            Library(_) => (
+                4,
+                &[
+                    (7, "GetDevice"),
+                    (8, "StorePipeline"),
+                    (9, "LoadGraphicsPipeline"),
+                    (10, "LoadComputePipeline"),
+                    (11, "GetSerializedSize"),
+                    (12, "Serialize"),
+                    (13, "LoadPipeline"),
+                ],
+            ),
+            Pipeline(_) => (3, &[(7, "GetDevice"), (8, "GetCachedBlob")]),
+            Signature(_) => (1, &[(7, "GetDevice")]),
             Descriptors(_) => (
                 2,
                 &[
-                    (6, "SetName"),
                     (7, "GetDevice"),
                     (8, "GetDesc"),
                     (9, "GetCPUDescriptorHandleForHeapStart"),
@@ -712,15 +989,12 @@ impl System {
             let n = methods.last().unwrap().0 + 1;
             table = self.alloc(img, n * 8)?;
             let module = self.module("d3d12.dll").ok_or("D3D12 module missing")?;
-            let unsupported = self.resolve(img, module, "Unsupported".into())?;
-            for i in 0..n {
-                img.put64(table + i * 8, unsupported)?;
-            }
-            for &(i, name) in
-                methods
-                    .iter()
-                    .chain(&[(0, "QueryInterface"), (1, "AddRef"), (2, "Release")])
-            {
+            let common = if kind == 0 {
+                &OBJECT_METHODS[..3]
+            } else {
+                OBJECT_METHODS
+            };
+            for &(i, name) in methods.iter().chain(common) {
                 let addr = self.resolve(img, module, name.to_owned())?;
                 img.put64(table + i * 8, addr)?;
             }
@@ -736,14 +1010,18 @@ impl System {
                 .checked_add(1)
                 .ok_or("D3D12 device reference overflow")?;
         }
-        self.gpu12.roots.objects.insert(
-            ptr,
-            Item {
-                refs: 1,
-                contents,
-                name: None,
-            },
-        );
+        self.gpu12.converter.index.roots.add(ptr, &contents);
+        match &contents {
+            Pipeline((pso, _)) => {
+                Arc::make_mut(&mut self.gpu12.roots.pipelines).insert(ptr, pso.clone());
+            }
+            Signature(layout) => self.gpu12.kit_mut().learn(ptr, layout),
+            _ => {}
+        }
+        self.gpu12
+            .roots
+            .objects
+            .insert(ptr, Item { refs: 1, contents });
         Ok(())
     }
     fn blob(&mut self, img: &mut Image, data: &[u8], out: u64) -> Result<()> {
@@ -840,6 +1118,12 @@ impl System {
                     return Ok(obj.refs as u64);
                 }
                 let item = g.roots.objects.remove(&this).unwrap();
+                g.converter.index.roots.remove(this, &item.contents);
+                match &item.contents {
+                    Pipeline(_) => Arc::make_mut(&mut g.roots.pipelines).remove(&this),
+                    Signature(_) => g.kit_mut().forget(this),
+                    _ => {}
+                }
                 if !matches!(item.contents, Blob { .. }) {
                     let device = &mut g.objects[Device as usize];
                     device.refs = device
@@ -854,33 +1138,30 @@ impl System {
                     }
                     Descriptors(h) => {
                         g.memory.priorities.remove(&this);
+                        g.roots.invalidate_copies();
                         g.roots.ranges.remove(&h.base);
+                        g.roots.written.remove(&h.base);
                         g.roots.bytes -= h.count as usize * STRIDE as usize;
                         if h.visible && g.roots.heaps[h.kind as usize].handle == this {
                             g.roots.heaps[h.kind as usize] = HeapKey::default();
                         }
                         self.free(h.base);
                     }
-                    Pipeline(_) => {}
+                    Pipeline(_) | Library(_) => {}
                     Signature(layout) => g.roots.bytes -= layout.words.len() * 4,
                 }
                 self.free(this);
-                Ok(0)
-            }
-            "SetName" => {
-                obj.name = if b != 0 {
-                    Some(string(img, b, true)?)
-                } else {
-                    None
-                };
                 Ok(0)
             }
             "GetCachedBlob" if matches!(obj.contents, Pipeline(_)) => {
                 if b == 0 {
                     return Ok(POINTER);
                 }
-                img.put64(b, 0)?;
-                Ok(0x80004001)
+                let Pipeline((_, key)) = obj.contents else {
+                    unreachable!()
+                };
+                self.blob(img, &key, b)?;
+                Ok(0)
             }
             "GetBufferPointer" | "GetBufferSize" => {
                 let Blob { base, len } = obj.contents else {
@@ -925,50 +1206,22 @@ impl System {
             "D3D12SerializeVersionedRootSignature" => {
                 return self.serialize_signature(img, cpu, true);
             }
+            "CreatePipelineLibrary"
+            | "StorePipeline"
+            | "LoadGraphicsPipeline"
+            | "LoadComputePipeline"
+            | "GetSerializedSize"
+            | "Serialize"
+            | "LoadPipeline" => {
+                return self.library_call12(method, cpu, img);
+            }
             _ if g.roots.owns(this) => return self.root_com(img, cpu, method),
-            "CreateGraphicsPipelineState" | "CreateComputePipelineState" if g.is(Device, this) => {
-                if d != 0 {
-                    img.put64(d, 0)?;
-                }
-                if b == 0 || c == 0 {
-                    return Ok(ARG);
-                }
-                if !matches!(iid(img, c)?, PIPELINE | OBJECT | PAGEABLE | CHILD | UNKNOWN) {
-                    return Ok(NO_INTERFACE);
-                }
-                let parsed = if method == "CreateComputePipelineState" {
-                    pipeline::Kernel::parse(&g.roots, img, b, g.raw).map(|kernel| {
-                        if d == 0 {
-                            return None;
-                        }
-                        g.pipeline.cache_kernel(kernel).map(pipeline::Pso::Compute)
-                    })
-                } else {
-                    pipeline::Program::parse(&g.roots, img, b, g.raw, &g.capabilities).map(
-                        |program| {
-                            if d == 0 {
-                                return None;
-                            }
-                            g.pipeline.cache(program).map(pipeline::Pso::Graphics)
-                        },
-                    )
-                };
-                let pso = match parsed {
-                    Ok(pso) => pso,
-                    Err(reason) => {
-                        if std::env::var_os("BLACK_LOG").is_some() {
-                            eprintln!("compat {method} rejected: {reason}");
-                        }
-                        return Ok(ARG);
-                    }
-                };
-                if d == 0 {
-                    return Ok(1);
-                }
-                let Some(pso) = pso else {
-                    return Ok(0x8007000e);
-                };
-                self.root_object(img, Pipeline(pso), d)?;
+            "CreateGraphicsPipelineState"
+            | "CreateComputePipelineState"
+            | "CreatePipelineState"
+                if g.is(Device, this) =>
+            {
+                return self.create_pso12(img, method, b, c, d, None);
             }
             "CreateRootSignature" if g.is(Device, this) => {
                 let out = img.read64(sp + 48)?;
@@ -994,11 +1247,14 @@ impl System {
                     return Ok(0x8007000e);
                 }
                 g.roots.bytes += size;
-                self.root_object(img, Signature(Rc::new(layout)), out)?;
+                self.root_object(img, Signature(Arc::new(layout)), out)?;
             }
             "CreateDescriptorHeap" if g.is(Device, this) => {
                 if d != 0 {
                     img.put64(d, 0)?
+                }
+                if b == 0 || c == 0 {
+                    return Ok(ARG);
                 }
                 let [kind @ 0..=3, count, flags @ (0 | 1), node @ (0 | 1)] = words(img, b)? else {
                     return Ok(ARG);
@@ -1011,7 +1267,7 @@ impl System {
                 if count == 0 || count > limit {
                     return Ok(ARG);
                 }
-                if iid(img, c)? != Heap.iid() {
+                if !Heap.supports(iid(img, c)?) {
                     return Ok(NO_INTERFACE);
                 }
                 if d == 0 {
@@ -1033,10 +1289,20 @@ impl System {
                 };
                 self.root_object(img, Descriptors(heap), d)?;
                 self.gpu12.roots.bytes += size;
+                self.gpu12.roots.invalidate_copies();
                 self.gpu12.roots.ranges.insert(base, heap);
+                if heap.visible {
+                    if kind == 0 {
+                        LARGEST_HEAP.fetch_max(count, Relaxed);
+                    }
+                    self.gpu12
+                        .roots
+                        .written
+                        .insert(base, Arc::new(pages::Written::new(count)));
+                }
             }
-            "GetDescriptorHandleIncrementSize" if g.is(Device, this) && b as u32 <= 3 => {
-                return Ok(STRIDE);
+            "GetDescriptorHandleIncrementSize" if g.is(Device, this) => {
+                return Ok(if b as u32 <= 3 { STRIDE } else { 0 });
             }
             "GetGPUVirtualAddress" if g.is(Resource, this) => return Ok(g.memory.address(this)),
             "GetGPUVirtualAddress" if g.is(Target, this) => return Ok(0),

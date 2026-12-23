@@ -88,13 +88,7 @@ impl Downloads {
         self.total as u32
     }
 
-    pub(super) fn receive(
-        &mut self,
-        link: &mut Link,
-        sequence: u32,
-        mem: &mut memory::Memory,
-        wait: bool,
-    ) -> Result<bool> {
+    fn begin_receive(&mut self, link: &mut Link, sequence: u32, wait: bool) -> Result<bool> {
         if self.total == 0 {
             return Ok(true);
         }
@@ -114,6 +108,42 @@ impl Downloads {
                 self.data.resize(self.total.min(CHUNK), 0);
             }
         }
+        Ok(true)
+    }
+
+    // Blocking transport jobs never touch the guest or mapped heap. The
+    // registration budget bounds this scratch allocation, even after a
+    // partial non-blocking read by GetCompletedValue.
+    pub(super) fn buffer(&mut self, link: &mut Link, sequence: u32) -> Result<()> {
+        self.begin_receive(link, sequence, true)?;
+        let bytes = self.total - self.received;
+        self.data.resize(bytes, 0);
+        for chunk in self.data.chunks_mut(CHUNK) {
+            link.receive_exact(chunk, true)
+                .map_err(|e| format!("D3D12 readback data: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply(&mut self, mem: &mut memory::Memory) -> Result<()> {
+        let bytes = self.total - self.received;
+        if bytes > 0 {
+            self.place_chunk(mem, bytes)?;
+            self.finish();
+        }
+        Ok(())
+    }
+
+    pub(super) fn receive(
+        &mut self,
+        link: &mut Link,
+        sequence: u32,
+        mem: &mut memory::Memory,
+        wait: bool,
+    ) -> Result<bool> {
+        if !self.begin_receive(link, sequence, wait)? {
+            return Ok(false);
+        }
         while self.received < self.total {
             let size = (self.total - self.received).min(CHUNK);
             let data = &mut self.data[..size];
@@ -123,26 +153,36 @@ impl Downloads {
             {
                 return Ok(false);
             }
-            let mut src = &data[..];
-            while !src.is_empty() {
-                let image = &self.images[self.index];
-                let n = src.len().min(image.bytes - self.offset);
-                place(
-                    mem.readback(&image.op)?,
-                    image.row,
-                    image.pitch,
-                    self.offset,
-                    &src[..n],
-                );
-                self.offset += n;
-                if self.offset == image.bytes {
-                    self.index += 1;
-                    self.offset = 0;
-                }
-                src = &src[n..];
-            }
+            self.place_chunk(mem, size)?;
             self.received += size;
         }
+        self.finish();
+        Ok(true)
+    }
+
+    fn place_chunk(&mut self, mem: &mut memory::Memory, size: usize) -> Result<()> {
+        let mut src = &self.data[..size];
+        while !src.is_empty() {
+            let image = &self.images[self.index];
+            let n = src.len().min(image.bytes - self.offset);
+            place(
+                mem.readback(&image.op)?,
+                image.row,
+                image.pitch,
+                self.offset,
+                &src[..n],
+            );
+            self.offset += n;
+            if self.offset == image.bytes {
+                self.index += 1;
+                self.offset = 0;
+            }
+            src = &src[n..];
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) {
         self.count += self.images.len() as u64;
         self.bytes += self.total as u64;
         self.images.clear();
@@ -151,7 +191,6 @@ impl Downloads {
         self.offset = 0;
         self.index = 0;
         self.started = false;
-        Ok(true)
     }
 
     pub(super) fn report(&self) {

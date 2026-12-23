@@ -1,0 +1,6 @@
+LIBRARY baselib.dll
+EXPORTS
+Baselib_DynamicLibrary_OpenUtf16
+Baselib_DynamicLibrary_GetFunction
+Baselib_DynamicLibrary_Close
+Baselib_ErrorState_Explain

@@ -24,10 +24,12 @@ extra_java=
 extra_c=
 vulkan_flags=
 extra_libs=
+crash_test=false
 case "${1:-}" in
     --lab)
         out=target/display-lab$suffix
         features=apk,lab
+        if [ "${BLACK_DIAGNOSTIC_CRASH:-0}" = 1 ]; then crash_test=true; fi
         extra_java="android/lab/*.java"
         extra_c=android/lab/renderer.c
         vulkan_flags=-DBLACK_SSBO_DXIL
@@ -46,7 +48,7 @@ esac
 mkdir -p "$out/lib/arm64-v8a" "$out/classes" "$out/assets"
 flags="-O3 -Wall -Wextra -Werror -Wl,-z,max-page-size=16384 -Wl,--no-undefined -Wl,-s"
 "$bin/aarch64-linux-android31-clang++" $flags -std=c++20 -fno-exceptions -fno-rtti -nostdlib++ \
-    -fPIC -shared android/screen.cpp -landroid -llog -o "$out/lib/arm64-v8a/libscreen.so"
+    -fPIC -shared android/screen.cpp -landroid -lnativewindow -llog -o "$out/lib/arm64-v8a/libscreen.so"
 "$bin/aarch64-linux-android28-clang" $flags -std=c11 native/presenter.c android/pattern.c \
     -landroid -lEGL -lGLESv2 -o "$out/black-pattern"
 "$bin/aarch64-linux-android31-clang" $flags -std=c11 -DBLACK_SELF_TEST -fPIC -shared \
@@ -62,9 +64,11 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=$builtins"
 cargo rustc --locked --release --target aarch64-linux-android --features "$features" --lib --crate-type staticlib
 "$bin/aarch64-linux-android31-clang" $flags -std=c11 -DBLACK_DISPLAY $vulkan_flags -fvisibility=hidden -fPIC -shared \
     native/presenter.c native/vulkan.c android/engine.c $extra_c "${CARGO_TARGET_DIR:-target}/aarch64-linux-android/release/libblack.a" \
-    -Wl,--exclude-libs,ALL -Wl,--gc-sections -L"$out/lib/arm64-v8a" $extra_libs -lc++_static -lc++abi -laaudio -landroid -llog -lvulkan -ldl -lm -o "$out/lib/arm64-v8a/libblack.so"
+    -Wl,--exclude-libs,ALL -Wl,--gc-sections -L"$out/lib/arm64-v8a" $extra_libs -lc++_static -lc++abi -laaudio -landroid -llog -lEGL -lGLESv2 -lvulkan -ldl -lm -o "$out/lib/arm64-v8a/libblack.so"
 x86_64-w64-mingw32-gcc -O2 -fno-tree-vectorize -nostdlib -Wl,--entry,entry,--no-insert-timestamp \
     -o "$out/assets/clear12.exe" probes/clear12.c -ld3d12
+x86_64-w64-mingw32-gcc -O2 -fno-tree-vectorize -nostdlib -Wl,--entry,entry,--no-insert-timestamp \
+    -o "$out/assets/thread-code.exe" probes/thread-code.c -lkernel32
 if [ "${BLACK_PROBE_D3D12:-0}" = 1 ]; then
     python3 -I probes/shaders.py --d3d12 "$out/shaders12.h"
     x86_64-w64-mingw32-gcc -O2 -fno-tree-vectorize -nostdlib -Wl,--entry,entry,--no-insert-timestamp \
@@ -75,12 +79,12 @@ else
         -I"$out" -DBLACK_INTERACTIVE -o "$out/assets/triangle.exe" probes/triangle.c \
         -ld3d11 -ldxgi -luser32 -lxinput1_4
 fi
-echo "package com.danielg.droiddeck.black; final class Probe { static final int API = $interactive_api; }" > "$out/Probe.java"
+echo "package com.danielg.droiddeck.black; final class Probe { static final int API = $interactive_api; static final boolean CRASH_TEST = $crash_test; }" > "$out/Probe.java"
 javac -encoding UTF-8 --release 11 -classpath "$jar" -d "$out/classes" "$out/Probe.java" android/BlackActivity.java android/PatternService.java $extra_java
 "$tools/d8" --release --min-api 31 --lib "$jar" --output "$out" \
     "$out"/classes/com/danielg/droiddeck/black/*.class
 "$tools/aapt2" link -I "$jar" --manifest "$manifest" -o "$out/base.apk"
-(cd "$out" && zip -q -0 -X base.apk classes.dex assets/clear12.exe assets/triangle.exe \
+(cd "$out" && zip -q -0 -X base.apk classes.dex assets/clear12.exe assets/triangle.exe assets/thread-code.exe \
     assets/tessellation-notices.txt \
     lib/arm64-v8a/libscreen.so lib/arm64-v8a/libpattern.so lib/arm64-v8a/libblack.so)
 "$tools/zipalign" -f -P 16 4 "$out/base.apk" "$out/aligned.apk"

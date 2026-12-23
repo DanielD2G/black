@@ -7,6 +7,35 @@ pub(super) struct Events {
     active: bool,
 }
 
+/// Steamworks packs callback structures to 4 bytes on Linux and to 8 on
+/// Windows. Insert the padding that MSVC adds before a 64-bit field or at the
+/// end of a structure that has one. Unknown kinds keep their bytes, and the
+/// guest's own size check still rejects a layout that this table misses.
+fn windows_layout(kind: i32, mut data: Vec<u8>) -> Vec<u8> {
+    let (native, gap) = match kind {
+        152 => (16, Some(4)),      // MicroTxnAuthorizationResponse_t
+        304 => (12, None),         // PersonaStateChange_t
+        504 | 505 => (20, None),   // LobbyEnter_t, LobbyDataUpdate_t
+        506 => (28, None),         // LobbyChatUpdate_t
+        513 => (12, Some(4)),      // LobbyCreated_t
+        1101 => (20, None),        // UserStatsReceived_t
+        1102 | 1112 => (12, None), // UserStatsStored_t, GlobalStatsReceived_t
+        1103 => (148, None),       // UserAchievementStored_t
+        1104 => (12, None),        // LeaderboardFindResult_t
+        1105 => (20, None),        // LeaderboardScoresDownloaded_t
+        1106 => (28, Some(4)),     // LeaderboardScoreUploaded_t
+        1307 => (272, Some(4)),    // RemoteStorageFileShareResult_t
+        _ => return data,
+    };
+    if data.len() == native {
+        if let Some(at) = gap {
+            data.splice(at..at, [0; 4]);
+        }
+        data.resize(data.len().next_multiple_of(8), 0);
+    }
+    data
+}
+
 impl Vm<'_> {
     fn register(&mut self, addr: u64, kind: i32, call: Option<u64>) -> Result<()> {
         let p = self.image.writable(addr, 16)?;
@@ -91,11 +120,15 @@ impl Vm<'_> {
             return Ok(());
         }
         let sp = self.cpu.gpr[4];
+        // A run that goes on past failures leaves zeros after the event for a longer layout.
+        let survey = crate::win::System::surveying();
+        let room = bytes.len() + if survey { 256 } else { 0 };
         let addr = sp
-            .checked_sub(bytes.len().max(1).next_multiple_of(16) as u64)
+            .checked_sub(room.max(1).next_multiple_of(16) as u64)
             .ok_or("event stack underflow")?;
-        let p = self.image.writable(addr, bytes.len())?;
+        let p = self.image.writable(addr, room)?;
         self.image.mem[p..p + bytes.len()].copy_from_slice(bytes);
+        self.image.mem[p + bytes.len()..p + room].fill(0);
         self.cpu.gpr[4] = addr;
         for object in listeners {
             if let Some((handle, _)) = result {
@@ -107,11 +140,17 @@ impl Vm<'_> {
                 continue;
             }
             let expected = self.guest_method(object, 2, [0; 3])? as u32 as usize;
-            if expected != bytes.len() {
-                return Err(format!(
+            // The overlay event has only grown at its end, so an older game reads a prefix.
+            let grown = kind == 331 && expected < bytes.len();
+            if expected != bytes.len() && !grown {
+                let cause = format!(
                     "Steam event {kind} needs {expected} Windows bytes, got {}",
                     bytes.len()
-                ));
+                );
+                crate::win::System::skip_steam(cause)?;
+                if expected > room {
+                    continue;
+                }
             }
             // MSVC places the overload with the call result before the one-argument overload.
             if let Some((handle, failed)) = result {
@@ -138,11 +177,18 @@ impl Vm<'_> {
                 if self.events.results.iter().any(|&(h, _)| h == handle) {
                     let k = i32::from_le_bytes(data[8..12].try_into().unwrap());
                     let len = u32::from_le_bytes(data[12..16].try_into().unwrap());
-                    let (buf, failed) = self.sys.steam_result(handle, k, len)?;
-                    self.deliver(k, &buf, Some((handle, failed)))?;
+                    let (buf, failed) = match self.sys.steam_result(handle, k, len) {
+                        Ok(result) => result,
+                        // The game sees a call that failed, as when Steam loses the connection.
+                        Err(cause) => {
+                            crate::win::System::skip_steam(cause)?;
+                            (vec![0; len.min(1 << 20) as usize], true)
+                        }
+                    };
+                    self.deliver(k, &windows_layout(k, buf), Some((handle, failed)))?;
                 }
             }
-            self.deliver(kind, &data, None)?;
+            self.deliver(kind, &windows_layout(kind, data), None)?;
         }
         self.events.active = false;
         Ok(())
@@ -168,6 +214,25 @@ impl Vm<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packed_steam_structures_gain_the_windows_padding() {
+        let bytes = |n: u8| (1..=n).collect::<Vec<u8>>();
+        let stats = super::windows_layout(1101, bytes(20));
+        assert_eq!(
+            (stats.len(), &stats[..20], &stats[20..]),
+            (24, &bytes(20)[..], &[0; 4][..])
+        );
+        let lobby = super::windows_layout(513, bytes(12));
+        assert_eq!(lobby, [1, 2, 3, 4, 0, 0, 0, 0, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(super::windows_layout(1106, bytes(28)).len(), 32);
+        assert_eq!(super::windows_layout(152, bytes(16)).len(), 24);
+        assert_eq!(super::windows_layout(1307, vec![0; 272]).len(), 280);
+        assert_eq!(super::windows_layout(1103, vec![0; 148]).len(), 152);
+        // A size that Steam did not document, or an unlisted kind, stays as is.
+        assert_eq!(super::windows_layout(1101, bytes(24)), bytes(24));
+        assert_eq!(super::windows_layout(331, bytes(12)), bytes(12));
+    }
+
     #[test]
     fn dispatches_to_guest_methods_and_releases_one_shot_results() {
         let mut vm = crate::tests::vm(&[
@@ -195,6 +260,13 @@ mod tests {
         assert_eq!(vm.image.read64(obj + 24), Ok(321));
         assert!(vm.events.results.is_empty());
         assert_eq!(vm.cpu.gpr[4], vm.image.stack);
+        assert!(vm.deliver(123, &[0; 8], None).is_err());
+        vm.cpu.gpr[4] = vm.image.stack;
+        vm.register(obj, 331, None).unwrap();
+        vm.deliver(331, &[1, 0, 0, 0, 8, 0, 0, 0], None).unwrap();
+        assert_eq!(vm.image.read64(obj + 16), Ok(1));
+        vm.register(obj, 123, None).unwrap();
+        vm.deliver(123, &7u32.to_le_bytes(), None).unwrap();
         vm.unregister(obj, None).unwrap();
         assert_eq!(vm.image.read64(obj + 8), Ok(123 << 32));
         vm.deliver(123, &9u32.to_le_bytes(), None).unwrap();

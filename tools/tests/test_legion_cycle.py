@@ -8,10 +8,12 @@ from pathlib import Path
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 loader = importlib.machinery.SourceFileLoader("legion_cycle", str(Path(__file__).resolve().parents[1] / "legion-cycle"))
 cycle = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
 loader.exec_module(cycle)
@@ -217,6 +219,55 @@ class TestCycle(unittest.TestCase):
         self.assertIn("1200s timeout", self.out.getvalue())
         self.assertIn("DroidDeck IDLE", self.out.getvalue())
         self.assertFalse(self.owner.parent.exists())
+
+    def test_bench_restricts_game_and_deadline_before_build(self):
+        for args in (["ghost", "--bench"], ["hades", "castle", "--bench"],
+                     ["hades", "--bench", "--game-args", "hades=foo"], ["hades", "--recording", "test"]):
+            with self.assertRaises(SystemExit):
+                self.execute(args)
+            self.assertFalse(self.calls)
+        self.assertEqual(self.execute(["hades", "--bench", "--seconds", "90"]), 2)
+        self.assertFalse(self.calls)
+
+    def test_bench_passes_counters_and_prints_validated_route(self):
+        line = "bench startup_ms=1.000 route_ms=45000.000 fps=25.000"
+        self.assertEqual(self.execute(["hades", "--bench", "--game-args", "hades=/MSAA=false"], reply(), state(),
+                                      reply(out=RESTORED + line + "\nreturned 0x0\nexit=0\n"), state()), 0)
+        cmd, env = self.calls[2]
+        self.assertEqual(cmd[-1], "--bench")
+        self.assertEqual(env["BLACK_GAME_ARGS"], "/MSAA=false")
+        self.assertEqual(env["BLACK_TEST_SECONDS"], "600")
+        self.assertEqual(env["BLACK_TEST_BENCH_SHA256"], cycle.bench.digest(cycle.bench.read()))
+        for flag in ("BLACK_LOAD_STATS", "BLACK_LOAD_THREADS", "BLACK_TIER2_STATS"):
+            self.assertEqual(env[flag], "1")
+        self.assertIn("bench_source=proposed", self.out.getvalue())
+        self.assertIn("scene_unverified=1", self.out.getvalue())
+        self.assertIn(line, self.out.getvalue())
+
+    def test_staged_install_pins_cli_and_apk_under_one_device_lock(self):
+        commit = "a" * 40
+        stage = self.root / ".local/stage"
+        stage.mkdir(parents=True)
+        os.environ["ANDROID_HOME"] = "sdk"
+        args = ["hades", "--install-staged"]
+        sha = reply(out=commit + "\n")
+        self.assertEqual(self.execute(args, sha), 2)
+        for name in (f"DroidDeck-Black-{commit}.apk", f"black-android-arm64-{commit}",
+                     f"black-android-arm64-{commit}.sig"):
+            (stage / name).write_bytes(b"fixture")
+        self.assertEqual(self.execute(args, sha, reply(), reply(1)), 2)
+        self.assertEqual([c[0] for c, _ in self.calls], ["git", "apksigner", "java"])
+        self.assertEqual(self.execute(args, sha, reply(), reply(), reply(), reply(1)), 2)
+        self.assertEqual(self.calls[3][0], ["adb", "-s", SERIAL, "install", "-r",
+                                           stage / f"DroidDeck-Black-{commit}.apk"])
+        self.assertEqual(self.calls[4][0], ["steam-test", "--verify-display", SERIAL])
+        self.assertEqual(self.calls[4][1]["BLACK_TEST_STAGE"], commit)
+        self.assertFalse(self.owner.exists())
+
+    def test_staged_revision_must_be_an_exact_hash(self):
+        os.environ["BLACK_TEST_REVISION"] = "--help"
+        self.assertEqual(self.execute(["hades", "--install-staged"]), 2)
+        self.assertEqual(self.calls, [])
 
     def test_bad_time_limit_stops_before_build(self):
         for seconds in ("0", "-2", "1801"):

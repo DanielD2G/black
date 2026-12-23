@@ -51,6 +51,7 @@ impl System {
         if self.allocations.range(start..end).next().is_some() {
             return false;
         }
+        self.drain_threads();
         let mut candidates = Vec::new();
         for (&size, bin) in &self.recycled {
             for &p in bin {
@@ -125,8 +126,22 @@ impl System {
         img: &mut Image,
     ) -> Result<u64> {
         let (ptr, size) = (cpu.gpr[8], cpu.gpr[9]);
+        if op == "HeapFree" && self.fast_heap.put_local(img.tid, ptr) {
+            return Ok(1);
+        }
+        if op == "HeapAlloc"
+            && let Some(addr) = self.fast_heap.take_local(img, ptr)
+        {
+            return Ok(addr);
+        }
+        if matches!(op, "HeapFree" | "HeapReAlloc") {
+            self.adopt(ptr);
+        }
         match op {
-            "HeapAlloc" => self.alloc(img, ptr),
+            "HeapAlloc" => {
+                let dst = self.alloc(img, ptr)?;
+                Ok(self.publish(dst, img.tid))
+            }
             "HeapReAlloc" => {
                 if !self.allocations.contains_key(&ptr) {
                     return failure(img, 87, 0);
@@ -135,16 +150,18 @@ impl System {
                 if dst == 0 {
                     failure(img, 8, 0)
                 } else {
-                    Ok(dst)
+                    Ok(self.publish(dst, img.tid))
                 }
             }
             "HeapFree" if self.heap_free_bytes(img, ptr)? => Ok(1),
             "HeapFree" => failure(img, 87, 0),
             "HeapSize" | "HeapValidate" => {
                 let n = self
-                    .allocations
+                    .aligned
                     .get(&ptr)
-                    .copied()
+                    .map(|&(_, size)| size)
+                    .or_else(|| self.allocations.get(&ptr).copied())
+                    .or_else(|| self.native_block(ptr).map(|b| b.size as usize))
                     .or_else(|| self.global.pointer_size(ptr));
                 if op == "HeapValidate" {
                     Ok(u64::from(ptr == 0 || n.is_some()))

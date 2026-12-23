@@ -716,7 +716,7 @@ def compare_captures(workspace, env, folders, logs=()):
 
 def verify(workspace, env, display=False, replay=False, legion_apk=False, reuse_pe=False, units=None,
            compare_lanes=None, shared_rust=False, compare_dxil=None, dxil_probes=False, wine_paths=None,
-           thread_scaling=None):
+           thread_scaling=None, serial=False):
     suites = dict(SUITES)
     if compare_dxil:
         source, build, inputs = (str(path.resolve()) for path in compare_dxil)
@@ -747,7 +747,7 @@ def verify(workspace, env, display=False, replay=False, legion_apk=False, reuse_
             return False
     if shared_rust:
         platforms = ("mac", "lab", "android")
-        with ThreadPoolExecutor(max_workers=len(platforms)) as pool:
+        with ThreadPoolExecutor(max_workers=1 if serial else len(platforms)) as pool:
             checks = [pool.submit(run_suite, f"{name}-lint", suites[name][:1], workspace, env)
                       for name in platforms]
             if not all(job.result() for job in checks):
@@ -757,7 +757,7 @@ def verify(workspace, env, display=False, replay=False, legion_apk=False, reuse_
     if units is not None:
         suites["pe"] = units.commands(env)
     passed = {}
-    with ThreadPoolExecutor(max_workers=len(suites)) as pool:
+    with ThreadPoolExecutor(max_workers=1 if serial else len(suites)) as pool:
         jobs = {pool.submit(run_suite, name, commands, workspace, env): name
                 for name, commands in suites.items()}
         checks = {}
@@ -877,6 +877,8 @@ def main(argv=None):
                         help="reuse verified PE inputs while executing every probe with the new translator")
     parser.add_argument("--cache-pe-incremental", action="store_true",
                         help="also reuse verified standalone PE recipes when the full PE set changes")
+    parser.add_argument("--serial-suites", action="store_true",
+                        help="run one platform suite at a time on a shared builder")
     parser.add_argument("--legion-apk", action="store_true",
                         help="build and sign the independent D3D12 lab app and CLI without using a device")
     args = parser.parse_args(argv)
@@ -930,7 +932,7 @@ def main(argv=None):
                  if compiler is not None and key is not None and not reuse_pe else None)
         passed = verify(workspace, env, args.display, args.replay, args.legion_apk, reuse_pe, units,
                         args.compare_lanes, shared_rust, args.compare_dxil, args.dxil_probes, args.wine_paths,
-                        args.thread_scaling)
+                        args.thread_scaling, args.serial_suites)
         if git("write-tree") != base:
             raise SystemExit("Index changed during verification. Results apply only to the printed tree.")
         if (args.cache_deps or args.cache_registry) and passed:
@@ -942,7 +944,12 @@ def main(argv=None):
                 units.publish()
         if args.keep and passed:
             # Recovery of Steam launch options must use the same path from either checkout.
-            (workspace / ".local").symlink_to(local, target_is_directory=True)
+            scratch = workspace / ".local"
+            # AOT tests create .local/cycles in the isolated checkout. Keep
+            # suite output private and separate from the shared recovery path.
+            if not scratch.is_symlink() and scratch.is_dir():
+                scratch.rename(workspace / ".suite-local")
+            scratch.symlink_to(local, target_is_directory=True)
             (workspace / ".verified-tree").write_text(tree + "\n", encoding="ascii")
             kept = True
             print(f"verified_workspace={workspace}", flush=True)

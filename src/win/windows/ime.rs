@@ -17,6 +17,8 @@ const WM_IME_SETCONTEXT: u64 = 0x281;
 struct Context {
     teb: u64,
     default: bool,
+    view: u64,
+    locks: [u32; 3],
     text: Vec<u8>,
     result: Vec<u8>,
     form: Option<[u8; 28]>,
@@ -26,6 +28,7 @@ struct Context {
 #[derive(Default)]
 pub(super) struct Contexts {
     next: u32,
+    spare: Vec<u64>,
     items: BTreeMap<u64, Context>,
 }
 
@@ -167,8 +170,15 @@ impl Context {
 
 impl Windows {
     pub(in crate::win) fn exit_ime(&mut self, teb: u64) {
+        self.thread_dpi.remove(&teb);
+        self.get_message_hooks.remove(&teb);
         let count = self.ime.items.len();
-        self.ime.items.retain(|_, ctx| ctx.teb != teb);
+        self.ime.items.retain(|_, ctx| {
+            if ctx.teb == teb && ctx.view != 0 {
+                self.ime.spare.push(ctx.view)
+            }
+            ctx.teb != teb
+        });
         if count == self.ime.items.len() {
             return;
         }
@@ -179,7 +189,7 @@ impl Windows {
         }
     }
 
-    fn child_of(&self, mut hwnd: u64, root: u64) -> bool {
+    pub(super) fn child_of(&self, mut hwnd: u64, root: u64) -> bool {
         for _ in 0..self.items.len() {
             let Some(w) = self.items.get(&hwnd) else {
                 break;
@@ -294,9 +304,15 @@ impl Windows {
                 }
                 match op {
                     "ImmDestroyContext" => {
-                        if ctx.default || self.items.values().any(|w| w.imc == a) {
+                        if ctx.default
+                            || ctx.locks != [0; 3]
+                            || self.items.values().any(|w| w.imc == a)
+                        {
                             bad(img, 170)?
                         } else {
+                            if ctx.view != 0 {
+                                self.ime.spare.push(ctx.view)
+                            }
                             self.ime.items.remove(&a);
                             1
                         }
@@ -373,6 +389,99 @@ impl Windows {
             }
             _ => return Ok(None),
         }))
+    }
+}
+
+// INPUTCONTEXT (x64), CANDIDATEINFO and COMPOSITIONSTRING occupy disjoint
+// regions of one reusable guest block. Handles are never interpreted as host pointers.
+const CANDIDATE: u64 = 352;
+const COMPOSITION: u64 = 512;
+const VIEW_SIZE: usize = COMPOSITION as usize + 100 + 2 * MAX_BYTES;
+
+impl System {
+    pub(in crate::win) fn lock_ime(
+        &mut self,
+        op: &str,
+        handle: u64,
+        img: &mut Image,
+    ) -> Result<u64> {
+        let unlock = op.starts_with("ImmUnlock");
+        let views = &mut self.windows.ime;
+        if op.ends_with("IMCC") {
+            let Some(ctx) = views.items.values_mut().find(|ctx| {
+                ctx.teb == img.teb
+                    && ctx.view != 0
+                    && matches!(handle.wrapping_sub(ctx.view), CANDIDATE | COMPOSITION)
+            }) else {
+                return bad(img, 6);
+            };
+            let slot = if handle == ctx.view + CANDIDATE { 1 } else { 2 };
+            let n = &mut ctx.locks[slot];
+            if unlock {
+                *n = n.saturating_sub(1);
+                return Ok((*n != 0) as u64);
+            }
+            *n = n.saturating_add(1);
+            return Ok(handle);
+        }
+        let Some(ctx) = views.items.get_mut(&handle) else {
+            return bad(img, 6);
+        };
+        if ctx.teb != img.teb {
+            return bad(img, 5);
+        }
+        if unlock {
+            ctx.locks[0] = ctx.locks[0].saturating_sub(1);
+            return Ok(1);
+        }
+        if ctx.view == 0 {
+            let view = if let Some(addr) = views.spare.pop() {
+                let pos = img.writable(addr, VIEW_SIZE)?;
+                img.mem[pos..pos + VIEW_SIZE].fill(0);
+                addr
+            } else {
+                self.alloc(img, VIEW_SIZE as u64)?
+            };
+            self.windows.ime.items.get_mut(&handle).unwrap().view = view;
+        }
+        let ctx = self.windows.ime.items.get_mut(&handle).unwrap();
+        let view = ctx.view;
+        if ctx.locks == [0; 3] {
+            let at = img.writable(view, VIEW_SIZE)?;
+            img.mem[at..at + COMPOSITION as usize + 100].fill(0);
+            let hwnd = self
+                .windows
+                .items
+                .iter()
+                .find(|(_, w)| w.imc == handle)
+                .map_or(0, |(&h, _)| h);
+            img.put64(view, hwnd)?;
+            if let Some(form) = &ctx.form {
+                copy(img, view + 128, form)?;
+            }
+            for (n, form) in ctx.candidates.iter().enumerate() {
+                if let Some(form) = form {
+                    copy(img, view + 156 + 32 * n as u64, form)?;
+                }
+            }
+            img.put64(view + 288, view + COMPOSITION)?;
+            img.put64(view + 296, view + CANDIDATE)?;
+            write32(img, view + CANDIDATE, 144)?;
+            let p = view + COMPOSITION;
+            let mut offset = 100;
+            for (field, data) in [(44, &ctx.text), (84, &ctx.result)] {
+                if !data.is_empty() {
+                    write32(img, p + field, (data.len() / 2) as u32)?;
+                    write32(img, p + field + 4, offset)?;
+                    copy(img, p + u64::from(offset), data)?;
+                    offset += data.len() as u32;
+                }
+            }
+            write32(img, p, offset)?;
+            write32(img, p + 52, (ctx.text.len() / 2) as u32)?;
+        }
+        ctx.locks[0] = ctx.locks[0].saturating_add(1);
+        Ok(view)
     }
 }
 

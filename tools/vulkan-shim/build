@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Build target/vulkan-shim/libvulkan.so, see shim.c. Prints its path.
+
+With --static, libvkshim.a, for a build with BLACK_VULKAN_SHIM=target/vulkan-shim.
+
+It exports every Vulkan command that the library of Android has, so whatever a
+program or a library of the system links is there."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+OUT = HERE.parents[1] / "target/vulkan-shim"
+API = 34
+
+sdk = Path(os.environ.get("ANDROID_HOME", Path.home() / "Library/Android/sdk"))
+ndk = Path(os.environ.get("ANDROID_NDK_HOME", sdk / "ndk/27.3.13750724"))
+root = ndk / "toolchains/llvm/prebuilt" / {"darwin": "darwin-x86_64", "linux": "linux-x86_64"}[sys.platform]
+source = (HERE / "shim.c").read_text()
+library = root / f"sysroot/usr/lib/aarch64-linux-android/{API}/libvulkan.so"
+symbols = subprocess.run([root / "bin/llvm-nm", "-D", "--defined-only", "-j", library], check=True,
+                         stdout=subprocess.PIPE, text=True).stdout.split()
+names = sorted(re.sub("@.*", "", x) for x in symbols if x.startswith("vk"))
+hooks = set(re.findall(r"HOOK\((vk\w+)\)", source))
+if not hooks <= set(names):
+    sys.exit(f"the library of Android has no {hooks - set(names)}")
+
+text = ["    .text"]
+for i, name in enumerate(names):
+    text += [f"    .globl {name}", f"    .type {name}, %function", "    .p2align 4", f"{name}:",
+             "    hint #34", f"    adrp x16, vkshim_slots + {8 * i}", f"    ldr x16, [x16, :lo12:vkshim_slots + {8 * i}]",
+             "    br x16", f"    .size {name}, . - {name}"]
+for i, name in enumerate(names):
+    text += [f"missing_{i}:", f"    mov w0, #{i}", "    b vkshim_missing"]
+text += ["    .section .data.rel, \"aw\"", "    .p2align 6", "    .globl vkshim_slots", "    .hidden vkshim_slots", "vkshim_slots:"]
+text += [f"    .quad shim_{name}" if name in hooks else f"    .quad missing_{i}" for i, name in enumerate(names)]
+text += ["    .section .data.rel.ro, \"aw\"", "    .p2align 3", "    .globl vkshim_names", "    .hidden vkshim_names", "vkshim_names:"]
+text += [f"    .quad name_{i}" for i in range(len(names))]
+text += ["    .section .rodata", "    .globl vkshim_count", "    .hidden vkshim_count", "    .p2align 2", "vkshim_count:", f"    .word {len(names)}"]
+text += [f"name_{i}: .asciz \"{name}\"" for i, name in enumerate(names)]
+text += ["    .section .note.GNU-stack, \"\", %progbits", ""]
+OUT.mkdir(parents=True, exist_ok=True)
+(OUT / "names.S").write_text("\n".join(text))
+clang = root / f"bin/aarch64-linux-android{API}-clang"
+flags = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-fvisibility=hidden", f"-I{HERE}"]
+if sys.argv[1:] == ["--static"]:
+    objects = [OUT / "shim.o", OUT / "names.o"]
+    for source, out in zip([HERE / "shim.c", OUT / "names.S"], objects):
+        subprocess.run([clang, *flags, "-c", source, "-o", out], check=True)
+    library = OUT / "libvkshim.a"
+    library.unlink(missing_ok=True)
+    subprocess.run([root / "bin/llvm-ar", "crs", library, *objects], check=True)
+    print(library)
+    sys.exit()
+subprocess.run([clang, *flags, "-shared", "-Wl,-soname,libvulkan.so", "-Wl,-z,max-page-size=16384",
+                "-Wl,--no-undefined", "-s", HERE / "shim.c", OUT / "names.S", "-ldl", "-o", OUT / "libvulkan.so"], check=True)
+print(OUT / "libvulkan.so")

@@ -44,16 +44,43 @@ static void free_id12(struct Material *m, uint32_t id) {
     m->free12 = id + 1;
 }
 
-enum { PAGE_BYTES12 = 1 << 20, UNIFORM_PAGES12 = 64 };
+enum { PAGE_BYTES12 = 1 << 20, UNIFORM_PAGES12 = 192 };
 
 typedef struct {
     uint32_t id, offset, bytes;
 } Slice12;
 
+// Copies of guest memory. D3D12 fixes what a command list reads when the list
+// executes, so an address and a size name the same bytes until another list
+// starts. Every list brings its own stamp. Memory of the translator changes
+// between commands and has no stamp. A new batch reuses the pages, so it
+// forgets every copy.
+typedef struct {
+    const void *data;
+    uint64_t stamp;
+    uint32_t bytes, id, offset;
+} Source12;
+
+enum { SOURCES12 = 256 };
+
+static Source12 *source12(Source12 *list, const void *data, uint32_t bytes) {
+    uint64_t hash = ((uintptr_t)data ^ (uint64_t)bytes << 40) * UINT64_C(0x9e3779b97f4a7c15);
+    return &list[hash >> 56];
+}
+
+static int copied12(const Source12 *s, const void *data, uint32_t bytes, uint64_t stamp) {
+    return stamp && s->stamp == stamp && s->data == data && s->bytes == bytes;
+}
+
+static uint64_t stamp12(const Bound12 *item) {
+    return item->sampler[4] | (uint64_t)item->sampler[5] << 32;
+}
+
 struct Uniforms12 {
     uint64_t batch;
     uint32_t pages[UNIFORM_PAGES12], page, cursor;
     Slice12 previous[MAX_BINDINGS], recent[256];
+    Source12 sources[SOURCES12];
     Heap12 *zero_blocks;
 };
 
@@ -69,6 +96,8 @@ static int buffer_page12(Gpu *g, uint32_t bytes, VkBufferUsageFlags usage, uint3
     ResourceKey key = {.kind = CONSTANT_BUFFER, .width = bytes,
                        .storage = usage == VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
     CHECK(reserve_id12(g, key, &id, &r));
+    if (usage == VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+        usage |= VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
     int rc = host_buffer(g, &r->uniform, bytes, usage);
     if (rc != VK_SUCCESS) {
         destroy_resource(g, r);
@@ -80,21 +109,12 @@ static int buffer_page12(Gpu *g, uint32_t bytes, VkBufferUsageFlags usage, uint3
     return VK_SUCCESS;
 }
 
-static int uniform12(Gpu *g, uint32_t slot, const void *data, uint32_t bytes,
-                     uint32_t *id, uint32_t *offset) {
-    if (!data || !bytes || bytes > 65536 || bytes % 16)
-        return VK_ERROR_INITIALIZATION_FAILED;
+static int intern_uniform12(Gpu *g, uint32_t slot, const void *data, uint32_t bytes,
+                            uint32_t *id, uint32_t *offset) {
     struct Material *m = g->material;
-    struct Uniforms12 *u = binding_cache12(m);
-    if (!u)
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    // begin() excludes pending submissions. Earlier draws in this batch keep their slices.
-    if (u->batch != g->batch) {
-        u->batch = g->batch;
-        u->cursor = u->page = 0;
-        memset(u->previous, 0, sizeof(u->previous));
-        memset(u->recent, 0, sizeof(u->recent));
-    }
+    struct Uniforms12 *u = m->uniforms12;
+    if (!data || !bytes || bytes > 65536)
+        return VK_ERROR_INITIALIZATION_FAILED;
     const uint8_t *src = data;
     Slice12 prev = u->previous[slot];
     if (prev.bytes == bytes &&
@@ -103,9 +123,11 @@ static int uniform12(Gpu *g, uint32_t slot, const void *data, uint32_t bytes,
         *offset = prev.offset;
         return VK_SUCCESS;
     }
-    uint64_t first, last;
-    memcpy(&first, src, 8);
-    memcpy(&last, src + bytes - 8, 8);
+    uint64_t first = 0, last = 0;
+    if (bytes >= 8) {
+        memcpy(&first, src, 8);
+        memcpy(&last, src + bytes - 8, 8);
+    }
     uint64_t hash = (first ^ last ^ bytes) * UINT64_C(0x9e3779b97f4a7c15);
     Slice12 *hit = &u->recent[hash >> 56];
     if (hit->bytes == bytes && (hit->id != prev.id || hit->offset != prev.offset || !prev.bytes) &&
@@ -117,19 +139,51 @@ static int uniform12(Gpu *g, uint32_t slot, const void *data, uint32_t bytes,
     }
     size_t align = g->adapter->limits.minUniformBufferOffsetAlignment;
     size_t start = (u->cursor + align - 1) & ~(align - 1);
-    if (start + bytes > PAGE_BYTES12) {
-        if (u->page + 1 == UNIFORM_PAGES12)
+    // A resource can end inside the last vector. The rest of it reads as zero.
+    const uint32_t rest = -bytes & 15;
+    if (start + bytes + rest > PAGE_BYTES12) {
+        if (u->page + 1 == UNIFORM_PAGES12) {
+            fprintf(stderr, "compat vk12 uniform pages exhausted request=%u\n", bytes);
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
         ++u->page;
         start = u->cursor = 0;
     }
     if (!u->pages[u->page])
         CHECK(buffer_page12(g, PAGE_BYTES12, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &u->pages[u->page]));
     *id = u->pages[u->page] - 1;
+    g->stats.frame.upload_bytes += bytes;
     memcpy((uint8_t *)m->objects[*id].uniform.mapped + start, src, bytes);
+    if (rest)
+        memset((uint8_t *)m->objects[*id].uniform.mapped + start + bytes, 0, rest);
     *offset = start;
-    u->cursor = start + bytes;
+    u->cursor = start + bytes + rest;
     *hit = u->previous[slot] = (Slice12){*id, *offset, bytes};
+    return VK_SUCCESS;
+}
+
+static int uniform12(Gpu *g, uint32_t slot, const void *data, uint32_t bytes, uint64_t stamp,
+                     uint32_t *id, uint32_t *offset) {
+    struct Uniforms12 *u = binding_cache12(g->material);
+    if (!u)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    // begin() excludes pending submissions. Earlier draws in this batch keep their slices.
+    if (u->batch != g->batch) {
+        u->batch = g->batch;
+        u->cursor = u->page = 0;
+        memset(u->previous, 0, sizeof(u->previous));
+        memset(u->recent, 0, sizeof(u->recent));
+        memset(u->sources, 0, sizeof(u->sources));
+    }
+    Source12 *from = source12(u->sources, data, bytes);
+    if (copied12(from, data, bytes, stamp)) {
+        *id = from->id;
+        *offset = from->offset;
+        return VK_SUCCESS;
+    }
+    CHECK(intern_uniform12(g, slot, data, bytes, id, offset));
+    if (stamp)
+        *from = (Source12){data, stamp, bytes, *id, *offset};
     return VK_SUCCESS;
 }
 
@@ -138,6 +192,7 @@ struct Raw12 {
     uint32_t pages[UNIFORM_PAGES12], cursor[UNIFORM_PAGES12];
     uint32_t previous[MAX_BINDINGS], recent[256];
     uint32_t views[MAX_RESOURCES], used;
+    Source12 sources[SOURCES12];
 };
 
 static int same_raw12(const struct Material *m, uint32_t handle, const void *data, uint32_t bytes) {
@@ -148,31 +203,21 @@ static int same_raw12(const struct Material *m, uint32_t handle, const void *dat
            !memcmp((uint8_t *)m->objects[r->source].uniform.mapped + r->raw.offset, data, bytes);
 }
 
-static int raw12(Gpu *g, uint32_t slot, const void *data, uint32_t bytes, uint32_t *id) {
+static int intern_raw12(Gpu *g, uint32_t slot, const void *data, uint32_t bytes, uint32_t *id) {
     const VkPhysicalDeviceLimits *limits = &g->adapter->limits;
-    if (!data || !bytes || bytes % 4 || bytes > (64u << 20) || bytes > limits->maxStorageBufferRange)
+    if (!data || !bytes || bytes > (64u << 20) || bytes > limits->maxStorageBufferRange)
         return VK_ERROR_INITIALIZATION_FAILED;
     struct Material *m = g->material;
-    if (!m->raw12)
-        m->raw12 = calloc(1, sizeof(*m->raw12));
     struct Raw12 *a = m->raw12;
-    if (!a)
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (a->batch != g->batch) {
-        a->batch = g->batch;
-        a->used = 0;
-        memset(a->cursor, 0, sizeof(a->cursor));
-        memset(a->previous, 0, sizeof(a->previous));
-        memset(a->recent, 0, sizeof(a->recent));
-    }
     uint32_t prev = a->previous[slot];
     if (same_raw12(m, prev, data, bytes)) {
         *id = prev - 1;
         return VK_SUCCESS;
     }
-    uint32_t first, last;
-    memcpy(&first, data, 4);
-    memcpy(&last, (const uint8_t *)data + bytes - 4, 4);
+    uint32_t first = 0, last = 0;
+    uint32_t key_bytes = bytes < 4 ? bytes : 4;
+    memcpy(&first, data, key_bytes);
+    memcpy(&last, (const uint8_t *)data + bytes - key_bytes, key_bytes);
     uint32_t hash = (first + 31 * last + bytes) * 0x9e3779b9u;
     uint32_t *hit = &a->recent[hash >> 24];
     if (*hit != prev && same_raw12(m, *hit, data, bytes)) {
@@ -183,6 +228,8 @@ static int raw12(Gpu *g, uint32_t slot, const void *data, uint32_t bytes, uint32
     if (a->used == MAX_RESOURCES)
         return VK_ERROR_TOO_MANY_OBJECTS;
     size_t align = limits->minStorageBufferOffsetAlignment;
+    if (align < limits->minTexelBufferOffsetAlignment)
+        align = limits->minTexelBufferOffsetAlignment;
     for (unsigned i = 0; i < UNIFORM_PAGES12; ++i) {
         if (!a->pages[i]) {
             uint32_t size = PAGE_BYTES12;
@@ -208,38 +255,91 @@ static int raw12(Gpu *g, uint32_t slot, const void *data, uint32_t bytes, uint32
         view->source = page;
         view->raw.offset = start;
         view->raw.bytes = bytes;
+        g->stats.frame.upload_bytes += bytes;
         memcpy((uint8_t *)m->objects[page].uniform.mapped + start, data, bytes);
         a->cursor[i] = start + bytes;
         ++a->used;
         *hit = a->previous[slot] = *id + 1;
         return VK_SUCCESS;
     }
+    fprintf(stderr, "compat vk12 raw pages exhausted request=%u views=%u\n", bytes, a->used);
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
+static int raw12(Gpu *g, uint32_t slot, const void *data, uint32_t bytes, uint64_t stamp, uint32_t *id) {
+    struct Material *m = g->material;
+    if (!m->raw12)
+        m->raw12 = calloc(1, sizeof(*m->raw12));
+    struct Raw12 *a = m->raw12;
+    if (!a)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (a->batch != g->batch) {
+        a->batch = g->batch;
+        a->used = 0;
+        memset(a->cursor, 0, sizeof(a->cursor));
+        memset(a->previous, 0, sizeof(a->previous));
+        memset(a->recent, 0, sizeof(a->recent));
+        memset(a->sources, 0, sizeof(a->sources));
+    }
+    Source12 *from = source12(a->sources, data, bytes);
+    if (copied12(from, data, bytes, stamp)) {
+        *id = from->id;
+        return VK_SUCCESS;
+    }
+    CHECK(intern_raw12(g, slot, data, bytes, id));
+    if (stamp)
+        *from = (Source12){data, stamp, bytes, *id, 0};
+    return VK_SUCCESS;
+}
+
+// Whether the open batch used half of a budget that a submission renews.
+int black_gpu_pressure12(const Gpu *g) {
+    const struct Material *m = g->material;
+    const struct Uniforms12 *u = m ? m->uniforms12 : NULL;
+    const struct Raw12 *a = m ? m->raw12 : NULL;
+    return (u && u->batch == g->batch && u->page >= UNIFORM_PAGES12 / 2) ||
+           (a && a->batch == g->batch && (a->used >= MAX_RESOURCES / 2 || a->cursor[UNIFORM_PAGES12 / 2]));
+}
+
+static int sampler_failure12(const uint32_t *d) {
+    float border[4];
+    memcpy(border, &d[7], sizeof(border));
+    fprintf(stderr, "compat vk12 sampler filter=%x address=%u,%u,%u aniso=%u compare=%u border=%g,%g,%g,%g\n",
+            d[0], d[1], d[2], d[3], d[5], d[6], border[0], border[1], border[2], border[3]);
+    return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
 static int sampler12(Gpu *g, const uint32_t *d, uint32_t *id) {
-    uint32_t filter = d[0], aniso = filter == 0x55 ? d[5] : 1;
-    if ((filter != 0x55 && (filter & ~0x15u)) || !aniso ||
-        (filter == 0x55 && aniso > g->adapter->max_anisotropy))
-        return VK_ERROR_FEATURE_NOT_PRESENT;
+    // Bits 7 and 8 select the reduction: average, comparison, minimum or maximum.
+    uint32_t mode = d[0] & 0x180u, comparison = mode == 0x80u;
+    uint32_t filter = d[0] & ~(comparison ? 0x80u : 0u);
+    uint32_t aniso = filter & 0x40 ? d[5] : 1;
+    uint32_t compare = comparison ? d[6] : 0;
+    if (comparison && (!compare || compare > 8))
+        return sampler_failure12(d);
+    if ((filter & ~0x1d5u) || ((filter & 0x40) && (filter & 0x14) != 0x14) || !aniso ||
+        ((mode & 0x100u) && !(g->sampler_ext12 & 1)))
+        return sampler_failure12(d);
+    if ((filter & 0x40) && aniso > g->adapter->max_anisotropy)
+        return sampler_failure12(d);
     for (unsigned i = 1; i < 4; ++i)
-        if (!d[i] || d[i] > 4)
-            return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (!d[i] || d[i] > (g->sampler_ext12 & 2 ? 5u : 4u))
+            return sampler_failure12(d);
     VkBorderColor border = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
     if (d[1] == 4 || d[2] == 4 || d[3] == 4) {
         float rgba[4];
         memcpy(rgba, &d[7], sizeof(rgba));
         if (rgba[0] != rgba[1] || rgba[0] != rgba[2])
-            return VK_ERROR_FEATURE_NOT_PRESENT;
+            return sampler_failure12(d);
         if (rgba[0] == 0 && rgba[3] == 1)
             border = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
         else if (rgba[0] == 1 && rgba[3] == 1)
             border = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
         else if (rgba[0] != 0 || rgba[3] != 0)
-            return VK_ERROR_FEATURE_NOT_PRESENT;
+            return sampler_failure12(d);
     }
     ResourceKey key = {.kind = SAMPLER_STATE, .filter = filter, .anisotropy = aniso,
-                       .address = d[1] | (d[2] << 4) | (d[3] << 8) | (border << 12)};
+                       .address = d[1] | (d[2] << 4) | (d[3] << 8) | (border << 12) | (compare << 16)};
     memcpy(&key.bias, &d[4], sizeof(float));
     memcpy(&key.min, &d[11], sizeof(float));
     memcpy(&key.max, &d[12], sizeof(float));
@@ -254,13 +354,24 @@ static int sampler12(Gpu *g, const uint32_t *d, uint32_t *id) {
             return VK_SUCCESS;
         }
     }
-    if (m->sampler_count12 >= 2048 || m->sampler_count12 >= g->adapter->limits.maxSamplerAllocationCount)
+    if (m->sampler_count12 >= 4096 || m->sampler_count12 >= g->adapter->limits.maxSamplerAllocationCount) {
+        static int reported;
+        if (!reported++)
+            fprintf(stderr, "compat vk12 sampler limit=%u count=%u filter=%x address=%u,%u,%u bias=%x min=%x max=%x aniso=%u\n",
+                    g->adapter->limits.maxSamplerAllocationCount, m->sampler_count12, d[0], d[1], d[2], d[3],
+                    d[4], d[11], d[12], d[5]);
         return VK_ERROR_TOO_MANY_OBJECTS;
+    }
     Resource *r;
-    CHECK(reserve_id12(g, key, id, &r));
-    int rc = make_sampler(g, r, border);
+    int rc = reserve_id12(g, key, id, &r), made = rc == VK_SUCCESS;
+    if (made)
+        rc = make_sampler(g, r, border);
     if (rc != VK_SUCCESS) {
-        free_id12(m, *id);
+        fprintf(stderr, "compat vk12 sampler rc=%d made=%d count=%u objects=%u limit=%u filter=%x address=%x bias=%g "
+                "min=%g max=%g aniso=%u\n", rc, made, m->sampler_count12, m->count,
+                g->adapter->limits.maxSamplerAllocationCount, filter, key.address, key.bias, key.min, key.max, aniso);
+        if (made)
+            free_id12(m, *id);
         return rc;
     }
     r->next12 = *bucket;
@@ -272,9 +383,16 @@ static int sampler12(Gpu *g, const uint32_t *d, uint32_t *id) {
 // Committed textures use default heap flags. Defer zero initialization until
 // the first read of each level so a preceding upload or clear needs no extra commands.
 static int initialize_mips12(Gpu *g, Surface12 *s, uint32_t missing, uint32_t layer) {
-    if (s->format == VK_FORMAT_D32_SFLOAT)
+    if (depth_image12(s))
         return black_surface_clear_depth12(g, s, 0.0f);
-    TexelBlock block = sample_formats[surface_formats12[s->format12].primary].block;
+    if (s->bc) {
+        for (uint32_t bits = missing; bits; bits &= bits - 1) {
+            uint32_t sub = layer * s->target.levels + __builtin_ctz(bits);
+            CHECK(upload_bc12(g, s, sub, (VkOffset3D){0}, bc_extent12(s, sub), NULL, 0, 0));
+        }
+        return VK_SUCCESS;
+    }
+    TexelBlock block = surface_block12(s->format12);
     Heap12 *zero = NULL;
     if (block.dim != 1) {
         // Vulkan cannot clear BC images. A zero-filled GPU buffer covers a
@@ -304,7 +422,7 @@ static int initialize_mips12(Gpu *g, Surface12 *s, uint32_t missing, uint32_t la
             for (uint32_t y = 0; y < height; y += step) {
                 uint32_t left = height - y;
                 stripes[count++] = (VkBufferImageCopy){
-                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1},
+                    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer + s->target.slice, 1},
                     .imageOffset = {0, (int32_t)y, 0},
                     .imageExtent = {width, left < step ? left : step, 1}};
             }
@@ -316,7 +434,7 @@ static int initialize_mips12(Gpu *g, Surface12 *s, uint32_t missing, uint32_t la
         VkImageSubresourceRange ranges[MAX_MIPS12];
         for (uint32_t bits = missing; bits; bits &= bits - 1)
             ranges[count++] = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT,
-                                                       __builtin_ctz(bits), 1, layer, 1};
+                                                       __builtin_ctz(bits), 1, layer + s->target.slice, 1};
         vkCmdClearColorImage(g->cmd, s->target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                              &color, count, ranges);
     }
@@ -324,8 +442,41 @@ static int initialize_mips12(Gpu *g, Surface12 *s, uint32_t missing, uint32_t la
     return VK_SUCCESS;
 }
 
-static int surface_id12(Gpu *g, Surface12 *s, uint32_t format, int storage, uint32_t layers,
-                        uint32_t slot, uint32_t *id) {
+// One draw can read an image through several mappings, so each keeps its own identifier.
+static int mapped_id12(Gpu *g, Surface12 *s, uint32_t format, uint32_t mapping, uint32_t layers, uint32_t *id) {
+    uint32_t key = mapping | (format << 16);
+    for (unsigned i = 0; i < 4; ++i) {
+        if (s->views.mapped_srv[i] && s->views.mapped_key[i] == key) {
+            *id = s->views.mapped_srv[i] - 1;
+            return VK_SUCCESS;
+        }
+    }
+    VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, s->target.levels, 0, 1};
+    VkImageView view;
+    CHECK(mapped_view12(g, s, format, default_view12(s), range, VK_IMAGE_USAGE_SAMPLED_BIT, mapping, &view));
+    unsigned at = s->views.mapped_next++ % 4;
+    Resource *r;
+    if (s->views.mapped_srv[at]) {
+        *id = s->views.mapped_srv[at] - 1;
+        r = &g->material->objects[*id];
+        r->serial = ++g->material->serial;
+    } else {
+        CHECK(reserve_id12(g, (ResourceKey){.kind = MIP_ALIAS, .storage = !!(s->usage & VK_IMAGE_USAGE_STORAGE_BIT)},
+                           id, &r));
+        s->views.mapped_srv[at] = *id + 1;
+    }
+    r->image = s->target.image;
+    r->format = s->format;
+    r->view = view;
+    r->source = *id;
+    r->range = (ViewRange){(1u << s->target.levels) - 1, 0, 1, layers};
+    r->initialized = r->range.mask;
+    s->views.mapped_key[at] = key;
+    return VK_SUCCESS;
+}
+
+static int surface_id12(Gpu *g, Surface12 *s, uint32_t format, int storage, uint32_t mapping,
+                        uint32_t layers, uint32_t slot, uint32_t *id) {
     if (!s)
         return reject12(slot, "missing image", VK_ERROR_INITIALIZATION_FAILED);
     if (s->layers > 1)
@@ -349,8 +500,12 @@ static int surface_id12(Gpu *g, Surface12 *s, uint32_t format, int storage, uint
     if (!compatible_view12(s->format12, format))
         return reject12(slot, "incompatible view format", VK_ERROR_FORMAT_NOT_SUPPORTED);
     unsigned alternate = format != surface_formats12[s->format12].primary;
-    if (!s->srv[alternate]) {
-        VkImageView view = alternate ? s->alternate : s->target.view;
+    if (mapping) {
+        int rc = mapped_id12(g, s, format, mapping, layers, id);
+        if (rc)
+            return reject12(slot, "map image components", rc);
+    } else if (!s->views.srv[alternate]) {
+        VkImageView view = alternate ? s->views.alternate : s->target.view;
         if (!view)
             return reject12(slot, alternate ? "missing alternate view" : "missing primary view",
                             VK_ERROR_INITIALIZATION_FAILED);
@@ -365,9 +520,9 @@ static int surface_id12(Gpu *g, Surface12 *s, uint32_t format, int storage, uint
         r->source = *id;
         r->range = (ViewRange){(1u << s->target.levels) - 1, 0, 1, layers};
         r->initialized = r->range.mask;
-        s->srv[alternate] = *id + 1;
+        s->views.srv[alternate] = *id + 1;
     } else {
-        *id = s->srv[alternate] - 1;
+        *id = s->views.srv[alternate] - 1;
     }
     if (!storage && (s->missing_mips || s->target.layout == VK_IMAGE_LAYOUT_UNDEFINED)) {
         int rc = initialize_mips12(g, s, s->missing_mips ? s->missing_mips : 1, 0);
@@ -410,13 +565,13 @@ static int descriptors12(Gpu *g, DescriptorLayout *layout, const Bound12 *items,
     for (uint32_t i = 0; i < count; ++i) {
         VkDescriptorType ty = layout->bindings[i].descriptorType;
         if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
-            CHECK(surface_id12(g, items[i].surface, items[i].format, 0, layout->layers[i], i, &ids[i]));
+            CHECK(surface_id12(g, items[i].surface, items[i].format, 0, items[i].sampler[0], layout->layers[i], i, &ids[i]));
         } else if (ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
-            CHECK(surface_id12(g, items[i].surface, items[i].format, 1, layout->layers[i], i, &ids[i]));
+            CHECK(surface_id12(g, items[i].surface, items[i].format, 1, 0, layout->layers[i], i, &ids[i]));
         } else if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
             if (linear && layout->bindings[i].binding == 160)
                 continue;
-            int rc = raw12(g, i, items[i].data, items[i].bytes, &ids[i]);
+            int rc = raw12(g, i, items[i].data, items[i].bytes, 0, &ids[i]);
             if (rc)
                 return reject12(i, "upload raw buffer", rc);
         } else if (ty == VK_DESCRIPTOR_TYPE_SAMPLER && !items[i].surface) {
@@ -426,7 +581,7 @@ static int descriptors12(Gpu *g, DescriptorLayout *layout, const Bound12 *items,
         } else if (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
             if (items[i].bytes != 16 * layout->vectors[i])
                 return reject12(i, "uniform size mismatch", VK_ERROR_INITIALIZATION_FAILED);
-            int rc = uniform12(g, i, items[i].data, items[i].bytes, &ids[i],
+            int rc = uniform12(g, i, items[i].data, items[i].bytes, 0, &ids[i],
                                &offsets[layout->dynamic_index[i]]);
             if (rc)
                 return reject12(i, "upload uniform", rc);
@@ -441,7 +596,9 @@ static int descriptors12(Gpu *g, DescriptorLayout *layout, const Bound12 *items,
 static void sample_depth12(Gpu *g, Surface12 *s) {
     if (s->target.layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
         end_draw(g);
-        transition_depth(g, s->target.image, &s->target.layout, depth_range12,
+        VkImageSubresourceRange range = depth_range12;
+        range.baseArrayLayer = s->target.slice;
+        transition_depth12(g, &s->target, range,
                          VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
     }
 }

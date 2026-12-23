@@ -79,7 +79,8 @@ impl Image {
         let end = handle
             .checked_add(size as u64)
             .ok_or("DLL projection overflow")?;
-        if !handle.is_multiple_of(65536)
+        if end > self.jit_len() as u64
+            || !handle.is_multiple_of(65536)
             || self.windows.len() >= crate::pe::MAX_WINDOWS
             || (handle < self.base + self.main_len as u64 && end > self.base)
             || self
@@ -96,11 +97,10 @@ impl Image {
             tls_index: 0,
         };
         let part = Self::parse_mapped(file, Some(mapping))?;
-        let offset = self.mem.len();
-        self.mem
-            .try_reserve(size)
-            .map_err(|_| "DLL projection backing store")?;
-        self.mem.extend_from_slice(&part.mem);
+        let offset = self.mem.offset(handle);
+        self.protect_pages(handle, end, 4);
+        self.mem[offset..offset + size].copy_from_slice(&part.mem[..size]);
+        self.protect_pages(handle, end, 2);
         self.windows.push(Window {
             start: handle,
             size: size as u64,
@@ -143,21 +143,45 @@ impl Module {
     pub(crate) fn install_mapped(image: &mut Image, part: Image, tls_index: u32) -> Result<Self> {
         let base = part.base;
         let size = part.mem.len();
-        let offset = image.mem.len();
-        image
-            .mem
-            .try_reserve(size)
-            .map_err(|_| "DLL backing store")?;
-        image.mem.extend_from_slice(&part.mem);
+        let end = base + size as u64;
+        if end > image.jit_len() as u64
+            || (base < image.base + image.main_len as u64 && end > image.base)
+            || image
+                .windows
+                .iter()
+                .any(|w| base < w.start + w.size && end > w.start)
+        {
+            return Err("DLL address space collision".into());
+        }
+        let mut windows = Vec::new();
+        let offset = image.mem.offset(base);
+        let mut first = 0;
+        while first < part.permissions.len() {
+            let protection = part.permissions[first];
+            let pages = part.permissions[first..]
+                .iter()
+                .take_while(|&&p| p == protection)
+                .count();
+            windows.push(Window {
+                start: base + (first * 4096) as u64,
+                size: (pages * 4096) as u64,
+                offset: offset + first * 4096,
+                protection: protection as u64,
+            });
+            first += pages;
+        }
+        if image.windows.len() + windows.len() > MAX_WINDOWS {
+            return Err("DLL window budget".into());
+        }
+        image.protect_pages(base, end, 4);
+        image.mem[offset..offset + size].copy_from_slice(&part.mem[..size]);
+        image.mem.sections(base as usize, &part.permissions);
+        image.windows.extend(windows);
         image.exec.extend(part.exec);
+        image.mem.add_module(base..end);
+        image.pe_hashes.extend(part.pe_hashes);
         image.imports.extend(part.imports);
         image.iat.extend(part.iat.iter().map(|slot| offset + slot));
-        image.windows.push(Window {
-            start: base,
-            size: size as u64,
-            offset,
-            protection: 4,
-        });
         Ok(Self {
             base,
             size,
@@ -177,7 +201,10 @@ impl Module {
 
     pub(crate) fn export(&self, image: &Image, symbol: &str) -> Result<Option<Export>> {
         Image::export_at(
-            bytes(&image.mem, self.offset, self.size)?,
+            image
+                .mem
+                .get(self.offset..self.offset + self.size)
+                .ok_or("inaccessible DLL export directory")?,
             self.base,
             self.exports.as_ref(),
             symbol,
@@ -198,4 +225,33 @@ fn bounded_dll_relocations() {
     assert!(relocate(&mut mapped, 0, 12, 1).is_err());
     mapped[4] = 0;
     assert!(relocate(&mut mapped, 0, 12, 1).is_err());
+}
+
+#[test]
+fn dll_below_main_keeps_section_protections_and_revokes_execution() {
+    let mut image = crate::tests::vm(&[0xc3]).image;
+    let mut file = crate::tests::pe(&[0xc3]);
+    file[0x97] |= 0x20;
+    file[0x98 + 70] |= 0x40;
+    file[0x98 + 240 + 39] = 0x60;
+    let base = 0x2000_0000;
+    let module = Module::install(&mut image, &file, base, 1).unwrap();
+    let pc = module.entry.unwrap();
+    assert_eq!(image.code(pc).unwrap()[0], 0xc3);
+    assert!(image.writable(pc, 1).is_err());
+    assert!(image.writable(base, 1).is_err());
+    let p = image.offset(pc, 1).unwrap();
+    assert_eq!(
+        image.mem[p..p + 1].as_ptr(),
+        image.jit_base().wrapping_add(pc as usize)
+    );
+    image
+        .windows
+        .iter_mut()
+        .find(|w| w.start == pc)
+        .unwrap()
+        .protection = 4;
+    image.protect_pages(pc, pc + 4096, 4);
+    assert!(image.code(pc).is_err());
+    assert!(image.writable(pc, 1).is_ok());
 }

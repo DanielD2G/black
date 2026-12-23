@@ -15,6 +15,24 @@ const ENGINE: &[&str] = &[
     "GetPerformanceData",
     "SetDebugConfiguration",
 ];
+const LEGACY_ENGINE: &[&str] = &[
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "GetDeviceCount",
+    "GetDeviceDetails",
+    "Initialize",
+    "RegisterForCallbacks",
+    "UnregisterForCallbacks",
+    "CreateSourceVoice",
+    "CreateSubmixVoice",
+    "CreateMasteringVoice",
+    "StartEngine",
+    "StopEngine",
+    "CommitChanges",
+    "GetPerformanceData",
+    "SetDebugConfiguration",
+];
 const VOICE: &[&str] = &[
     "GetVoiceDetails",
     "SetOutputVoices",
@@ -96,8 +114,10 @@ pub(super) fn stack(img: &Image, cpu: &Cpu, arg: u64) -> Result<u64> {
         .map_err(|_| POINTER)
 }
 
-pub(super) fn identity(img: &Image, ptr: u64, modern: bool) -> Result<()> {
-    let iid = if modern {
+pub(super) fn identity(img: &Image, ptr: u64, version: u8) -> Result<()> {
+    let iid = if version == 7 {
+        0x8bcf1f58_9fe7_4583_8ac6_e2adc465c8bb
+    } else if version == 9 {
         0x2b02e3cf_2e0b_4ec3_be45_1b2a3fe7210du128
     } else {
         0x60d8dac8_5aa1_4e8e_b597_2f5e2883d484
@@ -122,12 +142,19 @@ impl System {
         out: u64,
     ) -> Result<u64> {
         let (index, base, tail): (_, _, &[&str]) = match kind {
+            None if dll == LEGACY => (0, LEGACY_ENGINE, &[]),
             None => (0, ENGINE, &[]),
             Some(Kind::Source) => (1, VOICE, SOURCE),
             Some(Kind::Submix(_)) => (2, VOICE, &[]),
+            Some(Kind::Master) if dll == LEGACY => (3, VOICE, &[]),
             Some(Kind::Master) => (3, VOICE, MASTER),
         };
-        let index = index + 4 * usize::from(dll == "xaudio2_9.dll");
+        let index = index
+            + match dll {
+                LEGACY => 8,
+                "xaudio2_9.dll" => 4,
+                _ => 0,
+            };
         let mut table = self.xaudio.tables[index];
         if table == 0 {
             let module = self.module(dll).ok_or(UNSUPPORTED)?;

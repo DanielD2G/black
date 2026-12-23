@@ -1,73 +1,65 @@
 #pragma once
 #include <math.h>
 
+uint32_t black_gpu_shader_caps12(Gpu *g) {
+    if (!g || !g->device || !g->catalog->api11)
+        return 0;
+    const VkPhysicalDeviceDescriptorIndexingFeatures *f = &g->indexing12;
+    uint32_t caps = f->runtimeDescriptorArray && f->descriptorBindingPartiallyBound &&
+                    f->shaderSampledImageArrayNonUniformIndexing &&
+                    f->shaderStorageBufferArrayNonUniformIndexing &&
+                    f->shaderStorageImageArrayNonUniformIndexing;
+    if (g->int64_enabled)
+        caps |= 2;
+    caps |= g->shader_integer_caps12;
+    if (g->demote)
+        caps |= 128;
+    VkPhysicalDeviceProperties basic;
+    vkGetPhysicalDeviceProperties(g->physical, &basic);
+    if (g->adapter->limits.minStorageBufferOffsetAlignment <= 16)
+        caps |= 1u << 16;
+    // Tier 2 requires a full SRV/sampler heap and 64 UAVs. The shader
+    // visible page tables are backed by the update-after-bind set.
+    const VkPhysicalDeviceDescriptorIndexingProperties *limits = &g->indexed_limits12;
+    if (limits->maxPerStageDescriptorUpdateAfterBindSampledImages >= 1000000 &&
+        limits->maxDescriptorSetUpdateAfterBindSampledImages >= 1000000 &&
+        limits->maxPerStageDescriptorUpdateAfterBindSamplers >= 2048 &&
+        limits->maxDescriptorSetUpdateAfterBindSamplers >= 2048 &&
+        limits->maxPerStageDescriptorUpdateAfterBindStorageBuffers >= 64 &&
+        limits->maxPerStageDescriptorUpdateAfterBindStorageImages >= 64 &&
+        limits->maxPerStageUpdateAfterBindResources >= 1000064 &&
+        limits->maxUpdateAfterBindDescriptorsInAllPools >= 1002112)
+        caps |= 1u << 17;
+    if (basic.apiVersion < VK_API_VERSION_1_1)
+        return caps;
+    VkPhysicalDeviceFeatures features;
+    vkGetPhysicalDeviceFeatures(g->physical, &features);
+    if (features.shaderInt16)
+        caps |= 4;
+    VkPhysicalDeviceSubgroupProperties subgroup = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                                              .pNext = &subgroup};
+    vkGetPhysicalDeviceProperties2(g->physical, &properties);
+    if (g->flush32)
+        caps |= 8;
+    if (g->preserve32)
+        caps |= 1u << 18;
+    black_profile_subgroups(&subgroup);
+    const VkShaderStageFlags stages = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    const VkSubgroupFeatureFlags operations = VK_SUBGROUP_FEATURE_BASIC_BIT |
+        VK_SUBGROUP_FEATURE_VOTE_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+        VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
+    if ((subgroup.supportedStages & stages) == stages &&
+        (subgroup.supportedOperations & operations) == operations && subgroup.subgroupSize <= 128)
+        caps |= subgroup.subgroupSize << 8;
+    return caps;
+}
+
 uint64_t black_gpu_extended_colors12(Gpu *g) { return g ? g->adapter->extended_colors12 : 0; }
 uint32_t black_gpu_depth_supported12(Gpu *g) { return g && g->adapter->depth12; }
 
-uint32_t black_d32_array_supported12(Gpu *g, uint32_t width, uint32_t height, uint32_t layers) {
-    if (!black_gpu_depth_supported12(g) || !width || !height || !layers)
-        return 0;
-    const VkPhysicalDeviceLimits *limits = &g->adapter->limits;
-    VkImageFormatProperties props;
-    const VkImageUsageFlags usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    return width <= limits->maxFramebufferWidth && height <= limits->maxFramebufferHeight &&
-           layers <= limits->maxImageArrayLayers &&
-           vkGetPhysicalDeviceImageFormatProperties(g->physical, VK_FORMAT_D32_SFLOAT,
-               VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &props) == VK_SUCCESS &&
-           (props.sampleCounts & VK_SAMPLE_COUNT_1_BIT) && width <= props.maxExtent.width &&
-           height <= props.maxExtent.height && layers <= props.maxArrayLayers &&
-           (uint64_t)width * height * layers * 4 <= props.maxResourceSize;
-}
-
-uint32_t black_color_array_supported12(Gpu *g, uint32_t width, uint32_t height,
-                                       uint32_t layers, uint32_t format, uint32_t flags) {
-    if (!g || !width || !height || width > 4096 || height > 4096 || !layers || layers > 2048 ||
-        (format != 2 && format != 10) || (flags != 1 && flags != 5))
-        return 0;
-    const VkPhysicalDeviceLimits *limits = &g->adapter->limits;
-    VkImageFormatProperties props;
-    VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (flags & 4)
-        usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-    VkFormat vk = format == 2 ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
-    return width <= limits->maxFramebufferWidth && height <= limits->maxFramebufferHeight &&
-           layers <= limits->maxImageArrayLayers &&
-           vkGetPhysicalDeviceImageFormatProperties(g->physical, vk, VK_IMAGE_TYPE_2D,
-               VK_IMAGE_TILING_OPTIMAL, usage, 0, &props) == VK_SUCCESS &&
-           (props.sampleCounts & VK_SAMPLE_COUNT_1_BIT) && width <= props.maxExtent.width &&
-           height <= props.maxExtent.height && layers <= props.maxArrayLayers &&
-           (uint64_t)width * height * layers * (format == 2 ? 16 : 8) <= props.maxResourceSize;
-}
-
-typedef struct {
-    uint8_t primary, alternate;
-    uint16_t sample_bit;
-} SurfaceFormat12;
-
-#define VIEWS12(base, a, b, bit) [base] = {a, b, bit}, [a] = {a, 0, bit}, [b] = {b, 0, bit}
-static const SurfaceFormat12 surface_formats12[] = {
-    [2] = {2, 0, 0}, [3] = {3, 0, 0}, [4] = {4, 0, 0},
-    [9] = {10, 0, 0}, [10] = {10, 0, 0}, [11] = {11, 0, 0},
-    [16] = {16, 0, 0}, [24] = {24, 0, 0}, [56] = {56, 0, 0},
-    [26] = {26, 0, 0},
-    VIEWS12(27, 28, 29, 0),
-    VIEWS12(90, 87, 91, 0),
-    [39] = {41, 0, 0}, [41] = {41, 0, 0},
-    [60] = {61, 0, 1}, [61] = {61, 0, 1}, [62] = {62, 0, 0},
-    [48] = {49, 0, 2}, [49] = {49, 0, 2},
-    VIEWS12(70, 71, 72, 1 << 2),
-    VIEWS12(73, 74, 75, 1 << 3),
-    VIEWS12(76, 77, 78, 1 << 4),
-    VIEWS12(79, 80, 81, 1 << 5),
-    VIEWS12(82, 83, 84, 1 << 6),
-    VIEWS12(94, 95, 96, 1 << 7),
-    VIEWS12(97, 98, 99, 1 << 8),
-    VIEWS12(33, 34, 35, 1 << 9),
-    [53] = {54, 0, 1 << 10}, [54] = {54, 0, 1 << 10},
-};
-#undef VIEWS12
+uint32_t black_gpu_bgra_vertex12(Gpu *g) { return g ? g->adapter->bgra_vertex12 : 0; }
 
 static int sample_image12(Gpu *g, uint32_t format) {
     VkImageFormatProperties *limits = &g->mip_limits12[format];
@@ -77,9 +69,12 @@ static int sample_image12(Gpu *g, uint32_t format) {
     VkImageCreateFlags flags = f.alternate ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (g->adapter->decode_bc[format])
+        return black_image_properties(g->physical, decoded_format12(format),
+            VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, flags, limits) == VK_SUCCESS;
     return black_gpu_sample_layout(g, f.primary).bytes &&
            (!f.alternate || black_gpu_sample_layout(g, f.alternate).bytes) &&
-           vkGetPhysicalDeviceImageFormatProperties(g->physical, sample_formats[f.primary].vk,
+           black_image_properties(g->physical, sample_formats[f.primary].vk,
                VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, flags, limits) == VK_SUCCESS;
 }
 
@@ -100,22 +95,223 @@ uint32_t black_gpu_sample_formats12(Gpu *g) {
     return g->sample_formats12;
 }
 
-static int compatible_view12(uint32_t base, uint32_t view) {
-    SurfaceFormat12 f = surface_formats12[base];
-    return view && (f.primary == view || f.alternate == view);
+// D3D12 lets a shader read a fully typed UNORM color as sRGB. Return that view format.
+static uint32_t srgb_view12(uint32_t base) {
+    switch (base) {
+    case 28: return 29;
+    case 87: return 91;
+    case 71: case 74: case 77: case 98: return base + 1;
+    default: return 0;
+    }
 }
 
+// The same rule covers both planes of a fully typed depth-stencil texture.
+static int typed_view12(uint32_t base, uint32_t view) {
+    return (base == 20 && (view == 21 || view == 22)) || (base == 45 && (view == 46 || view == 47)) ||
+           (base == 40 && view == 41) || (base == 55 && view == 56) ||
+           (view && view == srgb_view12(base));
+}
+
+static int compatible_view12(uint32_t base, uint32_t view) {
+    if (!dxgi_format12(base) || !dxgi_format12(view))
+        return 0;
+    SurfaceFormat12 f = surface_formats12[base], v = surface_formats12[view];
+    return v.primary == view &&
+           (base == view || typed_view12(base, view) || (f.primary != base && f.family == v.family));
+}
+
+typedef struct View12 {
+    struct View12 *next;
+    VkImageView view;
+    VkImage image;
+    VkImageSubresourceRange range;
+    VkImageViewType type;
+    VkImageUsageFlags usage;
+    uint32_t format, mapping;
+} View12;
+
+// Attachment slices keep their own layout, clears and views over one image, so
+// a shader can read the same storage as an array.
+typedef struct Slices12 {
+    uint32_t count, live, released;
+    Surface12 *list[];
+} Slices12;
+
+// A game places thousands of small textures, and the number of device
+// allocations is limited. Images of up to IMAGE_LIMIT12 share larger blocks.
+#define IMAGE_BLOCK12 ((VkDeviceSize)32 << 20)
+#define IMAGE_LIMIT12 ((VkDeviceSize)4 << 20)
+
+typedef struct {
+    VkDeviceSize at, size;
+} FreeRange12;
+
+typedef struct ImageBlock12 {
+    struct ImageBlock12 *next;
+    VkDeviceMemory memory;
+    uint32_t type, heap, live;
+    uint32_t count, capacity; // free ranges in address order, never adjacent
+    FreeRange12 *ranges;
+} ImageBlock12;
+
+static int insert_range12(ImageBlock12 *b, uint32_t i, FreeRange12 range) {
+    if (b->count == b->capacity) {
+        uint32_t n = b->capacity ? b->capacity * 2 : 16;
+        FreeRange12 *ranges = realloc(b->ranges, n * sizeof(*ranges));
+        if (!ranges)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        b->ranges = ranges;
+        b->capacity = n;
+    }
+    memmove(b->ranges + i + 1, b->ranges + i, (b->count++ - i) * sizeof(*b->ranges));
+    b->ranges[i] = range;
+    return VK_SUCCESS;
+}
+
+static void remove_range12(ImageBlock12 *b, uint32_t i) {
+    memmove(b->ranges + i, b->ranges + i + 1, (--b->count - i) * sizeof(*b->ranges));
+}
+
+static int take_range12(ImageBlock12 *b, VkMemoryRequirements req, VkDeviceSize *offset) {
+    for (uint32_t i = 0; i < b->count; ++i) {
+        FreeRange12 r = b->ranges[i];
+        VkDeviceSize at = (r.at + req.alignment - 1) & ~(req.alignment - 1), end = r.at + r.size;
+        if (at > end || req.size > end - at)
+            continue;
+        FreeRange12 after = {at + req.size, end - at - req.size};
+        if (at > r.at) {
+            if (after.size)
+                CHECK(insert_range12(b, i + 1, after));
+            b->ranges[i].size = at - r.at;
+        } else if (after.size) {
+            b->ranges[i] = after;
+        } else {
+            remove_range12(b, i);
+        }
+        *offset = at;
+        ++b->live;
+        return VK_SUCCESS;
+    }
+    return VK_ERROR_OUT_OF_POOL_MEMORY;
+}
+
+static void free_block12(Gpu *g, ImageBlock12 *b) {
+    ImageBlock12 **p = &g->image_blocks12;
+    while (*p != b)
+        p = &(*p)->next;
+    *p = b->next;
+    free_device_memory(g, b->memory);
+    account_memory12(g->adapter, b->heap, -(int64_t)IMAGE_BLOCK12);
+    free(b->ranges);
+    free(b);
+}
+
+static void give_range12(Gpu *g, ImageBlock12 *b, FreeRange12 r) {
+    uint32_t i = 0;
+    while (i < b->count && b->ranges[i].at < r.at)
+        ++i;
+    if (i < b->count && r.at + r.size == b->ranges[i].at) {
+        r.size += b->ranges[i].size;
+        remove_range12(b, i);
+    }
+    if (i && b->ranges[i - 1].at + b->ranges[i - 1].size == r.at)
+        b->ranges[i - 1].size += r.size;
+    else
+        insert_range12(b, i, r); // On failure the range only stays unused.
+    if (!--b->live)
+        free_block12(g, b);
+}
+
+static int place_image12(Gpu *g, VkMemoryRequirements req, Surface12 *s) {
+    VkPhysicalDeviceMemoryProperties props;
+    vkGetPhysicalDeviceMemoryProperties(g->physical, &props);
+    uint32_t type = 0;
+    while (type < props.memoryTypeCount &&
+           (!(req.memoryTypeBits & (1u << type)) ||
+            !(props.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)))
+        ++type;
+    if (type == props.memoryTypeCount)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    ImageBlock12 *b = g->image_blocks12;
+    for (; b; b = b->next) {
+        int rc = b->type == type ? take_range12(b, req, &s->block_offset) : VK_ERROR_OUT_OF_POOL_MEMORY;
+        if (rc == VK_SUCCESS)
+            s->block = b;
+        if (rc != VK_ERROR_OUT_OF_POOL_MEMORY)
+            return rc;
+    }
+    b = calloc(1, sizeof(*b));
+    if (!b)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    b->type = type;
+    b->heap = props.memoryTypes[type].heapIndex;
+    int rc = insert_range12(b, 0, (FreeRange12){0, IMAGE_BLOCK12});
+    if (rc == VK_SUCCESS) {
+        VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                     .allocationSize = IMAGE_BLOCK12, .memoryTypeIndex = type};
+        rc = allocate_device_memory(g, &info, &b->memory);
+    }
+    if (rc == VK_SUCCESS)
+        rc = take_range12(b, req, &s->block_offset);
+    if (rc != VK_SUCCESS) {
+        free_device_memory(g, b->memory);
+        free(b->ranges);
+        free(b);
+        return rc;
+    }
+    account_memory12(g->adapter, b->heap, IMAGE_BLOCK12);
+    b->next = g->image_blocks12;
+    g->image_blocks12 = s->block = b;
+    return VK_SUCCESS;
+}
+
+#include "image_heap12.h"
+
 static void destroy_surface12(Gpu *g, Surface12 *s) {
+    ++g->draw_epoch;
     if (g->depth_pairs && s->target.view)
-        discard_depth_pairs(g, s->target.view, s->alternate);
+        discard_depth_pairs(g, s->target.view, s->views.alternate);
     for (uint32_t i = 0; i < 2; ++i)
-        if (s->srv[i])
-            free_id12(g->material, s->srv[i] - 1);
+        if (s->views.srv[i])
+            free_id12(g->material, s->views.srv[i] - 1);
+    for (unsigned i = 0; i < 4; ++i)
+        if (s->views.mapped_srv[i])
+            free_id12(g->material, s->views.mapped_srv[i] - 1);
     vkDestroyFramebuffer(g->device, s->target.fb, NULL);
+    while (s->views.list) {
+        View12 *v = s->views.list;
+        s->views.list = v->next;
+        expire12(g, (uint64_t)v->view);
+        if (v->view != s->target.view && v->view != s->views.alternate)
+            vkDestroyImageView(g->device, v->view, NULL);
+        free(v);
+    }
+    expire12(g, (uint64_t)s->target.view);
+    expire12(g, (uint64_t)s->views.alternate);
     vkDestroyImageView(g->device, s->target.view, NULL);
-    vkDestroyImageView(g->device, s->alternate, NULL);
+    vkDestroyImageView(g->device, s->views.alternate, NULL);
+    vkDestroyImage(g->device, s->views.drawn, NULL);
+    if (s->slices) {
+        // The last slice releases the shared image.
+        s->slices->list[s->target.slice] = NULL;
+        if (--s->slices->live)
+            s->target.image = VK_NULL_HANDLE, s->target.texture = VK_NULL_HANDLE, s->allocation_size = 0, s->block = NULL;
+        else
+            free(s->slices);
+    }
     vkDestroyImage(g->device, s->target.image, NULL);
-    vkFreeMemory(g->device, s->target.texture, NULL);
+    leave_heap12(g, s);
+    free_device_memory(g, s->target.texture);
+    if (s->block)
+        give_range12(g, s->block, (FreeRange12){s->block_offset, s->allocation_size});
+    else if (s->allocation_size)
+        account_memory12(g->adapter, s->allocation_heap, -(int64_t)s->allocation_size);
+    free_sparse12(g, s->sparse);
+    if (s->bc) {
+        for (uint32_t n = 0; n < s->layers * s->target.levels; ++n)
+            free(s->bc[n]);
+        free(s->bc);
+    }
     free(s);
 }
 
@@ -130,15 +326,84 @@ static void collect_surfaces12(Gpu *g, int all) {
         g->surfaces12 = s->next;
         destroy_surface12(g, s);
     }
+    while (all && g->image_heaps12)
+        free_image_heap12(g, g->image_heaps12);
+}
+
+void black_surface_extent12(const Surface12 *s, uint32_t *size) {
+    size[0] = s->extent.width;
+    size[1] = s->extent.height;
+}
+
+void black_target_extent12(const Gpu *g, uint32_t *size) {
+    size[0] = g->extent.width;
+    size[1] = g->extent.height;
+}
+
+void black_surface_retain12(Surface12 *s) {
+    ++s->aliases;
+}
+
+// Only transfers move a texture that no draw or dispatch can write.
+static unsigned resident_tier12(const Surface12 *s) {
+    return !(s->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
+}
+
+static void settle_image12(Gpu *g, Surface12 *s) {
+    if (!s->moved)
+        return;
+    Surface12 *last = g->moved_images12[--g->moved_count12];
+    g->moved_images12[s->moved - 1] = last;
+    last->moved = s->moved;
+    s->moved = 0;
+}
+
+// Nothing says which of the images left over the guest will use.
+static void claim_images12(Gpu *g, Surface12 *images, const Surface12 *owner) {
+    for (Surface12 *s = images; s; s = s->beside)
+        if (s->inactive && !s->claimed && (!owner || share_bytes12(s, owner))) {
+            s->claimed = 1;
+            move_image12(g, s);
+        }
 }
 
 void black_surface_release12(Gpu *g, Surface12 *s) {
+    if (s->aliases) {
+        --s->aliases;
+        return;
+    }
+    if (s->placed && !s->inactive) {
+        s->inactive = 1;
+        claim_images12(g, s->placed->images, s);
+    }
+    VkClearValue discarded;
+    take_clear(g, &s->target, &discarded);
+    if (s == g->exchange.surface)
+        leave_exchange12(g);
     if (selected_color12(g, s) || g->draw_depth12 == s)
         select_surface(g, NULL, NULL);
+    const int resident = s->resident != 0;
+    // A view of several slices names only one of them.
+    for (uint32_t i = 0; s->slices && !s->slices->released && i < s->slices->count; ++i)
+        if (s->slices->list[i])
+            release_resident12(g, s->slices->list[i]);
+    if (s->slices)
+        s->slices->released = 1;
+    if (resident) {
+        release_resident12(g, s);
+        unsigned tier = resident_tier12(s);
+        Surface12 *last = g->resident_images12[tier].list[--g->resident_images12[tier].count];
+        g->resident_images12[tier].list[s->resident - 1] = last;
+        last->resident = s->resident;
+        s->resident = 0;
+        s->target.named = NULL;
+        settle_image12(g, s);
+    }
     *s->prev = s->next;
     if (s->next)
         s->next->prev = s->prev;
-    if ((g->pending || g->recording) && s->batch == g->batch) {
+    if (in_flight(g, s->batch) || (resident && !idle(g))) {
         s->next = g->retired_surfaces12;
         g->retired_surfaces12 = s;
     } else {
@@ -146,9 +411,52 @@ void black_surface_release12(Gpu *g, Surface12 *s) {
     }
 }
 
+static VkResult open_image12(const Gpu *g, VkImageType type, VkExtent3D extent, uint32_t levels, uint32_t layers,
+                             uint32_t format, VkFormat vk, VkImageUsageFlags usage,
+                             VkSampleCountFlagBits samples, VkImageCreateFlags flags, VkImage *out) {
+    VkImageCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                              .flags = flags,
+                              .imageType = type,
+                              .format = vk,
+                              .extent = extent,
+                              .mipLevels = levels,
+                              .arrayLayers = layers,
+                              .samples = samples,
+                              .tiling = VK_IMAGE_TILING_OPTIMAL,
+                              .usage = usage};
+    // Same members as compatible_view12, which every typed view must pass.
+    VkFormat members[8];
+    VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                                        .pViewFormats = members};
+    SurfaceFormat12 base = surface_formats12[format];
+    if (g->format_list12 && (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && base.primary != format &&
+        dxgi_format12(base.primary) == vk) {
+        for (uint32_t i = 0; i < FORMAT_COUNT12 && list.viewFormatCount < 8; ++i) {
+            const SurfaceFormat12 *v = &surface_formats12[i];
+            if (v->vk && v->primary == i && v->family == base.family) {
+                uint32_t j = 0;
+                while (j < list.viewFormatCount && members[j] != v->vk)
+                    ++j;
+                if (j == list.viewFormatCount)
+                    members[list.viewFormatCount++] = v->vk;
+            }
+        }
+        info.pNext = &list;
+    } else if (g->format_list12 && srgb_view12(format) && dxgi_format12(format) == vk &&
+               (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
+        members[list.viewFormatCount++] = vk;
+        members[list.viewFormatCount++] = dxgi_format12(srgb_view12(format));
+        info.pNext = &list;
+    }
+    return black_create_image(g->physical, g->device, &info, out);
+}
+
+#include "drawn12.h"
+
 static int allocate_layers12(Gpu *g, VkImageType type, VkExtent3D extent, uint32_t levels, uint32_t layers,
                              uint32_t format, VkFormat vk, VkImageUsageFlags usage,
-                             VkSampleCountFlagBits samples, VkDeviceSize max_size, Surface12 **out) {
+                             VkSampleCountFlagBits samples, VkImageCreateFlags flags,
+                             VkDeviceSize max_size, Surface12 **out) {
     Surface12 *s = calloc(1, sizeof(*s) + (layers > 1 ? layers * levels : 0));
     if (!s)
         return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -161,33 +469,40 @@ static int allocate_layers12(Gpu *g, VkImageType type, VkExtent3D extent, uint32
     s->format = vk;
     s->format12 = format;
     s->usage = usage;
-    VkImageCreateFlags flags = samples == VK_SAMPLE_COUNT_1_BIT && surface_formats12[format].alternate
-        ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
-    VkImageCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-                              .flags = flags,
-                              .imageType = type,
-                              .format = s->format,
-                              .extent = s->extent,
-                              .mipLevels = levels,
-                              .arrayLayers = layers,
-                              .samples = samples,
-                              .tiling = VK_IMAGE_TILING_OPTIMAL,
-                              .usage = usage};
-    int rc = vkCreateImage(g->device, &info, NULL, &s->target.image);
+    int rc = open_image12(g, type, extent, levels, layers, format, vk, usage, samples, flags, &s->target.image);
     if (rc == VK_SUCCESS) {
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(g->device, s->target.image, &req);
+        if (getenv("BLACK_IMAGE_STATS"))
+            fprintf(stderr, "compat image12 %ux%ux%u levels=%u layers=%u samples=%u dxgi=%u vk=%d usage=%x flags=%x size=%llu align=%llu\n",
+                    extent.width, extent.height, extent.depth, levels, layers, samples, format, vk, usage, flags,
+                    (unsigned long long)req.size, (unsigned long long)req.alignment);
         if (req.size > max_size)
             rc = VK_ERROR_FEATURE_NOT_PRESENT;
-        else
-            rc = allocate(g, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &s->target.texture);
+        else if (enter_heap12(g, req, s))
+            rc = VK_SUCCESS;
+        else if (req.size <= IMAGE_LIMIT12) {
+            rc = place_image12(g, req, s);
+            if (rc == VK_SUCCESS)
+                s->allocation_size = req.size;
+        } else {
+            rc = allocate_on_heap(g, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                  &s->target.texture, &s->allocation_heap);
+            if (rc == VK_SUCCESS) {
+                s->allocation_size = req.size;
+                account_memory12(g->adapter, s->allocation_heap, req.size);
+            }
+        }
     }
     if (rc == VK_SUCCESS)
-        rc = vkBindImageMemory(g->device, s->target.image, s->target.texture, 0);
+        rc = vkBindImageMemory(g->device, s->target.image, image_memory12(s),
+                               s->block_offset);
+    s->views.create = flags;
+    s->views.apart = rc == VK_SUCCESS && draws_apart12(g, s);
     if (rc == VK_SUCCESS && (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
         VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                                       .image = s->target.image,
-                                      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                      .viewType = type == VK_IMAGE_TYPE_1D ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D,
                                       .format = s->format,
                                       .subresourceRange = dsv_range12(s)};
         rc = vkCreateImageView(g->device, &view, NULL, &s->target.view);
@@ -204,49 +519,337 @@ static int allocate_layers12(Gpu *g, VkImageType type, VkExtent3D extent, uint32
     return VK_SUCCESS;
 }
 
-static int allocate_surface12(Gpu *g, VkImageType type, VkExtent3D extent, uint32_t levels, uint32_t format,
-                              VkFormat vk, VkImageUsageFlags usage, VkSampleCountFlagBits samples,
-                              Surface12 **out) {
-    return allocate_layers12(g, type, extent, levels, 1, format, vk, usage, samples, UINT64_MAX, out);
+enum { MAX_MIPS12 = 15 };
+
+static TexelBlock surface_block12(uint32_t format) {
+    SurfaceFormat12 f = surface_formats12[format];
+    return (TexelBlock){f.bytes, f.dim};
 }
 
-int black_msaa_create12(Gpu *g, uint32_t width, uint32_t height, uint32_t format, uint32_t flags,
-                        uint32_t samples, Surface12 **out) {
-    if (!g || !g->device || !out || !width || !height || width > 4096 || height > 4096)
-        return VK_ERROR_INITIALIZATION_FAILED;
-    unsigned i;
-    switch (format) {
-    case 9: case 10: i = MSAA_RGBA16; break;
-    case 27: case 28: i = MSAA_RGBA; break;
-    case 87: case 90: i = MSAA_BGRA; break;
-    case 39: case 40: i = MSAA_DEPTH; break;
-    default: return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
-    if (samples != 4 || (i == MSAA_DEPTH ? flags != 2 && flags != 10 : flags != 1) ||
-        !(g->adapter->d3d12 & msaa_formats12[i].bit))
+// With bytes, only measures the image. That path has no effect on the device.
+static int make_image12(Gpu *g, uint32_t dim, uint32_t w, uint32_t h, uint32_t slices,
+                          uint32_t levels, uint32_t format, uint32_t flags, uint32_t samples,
+                          VkDeviceSize *bytes, Surface12 **out) {
+    if (!g || !g->device || dim < 2 || dim > 4 || !w || !h || !slices || !levels ||
+        levels > MAX_MIPS12 || !samples || (samples & (samples - 1)) || !dxgi_format12(format))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    const VkImageFormatProperties *limits = &g->adapter->msaa_limits12[i];
-    uint32_t bytes = i == MSAA_DEPTH ? 4 : sample_formats[surface_formats12[format].primary].block.bytes;
-    if (width > g->adapter->limits.maxFramebufferWidth || height > g->adapter->limits.maxFramebufferHeight ||
-        width > limits->maxExtent.width || height > limits->maxExtent.height ||
-        (uint64_t)width * height * bytes * samples > limits->maxResourceSize)
+    SurfaceFormat12 f = surface_formats12[format];
+    uint32_t layers = dim == 4 ? 1 : slices;
+    VkExtent3D extent = {w, h, dim == 4 ? slices : 1};
+    // The legacy single-layer 1D sampler lowers coordinates to a single row.
+    VkImageType type = dim == 4 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+    if (dim == 2 && (layers > 1 || (flags & 4)))
+        type = VK_IMAGE_TYPE_1D;
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImageCreateFlags create = 0;
+    VkFormat vk = attachment_format12(g->adapter, format);
+    if (vk == VK_FORMAT_UNDEFINED)
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (flags & 2) {
+        if (format == 39)
+            vk = VK_FORMAT_D32_SFLOAT;
+        if (format == 53)
+            vk = VK_FORMAT_D16_UNORM;
+        usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    } else if (f.primary != format || (format >= 103 && format <= 105) || format == 130 ||
+               (srgb_view12(format) && !(flags & 8))) {
+        create |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    }
+    if (flags & 1)
+        usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (flags & 4)
+        usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    if (!(flags & 8))
+        usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (dim == 3 && w == h && layers >= 6 && samples == 1 && !(flags & 8))
+        create |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    if (dim == 4 && (flags & 1))
+        create |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+    const VkPhysicalDeviceLimits *limit = &g->adapter->limits;
+    if ((flags & 3) && (w > limit->maxFramebufferWidth || h > limit->maxFramebufferHeight))
         return VK_ERROR_FEATURE_NOT_PRESENT;
-    return allocate_surface12(g, VK_IMAGE_TYPE_2D, (VkExtent3D){width, height, 1}, 1, format,
-                              msaa_formats12[i].format, msaa_formats12[i].usage, VK_SAMPLE_COUNT_4_BIT, out);
+    if (format == 115 && !g->packed4444)
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if ((usage & VK_IMAGE_USAGE_SAMPLED_BIT) && ((format >= 103 && format <= 105) || format == 130)) {
+        unsigned pair = format == 130 ? 0 : format - 103;
+        if (!g->adapter->sampled_planes[pair][0]) {
+            // P010 stores its two planes in the same words as P016. DXGI
+            // exposes R16 and RG16 SRVs. Require both typed views, then
+            // validate the actual mutable image below before allocating it.
+            if (format != 104 || !g->adapter->sampled_planes[2][0])
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            vk = dxgi_format12(105);
+        }
+    }
+    int decode = g->adapter->decode_bc[format];
+    if (decode) {
+        if ((flags & 7) || samples != 1)
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        vk = decoded_format12(format);
+    }
+    VkImageFormatProperties props;
+    VkResult supported = black_image_properties(g->physical, vk, type,
+        VK_IMAGE_TILING_OPTIMAL, usage, create, &props);
+    // Some Metal devices expose only a single mip on native 1D images.
+    if (type == VK_IMAGE_TYPE_1D && (supported != VK_SUCCESS || levels > props.maxMipLevels ||
+        w > props.maxExtent.width || layers > props.maxArrayLayers || !(props.sampleCounts & samples))) {
+        type = VK_IMAGE_TYPE_2D;
+        supported = black_image_properties(g->physical, vk, type,
+            VK_IMAGE_TILING_OPTIMAL, usage, create, &props);
+    }
+    if (supported != VK_SUCCESS || !(props.sampleCounts & samples) ||
+        w > props.maxExtent.width || h > props.maxExtent.height || extent.depth > props.maxExtent.depth ||
+        layers > props.maxArrayLayers || levels > props.maxMipLevels)
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (bytes) {
+        VkImage image;
+        CHECK(open_image12(g, type, extent, levels, layers, format, vk, usage, samples, create, &image));
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(g->device, image, &req);
+        vkDestroyImage(g->device, image, NULL);
+        *bytes = req.size;
+        return VK_SUCCESS;
+    }
+    if (!out)
+        return VK_SUCCESS;
+    if (gpu_gap_enabled && (flags & 3) && (uint64_t)w * h >= 65536)
+        fprintf(stderr, "compat gpu_image width=%u height=%u dxgi=%u vk=%u usage=%u create=%u samples=%u "
+                "levels=%u layers=%u\n", w, h, format, (unsigned)vk, (unsigned)usage, (unsigned)create,
+                samples, levels, layers);
+    CHECK(allocate_layers12(g, type, extent, levels, layers, format, vk, usage, samples,
+                            create, props.maxResourceSize, out));
+    if (decode) {
+        (*out)->bc = calloc(layers * levels, sizeof(uint8_t *));
+        if (!(*out)->bc) {
+            black_surface_release12(g, *out);
+            *out = NULL;
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+    }
+    return VK_SUCCESS;
 }
 
-int black_surface_resolve12(Gpu *g, Surface12 *dst, Surface12 *src, uint32_t format) {
-    if (!g || !src || src->samples != VK_SAMPLE_COUNT_4_BIT ||
-        (format != 28 && format != 87 && !(format == 10 && dst)) ||
-        src->format != sample_formats[format].vk || !(src->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+// D3D12_RESOURCE_DESC as normalized by layout.rs, including the expanded mip count.
+static int create_image12(Gpu *g, uint32_t dim, uint32_t w, uint32_t h, uint32_t slices,
+                          uint32_t levels, uint32_t format, uint32_t flags, uint32_t samples,
+                          Surface12 **out) {
+    return make_image12(g, dim, w, h, slices, levels, format, flags, samples, NULL, out);
+}
+
+// The memory that the driver needs for a D3D12 texture description.
+int black_image_bytes12(Gpu *g, const uint32_t *desc, uint64_t *out) {
+    return make_image12(g, desc[0], desc[4], desc[6], desc[7] & 65535, desc[7] >> 16,
+                        desc[8], desc[12], desc[9], out, NULL);
+}
+
+int black_image_create12(Gpu *g, const uint32_t *desc, Surface12 **out) {
+    return create_image12(g, desc[0], desc[4], desc[6], desc[7] & 65535, desc[7] >> 16,
+                          desc[8], desc[12], desc[9], out);
+}
+
+int black_image_slices12(Gpu *g, const uint32_t *desc, uint32_t count, Surface12 **out) {
+    Surface12 *array;
+    CHECK(create_image12(g, desc[0], desc[4], desc[6], count, 1, desc[8], desc[12], desc[9], &array));
+    Slices12 *group = calloc(1, sizeof(*group) + count * sizeof(*group->list));
+    int rc = group ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (group)
+        group->count = count;
+    for (uint32_t i = 0; rc == VK_SUCCESS && i < count; ++i) {
+        Surface12 *s = calloc(1, sizeof(*s));
+        if (!s) {
+            rc = VK_ERROR_OUT_OF_HOST_MEMORY;
+            break;
+        }
+        s->extent = array->extent;
+        s->type = array->type;
+        s->samples = array->samples;
+        s->format = array->format;
+        s->format12 = array->format12;
+        s->usage = array->usage;
+        s->layers = s->target.levels = 1;
+        s->target.image = array->target.image;
+        s->target.texture = array->target.texture;
+        s->target.slice = i;
+        s->allocation_heap = array->allocation_heap;
+        s->allocation_size = array->allocation_size;
+        s->block = array->block;
+        s->block_offset = array->block_offset;
+        join_heap12(array->placed, s, array->placed_size);
+        s->slices = group;
+        group->list[i] = out[i] = s;
+        ++group->live;
+        if (s->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+            VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                          .image = s->target.image, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                          .format = s->format, .subresourceRange = dsv_range12(s)};
+            rc = vkCreateImageView(g->device, &view, NULL, &s->target.view);
+        }
+        s->prev = &g->surfaces12;
+        s->next = g->surfaces12;
+        if (s->next)
+            s->next->prev = &s->next;
+        g->surfaces12 = s;
+    }
+    if (group && group->live) {
+        // The slices own the image now.
+        array->target.image = VK_NULL_HANDLE;
+        array->target.texture = VK_NULL_HANDLE;
+        array->allocation_size = 0;
+        array->block = NULL;
+    } else {
+        free(group);
+    }
+    black_surface_release12(g, array);
+    if (rc != VK_SUCCESS && group)
+        for (uint32_t i = 0; i < count; ++i) {
+            if (out[i])
+                black_surface_release12(g, out[i]);
+            out[i] = NULL;
+        }
+    return rc;
+}
+
+// Only standard 64 KiB blocks have a one-to-one D3D12 mapping. Metadata
+// planes, opaque mip tails and nonstandard block shapes use the page table.
+Surface12 *black_reserved_image12(Gpu *g, const uint32_t *d, const uint32_t *tile, uint32_t count) {
+    int volume = d[0] == 4;
+    if (!(volume ? g->sparse_volume12 : g->sparse_image12) ||
+        !dxgi_format12(d[8]) || g->adapter->decode_bc[d[8]])
+        return NULL;
+    VkImageCreateFlags flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+    if (surface_formats12[d[8]].primary != d[8] || (srgb_view12(d[8]) && !(d[12] & 8)))
+        flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (d[12] & 1) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (d[12] & 4) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    if (!(d[12] & 8)) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    uint32_t slices = d[7] & 65535, levels = d[7] >> 16, layers = volume ? 1 : slices;
+    VkImageCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = flags,
+        .imageType = volume ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, .format = dxgi_format12(d[8]),
+        .extent = {d[4], d[6], volume ? slices : 1}, .mipLevels = levels,
+        .arrayLayers = layers, .samples = 1, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage};
+    VkImageFormatProperties props;
+    if (black_image_properties(g->physical, info.format, info.imageType, info.tiling,
+            usage, flags, &props) || props.maxMipLevels < levels || props.maxArrayLayers < layers ||
+        props.maxExtent.width < d[4] || props.maxExtent.height < d[6] || props.maxExtent.depth < info.extent.depth)
+        return NULL;
+    Surface12 *s = calloc(1, sizeof(*s) + layers * levels);
+    if (!s)
+        return NULL;
+    if (black_create_image(g->physical, g->device, &info, &s->target.image)) {
+        free(s);
+        return NULL;
+    }
+    VkSparseImageMemoryRequirements sparse;
+    uint32_t n = 0;
+    vkGetImageSparseMemoryRequirements(g->device, s->target.image, &n, NULL);
+    if (n == 1) {
+        vkGetImageSparseMemoryRequirements(g->device, s->target.image, &n, &sparse);
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(g->device, s->target.image, &req);
+        VkExtent3D shape = sparse.formatProperties.imageGranularity;
+        if (sparse.imageMipTailFirstLod >= levels && req.alignment == 65536 &&
+            shape.width == tile[0] && shape.height == tile[1] && shape.depth == tile[2])
+            s->sparse = sparse_pages12(req, count, shape);
+    }
+    if (!s->sparse) {
+        destroy_surface12(g, s);
+        return NULL;
+    }
+    s->extent = info.extent;
+    s->type = info.imageType;
+    s->samples = 1;
+    s->target.levels = levels;
+    s->layers = layers;
+    s->format = info.format;
+    s->format12 = d[8];
+    s->usage = usage;
+    s->prev = &g->surfaces12;
+    s->next = g->surfaces12;
+    if (s->next)
+        s->next->prev = &s->next;
+    return g->surfaces12 = s;
+}
+
+// The lab replay protocol passes scalar fields instead of a resource descriptor.
+int black_msaa_create12(Gpu *g, uint32_t w, uint32_t h, uint32_t format, uint32_t flags,
+                        uint32_t samples, Surface12 **out) {
+    return create_image12(g, 3, w, h, 1, 1, format, flags, samples, out);
+}
+
+int black_surface_create12(Gpu *g, uint32_t w, uint32_t h, uint32_t format, uint32_t flags,
+                           Surface12 **out) {
+    return create_image12(g, 3, w, h, 1, 1, format, flags, 1, out);
+}
+
+int black_mip_create12(Gpu *g, uint32_t w, uint32_t h, uint32_t levels, uint32_t format,
+                       uint32_t flags, Surface12 **out) {
+    return create_image12(g, 3, w, h, 1, levels, format, flags, 1, out);
+}
+
+int black_volume_create12(Gpu *g, uint32_t w, uint32_t h, uint32_t depth, uint32_t format,
+                          uint32_t flags, Surface12 **out) {
+    return create_image12(g, 4, w, h, depth, 1, format, flags, 1, out);
+}
+
+// Transition only the producing batch. Deferring this until the first SRV
+// binding can split an unrelated pass that has already started drawing.
+// Images that a heap names keep one layout while D3D12 lets shaders read them.
+// Tables ask for the same one: a draw that reads the image through its table
+// next to one that uses the heap would otherwise change it back and forth, and
+// each change ends the pass.
+static VkImageLayout shader_layout12(const Surface12 *s) {
+    return s->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL :
+           s->usage & VK_IMAGE_USAGE_STORAGE_BIT ? VK_IMAGE_LAYOUT_GENERAL :
+                                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
+static VkImageLayout table_layout12(const Surface12 *s, int storage) {
+    return storage ? VK_IMAGE_LAYOUT_GENERAL :
+           s->resident ? shader_layout12(s) : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
+int black_surface_read12(Gpu *g, Surface12 *s, int rendered) {
+    if (!g || !s || !g->recording || s->batch != g->batch || s->layers != 1 || s->missing_mips ||
+        !(s->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || (s->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+        return VK_SUCCESS;
+    if (rendered) {
+        if (!g->rendering || !selected_color12(g, s) ||
+            s->target.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+            return VK_SUCCESS;
+    } else if (g->rendering || s->target.layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+        return VK_SUCCESS;
+    }
+    const int writes = g->tracked_writes12;
+    CHECK(prepare_image(g, &s->target, table_layout12(s, 0)));
+    g->tracked_writes12 = writes;
+    return VK_SUCCESS;
+}
+
+int black_resolve_subresource12(Gpu *g, Surface12 *dst, Surface12 *src, uint32_t format, uint32_t sub, const uint32_t *area) {
+    if (g && dst)
+        CHECK(own_image12(g, dst));
+    if (!g || !src || src->samples == VK_SAMPLE_COUNT_1_BIT || src->layers != 1 ||
+        (!dst && (sub || (format != 28 && format != 87))) ||
+        src->format != dxgi_format12(format) || !(src->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     if (dst && (dst->samples != VK_SAMPLE_COUNT_1_BIT || dst->type != VK_IMAGE_TYPE_2D ||
-                dst->target.levels != 1 || !(dst->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+                sub >= dst->target.levels * dst->layers || !(dst->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
                 dst->format != src->format))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    uint32_t mip = dst ? sub % dst->target.levels : 0;
+    uint32_t layer = dst ? sub / dst->target.levels : 0;
     VkExtent3D size = dst ? dst->extent : g->extent;
+    size.width = mip_size(size.width, mip);
+    size.height = mip_size(size.height, mip);
     Target *target = dst ? &dst->target : g->current;
-    if (!target->image || size.width != src->extent.width || size.height != src->extent.height)
+    const uint32_t full[] = {0, 0, 0, 0, size.width, size.height};
+    if (!area)
+        area = full;
+    if (!target->image || area[0] > src->extent.width || area[1] > src->extent.height ||
+        area[2] > size.width || area[3] > size.height || !area[4] || !area[5] ||
+        area[4] > src->extent.width - area[0] || area[5] > src->extent.height - area[1] ||
+        area[4] > size.width - area[2] || area[5] > size.height - area[3])
         return VK_ERROR_INITIALIZATION_FAILED;
     // Android presents RGBA8 even when the guest requested a BGRA8 swap chain.
     int blit = !dst && g->target_format != src->format;
@@ -254,233 +857,80 @@ int black_surface_resolve12(Gpu *g, Surface12 *dst, Surface12 *src, uint32_t for
         if (format != 87 || g->target_format != VK_FORMAT_R8G8B8A8_UNORM || !g->adapter->blit_bgra12)
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         if (!g->resolve_bgra12)
-            CHECK(allocate_surface12(g, VK_IMAGE_TYPE_2D, size, 1, format, src->format,
-                                     msaa_formats12[MSAA_BGRA].usage, VK_SAMPLE_COUNT_1_BIT,
-                                     &g->resolve_bgra12));
+            CHECK(black_surface_create12(g, size.width, size.height, format, 1, &g->resolve_bgra12));
         target = &g->resolve_bgra12->target;
+    }
+    // An earlier resolve in this batch may have left the destination
+    // in attachment layout. A sampled or storage binding in the open
+    // secondary would have changed that layout. The only color in the
+    // secondary is multisampled, so it cannot itself be the destination.
+    int reusable = g->tiles.reuse_resolve && target->layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+                   !pending_clear(g, target);
+    if (g->rendering == 3 && src == g->draw_surface && !blit && !sub &&
+        (format == 28 || format == 87 || format == 10) && !memcmp(area, full, sizeof(full)) &&
+        size.width == src->extent.width && size.height == src->extent.height &&
+        g->draw->targets.layout.formats[0] == src->format &&
+        (!dst || ((dst->batch != g->batch || reusable) && dst->layers == 1 && dst->target.levels == 1 &&
+                  (dst->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))) &&
+        !slice_view(g, target->image, target->slice, src->format, &target->view)) {
+        Multisample *ms = &g->draw->msaa;
+        VkCommandBuffer secondary = g->cmd;
+        g->cmd = ms->primary;
+        g->rendering = 0;
+        int rc = prepare_image(g, target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        g->cmd = secondary;
+        g->rendering = 3;
+        if (!rc) {
+            ms->color.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+            ms->color.resolveImageView = target->view;
+            ms->color.resolveImageLayout = target->layout;
+            if (dst)
+                dst->batch = g->batch;
+        }
+        finish_msaa(g);
+        return rc ? rc : g->tiles.error;
     }
     if (src->target.layout == VK_IMAGE_LAYOUT_UNDEFINED)
         CHECK(initialize_mips12(g, src, 1, 0));
     CHECK(prepare_image_access(g, &src->target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1));
-    CHECK(prepare_image(g, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
-    VkImageResolve region = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                             .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                             .extent = size};
-    vkCmdResolveImage(g->cmd, src->target.image, src->target.layout, target->image, target->layout,
+    if (dst)
+        CHECK(prepare_transfer12(g, dst, layer, mip, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0));
+    else
+        CHECK(prepare_image(g, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
+    VkImageResolve region = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, src->target.slice, 1},
+                             .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer + target->slice, 1},
+                             .srcOffset = {(int32_t)area[0], (int32_t)area[1], 0},
+                             .dstOffset = {(int32_t)area[2], (int32_t)area[3], 0},
+                             .extent = {area[4], area[5], 1}};
+    ++g->stats.frame.ops.resolves;
+    vkCmdResolveImage(g->cmd, src->target.image, src->target.layout, target->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                       1, &region);
     src->batch = g->batch;
-    if (dst)
+    if (dst) {
         dst->batch = g->batch;
+        dst->missing_mips &= ~(1u << mip);
+    }
     if (blit) {
         CHECK(prepare_image(g, target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
         CHECK(prepare(g, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
-        VkOffset3D end = {(int32_t)size.width, (int32_t)size.height, 1};
-        VkImageBlit copy = {.srcSubresource = region.srcSubresource, .srcOffsets[1] = end,
-                            .dstSubresource = region.dstSubresource, .dstOffsets[1] = end};
+        VkOffset3D start = region.dstOffset;
+        VkOffset3D end = {start.x + (int32_t)area[4], start.y + (int32_t)area[5], 1};
+        VkImageBlit copy = {.srcSubresource = region.srcSubresource, .srcOffsets = {start, end},
+                            .dstSubresource = region.dstSubresource, .dstOffsets = {start, end}};
+        if (area[4] == g->extent.width && area[5] == g->extent.height)
+            ++g->stats.frame.full_copies;
         vkCmdBlitImage(g->cmd, target->image, target->layout, g->current->image, g->current->layout,
                        1, &copy, VK_FILTER_NEAREST);
     }
     return VK_SUCCESS;
 }
 
-enum { MAX_MIPS12 = 13 };
+int black_surface_resolve12(Gpu *g, Surface12 *dst, Surface12 *src, uint32_t format) {
+    return black_resolve_subresource12(g, dst, src, format, 0, NULL);
+}
 
 static int float_mips12(uint32_t format) {
-    return format == 16 || format == 26 || format == 34 || format == 41 || format == 54;
-}
-
-static int color_surface12(Gpu *g, uint32_t width, uint32_t height, uint32_t levels,
-                           uint32_t format, uint32_t flags, Surface12 **out) {
-    SampleFormat pixel = sample_formats[surface_formats12[format].primary];
-    unsigned family = extra_color12(pixel.vk);
-    if (family == EXTRA_COLORS12)
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    const ColorCaps12 *caps = &extra_colors12[family];
-    uint64_t need = caps->sample | (flags & 1 ? caps->target : 0) | (flags & 4 ? caps->storage : 0);
-    if ((flags & ~5u) || (levels > 1 && flags && !(flags == 4 && float_mips12(format))) ||
-        (color_features12(g->adapter, family) & need) != need)
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                              VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (flags & 1) {
-        if (width > g->adapter->limits.maxFramebufferWidth || height > g->adapter->limits.maxFramebufferHeight)
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    }
-    if (flags & 4)
-        usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-    // Image limits depend on the exact combination of attachment and storage usage.
-    VkImageFormatProperties *limits = &g->color_limits12[family][(flags & 1) | (flags >> 1)];
-    VkFormat vk = caps->vk;
-    if (!limits->maxMipLevels &&
-        vkGetPhysicalDeviceImageFormatProperties(g->physical, vk, VK_IMAGE_TYPE_2D,
-            VK_IMAGE_TILING_OPTIMAL, usage, 0, limits) != VK_SUCCESS)
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    size_t bytes = 0;
-    for (uint32_t mip = 0; mip < levels; ++mip)
-        bytes += mip_size(width, mip) * mip_size(height, mip) * pixel.block.bytes;
-    if (width > limits->maxExtent.width || height > limits->maxExtent.height ||
-        levels > limits->maxMipLevels || bytes > limits->maxResourceSize ||
-        !(limits->sampleCounts & VK_SAMPLE_COUNT_1_BIT))
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    if (!out)
-        return VK_SUCCESS;
-    return allocate_surface12(g, VK_IMAGE_TYPE_2D, (VkExtent3D){width, height, 1}, levels, format,
-                              vk, usage, VK_SAMPLE_COUNT_1_BIT, out);
-}
-
-uint32_t black_float_mips_supported12(Gpu *g, uint32_t w, uint32_t h, uint32_t levels,
-                                       uint32_t format, uint32_t flags) {
-    return g && g->device && w && h && w <= 4096 && h <= 4096 && levels > 1 && levels <= MAX_MIPS12 &&
-           ((w | h) >> (levels - 1)) && float_mips12(format) && (flags == 0 || flags == 4) &&
-           color_surface12(g, w, h, levels, format, flags, NULL) == VK_SUCCESS;
-}
-
-int black_surface_create12(Gpu *g, uint32_t width, uint32_t height, uint32_t format, uint32_t flags,
-                           Surface12 **out) {
-    if (!g || !g->device || !out || !width || !height || width > 4096 || height > 4096)
-        return VK_ERROR_INITIALIZATION_FAILED;
-    if (format == 2 || format == 16 || format == 41) {
-        if (format == 2 && flags > 1 && flags != 5)
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        return color_surface12(g, width, height, 1, format, flags, out);
-    }
-    if (format <= 4 || format >= sizeof(surface_formats12) / sizeof(*surface_formats12))
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    if (format == 62) {
-        if (flags != 4 || !(g->adapter->d3d12 & R8_UINT_STORAGE12))
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        const VkImageFormatProperties *limits = &g->adapter->r8_uint_limits12;
-        if (width > limits->maxExtent.width || height > limits->maxExtent.height ||
-            (uint64_t)width * height > limits->maxResourceSize)
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        return allocate_surface12(g, VK_IMAGE_TYPE_2D, (VkExtent3D){width, height, 1}, 1, format,
-                                  VK_FORMAT_R8_UINT, r8_uint_usage12, VK_SAMPLE_COUNT_1_BIT, out);
-    }
-    SurfaceFormat12 f = surface_formats12[format];
-    if (format == 11 || format == 24 || format == 26 || format == 56 || f.primary == 54 ||
-        ((flags & 5) && (format == 34 || format == 35 || f.primary == 49 || f.primary == 61)))
-        return color_surface12(g, width, height, 1, format, flags, out);
-    int stencil = format == 19 || format == 20;
-    int depth = stencil || format == 39 || format == 40;
-    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (f.sample_bit && ((flags & ~8u) || !(black_gpu_sample_formats12(g) & f.sample_bit)))
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    if (format == 10 && flags == 5) {
-        const uint64_t need = RGBA16_TARGET12 | RGBA16_SAMPLE12 | ARRAY_STORAGE12(0);
-        VkImageFormatProperties limits;
-        usage = array_storage_usage12 | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        if ((g->adapter->d3d12 & need) != need ||
-            vkGetPhysicalDeviceImageFormatProperties(g->physical, VK_FORMAT_R16G16B16A16_SFLOAT,
-                VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &limits) != VK_SUCCESS)
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        if (width > g->adapter->limits.maxFramebufferWidth || height > g->adapter->limits.maxFramebufferHeight ||
-            width > limits.maxExtent.width || height > limits.maxExtent.height ||
-            (uint64_t)width * height * 8 > limits.maxResourceSize || !(limits.sampleCounts & VK_SAMPLE_COUNT_1_BIT))
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-    } else if (f.primary == 10) {
-        uint32_t need = (flags & 1 ? RGBA16_TARGET12 : 0) | (flags & 8 ? 0 : RGBA16_SAMPLE12);
-        if ((flags & ~9u) || (g->adapter->d3d12 & need) != need)
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
-    if (depth) {
-        uint32_t supported = stencil ? (g->adapter->d3d12 & D32S8_TARGET12) : black_gpu_depth_supported12(g);
-        if ((flags != 2 && flags != 10) || !supported)
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        const VkPhysicalDeviceLimits *limits = &g->adapter->limits;
-        if (width > limits->maxImageDimension2D || height > limits->maxImageDimension2D ||
-            width > limits->maxFramebufferWidth || height > limits->maxFramebufferHeight ||
-            (stencil && (width > g->adapter->d32s8_extent12.width ||
-                         height > g->adapter->d32s8_extent12.height)))
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-        if (format == 40)
-            usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        if (format == 39 && !(flags & 8) && (g->adapter->d3d12 & 1024))
-            usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-    } else {
-        if (!f.primary || (flags & 2))
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        if (flags & 1)
-            usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        if (flags & 4)
-            usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-        if (!(flags & 8))
-            usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-    }
-    VkFormat vk = stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT :
-                  depth ? VK_FORMAT_D32_SFLOAT : sample_formats[f.primary].vk;
-    return allocate_surface12(g, VK_IMAGE_TYPE_2D, (VkExtent3D){width, height, 1}, 1, format,
-                              vk, usage, VK_SAMPLE_COUNT_1_BIT, out);
-}
-
-int black_array_create12(Gpu *g, uint32_t width, uint32_t height, uint32_t levels, uint32_t layers,
-                         uint32_t format, uint32_t flags, Surface12 **out) {
-    if (!out)
-        return VK_ERROR_INITIALIZATION_FAILED;
-    *out = NULL;
-    if (!g || !g->device || !width || !height || width > 4096 || height > 4096 ||
-        !levels || levels > MAX_MIPS12 || !((width | height) >> (levels - 1)) ||
-        !layers || layers > 2048 || (layers == 1 && flags != 4))
-        return VK_ERROR_INITIALIZATION_FAILED;
-    VkImageUsageFlags usage;
-    const VkImageFormatProperties *limits;
-    if (flags == 4 && (format == 10 || (format >= 2 && format <= 4))) {
-        unsigned i = format == 10 ? 0 : format - 1;
-        if (!(g->adapter->d3d12 & ARRAY_STORAGE12(i)))
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        usage = array_storage_usage12;
-        limits = &g->adapter->array_storage_limits12[i];
-    } else if (!flags && ((format >= 70 && format <= 84) || (format >= 94 && format <= 99))) {
-        if (!(black_gpu_sample_formats12(g) & surface_formats12[format].sample_bit) ||
-            !sample_image12(g, format))
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        limits = &g->mip_limits12[format];
-    } else {
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
-    if (width > limits->maxExtent.width || height > limits->maxExtent.height ||
-        levels > limits->maxMipLevels || layers > limits->maxArrayLayers ||
-        layers > g->adapter->limits.maxImageArrayLayers || !(limits->sampleCounts & VK_SAMPLE_COUNT_1_BIT))
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    SampleFormat pixel = sample_formats[surface_formats12[format].primary];
-    TexelBlock block = pixel.block;
-    uint64_t size = 0;
-    for (uint32_t i = 0; i < levels; ++i)
-        size += blocks(mip_size(width, i), block.dim) * blocks(mip_size(height, i), block.dim) * block.bytes;
-    if (size * layers > limits->maxResourceSize)
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    return allocate_layers12(g, VK_IMAGE_TYPE_2D, (VkExtent3D){width, height, 1}, levels, layers,
-                             format, pixel.vk, usage, VK_SAMPLE_COUNT_1_BIT, limits->maxResourceSize, out);
-}
-
-int black_mip_create12(Gpu *g, uint32_t width, uint32_t height, uint32_t levels, uint32_t format,
-                       uint32_t flags, Surface12 **out) {
-    if (!g || !g->device || !out || !width || !height || width > 4096 || height > 4096 ||
-        !levels || levels > MAX_MIPS12 || !((width | height) >> (levels - 1)))
-        return VK_ERROR_INITIALIZATION_FAILED;
-    if (levels > 1 && float_mips12(format) && (flags == 4 || format == 16 || format == 41))
-        return color_surface12(g, width, height, levels, format, flags, out);
-    if ((flags & ~8u) || format <= 4 || format >= sizeof(surface_formats12) / sizeof(*surface_formats12))
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    SurfaceFormat12 f = surface_formats12[format];
-    if (format == 11 || format == 24 || format == 26 || format == 56 || f.primary == 54)
-        return color_surface12(g, width, height, levels, format, flags, out);
-    if (!f.primary || f.primary == 16 || f.primary == 41 ||
-        (f.sample_bit && !(black_gpu_sample_formats12(g) & f.sample_bit)) ||
-        (f.primary == 10 && !(g->adapter->d3d12 & RGBA16_SAMPLE12)) || !sample_image12(g, format))
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    VkFormat vk = sample_formats[f.primary].vk;
-    const VkImageFormatProperties *limits = &g->mip_limits12[format];
-    if (width > limits->maxExtent.width || height > limits->maxExtent.height ||
-        levels > limits->maxMipLevels || !(limits->sampleCounts & VK_SAMPLE_COUNT_1_BIT))
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    return allocate_surface12(g, VK_IMAGE_TYPE_2D, (VkExtent3D){width, height, 1}, levels,
-                              format, vk, flags & 8 ? usage : usage | VK_IMAGE_USAGE_SAMPLED_BIT,
-                              VK_SAMPLE_COUNT_1_BIT, out);
+    return format == 39 || format == 16 || format == 26 || format == 34 || format == 41 || format == 54;
 }
 
 static int volume_support12(Gpu *g, SurfaceFormat12 f, int storage, VkImageFormatProperties *limits) {
@@ -488,7 +938,7 @@ static int volume_support12(Gpu *g, SurfaceFormat12 f, int storage, VkImageForma
                               VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (storage) {
         VkFormatProperties props;
-        vkGetPhysicalDeviceFormatProperties(g->physical, sample_formats[f.primary].vk, &props);
+        black_format_properties(g->physical, sample_formats[f.primary].vk, &props);
         if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
             return 0;
         usage |= VK_IMAGE_USAGE_STORAGE_BIT;
@@ -499,7 +949,7 @@ static int volume_support12(Gpu *g, SurfaceFormat12 f, int storage, VkImageForma
         VkImageFormatProperties props;
         VkImageCreateFlags flags = i == 2 ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
         if (!black_gpu_sample_layout(g, views[i]).bytes ||
-            vkGetPhysicalDeviceImageFormatProperties(g->physical, sample_formats[views[i]].vk,
+            black_image_properties(g->physical, sample_formats[views[i]].vk,
                 VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL, usage, flags, &props) != VK_SUCCESS ||
             !(props.sampleCounts & VK_SAMPLE_COUNT_1_BIT))
             return 0;
@@ -539,88 +989,257 @@ uint32_t black_gpu_volume_formats12(Gpu *g) {
     return g->volume_formats12;
 }
 
-int black_volume_check12(Gpu *g, uint32_t width, uint32_t height, uint32_t depth,
-                         uint32_t format, uint32_t flags) {
-    if (!g || !g->device || !width || !height || !depth ||
-        width > 2048 || height > 2048 || depth > 2048 ||
-        (uint64_t)width * height * depth > 4096u * 4096u)
-        return VK_ERROR_INITIALIZATION_FAILED;
-    unsigned family;
-    switch (format) {
-    case 27: case 28: case 29: family = 0; break;
-    case 87: case 90: case 91: family = 1; break;
-    case 60: case 61: family = 2; break;
-    case 26: family = 4; break;
-    case 34: family = 6; break;
-    case 54: family = 8; break;
-    case 10: family = 10; break;
-    case 41: family = 12; break;
-    case 16: family = 14; break;
-    case 2: family = 16; break;
-    default: return VK_ERROR_FORMAT_NOT_SUPPORTED;
+static inline VkImageView find_view12(Surface12 *s, VkImage image, uint32_t format, VkImageViewType type,
+                                       VkImageSubresourceRange range, VkImageUsageFlags usage,
+                                       uint32_t mapping) {
+    for (View12 *v = s->views.list; v; v = v->next)
+        if (v->image == image && v->format == format && v->mapping == mapping && v->type == type &&
+            (v->usage & usage) == usage &&
+            !memcmp(&range, &v->range, sizeof(range)))
+            return v->view;
+    return VK_NULL_HANDLE;
+}
+
+static VkImageViewType default_view12(const Surface12 *s) {
+    if (s->type == VK_IMAGE_TYPE_3D)
+        return VK_IMAGE_VIEW_TYPE_3D;
+    if (s->type == VK_IMAGE_TYPE_1D)
+        return s->layers > 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+    return s->layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+}
+
+// D3D12 packs three bits per component: a source component, zero or one.
+static VkComponentMapping component_mapping12(VkComponentMapping base, uint32_t mapping) {
+    if (!mapping)
+        return base;
+    const VkComponentSwizzle identity[4] = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                                            VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+    VkComponentSwizzle from[6] = {base.r, base.g, base.b, base.a, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE};
+    for (unsigned i = 0; i < 4; ++i)
+        if (from[i] == VK_COMPONENT_SWIZZLE_IDENTITY)
+            from[i] = identity[i];
+    VkComponentSwizzle out[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned source = (mapping >> (3 * i)) & 7;
+        out[i] = from[source < 6 ? source : 4];
     }
-    if (flags == 4 && family >= 2)
-        ++family;
-    else if (flags & ~8u)
+    return (VkComponentMapping){out[0], out[1], out[2], out[3]};
+}
+
+// A zero mapping keeps every component in place.
+static int mapped_view12(Gpu *g, Surface12 *s, uint32_t format, VkImageViewType type,
+                         VkImageSubresourceRange range, VkImageUsageFlags usage, uint32_t mapping,
+                         VkImageView *out) {
+    if (!g || !s || !usage || (s->usage & usage) != usage || !dxgi_format12(format) ||
+        range.baseMipLevel >= s->target.levels || !range.levelCount ||
+        range.levelCount > s->target.levels - range.baseMipLevel)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    if (!(black_gpu_volume_formats12(g) & (1u << family)))
+    int volume = type == VK_IMAGE_VIEW_TYPE_3D && usage == VK_IMAGE_USAGE_STORAGE_BIT;
+    uint32_t layers = s->type == VK_IMAGE_TYPE_3D && (type == VK_IMAGE_VIEW_TYPE_2D_ARRAY || volume)
+        ? mip_size(s->extent.depth, range.baseMipLevel)
+        : s->slices ? s->slices->count - s->target.slice : s->layers;
+    if (range.baseArrayLayer >= layers || !range.layerCount || range.layerCount > layers - range.baseArrayLayer)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    const VkImageFormatProperties *limits = &g->volume_limits12[family];
-    uint32_t primary = surface_formats12[format].primary;
-    uint64_t bytes = (uint64_t)width * height * depth * sample_formats[primary].block.bytes;
-    if (width > limits->maxExtent.width || height > limits->maxExtent.height ||
-        depth > limits->maxExtent.depth || bytes > limits->maxResourceSize)
-        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (type == VK_IMAGE_VIEW_TYPE_CUBE || type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+        if (s->extent.width != s->extent.height || s->samples != 1 || range.layerCount % 6 ||
+            (type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ? !g->adapter->cube_array : range.layerCount != 6))
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    VkFormat vk = s->bc ? decoded_format12(format) : dxgi_format12(format);
+    int depth = (s->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) || s->format12 == 19 || s->format12 == 44;
+    int planar = (s->format12 >= 103 && s->format12 <= 105) || s->format12 == 130;
+    if (planar) {
+        range.aspectMask = format == 61 || format == 56 ? VK_IMAGE_ASPECT_PLANE_0_BIT : VK_IMAGE_ASPECT_PLANE_1_BIT;
+        if (s->format == dxgi_format12(104))
+            vk = g->adapter->sampled_planes[1][format != 56];
+    } else if (!compatible_view12(s->format12, format)) {
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    } else if (s->swizzled) {
+        vk = vk == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    } else if (depth) {
+        vk = s->format;
+        range.aspectMask = usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT ? dsv_range12(s).aspectMask :
+                           format == 22 || format == 47 ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    }
+    const VkImage image = usage == VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT ? drawn_image12(g, s) : s->target.image;
+    *out = find_view12(s, image, format, type, range, usage, mapping);
+    if (*out)
+        return VK_SUCCESS;
+    int full = !mapping && type == default_view12(s) && range.layerCount == (s->slices ? 1 : layers) &&
+               !range.baseArrayLayer && range.levelCount == s->target.levels;
+    if (depth && usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT && s->layers == 1 &&
+        !range.baseMipLevel && s->target.view) {
+        *out = s->target.view;
+        return VK_SUCCESS;
+    }
+    VkImageViewUsageCreateInfo use = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+                                      .usage = usage};
+    VkImageViewCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                  .image = image, .format = vk, .viewType = type,
+                                  .subresourceRange = range};
+    info.subresourceRange.baseArrayLayer += s->target.slice;
+    if (vk != s->format) {
+        VkFormatProperties props;
+        black_format_properties(g->physical, vk, &props);
+        VkFormatFeatureFlags need = usage == VK_IMAGE_USAGE_STORAGE_BIT ? VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT :
+            usage == VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT :
+                                                         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        if (!(props.optimalTilingFeatures & need))
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        if (g->catalog->api11)
+            info.pNext = &use;
+    }
+    VkImageViewSlicedCreateInfoEXT slice = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_SLICED_CREATE_INFO_EXT,
+        .sliceOffset = range.baseArrayLayer, .sliceCount = range.layerCount, .pNext = info.pNext};
+    if (volume) {
+        if (range.layerCount != layers) {
+            if (!g->sliced3d)
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            info.pNext = &slice;
+        }
+        info.subresourceRange.baseArrayLayer = 0;
+        info.subresourceRange.layerCount = 1;
+    }
+    if (usage == VK_IMAGE_USAGE_SAMPLED_BIT) {
+        if (format == 65)
+            info.components = (VkComponentMapping){VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
+                                                   VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R};
+        else if (format == 88 || format == 93)
+            info.components.a = VK_COMPONENT_SWIZZLE_ONE;
+        else if (format == 22 || format == 47)
+            info.components = (VkComponentMapping){VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R,
+                                                   VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO};
+        info.components = component_mapping12(info.components, mapping);
+    }
+    View12 *v = calloc(1, sizeof(*v));
+    if (!v)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    int rc = vkCreateImageView(g->device, &info, NULL, &v->view);
+    if (rc != VK_SUCCESS) {
+        free(v);
+        return rc;
+    }
+    v->next = s->views.list;
+    v->range = range;
+    v->format = format;
+    v->mapping = mapping;
+    v->type = type;
+    v->usage = !mapping && !volume && type != VK_IMAGE_VIEW_TYPE_3D && vk == s->format && format != 65 && format != 88 && format != 93 ? s->usage : usage;
+    v->image = image;
+    s->views.list = v;
+    *out = v->view;
+    // Existing fixed-function draws address the two canonical full image views.
+    if (full && !depth) {
+        SurfaceFormat12 f = surface_formats12[s->format12];
+        // Shaders may write through those, so they never name the drawn image.
+        if (image != s->target.image)
+            return format == f.primary && !s->target.view ? mapped_view12(g, s, format, type, range,
+                VK_IMAGE_USAGE_SAMPLED_BIT, mapping, &(VkImageView){0}) : VK_SUCCESS;
+        if (format == f.primary && !s->target.view)
+            s->target.view = v->view;
+        if (format == f.alternate && !s->views.alternate)
+            s->views.alternate = v->view;
+    }
     return VK_SUCCESS;
 }
 
-int black_volume_create12(Gpu *g, uint32_t width, uint32_t height, uint32_t depth, uint32_t format,
-                          uint32_t flags, Surface12 **out) {
-    if (!out)
-        return VK_ERROR_INITIALIZATION_FAILED;
-    *out = NULL;
-    CHECK(black_volume_check12(g, width, height, depth, format, flags));
-    uint32_t primary = surface_formats12[format].primary;
-    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    if (flags == 4)
-        usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-    if (!(flags & 8))
-        usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-    VkFormat vk = sample_formats[primary].vk;
-    return allocate_surface12(g, VK_IMAGE_TYPE_3D, (VkExtent3D){width, height, depth}, 1, format,
-                              vk, usage, VK_SAMPLE_COUNT_1_BIT, out);
+static int image_view12(Gpu *g, Surface12 *s, uint32_t format, VkImageViewType type,
+                        VkImageSubresourceRange range, VkImageUsageFlags usage, VkImageView *out) {
+    return mapped_view12(g, s, format, type, range, usage, 0, out);
+}
+
+static int shader_image_view12(Gpu *g, Surface12 *s, const uint32_t *desc, uint32_t mapping,
+                               VkImageView *out) {
+    uint32_t format = desc[0], dim = desc[1];
+    VkImageUsageFlags usage = desc[6];
+    VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, desc[2], desc[3], desc[4], desc[5]};
+    VkImageViewType type;
+    switch (dim) {
+    case 2: type = s->type == VK_IMAGE_TYPE_1D ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D; break;
+    case 3: type = s->type == VK_IMAGE_TYPE_1D ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_2D_ARRAY; break;
+    case 4: case 6: type = VK_IMAGE_VIEW_TYPE_2D; break;
+    case 5: case 7: type = VK_IMAGE_VIEW_TYPE_2D_ARRAY; break;
+    case 8: type = usage == VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_3D; break;
+    case 9: type = VK_IMAGE_VIEW_TYPE_CUBE; break;
+    case 10: type = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY; break;
+    default: return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    return mapped_view12(g, s, format, type, range, usage, mapping, out);
+}
+
+int black_image_view12(Gpu *g, Surface12 *s, const uint32_t *desc) {
+    // The portable path builds a compact volume only when a shader consumes the view.
+    if (desc[1] == 8 && desc[6] == VK_IMAGE_USAGE_STORAGE_BIT && !g->sliced3d &&
+        desc[5] != mip_size(s->extent.depth, desc[2]))
+        return VK_SUCCESS;
+    VkImageView view;
+    int rc = shader_image_view12(g, s, desc, 0, &view);
+    if (rc)
+        fprintf(stderr, "Vulkan image view failed format=%u view=%u type=%u usage=%u rc=%d\n",
+                s->format12, desc[0], desc[1], desc[6], rc);
+    return rc;
 }
 
 int black_surface_view12(Gpu *g, Surface12 *s, uint32_t format) {
-    if (!g || !s)
+    if (!s)
         return VK_ERROR_INITIALIZATION_FAILED;
-    if (s->format == VK_FORMAT_D32_SFLOAT_S8_UINT)
-        return format == 20 ? VK_SUCCESS : VK_ERROR_FORMAT_NOT_SUPPORTED;
-    if (s->format == VK_FORMAT_D32_SFLOAT) {
-        // DSV D32_FLOAT and SRV R32_FLOAT share one depth-aspect view.
-        if (format == 40 || (format == 41 && (s->usage & VK_IMAGE_USAGE_SAMPLED_BIT)))
-            return VK_SUCCESS;
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, s->target.levels, 0, s->layers};
+    VkImageUsageFlags usage = format == 20 || format == 40 || format == 45 || format == 55 ?
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT :
+        s->usage & VK_IMAGE_USAGE_SAMPLED_BIT ? VK_IMAGE_USAGE_SAMPLED_BIT :
+        s->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT;
+    VkImageView view;
+    return image_view12(g, s, format, default_view12(s), range, usage, &view);
+}
+
+#include "slices12.h"
+
+static void yield_alias12(Gpu *g, Surface12 *s) {
+    VkClearValue dropped;
+    take_clear(g, &s->target, &dropped);
+    s->inactive = 1;
+    s->claimed = 0;
+}
+
+// Hands heap memory from one image to another. As in D3D12, the image that
+// takes over has no defined contents until the guest writes them. Returns one
+// when an image has private memory, where the caller has to move the bytes.
+// A barrier that names no image lets the guest use any of them.
+int black_surface_alias12(Gpu *g, Surface12 *before, Surface12 *after) {
+    if (after ? !after->placed : before && !before->placed)
+        return 1;
+    CHECK(begin(g));
+    end_draw(g);
+    if (!after && !before) {
+        for (ImageHeap12 *h = g->image_heaps12; h; h = h->next)
+            claim_images12(g, h->images, NULL);
+    } else if (!after) {
+        yield_alias12(g, before);
+    } else {
+        for (Surface12 *s = after->placed->images; s; s = s->beside)
+            if (share_bytes12(s, after))
+                yield_alias12(g, s);
+        if (after->inactive) {
+            VkClearValue dropped;
+            take_clear(g, &after->target, &dropped);
+            after->inactive = after->claimed = 0;
+            after->target.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            after->missing_mips = after->layers == 1 && after->target.levels > 1 ? (1u << after->target.levels) - 1 : 0;
+            if (after->layers > 1)
+                memset(after->layouts, VK_IMAGE_LAYOUT_UNDEFINED, after->layers * after->target.levels);
+            move_image12(g, after);
+        }
     }
-    if (!compatible_view12(s->format12, format) ||
-        (s->samples != VK_SAMPLE_COUNT_1_BIT && format != surface_formats12[s->format12].primary) ||
-        !(s->usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                       VK_IMAGE_USAGE_STORAGE_BIT)))
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    VkFormat vk = sample_formats[format].vk;
-    VkImageView *slot = vk == s->format ? &s->target.view : &s->alternate;
-    if (*slot)
-        return VK_SUCCESS;
-    VkImageViewType view_type = s->layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY :
-                                s->type == VK_IMAGE_TYPE_3D ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
-    VkImageViewCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                                  .image = s->target.image,
-                                  .viewType = view_type,
-                                  .format = vk,
-                                  .subresourceRange = rgba};
-    info.subresourceRange.levelCount = s->target.levels;
-    info.subresourceRange.layerCount = s->layers;
-    return vkCreateImageView(g->device, &info, NULL, slot);
+    VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                               .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                               .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                         1, &barrier, 0, NULL, 0, NULL);
+    // The first layout change of the new owner writes the same memory. In one
+    // merged barrier it would not wait for the last one of the old owner.
+    if (pending_barrier.images)
+        flush_pending(&pending_barrier, g->cmd);
+    return VK_SUCCESS;
 }
 
 static float srgb12(float x) {
@@ -631,7 +1250,7 @@ int black_surface_clear_depth_stencil12(Gpu *g, Surface12 *s, uint32_t flags, fl
                                         uint32_t stencil) {
     if (!g || !s || !(s->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
         !flags || flags > 3 || ((flags & 1) && !(depth >= 0.0f && depth <= 1.0f)) ||
-        ((flags & 2) && (s->format != VK_FORMAT_D32_SFLOAT_S8_UINT || stencil > 255)))
+        ((flags & 2) && ((s->format != VK_FORMAT_D32_SFLOAT_S8_UINT && s->format != VK_FORMAT_D24_UNORM_S8_UINT) || stencil > 255)))
         return VK_ERROR_INITIALIZATION_FAILED;
     VkClearDepthStencilValue value = {flags & 1 ? depth : 0.0f, flags & 2 ? stencil : 0};
     VkImageSubresourceRange both = dsv_range12(s), clear_range = both;
@@ -639,16 +1258,42 @@ int black_surface_clear_depth_stencil12(Gpu *g, Surface12 *s, uint32_t flags, fl
     if (s->target.layout != VK_IMAGE_LAYOUT_UNDEFINED)
         clear_range.aspectMask = (flags & 1 ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
                                  (flags & 2 ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+    if (g->draw_depth12 == s)
+        write_depth(g);
     if (g->rendering && g->draw_depth12 == s && !g->depth_read12) {
         VkClearAttachment clear = {.aspectMask = clear_range.aspectMask,
                                    .clearValue.depthStencil = value};
         VkClearRect rect = {.rect.extent = {s->extent.width, s->extent.height}, .layerCount = 1};
-        vkCmdClearAttachments(g->cmd, 1, &clear, 1, &rect);
+        clear_attachment(g, &clear, &rect);
         return VK_SUCCESS;
     }
     CHECK(begin(g));
-    end_draw(g);
-    transition_depth(g, s->target.image, &s->target.layout, both,
+    int delayed = g->tiles.scope && g->rendering && g->draw_depth12 != s &&
+                  clear_range.aspectMask == both.aspectMask && s->layers == 1 &&
+                  s->target.levels == 1 && s->samples == VK_SAMPLE_COUNT_1_BIT;
+    if (!delayed)
+        end_draw(g);
+    TileClear *pending = pending_clear(g, &s->target);
+    if (pending) {
+        pending->aspects |= clear_range.aspectMask;
+        if (flags & 1)
+            pending->value.depthStencil.depth = value.depth;
+        if (flags & 2)
+            pending->value.depthStencil.stencil = value.stencil;
+        return VK_SUCCESS;
+    }
+    if ((clear_range.aspectMask == both.aspectMask || g->tiles.partial_depth) &&
+        s->layers == 1 && s->target.levels == 1) {
+        if (!delayed)
+            transition_depth12(g, &s->target, both,
+                             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        queue_clear(g, &s->target, clear_range.aspectMask, both.aspectMask, (VkClearValue){.depthStencil = value});
+        g->tiles.clears[g->tiles.pending - 1].delayed = delayed;
+        g->tiles.clears[g->tiles.pending - 1].depth = s;
+        s->batch = g->batch;
+        return VK_SUCCESS;
+    }
+    transition_depth12(g, &s->target, both,
                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     vkCmdClearDepthStencilImage(g->cmd, s->target.image, s->target.layout, &value, 1, &clear_range);
     s->batch = g->batch;
@@ -670,7 +1315,30 @@ int black_surface_clear12(Gpu *g, Surface12 *s, uint32_t format, const float *co
         for (unsigned i = 0; i < 3; i++)
             value.float32[i] = srgb12(value.float32[i]);
     }
-    CHECK(clear_target(g, s, value.float32));
+    // What follows this clear needs the store that the open pass dropped.
+    if (g->rendering && g->tiles.dropped && s == g->draw_surface)
+        end_draw(g);
+    if (g->rendering && selected_color12(g, s) && s != g->draw_depth12) {
+        unsigned i = 0;
+        while (i < g->colors12.count && g->colors12.targets[i] != s)
+            ++i;
+        if (i < MAX_COLORS12 && g->tiles.idle & (1u << i)) {
+            break_promise12(&g->tiles, 1u << i);
+            end_draw(g);
+        } else if (i < g->draw->targets.layout.count && g->draw->targets.layout.formats[i] == s->format) {
+            VkClearAttachment clear = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                       .colorAttachment = i, .clearValue.color = value};
+            VkClearRect rect = {.rect = g->draw->area, .layerCount = 1};
+            clear_attachment(g, &clear, &rect);
+            return VK_SUCCESS;
+        }
+    }
+    clear_exchange12(g, s);
+    if (s->target.levels == 1 && s->layers == 1 && s->type == VK_IMAGE_TYPE_2D)
+        CHECK(queue_color(g, s, value.float32));
+    else
+        CHECK(clear_target(g, s, value.float32));
+    define_level12(s);
     s->batch = g->batch;
     return VK_SUCCESS;
 }
@@ -683,7 +1351,9 @@ int black_surface_mip12(Gpu *g, Surface12 *s, Heap12 *h, uint64_t offset, uint32
         ((s->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) && s->format12 != 40))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     TexelBlock block = s->format12 == 40 ? (TexelBlock){4, 1} :
-                       sample_formats[surface_formats12[s->format12].primary].block;
+                       surface_block12(s->format12);
+    if (!block.bytes)
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
     CHECK(heap_texture12(g, s, subresource, block, h, offset, pitch, upload));
     s->batch = g->batch;
     return VK_SUCCESS;
@@ -695,38 +1365,295 @@ int black_surface_texture12(Gpu *g, Surface12 *s, Heap12 *h, uint64_t offset, ui
              : black_heap_texture12(g, h, offset, pitch, upload);
 }
 
+// The bytes of one texel in a plane of a depth image, or zero for other formats.
+static uint32_t depth_bytes12(const Surface12 *s, int stencil) {
+    if (stencil)
+        return dsv_range12(s).aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT ? 1 : 0;
+    return s->format == VK_FORMAT_D16_UNORM ? 2 : 4;
+}
+
+// Vulkan only copies a depth or stencil plane from or to a buffer unless both
+// images share a format, so the texels take a detour through a private buffer.
+static int plane_copy12(Gpu *g, Surface12 *dst, uint32_t to, Surface12 *src, uint32_t from) {
+    Surface12 *list[2] = {src, dst};
+    uint32_t sub[2] = {from, to}, bytes[2], mip[2], layer[2];
+    VkImageAspectFlags aspect[2];
+    VkExtent3D size[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        Surface12 *s = list[i];
+        uint32_t n = s->target.levels * s->layers;
+        int depth = depth_image12(s), stencil = depth && sub[i] >= n;
+        sub[i] -= stencil ? n : 0;
+        TexelBlock block = depth ? (TexelBlock){depth_bytes12(s, stencil), 1} : surface_block12(s->format12);
+        if (sub[i] >= n || s->bc || s->samples != VK_SAMPLE_COUNT_1_BIT || block.dim != 1 || !block.bytes ||
+            !(s->usage & (i ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : VK_IMAGE_USAGE_TRANSFER_SRC_BIT)))
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        bytes[i] = block.bytes;
+        aspect[i] = stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+        mip[i] = sub[i] % s->target.levels;
+        layer[i] = sub[i] / s->target.levels;
+        size[i] = (VkExtent3D){mip_size(s->extent.width, mip[i]), mip_size(s->extent.height, mip[i]),
+                               mip_size(s->extent.depth, mip[i])};
+    }
+    if (bytes[0] != bytes[1] || memcmp(&size[0], &size[1], sizeof(*size)))
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    uint64_t need = (uint64_t)size[0].width * size[0].height * size[0].depth * bytes[0];
+    need = (need + 65535) & ~(uint64_t)65535;
+    if (g->plane_heap12 && g->plane_heap12->storage.size < need) {
+        black_heap_release12(g, g->plane_heap12);
+        g->plane_heap12 = NULL;
+    }
+    if (!g->plane_heap12)
+        CHECK(black_heap_create12(g, DEFAULT12, need, 0, &g->plane_heap12));
+    Heap12 *h = g->plane_heap12;
+    for (unsigned i = 0; i < 2; ++i) {
+        Surface12 *s = list[i];
+        VkImageLayout layout = s->layers > 1 ? (VkImageLayout)s->layouts[sub[i]] : s->target.layout;
+        // Writing one plane must preserve the other, which shares its layout.
+        if ((!i || depth_image12(s)) &&
+            (layout == VK_IMAGE_LAYOUT_UNDEFINED || (s->missing_mips & (1u << mip[i]))))
+            CHECK(initialize_mips12(g, s, 1u << mip[i], layer[i]));
+        VkImageLayout use = i ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        CHECK(prepare_transfer12(g, s, layer[i], mip[i], use, !i));
+        VkBufferImageCopy copy = {.imageSubresource = {aspect[i], mip[i], layer[i] + s->target.slice, 1},
+                                  .imageExtent = size[i]};
+        access12(g, h, i ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_TRANSFER_WRITE_BIT);
+        if (i)
+            vkCmdCopyBufferToImage(g->cmd, h->storage.buffer, s->target.image, use, 1, &copy);
+        else
+            vkCmdCopyImageToBuffer(g->cmd, s->target.image, use, h->storage.buffer, 1, &copy);
+        s->batch = g->batch;
+    }
+    dst->missing_mips &= ~(1u << mip[1]);
+    ++g->stats.frame.full_copies;
+    return VK_SUCCESS;
+}
+
+// The mips of a single-layer image share one layout, so a copy between two of them
+// needs the only layout that both sides accept.
+static int shared_copy12(Gpu *g, Surface12 *dst, Surface12 *src, VkImageLayout *layouts) {
+    layouts[0] = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    layouts[1] = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    if (src != dst || src->layers > 1)
+        return VK_SUCCESS;
+    layouts[0] = layouts[1] = VK_IMAGE_LAYOUT_GENERAL;
+    return prepare_transfer12(g, src, 0, 0, VK_IMAGE_LAYOUT_GENERAL, 0);
+}
+
 int black_surface_copy12(Gpu *g, Surface12 *dst, uint32_t to, Surface12 *src, uint32_t from) {
-    if (!g || !src || !dst || src == dst || from >= src->target.levels * src->layers ||
-        to >= dst->target.levels * dst->layers || !src->target.image || !dst->target.image)
+    if (!g || !src || !dst || (src == dst && from == to) || !src->target.image || !dst->target.image)
         return VK_ERROR_INITIALIZATION_FAILED;
-    const int depth = src->format12 == 40 && dst->format12 == 40;
+    if (src->format != dst->format && (depth_image12(src) || depth_image12(dst)))
+        return plane_copy12(g, dst, to, src, from);
+    // The stencil plane follows every mip and layer of the depth plane.
+    const int depth = depth_image12(src) && src->format == dst->format;
+    const int packed = depth && (dsv_range12(src).aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT);
+    uint32_t sources = src->target.levels * src->layers, targets = dst->target.levels * dst->layers;
+    const int stencil = packed && from >= sources;
+    if (packed) {
+        if ((from >= sources) != (to >= targets))
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        from -= stencil ? sources : 0;
+        to -= stencil ? targets : 0;
+    }
+    if (from >= sources || to >= targets)
+        return VK_ERROR_INITIALIZATION_FAILED;
     if (src->samples != VK_SAMPLE_COUNT_1_BIT || dst->samples != VK_SAMPLE_COUNT_1_BIT ||
         src->type != dst->type || !(src->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
         !(dst->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
         (!depth && ((src->usage | dst->usage) & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    TexelBlock a = depth ? (TexelBlock){4, 1} : sample_formats[surface_formats12[src->format12].primary].block;
-    TexelBlock b = depth ? a : sample_formats[surface_formats12[dst->format12].primary].block;
+    TexelBlock a = depth ? (TexelBlock){4, 1} : surface_block12(src->format12);
+    TexelBlock b = depth ? a : surface_block12(dst->format12);
     uint32_t sl = from / src->target.levels, sm = from % src->target.levels;
     uint32_t dl = to / dst->target.levels, dm = to % dst->target.levels;
     VkExtent3D size = {mip_size(src->extent.width, sm), mip_size(src->extent.height, sm),
                        mip_size(src->extent.depth, sm)};
-    if (a.bytes != b.bytes || a.dim != b.dim || size.width != mip_size(dst->extent.width, dm) ||
+    if (!a.bytes || a.bytes != b.bytes || a.dim != b.dim || size.width != mip_size(dst->extent.width, dm) ||
         size.height != mip_size(dst->extent.height, dm) || size.depth != mip_size(dst->extent.depth, dm))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (src->bc || dst->bc) {
+        if (!src->bc || !dst->bc)
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        uint8_t *raw;
+        size_t pitch, slice;
+        CHECK(bc_bytes12(src, from, (VkOffset3D){0}, size, &raw, &pitch, &slice));
+        return upload_bc12(g, dst, to, (VkOffset3D){0}, size, raw, pitch, slice);
+    }
     VkImageLayout layout = src->layers > 1 ? (VkImageLayout)src->layouts[from] : src->target.layout;
     if (layout == VK_IMAGE_LAYOUT_UNDEFINED || (src->missing_mips & (1u << sm)))
         CHECK(initialize_mips12(g, src, 1u << sm, sl));
     uint32_t missing = dst->missing_mips & (1u << dm);
     CHECK(prepare_transfer12(g, src, sl, sm, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1));
     CHECK(prepare_transfer12(g, dst, dl, dm, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, missing != 0));
-    VkImageAspectFlags aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-    VkImageCopy region = {.srcSubresource = {aspect, sm, sl, 1},
-                          .dstSubresource = {aspect, dm, dl, 1},
+    VkImageAspectFlags aspect = stencil ? VK_IMAGE_ASPECT_STENCIL_BIT :
+                                depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageCopy region = {.srcSubresource = {aspect, sm, sl + src->target.slice, 1},
+                          .dstSubresource = {aspect, dm, dl + dst->target.slice, 1},
                           .extent = size};
-    vkCmdCopyImage(g->cmd, src->target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   dst->target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    ++g->stats.frame.full_copies;
+    VkImageLayout layouts[2];
+    CHECK(shared_copy12(g, dst, src, layouts));
+    vkCmdCopyImage(g->cmd, src->target.image, layouts[0], dst->target.image, layouts[1], 1, &region);
     dst->missing_mips &= ~missing;
     src->batch = dst->batch = g->batch;
     return VK_SUCCESS;
+}
+
+// Synchronize a dense reserved resource with the 64 KiB pages of its physical heap.
+// r = subresource, XYZ texel origin, tile width, height and depth.
+int black_tile12(Gpu *g, Surface12 *s, Heap12 *buffer, Heap12 *heap, uint64_t offset,
+                 const uint32_t *r, int store) {
+    if ((!s == !buffer) || (!heap && store))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (buffer) {
+        if (heap)
+            return store ? black_heap_copy12(g, heap, offset, buffer, r[1], r[4], NULL) :
+                           black_heap_copy12(g, buffer, r[1], heap, offset, r[4], NULL);
+        if (!r[4] || (uint64_t)r[1] + r[4] > buffer->storage.size)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        CHECK(begin(g));
+        end_draw(g);
+        if (r[4] == buffer->storage.size)
+            buffer->initialize = 0;
+        access12(g, buffer, VK_ACCESS_TRANSFER_WRITE_BIT);
+        vkCmdFillBuffer(g->cmd, buffer->storage.buffer, r[1], r[4], 0);
+        return VK_SUCCESS;
+    }
+    if (!heap) {
+        if (!g->zero_tile12)
+            CHECK(black_heap_create12(g, DEFAULT12, 65536, 1, &g->zero_tile12));
+        heap = g->zero_tile12;
+    }
+    uint32_t mip = r[0] % s->target.levels, layer = r[0] / s->target.levels;
+    TexelBlock block = s->format == VK_FORMAT_D32_SFLOAT ? (TexelBlock){4, 1} : surface_block12(s->format12);
+    if (!block.dim || !block.bytes || s->samples != 1 || layer >= s->layers ||
+        offset % block.bytes || offset > heap->storage.size ||
+        (uint64_t)blocks(r[4], block.dim) * blocks(r[5], block.dim) * r[6] * block.bytes > heap->storage.size - offset)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t ext[3] = {s->extent.width, s->extent.height, s->extent.depth};
+    for (unsigned j = 0; j < 3; j++) {
+        uint32_t size = mip_size(ext[j], mip);
+        if (r[j + 1] >= size)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        ext[j] = size - r[j + 1];
+        if (ext[j] > r[j + 4])
+            ext[j] = r[j + 4];
+    }
+    VkBufferImageCopy copy = {.bufferOffset = offset, .bufferRowLength = blocks(r[4], block.dim) * block.dim,
+        .bufferImageHeight = blocks(r[5], block.dim) * block.dim,
+        .imageSubresource = {s->format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, mip,
+                             layer + s->target.slice, 1},
+        .imageOffset = {(int32_t)r[1], (int32_t)r[2], (int32_t)r[3]},
+        .imageExtent = {ext[0], ext[1], ext[2]}};
+    if (s->bc) {
+        uint32_t pitch = blocks(r[4], 4) * surface_formats12[s->format12].bytes;
+        uint32_t rows = blocks(r[5], 4);
+        if (store)
+            return read_bc12(g, s, r[0], copy.imageOffset, copy.imageExtent, heap, offset, pitch, rows);
+        return buffer_bc12(g, s, r[0], copy.imageOffset, copy.imageExtent, heap, offset, pitch, rows);
+    }
+    VkImageLayout layout = store ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    CHECK(prepare_transfer12(g, s, layer, mip, layout, 0));
+    access12(g, heap, store ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT);
+    if (store)
+        vkCmdCopyImageToBuffer(g->cmd, s->target.image, layout, heap->storage.buffer, 1, &copy);
+    else
+        vkCmdCopyBufferToImage(g->cmd, heap->storage.buffer, s->target.image, layout, 1, &copy);
+    s->missing_mips &= ~(1u << mip);
+    s->batch = g->batch;
+    return VK_SUCCESS;
+}
+
+// Single-slice D3D12 attachments have independent state and image handles.
+// Gather only the requested range into an array framebuffer for a layered
+// draw. The relative Layer built-in then addresses the correct physical slice.
+static void layer_access12(Gpu *g, Surface12 *s, VkImageLayout layout) {
+    if (s->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+        transition_depth12(g, &s->target, dsv_range12(s), layout);
+    } else {
+        VkImageMemoryBarrier barrier = image_transition(&s->target, layout);
+        vkCmdPipelineBarrier(g->cmd, image_stage(g, s->target.layout), VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &barrier);
+        s->target.layout = layout;
+        move_image12(g, s);
+    }
+    s->batch = g->batch;
+}
+
+static void layer_copy12(Gpu *g, Surface12 *array, Surface12 *slice, uint32_t index, int scatter) {
+    VkImageAspectFlags aspects = (array->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+        ? dsv_range12(array).aspectMask : VK_IMAGE_ASPECT_COLOR_BIT;
+    Surface12 *src = scatter ? array : slice, *dst = scatter ? slice : array;
+    for (; aspects; aspects &= aspects - 1) {
+        VkImageAspectFlags aspect = aspects & -aspects;
+        VkImageCopy copy = {.srcSubresource = {aspect, 0, scatter ? index : slice->target.slice, 1},
+                            .dstSubresource = {aspect, 0, scatter ? slice->target.slice : index, 1},
+                            .extent = slice->extent};
+        vkCmdCopyImage(g->cmd, src->target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       dst->target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    }
+}
+
+int black_join_layers12(Gpu *g, Surface12 *const *slices, uint32_t n, uint32_t format, Surface12 **out) {
+    if (!g || !slices || !slices[0] || n < 2 || n > g->adapter->limits.maxFramebufferLayers)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    Surface12 *base = slices[0], *array = NULL;
+    int depth = !!(base->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    VkFormat vk = depth ? base->format : dxgi_format12(format);
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    CHECK(begin(g));
+    end_draw(g);
+    for (uint32_t i = 0; i < n; ++i) {
+        Surface12 *s = slices[i];
+        if (s)
+            CHECK(own_image12(g, s));
+        if (!s || s->type != VK_IMAGE_TYPE_2D || s->layers != 1 || s->samples != base->samples ||
+            s->format != base->format || memcmp(&s->extent, &base->extent, sizeof(s->extent)))
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        if (depth) {
+            if (s->target.layout == VK_IMAGE_LAYOUT_UNDEFINED)
+                CHECK(black_surface_clear_depth12(g, s, 1.0f));
+            flush_tile_target(g, &s->target);
+            layer_access12(g, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        } else {
+            if (s->target.layout == VK_IMAGE_LAYOUT_UNDEFINED)
+                CHECK(initialize_mips12(g, s, 1, 0));
+            CHECK(prepare_image(g, &s->target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
+        }
+    }
+    CHECK(allocate_layers12(g, VK_IMAGE_TYPE_2D, base->extent, 1, n, format, vk, usage,
+                            base->samples, 0, UINT64_MAX, &array));
+    array->target.attachment_layers = n;
+    VkImageSubresourceRange range = depth ? dsv_range12(array) : rgba;
+    range.layerCount = n;
+    if (depth) {
+        vkDestroyImageView(g->device, array->target.view, NULL);
+        array->target.view = VK_NULL_HANDLE;
+    }
+    VkImageView view;
+    int rc = image_view12(g, array, format, VK_IMAGE_VIEW_TYPE_2D_ARRAY, range,
+                         depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                         &view);
+    if (rc) {
+        black_surface_release12(g, array);
+        return rc;
+    }
+    array->target.view = view;
+    layer_access12(g, array, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    for (uint32_t i = 0; i < n; ++i)
+        layer_copy12(g, array, slices[i], i, 0);
+    *out = array;
+    return VK_SUCCESS;
+}
+
+void black_split_layers12(Gpu *g, Surface12 *array, Surface12 *const *slices) {
+    end_draw(g);
+    layer_access12(g, array, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    for (uint32_t i = 0; i < array->layers; ++i) {
+        layer_access12(g, slices[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        layer_copy12(g, array, slices[i], i, 1);
+    }
+    black_surface_release12(g, array);
 }

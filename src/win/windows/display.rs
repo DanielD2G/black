@@ -1,6 +1,8 @@
 use super::*;
+use crate::win::glance::Desk;
+use std::sync::atomic::Ordering::SeqCst;
 
-const DEVICE: &str = r"\\.\DISPLAY1";
+pub(super) const DEVICE: &str = r"\\.\DISPLAY1";
 
 pub(super) fn read_rect(img: &Image, p: u64) -> Result<[i32; 4]> {
     let start = img.offset(p, 16)?;
@@ -47,7 +49,7 @@ pub(super) fn intersection(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
 pub(super) fn in_rect(rect: [i32; 4], p: [i32; 2]) -> bool {
     rect[0] <= p[0] && p[0] < rect[2] && rect[1] <= p[1] && p[1] < rect[3]
 }
-fn metric(index: u32) -> u64 {
+pub(in crate::win) fn metric(index: u32) -> u64 {
     match index {
         0 | 16 | 61 | 78 => DESKTOP_MODE.width as u64,
         1 | 17 | 62 | 79 => DESKTOP_MODE.height as u64,
@@ -141,7 +143,7 @@ fn keyboard_settings_are_local_and_rejected_updates_do_not_change_them() {
 }
 
 impl Windows {
-    pub(super) fn move_cursor(&mut self, [x, y]: [i32; 2]) {
+    pub(in crate::win) fn move_cursor(&mut self, [x, y]: [i32; 2]) {
         let [left, top, right, bottom] = self.clip.unwrap_or_else(desktop);
         // ClipCursor permits a zero-length axis, fixing the cursor at its origin.
         self.point = [x.min(right - 1).max(left), y.min(bottom - 1).max(top)];
@@ -188,6 +190,25 @@ impl Windows {
             return Some(desktop());
         }
         self.screen_rect(self.items.get(&hwnd)?)
+    }
+
+    fn outlines(&self) -> impl Iterator<Item = (u64, [i32; 4], Option<[i32; 2]>)> {
+        (self.items.iter()).filter_map(|(&hwnd, item)| {
+            let size = self.surface_rect(hwnd).map(dims);
+            Some((hwnd, self.screen_rect(item)?, size))
+        })
+    }
+
+    /// Whether this is still how everything looks.
+    pub(in crate::win) fn shown_in(&self, desk: Option<&Desk>) -> bool {
+        desk.is_some_and(|d| d.point == self.point && self.outlines().eq(d.windows.iter().copied()))
+    }
+
+    pub(in crate::win) fn desk(&self, most: usize) -> Option<Desk> {
+        (self.items.len() <= most).then(|| Desk {
+            windows: self.outlines().collect(),
+            point: self.point,
+        })
     }
 
     fn position(&mut self, img: &mut Image, hwnd: u64, rect: [i32; 4], flags: u32) -> Result<u64> {
@@ -271,9 +292,21 @@ impl Windows {
         let [a, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         let wide = op.ends_with('W');
         match op {
-            "GetSystemMetrics" | "GetSystemMetricsForDpi" => Ok(metric(a as u32)),
+            "GetSystemMetrics" => Ok(metric(a as u32)),
+            "GetSystemMetricsForDpi" => {
+                let n = metric(a as u32);
+                Ok(match a as u32 {
+                    2..=15 | 18..=21 | 28..=33 | 36 | 37 | 49 | 50 | 68 | 69 => {
+                        (n * u64::from(b as u32) + 48) / 96
+                    }
+                    _ => n,
+                })
+            }
             "GetDpiForWindow" => Ok(if self.is_window(a) { 96 } else { 0 }),
             "SetProcessDPIAware" | "SetProcessDpiAwarenessContext" => {
+                if op == "SetProcessDpiAwarenessContext" && !(-5..=-1).contains(&(a as i64)) {
+                    return bad(img, 87);
+                }
                 if self.dpi.is_some() {
                     return bad(img, 5);
                 }
@@ -284,8 +317,7 @@ impl Windows {
                 });
                 Ok(1)
             }
-            "GetThreadDpiAwarenessContext" => Ok(self.dpi.unwrap_or(u64::MAX)),
-            "IsProcessDPIAware" => Ok(self.dpi.is_some() as u64),
+            "IsProcessDPIAware" => Ok(matches!(self.dpi.map(|x| x as i64), Some(-4..=-2)) as u64),
             "GetDoubleClickTime" => Ok(500),
             "GetCaretBlinkTime" => Ok(530),
             "EnumDisplayMonitors" => {
@@ -593,9 +625,12 @@ impl Windows {
                 })
             }
             "LoadCursorFromFileW" => bad(img, 1814),
-            "DestroyIcon" | "DestroyCursor" => bad(img, 6),
-            "SetCursor" => Ok(std::mem::replace(&mut self.cursor, a)),
-            "GetCursor" => Ok(self.cursor),
+            "DestroyIcon" | "DestroyCursor" | "CreateIconFromResource" => {
+                self.icons.call(op, cpu, img)
+            }
+            "CopyImage" if b as u32 != 0 => self.icons.call(op, cpu, img),
+            "SetCursor" => Ok(self.cursor.swap(a, SeqCst)),
+            "GetCursor" => Ok(self.cursor.load(SeqCst)),
             "ShowCursor" => {
                 self.cursor_count =
                     self.cursor_count
@@ -611,12 +646,9 @@ impl Windows {
                     return bad(img, 87);
                 }
                 img.writable(a, 24)?;
-                write32(
-                    img,
-                    a + 4,
-                    (self.cursor_count >= 0 && self.cursor != 0) as u32,
-                )?;
-                img.put64(a + 8, self.cursor)?;
+                let cursor = self.cursor.load(SeqCst);
+                write32(img, a + 4, (self.cursor_count >= 0 && cursor != 0) as u32)?;
+                img.put64(a + 8, cursor)?;
                 img.put64(a + 16, pack(self.point))?;
                 Ok(1)
             }
@@ -701,7 +733,73 @@ impl Windows {
             "SystemParametersInfoW" | "SystemParametersInfoA" => {
                 self.keyboard_access.parameter(img, a as u32, b as u32, c)
             }
-            _ => self.gdi_call(op, cpu, img),
+            "SystemParametersInfoForDpi" => {
+                let dpi = stack(img, cpu, 5)? as u32;
+                dpi_parameters(img, a as u32, c, dpi)
+            }
+            _ => self.gdi_dispatch(op, cpu, img),
         }
     }
+}
+
+// The metrics below are in logical pixels at 96 dpi. LOGFONTW is 92 bytes.
+fn dpi_parameters(img: &mut Image, action: u32, out: u64, dpi: u32) -> Result<u64> {
+    if out == 0 || dpi == 0 || dpi > 65535 {
+        return bad(img, 87);
+    }
+    let size = match action {
+        0x1f => 92,
+        0x29 => match read32(img, out) {
+            Ok(n @ (500 | 504)) => n as usize,
+            _ => return bad(img, 87),
+        },
+        0x2d if read32(img, out) == Ok(108) => 108,
+        _ => return bad(img, 87),
+    };
+    let Ok(i) = img.writable(out, size) else {
+        return bad(img, 998);
+    };
+    let buf = &mut img.mem[i..i + size];
+    buf.fill(0);
+    let scale = |n: u32| ((n * dpi + 48) / 96) as i32;
+    let fonts: &[usize] = match action {
+        0x1f => &[0],
+        0x29 => {
+            buf[..4].copy_from_slice(&(size as u32).to_le_bytes());
+            for (offset, n) in [
+                (4, 1),
+                (8, 17),
+                (12, 17),
+                (16, 18),
+                (20, 23),
+                (116, 16),
+                (120, 18),
+                (216, 18),
+                (220, 23),
+            ] {
+                buf[offset..offset + 4].copy_from_slice(&scale(n).to_le_bytes());
+            }
+            &[24, 124, 224, 316, 408]
+        }
+        _ => {
+            buf[..4].copy_from_slice(&108u32.to_le_bytes());
+            buf[4..8].copy_from_slice(&scale(75).to_le_bytes());
+            buf[8..12].copy_from_slice(&scale(75).to_le_bytes());
+            buf[12] = 1;
+            &[16]
+        }
+    };
+    for &off in fonts {
+        buf[off..off + 4].copy_from_slice(&(-scale(12)).to_le_bytes());
+        buf[off + 16..off + 20].copy_from_slice(&400u32.to_le_bytes());
+        for (dst, ch) in buf[off + 28..off + 92]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip("System".encode_utf16())
+        {
+            *dst = ch.to_le_bytes()
+        }
+    }
+    Ok(1)
 }

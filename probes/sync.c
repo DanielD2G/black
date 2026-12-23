@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <windows.h>
 
-static HANDLE gate, permits, lock;
+static HANDLE gate, permits, lock, progress;
 static CRITICAL_SECTION section;
 static SRWLOCK shared;
 static volatile DWORD stage;
@@ -21,14 +21,17 @@ static DWORD WINAPI worker(void *arg) {
     if (WaitForMultipleObjectsEx(2,handles,TRUE,INFINITE,FALSE) != WAIT_OBJECT_0) return 1;
     if (TryEnterCriticalSection(&section)) return 2;
     stage = 1;
+    if (!SetEvent(progress)) return 6;
     EnterCriticalSection(&section);
     LeaveCriticalSection(&section);
     if (TryAcquireSRWLockExclusive(&shared)) return 3;
     stage = 2;
+    if (!SetEvent(progress)) return 6;
     AcquireSRWLockExclusive(&shared);
     ReleaseSRWLockExclusive(&shared);
     if (ReleaseMutex(lock) || GetLastError()!=ERROR_NOT_OWNER) return 4;
     stage = 3;
+    if (!SetEvent(progress)) return 6;
     if (WaitForSingleObject(lock,INFINITE) != WAIT_OBJECT_0) return 5;
     stage = 4;
     return 0;
@@ -37,6 +40,7 @@ static DWORD WINAPI worker(void *arg) {
 static DWORD WINAPI address_waiter(void *unused) {
     (void)unused;
     DWORD expected=5;
+    if (!SetEvent(progress)) return 2;
     if (!WaitOnAddress(&stage,&expected,sizeof(expected),2000)) return 1;
     stage=7;
     return 0;
@@ -67,19 +71,18 @@ uint64_t entry(void) {
     InitializeSRWLock(&shared);
     EnterCriticalSection(&section);
     AcquireSRWLockShared(&shared);
+    progress=CreateEventW(NULL,FALSE,FALSE,NULL);
+    if (!progress) return 35;
     HANDLE thread=CreateThread(NULL,0,worker,NULL,0,NULL);
     if (!thread || stage!=0) return 14;
     if (!ReleaseSemaphore(permits,1,NULL)) return 15;
     Sleep(0);
     if (stage!=0 || !SetEvent(gate)) return 16;
-    Sleep(0);
-    if (stage!=1) return 17;
+    if (WaitForSingleObject(progress, 2000) || stage!=1) return 17;
     LeaveCriticalSection(&section);
-    Sleep(0);
-    if (stage!=2) return 18;
+    if (WaitForSingleObject(progress, 2000) || stage!=2) return 18;
     ReleaseSRWLockShared(&shared);
-    Sleep(0);
-    if (stage!=3 || !ReleaseMutex(lock)) return 19;
+    if (WaitForSingleObject(progress, 2000) || stage!=3 || !ReleaseMutex(lock)) return 19;
     if (WaitForSingleObject(thread,INFINITE)!=WAIT_OBJECT_0 || stage!=4) return 20;
     if (WaitForSingleObject(lock,0)!=WAIT_ABANDONED || !ReleaseMutex(lock)) return 21;
     if (WaitForSingleObject(permits,2)!=WAIT_TIMEOUT) return 22;
@@ -105,7 +108,7 @@ uint64_t entry(void) {
     if (!WaitOnAddress(&stage,&compare,4,INFINITE)) return 32;
     thread=CreateThread(NULL,0,address_waiter,NULL,0,NULL);
     if (!thread) return 33;
-    Sleep(0);
+    if (WaitForSingleObject(progress, 2000) || !CloseHandle(progress)) return 36;
     stage=6;
     WakeByAddressSingle((PVOID)&stage);
     if (WaitForSingleObject(thread,2000)!=WAIT_OBJECT_0 || !CloseHandle(thread) || stage!=7) return 34;

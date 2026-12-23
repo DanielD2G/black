@@ -3,6 +3,23 @@ use super::*;
 const SAVED: [usize; 9] = [3, 4, 5, 6, 7, 12, 13, 14, 15];
 
 impl Cpu {
+    // Both import paths see RSP before the return address is popped.
+    pub(super) fn saved_jump(&self, ret: u64) -> [[u8; 8]; 32] {
+        let mut data = [[0; 8]; 32];
+        data[0] = self.gpr[2].to_le_bytes();
+        for (i, reg) in SAVED.iter().enumerate() {
+            data[i + 1] = self.gpr[*reg].to_le_bytes();
+        }
+        data[2] = (self.gpr[4] + 8).to_le_bytes();
+        data[10] = ret.to_le_bytes();
+        data[11] = ((self.x87_control << 32) | self.mxcsr).to_le_bytes();
+        for (i, reg) in self.ymm[6..].iter().enumerate() {
+            data[12 + 2 * i] = reg[0].to_le_bytes();
+            data[13 + 2 * i] = reg[1].to_le_bytes();
+        }
+        data
+    }
+
     pub(crate) fn load_jump(&mut self, bytes: &[u8; 256]) {
         let read = |i: usize| u64::from_le_bytes(bytes.as_chunks::<8>().0[i]);
         self.mxcsr = read(11) & 0xffff;
@@ -76,18 +93,8 @@ impl Vm<'_> {
             return self.restore_jump(addr, u64::from((arg as u32).max(1)));
         }
         let p = self.image.writable(addr, 256)?;
-        let data = &mut self.image.mem[p..p + 256].as_chunks_mut::<8>().0;
-        data[0] = arg.to_le_bytes();
+        self.image.mem[p..p + 256].copy_from_slice(self.cpu.saved_jump(ret).as_flattened());
         self.cpu.gpr[4] += 8;
-        for (i, reg) in SAVED.iter().enumerate() {
-            data[i + 1] = self.cpu.gpr[*reg].to_le_bytes();
-        }
-        data[10] = ret.to_le_bytes();
-        data[11] = ((self.cpu.x87_control << 32) | self.cpu.mxcsr).to_le_bytes();
-        for (i, reg) in self.cpu.ymm[6..].iter().enumerate() {
-            data[12 + 2 * i] = reg[0].to_le_bytes();
-            data[13 + 2 * i] = reg[1].to_le_bytes();
-        }
         self.cpu.gpr[0] = 0;
         self.ip = ret;
         Ok(())

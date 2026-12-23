@@ -36,8 +36,8 @@ impl Emit {
         if i.op1_kind() == Op::Memory {
             if double {
                 self.address(i, true)?;
-                self.guard_range(16, false, true);
-                self.emit(0x3dc001a0);
+                self.alignment(16);
+                self.indexed(0x3ce06800);
             } else {
                 self.scalar_read(i, 8, 0xfc606800)?;
             }

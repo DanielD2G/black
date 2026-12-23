@@ -275,16 +275,7 @@ mod tests {
         sys.call("ole32.dll!IsEqualGUID", &mut cpu, &mut img, false, &[])
             .unwrap();
         assert_eq!(cpu.gpr[0], 0);
-        assert!(
-            sys.call(
-                "unrelated.dll!StringFromGUID2",
-                &mut cpu,
-                &mut img,
-                false,
-                &[]
-            )
-            .is_err()
-        );
+        assert!(!System::builtin_import("unrelated.dll!StringFromGUID2"));
         cpu.gpr[2] = u64::MAX;
         for op in [
             "CLSIDFromString",

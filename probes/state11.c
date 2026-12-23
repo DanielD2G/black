@@ -56,6 +56,7 @@ static int check_adapter(ID3D11Device *dev, IDXGIAdapter **selected) {
 
 static int commands(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
     UINT flags, levels;
+    const UINT depth = D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_DEPTH_STENCIL;
     const UINT required = D3D11_FORMAT_SUPPORT_RENDER_TARGET | D3D11_FORMAT_SUPPORT_TEXTURE2D |
                           D3D11_FORMAT_SUPPORT_SHADER_SAMPLE;
     D3D11_FEATURE_DATA_FORMAT_SUPPORT format = {.InFormat = DXGI_FORMAT_R8G8B8A8_UNORM};
@@ -67,7 +68,7 @@ static int commands(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
         levels != 1 || FAILED(ID3D11Device_CheckMultisampleQualityLevels(dev, format.InFormat, 4, &levels)) ||
         levels != 0 || ID3D11Device_CheckMultisampleQualityLevels(dev, format.InFormat, 0, &levels) != E_INVALIDARG ||
         FAILED(ID3D11Device_CheckFormatSupport(dev, DXGI_FORMAT_D32_FLOAT, &flags)) ||
-        flags != 0) return 42;
+        (flags & depth) != depth) return 42;
 
     D3D11_TEXTURE2D_DESC desc = {.Width = 32, .Height = 8, .MipLevels = 1, .ArraySize = 1,
         .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_RENDER_TARGET};

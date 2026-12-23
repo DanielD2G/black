@@ -1,5 +1,5 @@
 use super::*;
-use crate::pe::Window;
+
 use crate::tests::vm;
 
 fn decode(code: &[u8]) -> Instruction {
@@ -13,15 +13,7 @@ fn place(image: &mut Image, address: u64, target: u64, width: usize, cs: u16) {
 }
 
 fn executable_window(image: &mut Image, start: u64) -> usize {
-    let offset = image.mem.len();
-    image.mem.resize(offset + 4096, 0);
-    image.windows.push(Window {
-        start,
-        offset,
-        size: 4096,
-        protection: 0x40,
-    });
-    offset
+    crate::tests::map(image, start, 4096, 0x40)
 }
 
 #[test]
@@ -29,7 +21,7 @@ fn far_jump_call_and_return_at_every_width_with_and_without_cleanup() {
     for (width, prefix, target) in [
         (2, &[0x66][..], 0x3000u64),
         (4, &[][..], 0x8123_4000),
-        (8, &[0x48][..], 0x1234_5678_9000),
+        (8, &[0x48][..], 0x2_5678_9000),
     ] {
         for extra in [0u16, 0x8100] {
             let mut entry = vec![0x90];
@@ -167,7 +159,7 @@ fn invalid_far_targets_and_incomplete_frames_commit_nothing() {
 }
 
 #[test]
-fn far_call_flushes_links_only_when_the_frame_overwrites_code() {
+fn far_call_only_invalidates_translated_frame_pages() {
     let mut v = vm(&[0xc3]);
     let target = v.image.entry;
     let source = v.image.gs + 0x500;
@@ -177,11 +169,15 @@ fn far_call_flushes_links_only_when_the_frame_overwrites_code() {
     place(&mut v.image, source, target, 8, 0x33);
     v.cpu.gpr[3] = source;
     let body = v.pages.publish(&[0xd65f03c0]).unwrap().entry(0);
+    assert!(v.table.track(&v.image, target..target + 1));
     v.table.publish(body.link(target));
-    for (sp, preserve) in [(v.image.stack, true), (0x3100, false)] {
+    for (sp, preserve) in [(v.image.stack, true), (0x3100, true), (target + 16, false)] {
         assert!(v.table.can_resume(target, &v.image));
         v.cpu.gpr[4] = sp;
+        v.image.permissions[1] = 0x40;
         v.far_branch(&call).unwrap();
+        v.image.permissions[1] = 0x20;
+        v.table.sync(&v.image);
         assert_eq!(v.table.can_resume(target, &v.image), preserve);
     }
 }

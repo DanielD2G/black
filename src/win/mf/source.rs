@@ -265,7 +265,7 @@ impl State {
 }
 
 impl System {
-    fn mf_open(&mut self, img: &Image, url: u64) -> Hr<Rc<File>> {
+    pub(super) fn mf_open(&mut self, img: &Image, url: u64) -> Hr<Rc<File>> {
         let name = super::super::string(img, url, true).map_err(|_| POINTER)?;
         let path = if name
             .get(..8)
@@ -296,7 +296,7 @@ impl System {
             if used + bytes.len() > 32 << 20 {
                 return Err(OUT_OF_MEMORY);
             }
-            File::Temp(bytes.clone())
+            File::Temp(bytes.to_vec())
         } else {
             let mount = self.files.mount.as_mut().ok_or(NOT_FOUND)?;
             let entry = mount.open(&path).map_err(|e| {

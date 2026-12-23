@@ -331,15 +331,13 @@ impl Layout {
                         } else {
                             r[stride - 1]
                         };
-                        if vis == 0 || (ty != 1 && matches!(vis, 1 | 5)) {
-                            samples.push(SampleRange {
-                                ty,
-                                space,
-                                base,
-                                count,
-                                offset: start,
-                            });
-                        }
+                        samples.push(SampleRange {
+                            ty,
+                            space,
+                            base,
+                            count,
+                            offset: start,
+                        });
                         let required = if count == u32::MAX { 1 } else { count };
                         let end = start
                             .checked_add(required)

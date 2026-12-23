@@ -160,13 +160,15 @@ fn vulkan_missing_local_export_does_not_mix_loaders() {
     assert_eq!(vm.invoke(vm.image.entry), Ok(u32::MAX.into()));
     assert_eq!(vm.image.read64(vm.image.teb + 0x68).unwrap() as u32, 127);
     let (_files, mut vm) = Fixture::new(&importing("vulkan-1.dll", VERSION), &files);
-    assert!(vm.invoke(vm.image.entry).unwrap_err().contains(VERSION));
+    assert_eq!(vm.invoke(vm.image.entry), Ok(0));
+    assert_eq!(vm.image.read64(vm.image.teb + 0x68).unwrap() as u32, 127);
     assert!(vm.sys.libraries.entries.is_empty());
 
     let (_files, mut vm) = Fixture::new(&program(true), &files);
     assert_eq!(load(&mut vm, "vulkan-1.dll"), FRONT);
     assert_eq!(load(&mut vm, "client.dll"), MIDDLE);
-    assert!(vm.invoke(MIDDLE + VALUE).unwrap_err().contains(VERSION));
+    assert_eq!(vm.invoke(MIDDLE + VALUE), Ok(0));
+    assert_eq!(vm.image.read64(vm.image.teb + 0x68).unwrap() as u32, 127);
 }
 
 fn vulkan_client() -> Vec<u8> {

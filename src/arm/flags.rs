@@ -2,12 +2,7 @@ use super::*;
 use crate::native::Cpu;
 
 impl Emit {
-    pub(super) fn step_memory(
-        &mut self,
-        first: &Instruction,
-        d: &mut Decoder<'_>,
-        pointers: &mut PointerReads,
-    ) -> Result<bool> {
+    pub(super) fn step_memory(&mut self, first: &Instruction, d: &mut Decoder<'_>) -> Result<bool> {
         let reg = first.op0_register();
         if !matches!(first.mnemonic(), M::Inc | M::Dec)
             || first.op0_kind() != Op::Register
@@ -31,39 +26,19 @@ impl Emit {
             d.set_ip(first.next_ip());
             return Ok(false);
         }
-        if next.memory_index() != R::None {
-            pointers.indexed = Some(true);
-        }
         self.get(A, slot(reg)?);
         self.forwarded = None;
         if let Some(previous) = self.flag_words.take() {
             self.fold_flags(first, previous, self.nzcv);
         }
-        let step = self.words.len();
         let width = reg.size();
         self.alu_ready(first, width, Some(1))?;
-        let mut flags = self.flag_words.take().unwrap();
-        debug_assert_eq!(flags.start, step + 1);
+        // Preserve the intermediate register and status at the precise fault PC.
+        self.flag_words = None;
         let writes = next.mnemonic() != M::Cmp;
-        if writes
-            && next.memory_base().full_register() != reg.full_register()
-            && next.memory_index().full_register() != reg.full_register()
-        {
-            // An independent read needs the intermediate register only on a fault.
-            debug_assert_eq!(flags.end + 1, self.words.len());
-            flags.end = self.words.len();
-        }
         self.count += 1;
         self.ip = next.ip();
         self.load(&next, 1, B)?;
-        // Recompute the step from A before a refill can fault. Hits use OUT
-        // directly and replace every arithmetic flag without consuming CF.
-        let (site, offset, alternate) = self.misses.last_mut().unwrap();
-        let insert = *offset + if *alternate { 6 } else { 0 };
-        self.cold
-            .splice(insert..insert, self.words[step..flags.end].iter().copied());
-        *site -= flags.len();
-        self.words.drain(flags);
         self.mov(A, OUT);
         self.alu_ready(&next, width, None)?;
         if writes {
@@ -775,10 +750,9 @@ mod tests {
                     let mut decoder = Decoder::new(64, &code, 0);
                     let first = decoder.decode();
                     let mut e = Emit::default();
-                    let mut pointers = PointerReads::default();
-                    assert!(e.step_memory(&first, &mut decoder, &mut pointers).unwrap());
+                    assert!(e.step_memory(&first, &mut decoder).unwrap());
                     assert_eq!(e.count, 2);
-                    assert_eq!(pointers.indexed == Some(true), scaled);
+                    assert_eq!(e.faults[0].completed, 1);
                     for (input, flags) in [
                         (0u64, 0),
                         (0x7fff_ffff, 1),
@@ -800,15 +774,8 @@ mod tests {
                         for available in [0, size - 1, size, 32] {
                             let run = |split| {
                                 let mut v = vm(&code);
-                                let offset = v.image.mem.len();
-                                v.image.mem.resize(offset + 4096, 0x80);
-                                let start = 0x6512_0000_0000u64;
-                                v.image.windows.push(crate::pe::Window {
-                                    start,
-                                    size: 4096,
-                                    offset,
-                                    protection: 2,
-                                });
+                                let start = crate::arm::TEST_PAGE;
+                                crate::arm::test_region(&mut v.image, start, 4096, 2, 0x80);
                                 let addr = start + 4096 - available;
                                 v.cpu.gpr[0] = input;
                                 v.cpu.gpr[6] = if scaled {
@@ -846,30 +813,17 @@ mod tests {
     }
 
     #[test]
-    fn step_memory_defers_register_publication_only_for_independent_reads() {
-        for (address, independent) in [
-            (&[0x06][..], true),
-            (&[0x04, 0x8e], true),
-            (&[0x00], false),
-            (&[0x04, 0x86], false),
-        ] {
+    fn step_memory_publishes_before_every_faultable_access() {
+        for address in [&[0x06][..], &[0x04, 0x8e], &[0x00], &[0x04, 0x86]] {
             let code = [&[0xff, 0xc8, 0x23][..], address].concat();
             let mut d = Decoder::new(64, &code, 0);
             let first = d.decode();
             let mut e = Emit::default();
-            assert!(
-                e.step_memory(&first, &mut d, &mut PointerReads::default())
-                    .unwrap()
-            );
-            let store = 0xf9000000 | OUT;
-            assert_eq!(
-                e.words.iter().filter(|&&w| w == store).count(),
-                if independent { 1 } else { 2 }
-            );
-            assert_eq!(
-                e.cold.iter().filter(|&&w| w == store).count(),
-                usize::from(independent)
-            );
+            assert!(e.step_memory(&first, &mut d).unwrap());
+            let site = &e.faults[0];
+            assert_eq!((site.ip, site.completed), (2, 1));
+            assert!(e.words[..site.word].contains(&(0xf9000000 | OUT)));
+            assert!(e.words[..site.word].contains(&(0xf9000000 | FLAGS << 10 | 9)));
         }
     }
 
@@ -963,12 +917,9 @@ mod tests {
             let mut d = Decoder::new(64, bytes, 0);
             let first = d.decode();
             let mut e = Emit::default();
-            assert!(
-                !e.step_memory(&first, &mut d, &mut PointerReads::default())
-                    .unwrap()
-            );
+            assert!(!e.step_memory(&first, &mut d).unwrap());
             assert_eq!((d.position(), d.ip()), (first.len(), first.next_ip()));
-            assert!(e.words.is_empty() && e.cold.is_empty());
+            assert!(e.words.is_empty() && e.faults.is_empty());
         }
     }
 
@@ -1017,16 +968,8 @@ mod tests {
                                 .concat();
                             let mut v = vm(&code);
                             let p = v.image.gs + 0x480;
-                            // Seed a distinct indexed view before reading through the primary one.
-                            let offset = v.image.mem.len();
-                            v.image.mem.resize(offset + 4096, 0);
-                            let start = 0x6200_0000_0000;
-                            v.image.windows.push(crate::pe::Window {
-                                start,
-                                offset,
-                                size: 4096,
-                                protection: 2,
-                            });
+                            let start = crate::arm::TEST_PAGE;
+                            crate::arm::test_region(&mut v.image, start, 4096, 2, 0);
                             v.cpu.gpr[8] = start;
                             v.cpu.gpr[9] = 0;
                             let address = if fault { 0 } else { p + 16 };

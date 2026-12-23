@@ -8,7 +8,17 @@ foreach(line IN LISTS files)
     string(SUBSTRING "${line}" 66 -1 file)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${src}/${file}")
 endforeach()
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS select_sources.py upstream.sha256)
+set(dxbc "${CMAKE_CURRENT_SOURCE_DIR}/dxbc-spirv")
+file(STRINGS dxbc-spirv.sha256 files)
+set(dxbc_units)
+foreach(line IN LISTS files)
+    string(SUBSTRING "${line}" 66 -1 file)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${dxbc}/${file}")
+    if(file MATCHES "\\.cpp$")
+        list(APPEND dxbc_units "${dxbc}/${file}")
+    endif()
+endforeach()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS select_sources.py upstream.sha256 dxbc-spirv.sha256)
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/select_sources.py" "${src}" "${gen}"
                 COMMAND_ERROR_IS_FATAL ANY)
 
@@ -16,23 +26,24 @@ set(units
     debug/logging.cpp util/thread_local_allocator.cpp
     third_party/bc-decoder/llvm_decoder.cpp third_party/glslang-spirv/SpvBuilder.cpp
     bc/value.cpp bc/instruction.cpp bc/function.cpp bc/context.cpp bc/type.cpp bc/module.cpp bc/metadata.cpp
-    node.cpp node_pool.cpp cfg_structurizer.cpp
-    descriptor_qa.cpp spirv_module.cpp spirv_module_instrumentation.cpp dxil_converter.cpp
+    llvm_bitcode_parser.cpp node.cpp node_pool.cpp cfg_structurizer.cpp
+    descriptor_qa.cpp spirv_module.cpp spirv_module_instrumentation.cpp
     opcodes/opcodes_llvm_builtins.cpp
-    opcodes/dxil/dxil_common.cpp opcodes/dxil/dxil_resources.cpp opcodes/dxil/dxil_tessellation.cpp
+    opcodes/dxil/dxil_common.cpp opcodes/dxil/dxil_tessellation.cpp
+    opcodes/dxil/dxil_compute.cpp opcodes/dxil/dxil_pixel_ops.cpp
     opcodes/dxil/dxil_arithmetic.cpp opcodes/dxil/dxil_geometry.cpp
     opcodes/dxil/dxil_ags.cpp opcodes/dxil/dxil_nvapi.cpp opcodes/dxil/dxil_workgraph.cpp
-    opcodes/dxil/dxil_ray_tracing.cpp opcodes/dxil/dxil_waveops.cpp opcodes/dxil/dxil_buffer.cpp
+    opcodes/dxil/dxil_ray_tracing.cpp opcodes/dxil/dxil_waveops.cpp
     opcodes/dxil/dxil_sampling.cpp)
 list(TRANSFORM units PREPEND "${src}/")
-add_library(black_tess STATIC ${units} "${gen}/preamble.cpp" "${gen}/bitcode.cpp" "${gen}/names.cpp" "${gen}/dispatch.cpp" black_tess.cpp)
+add_library(black_tess STATIC ${units} ${dxbc_units} "${gen}/resources.cpp" "${gen}/buffer.cpp" "${gen}/preamble.cpp" "${gen}/names.cpp" "${gen}/dispatch.cpp" "${gen}/converter.cpp" "${gen}/tokens.cpp" black_tess.cpp)
 set_target_properties(black_tess PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
     POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 target_include_directories(black_tess PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
-    PRIVATE "${src}" "${src}/bc" "${src}/opcodes" "${src}/debug" "${src}/util"
+    PRIVATE "${src}" "${src}/bc" "${src}/opcodes" "${src}/opcodes/dxil" "${src}/debug" "${src}/util"
     "${src}/third_party/bc-decoder" "${src}/third_party/glslang-spirv"
-    "${src}/third_party/spirv-headers/include/spirv/unified1")
-target_compile_definitions(black_tess PRIVATE HAVE_LLVMBC AMD_EXTENSIONS)
+    "${src}/third_party/spirv-headers/include/spirv/unified1" "${dxbc}")
+target_compile_definitions(black_tess PRIVATE HAVE_LLVMBC AMD_EXTENSIONS DXBC_SPV_ENABLE_SM5)
 target_compile_options(black_tess PRIVATE -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections)
 
 if(ANDROID)

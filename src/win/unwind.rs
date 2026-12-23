@@ -1,11 +1,15 @@
 mod context;
 #[cfg(test)]
 mod context_tests;
+pub(super) mod dbghelp;
 mod dispatch;
+mod plan;
+#[cfg(test)]
+mod plan_tests;
 use super::*;
-pub(crate) use context::unwind_preserves_code;
 use context::{CONTEXT_SIZE, Details, write_registers};
 pub(crate) use dispatch::Action;
+pub(crate) use plan::Plans;
 
 const INVALID_PARAMETER: u64 = 0xc000000d;
 const FUNCTION_SIZE: usize = 12;
@@ -38,15 +42,15 @@ impl Table {
     }
 
     fn from_image(image: &Image, base: u64, len: u64) -> Option<Self> {
-        let p = image.offset(base, 64).ok()?;
-        let pe = u64::from(word(&image.mem[p + 60..]));
+        let header = data(image, base, 64)?;
+        let pe = u64::from(word(&header[60..]));
         let directory = pe + 24 + 112 + 3 * 8;
         if directory + 8 > len {
             return None;
         }
-        let offset = image.offset(base + directory, 8).ok()?;
-        let start = u64::from(word(&image.mem[offset..]));
-        let size = word(&image.mem[offset + 4..]);
+        let directory = data(image, base + directory, 8)?;
+        let start = u64::from(word(directory));
+        let size = word(&directory[4..]);
         if start == 0
             || size == 0
             || start + u64::from(size) > len
@@ -70,6 +74,48 @@ pub(super) struct Tables {
     fixed: BTreeMap<u64, Table>,
     growable: BTreeMap<u64, Table>,
     next: u64,
+    recent: Recent,
+    plans: std::sync::Arc<Plans>,
+}
+
+// Programs that record a stack for each allocation or task keep asking about
+// the same return addresses. A module can hold 100,000 functions.
+#[derive(Default)]
+struct Recent(Vec<Known>);
+
+#[derive(Clone, Copy, Default)]
+struct Known {
+    pc: u64,
+    records: u64,
+    count: u32,
+    entry: u64,
+}
+
+impl Recent {
+    const SLOTS: usize = 1024;
+
+    // The entry is read again: it must still describe this address.
+    fn lookup(&mut self, table: &Table, image: &Image, pc: u64) -> Option<u64> {
+        if self.0.is_empty() {
+            self.0.resize(Self::SLOTS, Known::default());
+        }
+        let slot = &mut self.0[(pc ^ (pc >> 10)) as usize & (Self::SLOTS - 1)];
+        if (slot.pc, slot.records, slot.count) == (pc, table.records, table.count)
+            && let Some(entry) = data(image, slot.entry, FUNCTION_SIZE)
+            && let rva = pc.wrapping_sub(table.base)
+            && (u64::from(word(entry))..u64::from(word(&entry[4..]))).contains(&rva)
+        {
+            return Some(slot.entry);
+        }
+        let entry = table.lookup(image, pc)?;
+        *slot = Known {
+            pc,
+            records: table.records,
+            count: table.count,
+            entry,
+        };
+        Some(entry)
+    }
 }
 
 struct Stack {
@@ -320,7 +366,7 @@ impl Stack {
 }
 
 impl System {
-    pub(super) fn capture_stack(&self, cpu: &Cpu, image: &mut Image, mut pc: u64) -> u64 {
+    pub(super) fn capture_stack(&mut self, cpu: &Cpu, image: &mut Image, mut pc: u64) -> u64 {
         let skip = cpu.gpr[1] as u32 as usize;
         let count = cpu.gpr[2] as u32 as usize;
         let hash = cpu.gpr[9];
@@ -351,6 +397,7 @@ impl System {
             regs: cpu.gpr,
         };
         let mut table = None;
+        let mut recent = std::mem::take(&mut self.unwind.recent);
         let mut captured = 0;
         let mut sum = 0u32;
         for depth in 0..(skip + count).min(u16::MAX as usize) {
@@ -362,16 +409,18 @@ impl System {
                 image.mem[p..p + 8].copy_from_slice(&pc.to_le_bytes());
                 sum = sum.wrapping_add(pc as u32);
                 captured += 1;
-                if captured == count {
-                    break;
-                }
             }
-            let function = self.lookup_cached(image, pc, &mut table);
+            let function = self.lookup_known(image, pc, &mut table, Some(&mut recent));
+            self.learn_frame(image, pc, function);
+            if captured == count {
+                break;
+            }
             let Some(next) = stack.caller(image, pc, function, None) else {
                 break;
             };
             pc = next;
         }
+        self.unwind.recent = recent;
         if let Some(p) = hash_dst {
             image.mem[p..p + 4].copy_from_slice(&sum.to_le_bytes());
         }
@@ -475,11 +524,39 @@ impl System {
         self.lookup_cached(image, pc, &mut None)
     }
 
+    // Samples are sorted by PC within each thread. Keep one module's table
+    // for this report only, so a later unload or registration is visible.
+    pub(crate) fn sampled_functions<'a>(
+        &'a self,
+        image: &'a Image,
+    ) -> impl FnMut(u64) -> Option<u64> + 'a {
+        let cache = std::env::var("BLACK_PROFILE_PDATA").as_deref() != Ok("0");
+        let mut table = None;
+        move |pc| {
+            let (base, entry) = if cache {
+                self.lookup_cached(image, pc, &mut table)
+            } else {
+                self.lookup_function(image, pc)
+            }?;
+            base.checked_add(u64::from(word(data(image, entry, 8)?)))
+        }
+    }
+
     fn lookup_cached(
         &self,
         image: &Image,
         pc: u64,
         table: &mut Option<Table>,
+    ) -> Option<(u64, u64)> {
+        self.lookup_known(image, pc, table, None)
+    }
+
+    fn lookup_known(
+        &self,
+        image: &Image,
+        pc: u64,
+        table: &mut Option<Table>,
+        recent: Option<&mut Recent>,
     ) -> Option<(u64, u64)> {
         if table
             .as_ref()
@@ -495,7 +572,10 @@ impl System {
             *table = module.and_then(|(base, len)| Table::from_image(image, base, len));
         }
         if let Some(t) = table
-            && let Some(entry) = t.lookup(image, pc)
+            && let Some(entry) = match recent {
+                Some(recent) => recent.lookup(t, image, pc),
+                None => t.lookup(image, pc),
+            }
         {
             return Some((t.base, entry));
         }
@@ -612,6 +692,21 @@ mod tests {
     }
 
     #[test]
+    fn sampled_tables_are_validated_again_after_each_report() {
+        let mut img = Image::parse(&module(0x140000000, &[1, 0, 0, 0])).unwrap();
+        let sys = System::new(&img);
+        let pc = img.entry + 0x40;
+        assert_eq!(sys.sampled_functions(&img)(pc), Some(img.entry));
+        let dir = 0x98 + 112 + 3 * 8;
+        img.mem[dir + 4..dir + 8].copy_from_slice(&11u32.to_le_bytes());
+        assert_eq!(sys.sampled_functions(&img)(pc), None);
+        img.mem[dir..dir + 4].copy_from_slice(&0x1120u32.to_le_bytes());
+        img.mem[dir + 4..dir + 8].copy_from_slice(&12u32.to_le_bytes());
+        record(&mut img.mem[0x1120..], 0x1030, 0x1060, 0x1140);
+        assert_eq!(sys.sampled_functions(&img)(pc), Some(img.entry + 0x30));
+    }
+
+    #[test]
     fn dll_push_restores_exe_frame_register_before_leaf_returns_and_skip() {
         use std::fs;
         let exe = module(0x140000000, &[1, 8, 2, 0x15, 8, 3, 4, 0x32]);
@@ -628,6 +723,14 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(module, Ok(0x180000000));
 
+        {
+            let mut resolve = sys.sampled_functions(&img);
+            for base in [img.base, 0x180000000, img.base] {
+                assert_eq!(resolve(base + 0x1000), Some(base + 0x1000));
+                assert_eq!(resolve(base + 0x107f), Some(base + 0x1000));
+                assert_eq!(resolve(base + 0x1080), None);
+            }
+        }
         let sp = img.stack - 1024;
         let out = sp - 256;
         let hash = out + 128;
@@ -688,6 +791,7 @@ mod tests {
             sys.function_table("RtlAddFunctionTable", &cpu, &mut img),
             Ok(1)
         );
+        assert_eq!(sys.sampled_functions(&img)(img.entry + 2), Some(img.entry));
         img.mem[0x1140..0x1148].copy_from_slice(&[0x21, 8, 2, 0, 8, 0x72, 1, 0x30]);
         record(&mut img.mem[0x1148..], 0x1000, 0x1080, 0x1160);
         img.mem[0x1160..0x116a].copy_from_slice(&[1, 5, 3, 0, 5, 0x11, 48, 0, 0, 0]);

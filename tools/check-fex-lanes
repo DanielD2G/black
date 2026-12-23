@@ -363,6 +363,8 @@ def execute(black, assembler, linker, code, data, output, baseline=None, blocks=
             base=0xe0000000, mapped=False, avx=False):
     with tempfile.TemporaryDirectory(prefix="black-lanes-") as work:
         options = dict(cwd=work, env={"BLACK_MAX_BLOCKS": str(blocks)}, timeout=3, capture_output=True)
+        if "BLACK_TIER2" in os.environ:
+            options["env"]["BLACK_TIER2"] = os.environ["BLACK_TIER2"]
         if avx:
             options["env"]["BLACK_EXPERIMENTAL_AVX"] = "1"
         link_options, libraries = fixed_layout(base, mapped) if fixed else ((), ())

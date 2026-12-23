@@ -66,6 +66,17 @@ static inline int channel(int actual, int numerator) {
 #include "target_sample11.h"
 #endif
 
+#ifdef BLACK_QUERY
+// Present submits the frame. It may return before the GPU has drawn it.
+static HRESULT poll(ID3D11DeviceContext *ctx, ID3D11Asynchronous *query, void *data, UINT size) {
+    HRESULT hr;
+    for (UINT i = 0; (hr = ID3D11DeviceContext_GetData(ctx, query, data, size,
+                                                        D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE && i < 2000; ++i)
+        Sleep(1);
+    return hr;
+}
+#endif
+
 uint64_t entry(void) {
     ID3D11Device *device;
     ID3D11DeviceContext *ctx;
@@ -237,7 +248,7 @@ uint64_t entry(void) {
             return 23;
     }
 #define ASYNC(q) ((ID3D11Asynchronous *)queries[q])
-#define POLL(q, p) ID3D11DeviceContext_GetData(ctx, ASYNC(q), p, sizeof(*(p)), D3D11_ASYNC_GETDATA_DONOTFLUSH)
+#define POLL(q, p) poll(ctx, ASYNC(q), p, sizeof(*(p)))
 #endif
     viewport.Width = WIDTH * 0.70f;
     viewport.Height = HEIGHT * 0.70f;
@@ -298,8 +309,7 @@ uint64_t entry(void) {
 #ifdef BLACK_QUERY_BURST
         for (unsigned j = 1; j < 66; ++j) {
             BOOL result = 0;
-            if (ID3D11DeviceContext_GetData(ctx, (ID3D11Asynchronous *)burst[j], &result, 4,
-                                             D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK || !result)
+            if (poll(ctx, (ID3D11Asynchronous *)burst[j], &result, 4) != S_OK || !result)
                 return 26;
             ID3D11Query_Release(burst[j]);
         }

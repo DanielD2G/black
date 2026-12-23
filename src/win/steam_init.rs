@@ -58,7 +58,8 @@ fn compatible(client: &impl Client, img: &Image, mut versions: u64) -> Result<bo
     // SteamAPI_InitEx passes NUL-separated versions followed by an empty string.
     for index in 0..=64 {
         let p = img.offset(versions, 1)?;
-        let Ok(version) = CStr::from_bytes_until_nul(&img.mem[p..img.mem.len().min(p + 96)]) else {
+        let Ok(version) = CStr::from_bytes_until_nul(&img.mem[p..img.mem.end(p).min(p + 96)])
+        else {
             return Ok(false);
         };
         let size = version.to_bytes_with_nul().len();

@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Check full BLACK_LAB_CAPTURE frames from Android or run the same x64 probes on Mac."""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = ROOT / "target"
+RED, GREEN, BLUE, YELLOW = (bytes.fromhex(c) for c in ("ff0000ff", "00ff00ff", "0000ffff", "ffff00ff"))
+CASES = {
+    "11": ("vertexid11-lab", "0xd1111000", RED * 32 + GREEN * 32, 64),
+    "12": ("displayline12", "0x1d140001", BLUE * 87 + YELLOW * 312 + BLUE * 113, 16),
+}
+
+
+def verify(api, path):
+    name, _, row, height = CASES[api]
+    expected = row * height
+    actual = path.read_bytes()
+    if len(actual) != len(expected):
+        raise SystemExit(f"{name} expected {len(expected)} bytes, got {len(actual)}")
+    if actual != expected:
+        offset = next(i for i, (a, b) in enumerate(zip(expected, actual)) if a != b) & ~3
+        y, x = divmod(offset // 4, len(row) // 4)
+        raise SystemExit(f"{name} x={x} y={y} expected={expected[offset:offset+4].hex()} "
+                         f"got={actual[offset:offset+4].hex()}")
+    print(f"{name} verified_pixels={len(actual) // 4}")
+
+
+def run(black, api, surface):
+    name, returned, _, _ = CASES[api]
+    with tempfile.TemporaryDirectory(dir=TARGET) as directory:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+        command = [black, TARGET / f"{name}.exe"]
+        if surface:
+            command = [TARGET / "mac-surface", directory, "1", *command]
+        else:
+            env.update(BLACK_LAB_CAPTURE=directory)
+        proc = subprocess.run(command, cwd=ROOT, env=env,
+                              text=True, capture_output=True, timeout=60)
+        if proc.returncode or f"returned {returned}" not in proc.stdout.splitlines():
+            raise SystemExit(proc.stderr + proc.stdout + f"{name} expected {returned}")
+        verify(api, Path(directory) / "frame-1.rgba")
+
+
+def check_sync():
+    sdk = Path(os.environ.get("ANDROID_HOME", Path.home() / "Library/Android/sdk"))
+    ndk = Path(os.environ.get("ANDROID_NDK_HOME", sdk / "ndk/27.3.13750724"))
+    headers = os.environ.get("BLACK_VULKAN_HEADERS", ndk / "toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include")
+    with tempfile.TemporaryDirectory() as folder:
+        test = Path(folder) / "present-sync"
+        subprocess.run(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-idirafter", headers,
+                        ROOT / "tools/tests/present_sync.c", "-o", test], check=True)
+        subprocess.run([test], check=True, timeout=10)
+    print("Android sync file and deferred publication checks passed")
+
+
+def check_flush(black):
+    with tempfile.TemporaryDirectory() as folder:
+        probe = Path(folder) / "flush-present11.exe"
+        subprocess.run(["x86_64-w64-mingw32-gcc", "-O2", "-fno-tree-vectorize", "-nostdlib",
+                        "-Wall", "-Wextra", "-Werror", "-Wl,--entry,entry,--no-insert-timestamp",
+                        "-o", probe, ROOT / "tools/tests/flush_present11.c", "-ld3d11", "-ldxgi", "-luser32"],
+                       check=True)
+        for mode, side in [("", 64), ("bilinear", 128), ("fsr1", 128)]:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+            if mode:
+                env.update(BLACK_UPSCALE=mode, BLACK_OUTPUT_SIZE=f"{side}x{side}")
+            for capture in (False, True):
+                with tempfile.TemporaryDirectory(dir=folder) as frames:
+                    if capture:
+                        env["BLACK_LAB_CAPTURE"] = frames
+                    result = subprocess.run([black, probe], env=env, capture_output=True, text=True, timeout=30)
+                    if result.returncode or "returned 0xf1100006" not in result.stdout.splitlines():
+                        raise SystemExit(result.stderr + result.stdout + "Flush/Present failed")
+                    if capture:
+                        for i, color in enumerate((RED, GREEN, RED) * 2, 1):
+                            pixels = (Path(frames) / f"frame-{i}.rgba").read_bytes()
+                            if pixels != color * (side * side):
+                                raise SystemExit(f"Flush/Present {mode} frame {i} has incorrect pixels")
+            print(f"Flush/Present {mode or 'native'} verified_pixels={6 * side * side}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--black", type=Path, default=TARGET / "mac/release/black")
+    parser.add_argument("--capture11", type=Path, help="frame-1.rgba from vertexid11-lab.exe")
+    parser.add_argument("--capture12", type=Path, help="frame-1.rgba from displayline12.exe")
+    parser.add_argument("--surface", action="store_true", help="verify pixels in a second Mac process via IOSurface")
+    args = parser.parse_args()
+    if args.capture11 or args.capture12:
+        if args.capture11:
+            verify("11", args.capture11)
+        if args.capture12:
+            verify("12", args.capture12)
+    else:
+        check_sync()
+        check_flush(args.black.resolve())
+        subprocess.run(["tools/build-probe", *(case[0] for case in CASES.values())],
+                       cwd=ROOT, check=True)
+        if args.surface:
+            subprocess.run(["tools/build-mac-surface"], cwd=ROOT, check=True)
+        for api in CASES:
+            run(args.black.resolve(), api, args.surface)

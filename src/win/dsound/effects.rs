@@ -1,5 +1,9 @@
 use super::*;
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
 
 pub(super) const ALL: Guid = guid(0xaa114de5_c262_4169_a1c8_23d698cc73b5);
 pub(super) const ECHO: Guid = guid(0xef3e932c_d40b_4f51_8ccf_3f98f1b29d5d);
@@ -17,6 +21,13 @@ pub(super) struct Filter {
     class: Guid,
     kind: Kind,
     params: Parameters,
+    state: Arc<Mutex<Processor>>,
+}
+
+// Only the filter history crosses the dispatch boundary. COM parameter
+// identities remain on the guest side and are sampled once per mix pass.
+pub(super) struct Processor {
+    params: [u32; 5],
     state: State,
 }
 
@@ -62,10 +73,19 @@ impl Filter {
             kind,
             class,
             params: Rc::new(Cell::new(params)),
-            state,
+            state: Arc::new(Mutex::new(Processor { params, state })),
         }
     }
 
+    pub(super) fn processor(&self) -> (Arc<Mutex<Processor>>, [u32; 5]) {
+        (self.state.clone(), self.params.get())
+    }
+    pub fn reset(&mut self) {
+        self.state.lock().unwrap().reset()
+    }
+}
+
+impl Processor {
     pub fn reset(&mut self) {
         match &mut self.state {
             State::Gargle { phase } => *phase = 0,
@@ -77,8 +97,9 @@ impl Filter {
         }
     }
 
-    pub fn prepare(&mut self, rate: u32) {
-        let [a, b, c, d, _] = self.params.get().map(f32::from_bits);
+    pub fn prepare(&mut self, rate: u32, params: [u32; 5]) {
+        self.params = params;
+        let [a, b, c, d, _] = params.map(f32::from_bits);
         match &mut self.state {
             State::Gargle { .. } => (),
             State::Echo { offsets, .. } => {
@@ -103,7 +124,7 @@ impl Filter {
     }
 
     pub fn process(&mut self, sample: &mut [f32; 2], rate: u32) {
-        let params = self.params.get();
+        let params = self.params;
         match &mut self.state {
             State::Gargle { phase } => {
                 let scale = if params[1] == 1 {
@@ -331,12 +352,17 @@ mod tests {
 
     #[test]
     fn parametric_eq_gain_at_center_and_square_gargle_period() {
-        let mut eq = Filter::new(EQ, 48000);
+        let eq = Filter::new(EQ, 48000);
         eq.params
             .set([1000f32, 12., 20. * 2f32.log10(), 0., 0.].map(f32::to_bits));
-        eq.prepare(48000);
-        let mut gargle = Filter::new(GARGLE, 48000);
+        let (eq, params) = eq.processor();
+        let mut eq = eq.lock().unwrap();
+        eq.prepare(48000, params);
+        let gargle = Filter::new(GARGLE, 48000);
         gargle.params.set([1000, 1, 0, 0, 0]);
+        let (gargle, params) = gargle.processor();
+        let mut gargle = gargle.lock().unwrap();
+        gargle.prepare(48000, params);
         for i in 0..2400 {
             let x = (std::f32::consts::TAU * (i % 48) as f32 / 48.).sin() * 0.25;
             let mut stereo = [x, -x];

@@ -1,5 +1,8 @@
+pub(super) mod flight;
 use super::*;
+use crate::win::dxgi::present;
 use crate::win::xinput::BlackPad;
+use dxgi::jobs::{Backend, Job};
 
 #[repr(C)]
 pub(super) struct Presenter {
@@ -10,10 +13,12 @@ pub(super) struct Presenter {
 
 unsafe extern "C" {
     pub(super) static black_swap: *const Presenter;
+    fn black_gpu_pending11(raw: *mut c_void) -> i32;
 }
 
 #[derive(Default)]
 pub(super) struct Chain {
+    pub(super) meter: present::Meter,
     pub(super) buffers: u32,
     count: u64,
     pub(super) info: [u32; 12],
@@ -24,6 +29,12 @@ pub(super) struct Chain {
     presenter: Option<&'static Presenter>,
     #[cfg(not(feature = "apk"))]
     capture: Option<Box<crate::win::capture::Capture>>,
+}
+
+impl Graphics {
+    pub(in crate::win) fn chain_flags(&self) -> u32 {
+        self.chain.info[11]
+    }
 }
 
 impl System {
@@ -139,11 +150,16 @@ impl System {
             0 | 1,
             3 | 4,
             0 | 3,
-            0 | 2 | 0x40 | 0x42,
+            flags,
         ] = info
         else {
             return Ok(false);
         };
+        if flags & !(0x42 | present::ALLOW_TEARING) != 0
+            || flags & present::ALLOW_TEARING != 0 && !present::local()
+        {
+            return Ok(false);
+        }
         let Some((client_width, client_height)) = self.windows.surface(hwnd) else {
             return Ok(false);
         };
@@ -176,7 +192,9 @@ impl System {
             return Ok(true);
         }
         #[cfg(not(feature = "apk"))]
-        if std::env::var_os("BLACK_OFFSCREEN").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        if !present::local()
+            && std::env::var_os("BLACK_OFFSCREEN").as_deref() != Some(std::ffi::OsStr::new("1"))
+        {
             return Ok(false);
         }
         let Some(api) = (unsafe { black_swap.as_ref() }) else {
@@ -190,6 +208,7 @@ impl System {
         g.height = height;
         g.chain.buffers = count;
         g.chain.presenter = Some(api);
+        g.chain.meter.enable(self.load.is_some());
         #[cfg(not(feature = "apk"))]
         {
             g.chain.capture = crate::win::capture::Capture::open("D3D11", g.raw, width, height);
@@ -294,41 +313,68 @@ impl System {
         image.put64(out, self.gpu.target)?;
         Ok(0)
     }
-    pub(in crate::win) fn swap_present(&mut self) -> Result<u64> {
-        let started = self
-            .load
-            .as_ref()
-            .map(|_| crate::win::load::frame::Stamp::now());
+    fn prepare_present11(&mut self) -> Result<()> {
         if self.gpu.material.extra_bound() && !self.gpu.material.offscreen_bound() {
-            self.set_attachment11(0)?;
+            self.gpu.set_attachment11(0)?;
         }
-        let mut pad = BlackPad::default();
-        let mut connected = 0;
+        Ok(())
+    }
+
+    pub(in crate::win) fn present_job11(
+        &mut self,
+        interval: u32,
+        flags: u32,
+    ) -> Result<Option<Job>> {
+        let started = self.load.as_ref().map(|_| load::frame::Stamp::now());
+        self.prepare_present11()?;
+        let lane = &mut self.dxgi.devices[0];
+        #[cfg(feature = "lab")]
+        if let Some(mut remote) = self.gpu.draw.remote.take() {
+            return Ok(Some(lane.start(true, move || {
+                let mut times = Vec::new();
+                let pad = remote.present(|ptr, id, ticks| {
+                    times.push((ptr, id, ticks));
+                    Ok(())
+                });
+                move |sys: &mut System| {
+                    sys.gpu.draw.remote = Some(remote);
+                    let pad = pad?;
+                    for (ptr, id, ticks) in times {
+                        sys.gpu.queries.cache(ptr, id, ticks)?;
+                    }
+                    sys.update_pad(0, pad);
+                    sys.finish_present11(started);
+                    Ok(())
+                }
+            })));
+        }
+        let mut flip = Flip::take(&mut self.gpu)?;
+        Ok(Some(lane.start(true, move || {
+            let pad = flip.run(interval, flags);
+            move |sys: &mut System| {
+                flip.restore(&mut sys.gpu);
+                sys.update_pad(0, pad?);
+                sys.finish_present11(started);
+                Ok(())
+            }
+        })))
+    }
+
+    pub(in crate::win) fn swap_present(&mut self, interval: u32, flags: u32) -> Result<u64> {
+        let started = self.load.as_ref().map(|_| load::frame::Stamp::now());
+        self.prepare_present11()?;
         #[cfg(feature = "lab")]
         if let Some(remote) = self.gpu.draw.remote.as_mut() {
-            let state = remote.present(&mut self.gpu.queries)?;
+            let queries = &mut self.gpu.queries;
+            let state = remote.present(|ptr, id, ticks| queries.cache(ptr, id, ticks))?;
             self.update_pad(0, state);
             self.finish_present11(started);
             return Ok(0);
         }
-        if self.gpu.submitted {
-            self.gpu.resume(true)?;
-        }
-        let api = self.gpu.chain.presenter.ok_or("missing presenter")?;
-        #[cfg(not(feature = "apk"))]
-        if let Some(capture) = &mut self.gpu.chain.capture {
-            let frame = self.gpu.chain.count.wrapping_add(1) as u32;
-            check(capture.submit(self.gpu.raw, frame), "frame capture copy")?;
-        }
-        check(
-            unsafe { (api.flip)(self.gpu.raw, &mut pad, &mut connected) },
-            "present",
-        )?;
-        #[cfg(not(feature = "apk"))]
-        if let Some(capture) = &mut self.gpu.chain.capture {
-            capture.completed(self.gpu.raw);
-        }
-        self.update_pad(0, (connected != 0).then_some(pad));
+        let mut flip = Flip::take(&mut self.gpu)?;
+        let pad = flip.run(interval, flags);
+        flip.restore(&mut self.gpu);
+        self.update_pad(0, pad?);
         self.finish_present11(started);
         Ok(0)
     }
@@ -338,6 +384,10 @@ impl System {
         self.gpu.draw.render_target = self.gpu.material.offscreen_bound();
         self.gpu.chain.count += 1;
         if let (Some(load), Some(start)) = (&mut self.load, started) {
+            self.gpu
+                .chain
+                .meter
+                .publish(&mut load.frame11, start, self.gpu.raw);
             let elapsed = load.frame11.publish(start);
             load.present11(self.gpu.chain.count, elapsed);
         }
@@ -363,10 +413,123 @@ impl System {
             unsafe { (api.drain)(self.gpu.raw, &mut fps, &mut queued) },
             "final presentation",
         )?;
+        if present::local() {
+            return Ok(Some(format!("local frames={} api=11", stats.count)));
+        }
         let mode = if queued != 0 { 'B' } else { 'A' };
         Ok(Some(format!(
             "Direct3D 11 · {mode} · {} cuadros a {fps:.1} FPS",
             stats.count
         )))
+    }
+}
+
+struct Flip {
+    gpu: Backend,
+    api: &'static Presenter,
+    submitted: bool,
+    #[cfg(not(feature = "apk"))]
+    capture: Option<Box<crate::win::capture::Capture>>,
+    #[cfg(not(feature = "apk"))]
+    frame: u32,
+}
+
+impl Flip {
+    fn take(g: &mut Graphics) -> Result<Self> {
+        Ok(Self {
+            gpu: Backend(g.raw),
+            api: g.chain.presenter.ok_or("missing presenter")?,
+            submitted: g.submitted,
+            #[cfg(not(feature = "apk"))]
+            capture: g.chain.capture.take(),
+            #[cfg(not(feature = "apk"))]
+            frame: g.chain.count.wrapping_add(1) as u32,
+        })
+    }
+    fn run(&mut self, interval: u32, flags: u32) -> Result<Option<BlackPad>> {
+        let raw = self.gpu.raw();
+        if self.submitted {
+            check(unsafe { black_gpu_resume11(raw, 1) }, "resume")?;
+            self.submitted = false;
+        }
+        present::policy(raw, interval, flags);
+        #[cfg(not(feature = "apk"))]
+        if let Some(capture) = &mut self.capture {
+            check(capture.submit(raw, self.frame), "frame capture copy")?;
+        }
+        let mut pad = BlackPad::default();
+        let mut connected = 0;
+        check(
+            unsafe { (self.api.flip)(raw, &mut pad, &mut connected) },
+            "present",
+        )?;
+        #[cfg(not(feature = "apk"))]
+        if let Some(capture) = &mut self.capture {
+            capture.completed(raw);
+        }
+        self.submitted = unsafe { black_gpu_pending11(raw) != 0 };
+        Ok((connected != 0).then_some(pad))
+    }
+    fn restore(self, g: &mut Graphics) {
+        g.submitted = self.submitted;
+        #[cfg(not(feature = "apk"))]
+        {
+            g.chain.capture = self.capture;
+        }
+    }
+}
+
+impl System {
+    pub(in crate::win) fn command_job11(&mut self, method: &str, cpu: &Cpu) -> Result<Option<Job>> {
+        let g = &mut self.gpu;
+        if cpu.gpr[1] == 0 || cpu.gpr[1] != g.context || g.raw.is_null() {
+            return Ok(None);
+        }
+        let lane = &mut self.dxgi.devices[0];
+        let gpu = Backend(g.raw);
+        if method == "Flush" {
+            #[cfg(feature = "lab")]
+            if let Some(mut remote) = g.draw.remote.take() {
+                return Ok(Some(lane.start(true, move || {
+                    let result = remote.flush();
+                    move |sys: &mut System| {
+                        sys.gpu.draw.remote = Some(remote);
+                        result
+                    }
+                })));
+            }
+            return Ok(Some(lane.start(true, move || {
+                let mut pending = 0;
+                let status = unsafe { black_gpu_flush11(gpu.raw(), &mut pending) };
+                move |sys: &mut System| {
+                    check(status, "flush")?;
+                    sys.gpu.submitted = pending != 0;
+                    Ok(())
+                }
+            })));
+        }
+        if g.submitted
+            && matches!(
+                method,
+                "Draw"
+                    | "DrawInstanced"
+                    | "DrawIndexed"
+                    | "DrawIndexedInstanced"
+                    | "ClearDepthStencilView"
+                    | "ClearRenderTargetView"
+                    | "Dispatch"
+                    | "UpdateSubresource"
+            )
+        {
+            return Ok(Some(lane.start(false, move || {
+                let status = unsafe { black_gpu_resume11(gpu.raw(), 0) };
+                move |sys: &mut System| {
+                    check(status, "resume")?;
+                    sys.gpu.submitted = false;
+                    Ok(())
+                }
+            })));
+        }
+        Ok(None)
     }
 }

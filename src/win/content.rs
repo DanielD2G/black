@@ -7,18 +7,20 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 const DIRECTORY: i32 = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 const MAX_INDEX: usize = 16_384;
 const MAX_NAMES: usize = 131_072;
 const MAX_DEPTH: usize = 64;
 
+#[derive(Clone)]
 pub(super) struct Mount {
-    root: File,
-    program_data: Option<File>,
+    root: Arc<File>,
+    program_data: Option<Arc<File>>,
     exe: String,
     pub(super) display: String,
-    names: Names,
+    names: Arc<Mutex<Names>>,
 }
 
 #[derive(Default)]
@@ -27,8 +29,9 @@ struct Names {
     indexed: usize,
 }
 
+#[derive(Clone)]
 pub(super) struct Entry {
-    file: File,
+    file: Arc<File>,
     mounted: bool,
     pub(super) directory: bool,
     pub(super) size: usize,
@@ -42,6 +45,9 @@ impl Entry {
     }
 
     pub(super) fn runtime(name: &str) -> io::Result<Self> {
+        if name == "frame12.dll" {
+            return Self::external("BLACK_FRAME12", c"frame12.dll");
+        }
         let name = match name {
             "msvcp140.dll" => c"msvcp140.dll",
             "msvcp140_1.dll" => c"msvcp140_1.dll",
@@ -67,14 +73,27 @@ impl Entry {
             name,
             libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )?;
+        Self::regular(file, false)
+    }
+
+    /// A file of the folder that holds the saves.
+    pub(super) fn host(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        Self::regular(file, true)
+    }
+
+    fn regular(file: File, mounted: bool) -> io::Result<Self> {
         let info = file.metadata()?;
         if !info.is_file() || info.nlink() != 1 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         Ok(Self {
-            file,
+            file: Arc::new(file),
             directory: false,
-            mounted: false,
+            mounted,
             size: info.len() as usize,
             modified: ((info.mtime() as i128 + 11_644_473_600) * 10_000_000
                 + info.mtime_nsec() as i128 / 100)
@@ -82,11 +101,15 @@ impl Entry {
         })
     }
 
-    pub(super) fn map_file(&self) -> io::Result<File> {
+    pub(super) fn map_file(&self) -> io::Result<Arc<File>> {
         if !self.mounted || self.directory {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        self.file.try_clone()
+        Ok(self.file.clone())
+    }
+
+    pub(super) fn reader(&self) -> Arc<File> {
+        self.file.clone()
     }
 
     pub(super) fn read(&self, offset: usize, bytes: &mut [u8]) -> io::Result<()> {
@@ -94,7 +117,7 @@ impl Entry {
     }
 }
 
-fn open_at(parent: &File, name: &CStr, flags: i32) -> io::Result<File> {
+pub(super) fn open_at(parent: &File, name: &CStr, flags: i32) -> io::Result<File> {
     let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
@@ -112,7 +135,7 @@ impl Drop for Directory {
 }
 
 // A fresh open file description avoids sharing the directory enumeration offset.
-fn index_names(
+pub(super) fn index_names(
     dir: &File,
     wanted: &str,
     build: bool,
@@ -151,9 +174,22 @@ fn index_names(
 }
 
 impl Names {
-    fn open(&mut self, parent: &File, key: &str, part: &str, flags: i32) -> io::Result<File> {
-        let cached = self.dirs.get(key);
-        if let Some(name) = cached.and_then(|index| index.get(part)) {
+    fn open(
+        cache: &Mutex<Self>,
+        parent: &File,
+        key: &str,
+        part: &str,
+        flags: i32,
+    ) -> io::Result<File> {
+        // Never hold the index lock over readdir or openat: non-detached CRT
+        // lookups can use this cache while a mounted read is being prepared.
+        let cached = cache
+            .lock()
+            .unwrap()
+            .dirs
+            .get(key)
+            .map(|index| (index.get(part).cloned(), index.len()));
+        if let Some((Some(name), _)) = &cached {
             return open_at(parent, name, flags);
         }
         let name = CString::new(part).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -161,27 +197,30 @@ impl Names {
             Err(err) if err.kind() == io::ErrorKind::NotFound => err,
             result => return result,
         };
-        if let Some(index) = cached {
-            if index.len() < MAX_INDEX {
+        if let Some((_, len)) = cached {
+            if len < MAX_INDEX {
                 return Err(err);
             }
             let (_, extra) = index_names(parent, part, false)?;
             return open_at(parent, &extra.ok_or(err)?, flags);
         }
         let (index, extra) = index_names(parent, part, true)?;
-        if self.indexed + index.len() > MAX_INDEX || self.dirs.len() >= 128 {
-            self.dirs.clear();
-            self.indexed = 0;
-        }
-        self.indexed += index.len();
         let name = index.get(part).or(extra.as_ref());
         let result = name.ok_or(err).and_then(|n| open_at(parent, n, flags));
-        self.dirs.insert(key.to_owned(), index);
+        let mut cache = cache.lock().unwrap();
+        if !cache.dirs.contains_key(key) {
+            if cache.indexed + index.len() > MAX_INDEX || cache.dirs.len() >= 128 {
+                cache.dirs.clear();
+                cache.indexed = 0;
+            }
+            cache.indexed += index.len();
+            cache.dirs.insert(key.to_owned(), index);
+        }
         result
     }
 }
 
-fn reserved(name: &str) -> bool {
+pub(super) fn reserved(name: &str) -> bool {
     [
         "users",
         "windows",
@@ -193,7 +232,7 @@ fn reserved(name: &str) -> bool {
     .any(|p| name.eq_ignore_ascii_case(p))
 }
 
-fn component(name: &str) -> bool {
+pub(super) fn component(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
         && !matches!(name, "." | "..")
@@ -203,15 +242,11 @@ fn component(name: &str) -> bool {
 impl Mount {
     pub(super) fn child(&self, display: String) -> io::Result<Self> {
         Ok(Self {
-            root: self.root.try_clone()?,
-            program_data: self
-                .program_data
-                .as_ref()
-                .map(File::try_clone)
-                .transpose()?,
+            root: self.root.clone(),
+            program_data: self.program_data.clone(),
             exe: paths::key(display.clone()),
             display,
-            names: Names::default(),
+            names: Default::default(),
         })
     }
 
@@ -253,7 +288,8 @@ impl Mount {
                 .read(true)
                 .custom_flags(DIRECTORY)
                 .open(dir)
-                .map_err(|e| format!("program data directory: {e}"))?,
+                .map_err(|e| format!("program data directory: {e}"))?
+                .into(),
         );
         Ok(())
     }
@@ -279,11 +315,11 @@ impl Mount {
         let display = paths::full(r"C:\", exe)?;
         let exe = paths::key(display.clone());
         let mut mount = Self {
-            root,
+            root: Arc::new(root),
             program_data: None,
             exe: exe.clone(),
             display,
-            names: Names::default(),
+            names: Default::default(),
         };
         if mount
             .open(&exe)
@@ -309,7 +345,7 @@ impl Mount {
             let dir = self.program_data.as_ref().ok_or(io::ErrorKind::NotFound)?;
             if first.len() == relative.len() {
                 return Ok(Entry {
-                    file: open_at(dir, c".", DIRECTORY)?,
+                    file: Arc::new(open_at(dir, c".", DIRECTORY)?),
                     mounted: true,
                     directory: true,
                     size: 0,
@@ -322,7 +358,7 @@ impl Mount {
         } else {
             (&self.root, 0)
         };
-        let mut subdir = None;
+        let mut subdir: Option<File> = None;
         for (depth, part) in relative[at..].split('\\').enumerate() {
             if depth >= MAX_DEPTH || !component(part) {
                 return Err(invalid());
@@ -338,7 +374,7 @@ impl Mount {
                 DIRECTORY
             };
             // The cache stores names only. Revalidate every component with O_NOFOLLOW.
-            let file = self.names.open(parent, key, part, flags)?;
+            let file = Names::open(&self.names, parent, key, part, flags)?;
             if last {
                 let meta = file.metadata()?;
                 let directory = meta.is_dir();
@@ -348,7 +384,7 @@ impl Mount {
                 let modified = (meta.mtime() as i128 + 11_644_473_600) * 10_000_000
                     + meta.mtime_nsec() as i128 / 100;
                 return Ok(Entry {
-                    file,
+                    file: Arc::new(file),
                     mounted: true,
                     directory,
                     size: if directory { 0 } else { meta.len() as usize },

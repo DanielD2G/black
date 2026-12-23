@@ -1,3 +1,7 @@
+#ifdef __APPLE__
+#define VK_USE_PLATFORM_METAL_EXT
+#define VK_ENABLE_BETA_EXTENSIONS
+#endif
 #include <stdio.h>
 #include <vulkan/vulkan.h>
 #include <assert.h>
@@ -257,7 +261,175 @@ static void growth(void) {
     assert(!black_gpu_grow_material11(&g, 16 * gib, 3 * gib));
 }
 
+static void buffer_pool12(void) {
+    Gpu *g = open_gpu();
+    const unsigned page = 65536;
+    const uint64_t initial = g->allocation_count;
+    g->adapter->max_allocation_size = 4 * page;
+    g->adapter->limits.maxMemoryAllocationCount = initial + 2;
+    Heap12 *h[4], *upload, *readback, *extra;
+    attempts = 0;
+    assert(black_heap_create12(g, DEFAULT12, 5 * page, 0, &extra) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    for (unsigned i = 0; i < 4; ++i)
+        OK(black_heap_create12(g, DEFAULT12, page, 0, &h[i]));
+    OK(black_heap_create12(g, UPLOAD12, page, 0, &upload));
+    OK(black_heap_create12(g, READBACK12, page, 0, &readback));
+    assert(attempts == 2 && g->pool_count12 == 2 && g->pool_bytes12 == 8 * page);
+    Surface12 *image;
+    assert(create_image12(g, 3, 32, 32, 1, 1, 28, 0, 1, &image) == VK_ERROR_TOO_MANY_OBJECTS);
+    const uint32_t value = 0xd312b00f;
+    OK(black_heap_copy12(g, h[1], 16, upload, 8, sizeof(value), &value));
+    OK(black_heap_copy12(g, readback, 0, h[1], 16, sizeof(value), NULL));
+    black_heap_release12(g, h[1]);
+    assert(black_heap_create12(g, DEFAULT12, page, 0, &extra) == VK_ERROR_TOO_MANY_OBJECTS);
+    // An untouched range is reusable before submit. The range read by the
+    // copy stays pinned until its own fence, even without a presentation.
+    black_heap_release12(g, h[2]);
+    OK(black_heap_create12(g, DEFAULT12, page, 0, &h[2]));
+    assert(attempts == 2 && h[2]->offset == 2 * page);
+    OK(black_gpu_submit12(g, 0));
+    OK(submission_status(g, 1));
+    OK(black_heap_create12(g, DEFAULT12, page, 0, &h[1]));
+    assert(g->pending && !g->retired_heaps12 && h[1]->offset == page);
+    OK(black_gpu_complete(g, 1));
+    assert(!memcmp(readback->storage.mapped, &value, sizeof(value)));
+    for (unsigned i = 0; i < 4; ++i)
+        black_heap_release12(g, h[i]);
+    black_heap_release12(g, upload);
+    black_heap_release12(g, readback);
+    assert(g->allocation_count == initial && !g->pool_bytes12 && !g->pool_count12);
+    // A full-size block can fail while its first buffer still fits.
+    ceiling = bytes + page;
+    OK(black_heap_create12(g, DEFAULT12, page, 0, &extra));
+    assert(g->pool_bytes12 == page);
+    black_heap_release12(g, extra);
+    ceiling = UINT64_MAX;
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
+// Check both ends of the Adreno/host intersection without allocating a giant
+// resource or passing an intentionally invalid shader to the Vulkan driver.
+static void adreno_profile(void) {
+    assert(black_adreno_profile());
+    Gpu *g = open_gpu();
+    Adapter *a = g->adapter;
+    assert(a->max_allocation_size && a->max_allocation_size <= (1ull << 30));
+    assert(a->info.shared + a->info.dedicated <= 11763838976ull);
+    assert(a->limits.maxImageDimension3D <= 2048 && a->limits.minStorageBufferOffsetAlignment >= 64);
+    assert(a->limits.maxComputeSharedMemorySize <= 32768);
+    assert(!(a->limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_8_BIT));
+    VkImageFormatProperties props;
+    OK(black_image_properties(g->physical, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+       VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &props));
+    assert(props.maxArrayLayers <= 2048 && !(props.sampleCounts & VK_SAMPLE_COUNT_8_BIT));
+    VkFormatProperties rgb = black_adreno_format(VK_FORMAT_R32G32B32_SFLOAT);
+    assert(!rgb.optimalTilingFeatures && (rgb.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT));
+    assert(!black_adreno_format(VK_FORMAT_R10X6_UNORM_PACK16).optimalTilingFeatures);
+
+    // Host limits may be lower. Isolate just the measured profile for these
+    // boundary tests, then restore the actual adapter before teardown.
+    VkPhysicalDeviceLimits saved = a->limits;
+    a->limits.maxComputeSharedMemorySize = 65536;
+    a->limits.maxComputeWorkGroupInvocations = 2048;
+    a->limits.maxComputeWorkGroupSize[0] = 2048;
+    a->limits.maxComputeWorkGroupSize[1] = 2;
+    a->limits.maxTessellationPatchSize = 64;
+    a->limits.maxDescriptorSetSampledImages = UINT32_MAX;
+    a->limits.maxPerStageDescriptorSampledImages = 32;
+    a->limits.maxPerStageResources = 64;
+    black_profile_limits(&a->limits);
+    assert(a->limits.maxTessellationPatchSize == 32);
+    assert(a->limits.maxDescriptorSetSampledImages == 16777216);
+    assert(a->limits.maxPerStageDescriptorSampledImages == 32);
+    assert(a->limits.maxComputeWorkGroupSize[1] == 2);
+    TileLayout targets;
+    VkRenderPass pass;
+    Graphics12 patch = {.count = 1, .formats = {28}, .samples = 1, .points = 33};
+    assert(create_targets12(g, &patch, &targets, &pass) == VK_ERROR_FEATURE_NOT_PRESENT);
+    uint32_t local[] = {0x07230203, 0, 0, 2, 0, 6 << 16 | 16, 1, 17, 512, 1, 1};
+    assert(compute_local_size(g, local, sizeof(local)));
+    local[9] = 2;
+    assert(compute_local_size(g, local, sizeof(local)));
+    local[8] = 513;
+    assert(!compute_local_size(g, local, sizeof(local)));
+    local[8] = 1;
+    local[9] = 3;
+    assert(!compute_local_size(g, local, sizeof(local)));
+
+    // Workgroup pointer to an array of uint32, one variable per allocation.
+    uint32_t shared[] = {0x07230203, 0, 0, 7, 0,
+        4 << 16 | 21, 1, 32, 0, 4 << 16 | 43, 1, 2, 4096,
+        4 << 16 | 28, 3, 1, 2, 4 << 16 | 32, 4, 4, 3,
+        4 << 16 | 59, 4, 5, 4, 4 << 16 | 59, 4, 6, 4};
+    VkShaderModuleCreateInfo info = {.codeSize = sizeof(shared), .pCode = shared};
+    assert(black_profile_shader(&a->limits, &info, g->preserve32));
+    ++shared[12];
+    assert(!black_profile_shader(&a->limits, &info, g->preserve32));
+    shared[12] = UINT32_MAX;
+    assert(!black_profile_shader(&a->limits, &info, g->preserve32));
+    uint32_t modes[] = {0x07230203, 0, 0, 2, 0, 4 << 16 | 16, 1, 4460, 32};
+    info.codeSize = sizeof(modes);
+    info.pCode = modes;
+    assert(black_profile_shader(&a->limits, &info, g->preserve32));
+    modes[7] = 4459;
+    assert(!black_profile_shader(&a->limits, &info, g->preserve32));
+    modes[7] = 35;
+    assert(!black_profile_shader(&a->limits, &info, g->preserve32));
+    modes[8] = 64;
+    assert(black_profile_shader(&a->limits, &info, g->preserve32));
+    a->limits.maxFragmentInputComponents = 112;
+    uint32_t varying[] = {0x07230203, 0, 0, 4, 0, 5 << 16 | 15, 4, 1, 0, 3,
+        4 << 16 | 71, 3, 30, 27, 4 << 16 | 59, 2, 3, 1};
+    info.codeSize = sizeof(varying);
+    info.pCode = varying;
+    assert(black_profile_shader(&a->limits, &info, g->preserve32));
+    ++varying[13];
+    assert(!black_profile_shader(&a->limits, &info, g->preserve32));
+    Pipeline12 *p = calloc(1, sizeof(*p) + 2 * sizeof(Slot12));
+    assert(p);
+    p->gpu = g;
+    p->count = 2;
+    p->slots[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    p->slots[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+    p->capacity[0] = p->capacity[1] = 16;
+    assert(descriptors_fit12(p, 0));
+    ++p->capacity[1];
+    assert(!descriptors_fit12(p, 0));
+    p->slots[1].stage = 1;
+    assert(descriptors_fit12(p, 0));
+    a->limits.maxDescriptorSetSampledImages = 32;
+    assert(!descriptors_fit12(p, 0));
+
+    // The layout reserves a large, partially bound array of pixel SRVs.
+    // Its unused entries are not output resources for this draw.
+    VkPhysicalDeviceDescriptorIndexingProperties indexed = g->indexed_limits12;
+    g->indexed_limits12.maxDescriptorSetUpdateAfterBindStorageBuffers = 65536;
+    g->indexed_limits12.maxPerStageDescriptorUpdateAfterBindStorageBuffers = 65536;
+    g->indexed_limits12.maxPerStageUpdateAfterBindResources = 65536;
+    a->limits.maxFragmentCombinedOutputResources = 8;
+    p->graphics.count = 5;
+    p->count = 1;
+    p->slots[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    p->slots[0].count = UINT32_MAX;
+    p->capacity[0] = 65536;
+    assert(descriptors_fit12(p, 1));
+    p->slots[0].count = p->capacity[0] = 4;
+    assert(!descriptors_fit12(p, 1));
+    g->indexed_limits12 = indexed;
+    free(p);
+    a->limits = saved;
+    black_gpu_destroy(g);
+    assert(!bytes);
+    puts("Adreno profile: formats, heaps, patch, local size, shared storage and bindings OK");
+}
+
 int main(void) {
+    if (black_adreno_profile()) {
+        adreno_profile();
+        return 0;
+    }
+    buffer_pool12();
     growth();
     printf("sizeof(Resource)=%zu sizeof(Material)=%zu\n", sizeof(Resource), sizeof(struct Material));
     for (int i = 0; i < 3; i++)

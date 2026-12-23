@@ -1,5 +1,15 @@
+use crate::win::sync::Parker;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex, OnceLock};
+
+// The real-time audio callback never enters the VM or locks a guest event.
+// A single consumer forwards coalesced requests to the pinned event object.
+#[derive(Default)]
+struct Relay {
+    parker: Parker,
+    signal: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
 
 #[derive(Default)]
 pub(super) struct Diagnostics {
@@ -55,9 +65,11 @@ impl std::fmt::Display for Diagnostics {
 }
 
 pub(super) struct Ring {
+    relay: OnceLock<Arc<Relay>>,
     pub(super) diagnostics: Option<Box<Diagnostics>>,
     samples: Box<[AtomicU32]>,
     pub(super) channels: usize,
+    pub(super) volume: AtomicU32,
     mask: usize,
     period: usize,
     phase: AtomicUsize,
@@ -75,11 +87,13 @@ impl Ring {
     pub(super) fn new(capacity: usize, channels: usize, rate: u32) -> Self {
         assert!(capacity.is_power_of_two() && matches!(channels, 1 | 2));
         Self {
+            relay: OnceLock::new(),
             diagnostics: None,
             samples: (0..capacity * channels)
                 .map(|_| AtomicU32::default())
                 .collect(),
             channels,
+            volume: AtomicU32::new(u32::MAX),
             mask: capacity - 1,
             period: (rate as usize).div_ceil(100),
             phase: 0.into(),
@@ -93,6 +107,53 @@ impl Ring {
             callbacks: 0.into(),
         }
     }
+    pub(super) fn listen(self: &Arc<Self>, signal: impl Fn() + Send + 'static) -> bool {
+        // Setup and Stop are serialized by the owning audio client.
+        if self.relay.get().is_none() {
+            let relay = Arc::new(Relay::default());
+            let worker = relay.clone();
+            let output = Arc::downgrade(self);
+            if std::thread::Builder::new()
+                .name("black-audio-event".into())
+                .spawn(move || {
+                    loop {
+                        worker.parker.park(None);
+                        let Some(ring) = output.upgrade() else { break };
+                        let guard = worker.signal.lock().unwrap();
+                        if let Some(send) = guard.as_ref()
+                            && ring.request.swap(false, AcqRel)
+                        {
+                            send();
+                        }
+                    }
+                })
+                .is_err()
+            {
+                return false;
+            }
+            assert!(self.relay.set(relay).is_ok());
+        }
+        let relay = self.relay.get().unwrap();
+        *relay.signal.lock().unwrap() = Some(Box::new(signal));
+        if self.request.load(Acquire) {
+            relay.parker.notify();
+        }
+        true
+    }
+
+    pub(super) fn disconnect(&self) {
+        if let Some(relay) = self.relay.get() {
+            relay.signal.lock().unwrap().take();
+        }
+    }
+
+    pub(super) fn request_buffer(&self) {
+        self.request.store(true, Release);
+        if let Some(relay) = self.relay.get() {
+            relay.parker.notify();
+        }
+    }
+
     pub(super) fn capacity(&self) -> usize {
         self.mask + 1
     }
@@ -138,15 +199,24 @@ impl Ring {
 
     // Single producer on the VM thread. A callback can only make more room.
     pub(super) fn push(&self, bytes: Option<&[u8]>, frames: usize) {
+        if let Some(data) = bytes {
+            assert_eq!(data.len(), frames * self.channels * 4);
+        }
+        unsafe { self.push_guest(bytes.map(<[u8]>::as_ptr), frames) };
+    }
+
+    // Safety: bytes, if present, is readable for frames * channels float
+    // samples. The guest may return an unaligned buffer.
+    pub(super) unsafe fn push_guest(&self, bytes: Option<*const u8>, frames: usize) {
         let write = self.write.load(Relaxed);
         debug_assert!(frames + self.padding() <= self.capacity());
         let [head, tail] = self.spans(write, frames);
-        if let Some(bytes) = bytes {
-            debug_assert_eq!(bytes.len(), frames * self.channels * 4);
-            let (first, rest) = bytes.as_chunks::<4>().0.split_at(head.len());
-            for (dst, src) in [(head, first), (tail, rest)] {
-                for (cell, bits) in dst.iter().zip(src) {
-                    cell.store(u32::from_le_bytes(*bits), Relaxed);
+        if let Some(data) = bytes {
+            let mut src = data.cast::<u32>();
+            for span in [head, tail] {
+                for cell in span {
+                    cell.store(u32::from_le(unsafe { src.read_unaligned() }), Relaxed);
+                    src = unsafe { src.add(1) };
                 }
             }
         } else {
@@ -181,10 +251,19 @@ impl Ring {
         let taken = frames.min(available);
         let len = taken * self.channels;
         let [head, tail] = self.spans(read, taken);
+        let volume = self.volume.load(Relaxed);
         let (first, rest) = out.split_at_mut(head.len());
         for (dst, src) in [(first, head), (rest, tail)] {
-            for (sample, cell) in dst.iter_mut().zip(src) {
-                sample.write(f32::from_bits(cell.load(Relaxed)));
+            if volume == u32::MAX {
+                for (sample, cell) in dst.iter_mut().zip(src) {
+                    sample.write(f32::from_bits(cell.load(Relaxed)));
+                }
+            } else {
+                let gain = [volume as u16, (volume >> 16) as u16].map(|n| f32::from(n) / 65535.);
+                for (i, (sample, cell)) in dst.iter_mut().zip(src).enumerate() {
+                    sample
+                        .write(f32::from_bits(cell.load(Relaxed)) * gain[i & (self.channels - 1)]);
+                }
             }
         }
         if taken != frames {
@@ -211,7 +290,7 @@ impl Ring {
         let packet = self.last_packet.load(Relaxed);
         let fits = packet > self.period && free < packet && free + taken >= packet;
         if due || fits || available - taken < 2 * self.period {
-            self.request.store(true, Release);
+            self.request_buffer();
         }
     }
     pub(super) fn reset(&self) {
@@ -224,9 +303,39 @@ impl Ring {
     }
 }
 
+impl Drop for Ring {
+    fn drop(&mut self) {
+        if let Some(relay) = self.relay.get() {
+            relay.parker.notify();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn callback_delivers_before_and_after_rebinding_without_vm_polling() {
+        let ring = Arc::new(Ring::new(1024, 2, 48000));
+        let (tx, rx) = std::sync::mpsc::channel();
+        ring.request_buffer();
+        let old = tx.clone();
+        assert!(ring.listen(move || old.send(1).unwrap()));
+        let timeout = std::time::Duration::from_secs(2);
+        assert_eq!(rx.recv_timeout(timeout), Ok(1));
+        ring.disconnect();
+        ring.fill(&mut [MaybeUninit::uninit(); 64]);
+        assert!(ring.listen(move || tx.send(2).unwrap()));
+        assert_eq!(rx.recv_timeout(timeout), Ok(2));
+        ring.fill(&mut [MaybeUninit::uninit(); 64]);
+        assert_eq!(rx.recv_timeout(timeout), Ok(2));
+        drop(ring);
+        assert_eq!(
+            rx.recv_timeout(timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
     fn render<const N: usize>(ring: &Ring) -> [f32; N] {
         let mut data = [MaybeUninit::new(-1.0); N];
         ring.fill(&mut data);

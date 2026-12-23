@@ -208,7 +208,8 @@ uint64_t entry(void) {
         if (FAILED(ID3D12Fence_SetEventOnCompletion(other, 22 + i, event)) ||
             FAILED(ID3D12CommandQueue_Signal(queue, other, 22 + i)) ||
             FAILED(ID3D12CommandQueue_Wait(second, other, 22 + i)) ||
-            WaitForSingleObject(event, 0) != WAIT_OBJECT_0 ||
+            // Neither the signal nor the wait stops this thread until the device is done.
+            WaitForSingleObject(event, 4000) != WAIT_OBJECT_0 ||
             ID3D12Fence_GetCompletedValue(other) != 22 + i ||
             ID3D12Fence_GetCompletedValue(fence) != i) return 25;
 #endif

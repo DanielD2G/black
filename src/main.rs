@@ -69,6 +69,13 @@ fn test(path: &str, mode: Option<&str>) -> pe::Result<bool> {
     }
 }
 fn main() -> std::process::ExitCode {
+    black::perf::init();
+    if !std::env::var_os("BLACK_LOCAL_GPU").is_some_and(|v| v == "0")
+        && std::env::var_os("BLACK_LAB_DIR").is_some()
+    {
+        eprintln!("BLACK_LAB_DIR requires BLACK_LOCAL_GPU=0");
+        return 2.into();
+    }
     let mut status = 0;
     let mut paths = std::env::args().skip(1).peekable();
     #[cfg(all(black_mac_vulkan, feature = "lab", feature = "apk"))]
@@ -104,5 +111,6 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
+    black::perf::finish();
     status.into()
 }

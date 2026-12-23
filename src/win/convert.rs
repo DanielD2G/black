@@ -1,7 +1,6 @@
 use super::*;
 
 mod digits;
-pub(crate) use digits::digit_outputs;
 pub(super) use digits::digits;
 
 pub(super) fn errno(img: &mut Image, code: u32) -> Result<()> {
@@ -16,7 +15,7 @@ pub(super) fn integer(img: &mut Image, cpu: &Cpu, op: &str) -> Result<u64> {
     let end = if simple { 0 } else { cpu.gpr[2] };
     let wide = op.contains('w');
     let step = if wide { 2 } else { 1 };
-    let mut radix = if simple { 10 } else { cpu.gpr[8] as u32 };
+    let radix = if simple { 10 } else { cpu.gpr[8] as u32 };
     let unsigned = op.contains("tou");
     let bits = if op.ends_with("ll") || op.ends_with("64") {
         64
@@ -40,6 +39,23 @@ pub(super) fn integer(img: &mut Image, cpu: &Cpu, op: &str) -> Result<u64> {
             bytes.get(j).copied().unwrap_or(0)
         }
     };
+    let (value, i, overflow, consumed) = parse_integer(get, radix, unsigned, bits);
+    img.offset(src, (i + 1) * step)?;
+    if end != 0 && consumed {
+        img.put64(end, src + (i * step) as u64)?
+    }
+    if overflow {
+        errno(img, 34)?;
+    }
+    Ok(value)
+}
+
+pub(crate) fn parse_integer(
+    get: impl Fn(usize) -> u8,
+    mut radix: u32,
+    unsigned: bool,
+    bits: u32,
+) -> (u64, usize, bool, bool) {
     let mut i = 0;
     while matches!(get(i), 9..=13 | 32) {
         i += 1
@@ -72,22 +88,16 @@ pub(super) fn integer(img: &mut Image, cpu: &Cpu, op: &str) -> Result<u64> {
         n = v;
         i += 1;
     }
-    img.offset(src, (i + 1) * step)?;
     if i == start {
-        return Ok(0);
-    }
-    if end != 0 {
-        img.put64(end, src + (i * step) as u64)?
+        return (0, i, false, false);
     }
     if overflow {
-        errno(img, 34)?;
         n = max;
     }
-    Ok(if neg && (!unsigned || !overflow) {
-        n.wrapping_neg() & mask
-    } else {
-        n
-    })
+    if neg && (!unsigned || !overflow) {
+        n = n.wrapping_neg() & mask;
+    }
+    (n, i, overflow, true)
 }
 
 pub(super) fn floating(img: &mut Image, cpu: &mut Cpu, op: &str) -> Result<u64> {
@@ -135,6 +145,13 @@ fn read_float<const STEP: usize>(
             .ok_or("unmapped floating-point string")?
     };
     let bytes = &img.mem[p..p + available.min(STEP << 20)];
+    parse_float::<STEP>(bytes, single)
+}
+
+pub(crate) fn parse_float<const STEP: usize>(
+    bytes: &[u8],
+    single: bool,
+) -> Result<(u64, usize, bool)> {
     let get = |i: usize| -> Result<u8> {
         let unit = bytes
             .get(i..i + STEP)

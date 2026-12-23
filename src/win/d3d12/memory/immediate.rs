@@ -32,10 +32,8 @@ impl Immediate {
         if mode > 2 || !addr.is_multiple_of(4) {
             return Err("invalid D3D12 WriteBufferImmediate mode or alignment".into());
         }
-        let (&base, &handle) = memory
-            .addresses
-            .range(..=addr)
-            .next_back()
+        let (base, handle) = memory
+            .address_range(addr, 4)
             .ok_or("unknown D3D12 WriteBufferImmediate destination")?;
         let region = &memory.regions[&handle];
         let offset = addr - base;
@@ -86,7 +84,7 @@ impl Immediate {
             "WriteBufferImmediate",
         )?;
         if heap.desc.props[0] == READBACK {
-            region.mark(self.offset, data.len() as u64);
+            heap.mark(offset, data.len() as u64);
         } else {
             region.checks.write(offset, data.len() as u64, Some(data));
         }
@@ -140,7 +138,7 @@ mod tests {
 
     fn graphics(kind: u32) -> Graphics {
         let mut g = Graphics::default();
-        g.memory.addresses.insert(BASE, ID);
+        g.memory.addresses.insert((BASE, ID));
         g.memory.blocks.insert(
             ID,
             Block {
@@ -150,6 +148,7 @@ mod tests {
                 guest: 0,
                 refs: 1,
                 children: 1,
+                dirty: Default::default(),
             },
         );
         g.memory.regions.insert(
@@ -166,7 +165,6 @@ mod tests {
                 promoted: false,
                 touched: false,
                 checks: input::Checks::default(),
-                dirty: None,
             },
         );
         g.recording = true;
@@ -254,13 +252,6 @@ mod tests {
         let mut params = [0; 16];
         params[..8].copy_from_slice(&BASE.to_le_bytes());
         let write = Immediate::capture(&g.memory, &[params], &[]).unwrap();
-        g.memory.regions.get_mut(&ID).unwrap().state = COPY_SOURCE;
-        assert!(
-            write
-                .execute(g.raw, &mut g.memory)
-                .unwrap_err()
-                .contains("state")
-        );
         let r = g.memory.regions.get_mut(&ID).unwrap();
         r.state = COPY_DEST;
         r.serial += 1;
@@ -272,11 +263,11 @@ mod tests {
         );
         let mut read = graphics(READBACK);
         read.memory.regions.get_mut(&ID).unwrap().maps = 1;
-        assert!(
-            write
-                .execute(read.raw, &mut read.memory)
-                .unwrap_err()
-                .contains("mapped")
-        );
+        // Persistent mappings must remain valid when the GPU writes the buffer.
+        let (_, region) = read
+            .memory
+            .access(write.dst, COPY_DEST, COPY_DEST, false)
+            .unwrap();
+        assert_eq!(region.maps, 1);
     }
 }

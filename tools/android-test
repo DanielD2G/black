@@ -1,23 +1,58 @@
 #!/bin/sh
 set -eu
 if [ "$#" -lt 2 ]; then
-  echo "usage: tools/android-test SERIAL FILE.exe ..." >&2
+  echo "usage: tools/android-test SERIAL [--cli FILE] [--driver DRIVER] FILE.exe ..." >&2
   exit 2
 fi
 serial=$1
 shift
-option=""
-if [ "${BLACK_EXPERIMENTAL_AVX:-}" = 1 ]; then option=BLACK_EXPERIMENTAL_AVX=1; fi
+cli=
+if [ "$1" = --cli ]; then
+    [ "$#" -ge 3 ] && [ -f "$2" ] || exit 2
+    cli=$2
+    shift 2
+fi
+driver=
+if [ "$1" = --driver ]; then # See tools/vulkan-shim/push.
+    [ "$#" -ge 3 ] || exit 2
+    driver=$2
+    shift 2
+fi
+case "${BLACK_TIER2:-}" in
+    "") tier="" ;;
+    eager) tier="BLACK_TIER2=eager " ;;
+    *[!0-9]*) echo "Invalid BLACK_TIER2" >&2; exit 2 ;;
+    *) tier="BLACK_TIER2=$BLACK_TIER2 " ;;
+esac
+export BLACK_TEST_DISPLAY=0
+option="BLACK_LOCAL_GPU=0"
+if [ "${BLACK_EXPERIMENTAL_AVX:-}" = 1 ]; then option="$option BLACK_EXPERIMENTAL_AVX=1"; fi
 if [ "${BLACK_EXPERIMENTAL_D3D12:-}" = 1 ]; then option="$option BLACK_EXPERIMENTAL_D3D12=1"; fi
 if [ "${BLACK_PROFILE:-}" = 1 ]; then option="$option BLACK_PROFILE=1"; fi
 if [ "${BLACK_OFFSCREEN:-}" = 1 ]; then option="$option BLACK_OFFSCREEN=1"; fi
+case "${BLACK_DEPTH_PRIME11:-}" in [123]) option="$option BLACK_DEPTH_PRIME11=$BLACK_DEPTH_PRIME11" ;; esac
+case "${BLACK_RECORD_THREAD11:-}" in [012]) option="$option BLACK_RECORD_THREAD11=$BLACK_RECORD_THREAD11" ;; esac
+case "${BLACK_PARALLEL:-}" in [012]) option="$option BLACK_PARALLEL=$BLACK_PARALLEL" ;; esac
+if [ "${BLACK_QUEUE12:-}" = 0 ]; then option="$option BLACK_QUEUE12=0"; fi
+if [ "${BLACK_GPU_STATS:-}" = 1 ]; then option="$option BLACK_GPU_STATS=1"; fi
+for switch in ${BLACK_TEST_SWITCHES:-}; do
+    case "$switch" in
+        *[!A-Za-z0-9_=,]*) echo "Invalid BLACK_TEST_SWITCHES" >&2; exit 2 ;;
+        BLACK_*=*) option="$option $switch" ;;
+        *) echo "Invalid BLACK_TEST_SWITCHES" >&2; exit 2 ;;
+    esac
+done
 if [ "${BLACK_GUEST_DEBUG:-}" = 1 ]; then option="$option BLACK_GUEST_DEBUG=1"; fi
 if [ "${BLACK_LOG:-}" = 1 ]; then option="$option BLACK_LOG=1"; fi
+option="$tier$option"
 mode=""
 case "$1" in --compare|--compare-stores|--compare-pages) mode=$1; shift ;; esac
 [ "$#" -gt 0 ] || exit 2
 root=$(CDPATH="" cd -- "$(dirname "$0")/.." && pwd)
-"$root/tools/android-build"
+if [ -z "$cli" ]; then
+    "$root/tools/android-build"
+    cli="$root/target/aarch64-linux-android/release/black"
+fi
 device() { adb -s "$serial" "$@"; }
 dir=$(device shell 'umask 077 && mktemp -d /data/local/tmp/black.XXXXXXXX' | tr -d '\r')
 case "$dir" in
@@ -26,8 +61,12 @@ case "$dir" in
 esac
 case "${dir##*/}" in *[!A-Za-z0-9.]* ) exit 2 ;; esac
 trap 'device shell "rm -rf $dir"' EXIT
-device push "$root/target/aarch64-linux-android/release/black" "$dir/black"
+device push "$cli" "$dir/black"
 device shell "chmod 700 $dir/black"
+if [ -n "$driver" ]; then
+    added=$("$root/tools/vulkan-shim/push" "$serial" "$dir" "$driver")
+    option="$option $added"
+fi
 if [ -n "${BLACK_TEST_DLL:-}" ]; then
     name=${BLACK_TEST_DLL##*/}
     case "$name" in

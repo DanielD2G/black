@@ -36,7 +36,8 @@ impl Sync {
             .objects
             .get(&handle)
             .ok_or("invalid Baselib semaphore")?;
-        let State::Semaphore { count, limit } = obj.state.get() else {
+        let mut guard = obj.state.lock();
+        let State::Semaphore { count, limit } = guard.state else {
             return Err("invalid Baselib semaphore type".into());
         };
         match op {
@@ -44,22 +45,27 @@ impl Sync {
                 if Object::waiting(obj) {
                     return Err("freeing a Baselib semaphore with pending waits".into());
                 }
+                drop(guard);
                 self.close(handle);
             }
             "Release" => {
-                obj.state.set(State::Semaphore {
+                guard.state = State::Semaphore {
                     count: count.saturating_add(value).min(limit),
                     limit,
-                });
+                };
+                if value != 0 {
+                    guard.notify();
+                }
                 self.wake |= value != 0 && Object::waiting(obj);
             }
             "Acquire" | "TryAcquire" | "TryTimedAcquire" => {
-                if obj.ready(tid) {
-                    obj.acquire(tid);
+                if count > 0 {
+                    guard.acquire(tid);
                     return Ok(1);
                 }
                 if op == "Acquire" || op == "TryTimedAcquire" && value != 0 {
                     self.pending = Some(Wait {
+                        subscription: Default::default(),
                         alertable: false,
                         target: Target::Token(obj.clone()),
                         until: (op != "Acquire")

@@ -2,15 +2,23 @@
 #include <stdint.h>
 #include <windows.h>
 
-static volatile DWORD address, exited;
+static volatile DWORD address, claimed, exited;
 static HANDLE ready;
 static DWORD slot;
 
 static DWORD WINAPI waiter(void *argument) {
-    DWORD expected = 0;
-    if (!TlsSetValue(slot, argument) || !SetEvent(ready) ||
-        !WaitOnAddress(&address, &expected, sizeof(expected), INFINITE) ||
-        TlsGetValue(slot) != argument)
+    if (!TlsSetValue(slot, argument) || !SetEvent(ready))
+        return 1;
+    // Signalling ready does not guarantee that this pthread is parked yet.
+    // Remember both releases and recheck the predicate after spurious wakes.
+    for (;;) {
+        DWORD expected = address;
+        if (expected == 2 || (expected == 1 && !InterlockedCompareExchange((volatile LONG *)&claimed, 1, 0)))
+            break;
+        if (!WaitOnAddress(&address, &expected, sizeof(expected), INFINITE))
+            return 1;
+    }
+    if (TlsGetValue(slot) != argument)
         return 1;
     InterlockedIncrement((volatile LONG *)&exited);
     return 0;
@@ -60,9 +68,11 @@ uint64_t entry(void) {
         return 4;
     volatile uint64_t *guard = (volatile uint64_t *)stack - 8;
     *guard = UINT64_C(0x8877665544332211);
+    InterlockedExchange((volatile LONG *)&address, 1);
     WakeByAddressSingle((PVOID)&address);
     if (WaitForMultipleObjects(3, live, FALSE, 2000) >= 3 || exited != 1)
         return 5;
+    InterlockedExchange((volatile LONG *)&address, 2);
     WakeByAddressAll((PVOID)&address);
     for (unsigned i = 0; i < 3; ++i)
         if (!finished(live[i], 0))

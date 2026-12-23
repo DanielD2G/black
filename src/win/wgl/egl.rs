@@ -1,0 +1,254 @@
+// Each guest drawable is an EGL pbuffer. Bind only for the duration of a
+// Windows GL call: another guest pthread may own the context on its next use.
+use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr::null_mut, rc::Rc};
+type Handle = *mut c_void;
+const NONE: i32 = 0x3038;
+#[link(name = "EGL")]
+unsafe extern "C" {
+    fn eglGetDisplay(native: Handle) -> Handle;
+    fn eglInitialize(d: Handle, major: *mut i32, minor: *mut i32) -> u32;
+    fn eglTerminate(d: Handle) -> u32;
+    fn eglChooseConfig(d: Handle, attrs: *const i32, c: *mut Handle, cap: i32, n: *mut i32) -> u32;
+    fn eglCreateContext(d: Handle, c: Handle, share: Handle, attrs: *const i32) -> Handle;
+    fn eglDestroyContext(d: Handle, ctx: Handle) -> u32;
+    fn eglCreatePbufferSurface(d: Handle, c: Handle, attrs: *const i32) -> Handle;
+    fn eglDestroySurface(d: Handle, surface: Handle) -> u32;
+    fn eglMakeCurrent(d: Handle, draw: Handle, read: Handle, ctx: Handle) -> u32;
+    fn eglGetCurrentDisplay() -> Handle;
+    fn eglGetCurrentSurface(which: i32) -> Handle;
+    fn eglGetCurrentContext() -> Handle;
+}
+#[link(name = "GLESv2")]
+unsafe extern "C" {
+    fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, p: *mut c_void);
+    fn glGetError() -> u32;
+    fn glFlush();
+}
+
+// ES 2 has no glGetTexLevelParameter. Track successful definitions in the
+// EGL share group, so the guest can query them after switching contexts.
+type TextureLevels = HashMap<(u32, i32), [i32; 3]>;
+struct Display {
+    levels: RefCell<TextureLevels>,
+    d: Handle,
+    config: Handle,
+}
+impl Drop for Display {
+    fn drop(&mut self) {
+        unsafe {
+            eglTerminate(self.d);
+        }
+    }
+}
+pub(super) struct Context {
+    display: Rc<Display>,
+    ctx: Handle,
+}
+pub(super) struct Current<'a> {
+    context: &'a Context,
+    previous: [Handle; 4],
+}
+pub(super) struct Frame {
+    pub size: [i32; 2],
+    surface: Handle,
+    owner: Rc<Context>,
+}
+impl Context {
+    pub fn create(share: Option<&Self>) -> Option<Self> {
+        let display = if let Some(parent) = share {
+            parent.display.clone()
+        } else {
+            unsafe {
+                let d = eglGetDisplay(null_mut());
+                if d.is_null() || eglInitialize(d, null_mut(), null_mut()) == 0 {
+                    return None;
+                }
+                let mut display = Display {
+                    levels: RefCell::default(),
+                    d,
+                    config: null_mut(),
+                };
+                let mut n = 0;
+                // PBUFFER_BIT, ES2_BIT, RGBA8 with depth24 and stencil8.
+                let attrs = [
+                    0x3033, 1, 0x3040, 4, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, 24,
+                    0x3026, 8, 0x3031, 0, NONE,
+                ];
+                if eglChooseConfig(d, attrs.as_ptr(), &mut display.config, 1, &mut n) == 0 || n != 1
+                {
+                    return None;
+                }
+                Rc::new(display)
+            }
+        };
+        let ctx = unsafe {
+            eglCreateContext(
+                display.d,
+                display.config,
+                share.map_or(null_mut(), |p| p.ctx),
+                [0x3098, 2, NONE].as_ptr(),
+            )
+        };
+        if ctx.is_null() {
+            return None;
+        }
+        Some(Self { display, ctx })
+    }
+    pub fn bind(&self, frame: &Frame) -> Option<Current<'_>> {
+        unsafe {
+            let previous = [
+                eglGetCurrentDisplay(),
+                eglGetCurrentSurface(0x3059),
+                eglGetCurrentSurface(0x305a),
+                eglGetCurrentContext(),
+            ];
+            if eglMakeCurrent(self.display.d, frame.surface, frame.surface, self.ctx) == 0 {
+                return None;
+            }
+            Some(Current {
+                context: self,
+                previous,
+            })
+        }
+    }
+}
+impl Drop for Context {
+    fn drop(&mut self) {
+        unsafe {
+            eglDestroyContext(self.display.d, self.ctx);
+        }
+    }
+}
+impl Drop for Current<'_> {
+    fn drop(&mut self) {
+        let [d, draw, read, ctx] = self.previous;
+        unsafe {
+            eglMakeCurrent(
+                if d.is_null() {
+                    self.context.display.d
+                } else {
+                    d
+                },
+                draw,
+                read,
+                ctx,
+            );
+        }
+    }
+}
+
+pub(super) fn pixel_bytes(format: u32, ty: u32) -> Option<usize> {
+    match (format, ty) {
+        (0x1908 | 0x80e1, 0x1401) => Some(4),
+        (0x1907 | 0x80e0, 0x1401) => Some(3),
+        _ => None,
+    }
+}
+impl Current<'_> {
+    pub fn forget(&self, ids: &[u32]) {
+        let ids = ids
+            .iter()
+            .copied()
+            .filter(|&id| id != 0)
+            .collect::<std::collections::HashSet<_>>();
+        self.context
+            .display
+            .levels
+            .borrow_mut()
+            .retain(|(id, _), _| !ids.contains(id));
+    }
+    pub fn texture(&self, key: (u32, i32), data: Option<[i32; 3]>) -> [i32; 3] {
+        let mut levels = self.context.display.levels.borrow_mut();
+        if let Some(value) = data {
+            levels.insert(key, value);
+        }
+        levels.get(&key).copied().unwrap_or_default()
+    }
+    pub fn flush(&self) {
+        unsafe { glFlush() }
+    }
+    pub fn error(&self) -> u32 {
+        unsafe { glGetError() }
+    }
+    pub fn read(&self, rect: [i32; 4], format: u32, ty: u32, data: &mut [u8]) -> u32 {
+        let [x, y, w, h] = rect;
+        let Some(stride) = pixel_bytes(format, ty) else {
+            return 0x500;
+        };
+        if w < 0 || h < 0 || data.len() != w as usize * h as usize * stride {
+            return 0x501;
+        }
+        let mut rgba = Vec::new();
+        let pixels = if stride == 4 {
+            &mut *data
+        } else {
+            rgba.resize(w as usize * h as usize * 4, 0);
+            &mut rgba[..]
+        };
+        unsafe { glReadPixels(x, y, w, h, 0x1908, 0x1401, pixels.as_mut_ptr().cast()) }
+        if matches!(format, 0x80e0 | 0x80e1) {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2)
+            }
+        }
+        if stride == 3 {
+            for (dest, src) in data
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(rgba.as_chunks::<4>().0)
+            {
+                dest.copy_from_slice(&src[..3]);
+            }
+        }
+        self.error()
+    }
+}
+impl Frame {
+    pub fn new(owner: &Rc<Context>, size: [i32; 2]) -> Option<Self> {
+        let attrs = [0x3057, size[0], 0x3056, size[1], NONE];
+        let surface = unsafe {
+            eglCreatePbufferSurface(owner.display.d, owner.display.config, attrs.as_ptr())
+        };
+        if surface.is_null() {
+            return None;
+        }
+        Some(Self {
+            surface,
+            size,
+            owner: owner.clone(),
+        })
+    }
+    pub fn present(
+        &self,
+        active: Option<&Context>,
+        staging: &mut Vec<u32>,
+        dest: &mut [u32],
+    ) -> Option<u32> {
+        let [w, h] = self.size;
+        if dest.len() != w as usize * h as usize {
+            return None;
+        }
+        let current = active.unwrap_or(&self.owner).bind(self)?;
+        let pending = current.error();
+        staging.resize(dest.len(), 0);
+        unsafe { glReadPixels(0, 0, w, h, 0x1908, 0x1401, staging.as_mut_ptr().cast()) }
+        if current.error() != 0 {
+            return None;
+        }
+        for (out, row) in dest
+            .chunks_exact_mut(w as usize)
+            .zip(staging.rchunks_exact(w as usize))
+        {
+            out.copy_from_slice(row)
+        }
+        Some(pending)
+    }
+}
+impl Drop for Frame {
+    fn drop(&mut self) {
+        unsafe {
+            eglDestroySurface(self.owner.display.d, self.surface);
+        }
+    }
+}

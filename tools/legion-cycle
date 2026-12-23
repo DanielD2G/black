@@ -15,6 +15,8 @@ import sys
 import tempfile
 import time
 
+import black_bench as bench
+
 ROOT = Path(__file__).resolve().parents[1]
 LOCK_ROOT = Path("/tmp")
 GAMES = {
@@ -58,6 +60,7 @@ def environment():
     env.update(BLACK_TEST_DISPLAY="0", BLACK_PROFILE="0", BLACK_TEST_LOOP="0",
                BLACK_TEST_RECOVER="0", BLACK_TEST_INCREMENTAL="0")
     env.pop("BLACK_TEST_PREBUILT", None)
+    env.pop("BLACK_TEST_STAGE", None)
     for key in ("BLACK_OFFSCREEN", "BLACK_TEST_TRACE", "BLACK_EXPERIMENTAL_D3D12"):
         env.setdefault(key, "1")
     if not re.fullmatch(r"[1-9][0-9]{0,18}", env.setdefault("BLACK_MAX_BLOCKS", "500000000")):
@@ -172,6 +175,7 @@ def translation_metrics(output):
             total = sum(map(int, column))
             if total:
                 metrics.append(f"{key}={total}")
+    metrics.extend(bench.process_metrics(output))
     return "".join(f"{metric} " for metric in metrics)
 
 
@@ -238,10 +242,14 @@ def coverage_hint(name, output):
     return None
 
 
-def game(serial, name, env, log, extra=""):
+def game(serial, name, env, log, extra="", recording=None):
     app, exe, args = GAMES[name]
     launch = dict(env, BLACK_TEST_PREBUILT="1", BLACK_GAME_ARGS=" ".join(filter(None, [args, extra])))
     command = [str(ROOT / "tools/steam-test"), serial, app, exe]
+    if recording is not None:
+        command.append("--bench")
+        if recording != bench.PROPOSAL:
+            command.extend(["--recording", str(recording)])
     print(f"[Black] {name}", flush=True)
     print(f"--- {name} ---", file=log, flush=True)
     if "BLACK_PROCESSORS" in launch:
@@ -266,7 +274,7 @@ def game(serial, name, env, log, extra=""):
     if result.stderr:
         print(result.stderr.rstrip(), file=log)
     report, replay = summary(name, result.stdout, total_ms)
-    if launch.get("BLACK_TEST_SHADER_BATCH") == "1" and launch["BLACK_TEST_DISPLAY"] != "1":
+    if launch.get("BLACK_TEST_SHADER_BATCH") == "1":
         report = ("diagnostic_shader11 " if name == "castle" else "diagnostic_shader12 ") + report
     print(report, file=log, flush=True)
     print(report, flush=True)
@@ -291,6 +299,11 @@ def game(serial, name, env, log, extra=""):
         raise RuntimeError(f"{name} did not confirm a clean Steam launch, exit and restoration")
     if interrupted:
         raise KeyboardInterrupt
+    if recording is not None and code == 0:
+        measurement = next((line for line in lines if line.startswith("bench startup_ms=")), None)
+        if not measurement:
+            raise RuntimeError("missing benchmark summary")
+        print(measurement, flush=True)
     return code
 
 
@@ -309,11 +322,53 @@ def preflight(serial, probes, check, log):
     check()
 
 
+def install_staged(serial, check, env, log):
+    pin = env.get("BLACK_TEST_REVISION")
+    if pin is not None and not re.fullmatch("[0-9a-f]{40}", pin):
+        raise ValueError("expected a full staged commit hash")
+    ref = pin + "^{commit}" if pin else "refs/heads/core-v2"
+    revision = subprocess.run(["git", "rev-parse", "--verify", ref], cwd=ROOT,
+                              text=True, capture_output=True)
+    commit = revision.stdout.strip()
+    if revision.returncode or not re.fullmatch("[0-9a-f]{40}", commit):
+        raise RuntimeError("cannot resolve local core-v2")
+    stage = ROOT / ".local/stage"
+    apk = stage / f"DroidDeck-Black-{commit}.apk"
+    cli = stage / f"black-android-arm64-{commit}"
+    signature = cli.with_suffix(".sig")
+    if any(path.is_symlink() or not path.is_file() for path in (apk, cli, signature)):
+        raise RuntimeError(f"run tools/stage-core for {commit} first")
+    signer = Path(env["ANDROID_HOME"]) / "build-tools/36.0.0/apksigner"
+    for command in ([signer, "verify", apk],
+                    ["java", ROOT / "tools/SignRuntime.java", ROOT / ".local/black-display.keystore",
+                     cli, signature, "--verify"],
+                    ["adb", "-s", serial, "install", "-r", apk]):
+        check()
+        if subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT).returncode:
+            raise RuntimeError(f"staged runtime setup failed at {Path(command[0]).name}")
+    env["BLACK_TEST_STAGE"] = commit
+    print(f"staged_core={commit}", file=log, flush=True)
+
+
 def cycle(serial, games, log, probes=None, wait_idle=False, profile=False, game_args=None,
-          display=False, seconds=40, processors=None):
+          display=False, seconds=40, processors=None, recording=None, staged=False):
     if not 1 <= seconds <= 1800:
         raise ValueError("seconds must be between 1 and 1800")
     env = environment()
+    if recording is not None:
+        events = bench.read(recording)
+        bench.runtime_options(env)
+        env["BLACK_TEST_BENCH_SHA256"] = bench.digest(events)
+        if seconds * 1000 <= events[-1].ms:
+            raise ValueError("timeout must exceed the replay duration")
+        env.update(bench.FLAGS, BLACK_TEST_TRACE="0", BLACK_TEST_SHADER_BATCH="0",
+                   BLACK_TEST_SHADER_PAIR="0", BLACK_TEST_FRAMES="0")
+        if "BLACK_MAX_BLOCKS" not in os.environ:
+            env["BLACK_MAX_BLOCKS"] = "500000000000"
+        origin = "proposed" if recording == bench.PROPOSAL else "local"
+        detail = f"bench_source={origin} sha256={bench.digest(events)} duration_ms={events[-1].ms} route_ms=45000 scene_unverified=1"
+        print(detail, file=log, flush=True)
+        print(f"[Black] {detail}", flush=True)
     env["BLACK_TEST_SECONDS"] = str(seconds)
     if profile:
         env["BLACK_PROFILE"] = "1"
@@ -322,14 +377,17 @@ def cycle(serial, games, log, probes=None, wait_idle=False, profile=False, game_
                    BLACK_TEST_FOREGROUND="1")
     print("[Black] Android display lab" if display else "[Black] Android release", flush=True)
     start = time.monotonic()
-    build = subprocess.run([str(ROOT / "tools/android-build")], env=env, stdout=log,
-                           stderr=subprocess.STDOUT)
-    print(f"build_ms={(time.monotonic()-start)*1000:.3f} max_blocks={env['BLACK_MAX_BLOCKS']}",
-          file=log, flush=True)
-    if build.returncode:
-        raise RuntimeError("Android build failed")
+    if not staged:
+        build = subprocess.run([str(ROOT / "tools/android-build")], env=env, stdout=log,
+                               stderr=subprocess.STDOUT)
+        print(f"build_ms={(time.monotonic()-start)*1000:.3f} max_blocks={env['BLACK_MAX_BLOCKS']}",
+              file=log, flush=True)
+        if build.returncode:
+            raise RuntimeError("Android build failed")
     status = 0
     with tablet_lock(serial) as check:
+        if staged:
+            install_staged(serial, check, env, log)
         if display:
             result = subprocess.run([str(ROOT / "tools/steam-test"), "--verify-display", serial],
                                     env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -349,7 +407,7 @@ def cycle(serial, games, log, probes=None, wait_idle=False, profile=False, game_
             game_env = env
             if processors and name in processors:
                 game_env = dict(env, BLACK_PROCESSORS=processors[name])
-            result = game(serial, name, game_env, log, (game_args or {}).get(name, ""))
+            result = game(serial, name, game_env, log, (game_args or {}).get(name, ""), recording)
             status = max(status, result)
             before = time.monotonic()
             check()
@@ -392,7 +450,11 @@ def main(argv=None):
                         help="run Android unit tests and prebuilt probes first (comma-separated names or all)")
     parser.add_argument("--wait-idle", action="store_true",
                         help="keep the lock until the launcher has automatically returned to IDLE")
-    parser.add_argument("--seconds", type=int, default=40, help="guest time limit per game (1–1800, default 40)")
+    parser.add_argument("--seconds", type=int, help="guest timeout (1–1800, default 40 or 600 with --bench)")
+    parser.add_argument("--bench", action="store_true", help="Hades II proposed pad sequence, 45 s route, requires Steam Cloud off")
+    parser.add_argument("--recording", type=Path, help="private replacement replay for --bench (ms phase buttons lx ly)")
+    parser.add_argument("--install-staged", action="store_true",
+                        help="install the signed core-v2 lab APK and use its verified CLI without rebuilding")
     parser.add_argument("--display", action="store_true",
                         help="verify the matching DroidDeck Black lab APK and bring it forward for the game")
     parser.add_argument("--profile", action="store_true", help="collect host dispatch counters in game logs")
@@ -401,6 +463,13 @@ def main(argv=None):
     parser.add_argument("--processors", metavar="GAME=LIMIT", action="append", default=[],
                         help="limit the processors reported to one guest, from 1 to 64")
     args = parser.parse_args(argv)
+    if args.bench and (args.games != ["hades"] or args.game_args not in ([], ["hades=/MSAA=false"])):
+        parser.error("--bench accepts only hades and optional --game-args hades=/MSAA=false")
+    if args.recording and not args.bench:
+        parser.error("--recording requires --bench")
+    recording = (args.recording or bench.PROPOSAL).resolve() if args.bench else None
+    if args.seconds is None:
+        args.seconds = 600 if args.bench else 40
     processors = {}
     for item in args.processors:
         name, _, limit = item.partition("=")
@@ -429,12 +498,12 @@ def main(argv=None):
                                          prefix=time.strftime("%Y%m%d-%H%M%S-"), suffix=".log") as log:
             print(f"[Black] log={log.name}", flush=True)
             return cycle(args.serial, args.games, log, probes, args.wait_idle, args.profile, game_args,
-                         args.display, args.seconds, processors)
+                         args.display or args.install_staged, args.seconds, processors, recording, args.install_staged)
     except KeyboardInterrupt:
         return 130
     except subprocess.TimeoutExpired:
         print("droiddeckctl timed out", file=sys.stderr)
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, KeyError, RuntimeError, ValueError) as exc:
         print(f"Cycle stopped. {exc}", file=sys.stderr)
     return 2
 

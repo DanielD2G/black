@@ -64,7 +64,11 @@ uint64_t entry(void) {
     DXGI_QUERY_VIDEO_MEMORY_INFO memory;
     if (FAILED(IDXGIAdapter4_QueryVideoMemoryInfo(preferred,0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&memory)) ||
         !memory.Budget) return 22;
-    if (!info.DedicatedVideoMemory && memory.Budget != info.SharedSystemMemory) return 51;
+    if (memory.Budget > (info.DedicatedVideoMemory ? info.DedicatedVideoMemory : info.SharedSystemMemory) ||
+        memory.AvailableForReservation > memory.Budget) return 51;
+    if (!info.DedicatedVideoMemory &&
+        (FAILED(IDXGIAdapter4_QueryVideoMemoryInfo(preferred,0,DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,&memory)) ||
+         memory.Budget || memory.CurrentUsage)) return 52;
     BOOL tearing=TRUE;
     if (FAILED(IDXGIFactory6_CheckFeatureSupport(latest,DXGI_FEATURE_PRESENT_ALLOW_TEARING,&tearing,sizeof(tearing))) ||
         tearing) return 23;

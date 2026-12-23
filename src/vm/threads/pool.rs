@@ -1,9 +1,17 @@
+#[path = "../../win/pool_timers.rs"]
+mod timers;
 use super::*;
 use std::{cell::Cell, rc::Rc};
 
+/// The pool of the one thread that serves the audio.
+const AUDIO: u64 = u64::MAX;
+
 #[derive(Default)]
 pub(super) struct Pools {
+    /// One while a callback of XAudio2 runs. Each callback has its own.
+    voice: Rc<Cell<usize>>,
     next: u64,
+    timers: timers::Timers,
     entries: BTreeMap<u64, Pool>,
     work: BTreeMap<u64, Work>,
     pub(super) armed: BTreeMap<u64, Wait>,
@@ -49,10 +57,12 @@ struct Worker {
     pool: u64,
     sp: u64,
     current: Option<Work>,
+    instance: timers::Instance,
 }
 
 pub(super) enum Next {
     Run,
+    Serve,
     Park(u64),
     Retire,
 }
@@ -61,6 +71,22 @@ impl Pools {
     fn id(&mut self) -> u64 {
         self.next += 1;
         0x5b00_0000_0000 + (self.next << 4)
+    }
+
+    /// Whether an armed wait may end with nobody in the dispatcher to see it.
+    pub(super) fn polled(&self) -> bool {
+        use crate::trial::{POOLS, on};
+        self.armed.values().any(|wait| wait.polled() || !on(POOLS))
+    }
+
+    pub(super) fn retire_links(&mut self, image: &Image) {
+        for pool in self.entries.values_mut() {
+            for ctx in &mut pool.idle {
+                if let Some(table) = &mut ctx.table {
+                    table.retire(image);
+                }
+            }
+        }
     }
 
     pub(super) fn tebs(&self) -> impl Iterator<Item = u64> + '_ {
@@ -148,6 +174,21 @@ fn environment(image: &Image, addr: u64) -> Result<(u64, usize)> {
     Ok((image.read64(addr + 8)?, priority))
 }
 
+impl Scheduler {
+    /// What a call that takes a receiver away waits for before it starts.
+    pub(in crate::vm) fn voice_wait(
+        &self,
+        name: &str,
+        sys: &crate::win::System,
+        cpu: &Cpu,
+        tid: u32,
+    ) -> Option<Wait> {
+        let running = &self.pools.voice;
+        (running.get() != 0 && sys.xaudio_drains(name, cpu, tid))
+            .then(|| Wait::callbacks(running.clone()))
+    }
+}
+
 impl Vm<'_> {
     pub(super) fn finish_background_threads(&mut self) -> bool {
         let s = &mut self.scheduler;
@@ -161,9 +202,11 @@ impl Vm<'_> {
         {
             return false;
         }
+        s.parallel.stop();
         s.blocked -= s.pools.armed.len();
         s.pools.armed.clear();
         s.until = u64::MAX;
+        s.server = 0;
         if s.pools.workers.is_empty() {
             return true;
         }
@@ -175,7 +218,9 @@ impl Vm<'_> {
             s.queue.extend(pool.idle.drain(..));
         }
         while let Some(ctx) = self.scheduler.queue.pop_front() {
-            if let Some(wait) = ctx.wait {
+            if let Some(wait) = ctx.wait
+                && ctx.ready.is_none()
+            {
                 self.sys.sync.finish_wait(&wait);
                 self.scheduler.blocked -= 1;
             }
@@ -220,14 +265,57 @@ impl Vm<'_> {
         Ok(())
     }
 
+    /// Calls the thread that mixes and runs the callbacks of the voices, as
+    /// Windows has one: a callback may wait for a lock that the thread of the
+    /// moment holds, and no other thread has to wake for the audio.
+    pub(in crate::vm) fn serve_audio(&mut self) -> Result<()> {
+        let server = self.scheduler.server;
+        if server == 0 {
+            self.scheduler.pools.entries.entry(AUDIO).or_default();
+            self.start_workers(AUDIO, 1)?;
+            self.scheduler.server = self.scheduler.queue.back().unwrap().tid;
+            // Its stack may be allocated outside the import dispatch path.
+            self.table.sync(&self.image);
+        } else if server != self.image.tid {
+            self.scheduler.parallel.wake_thread(server);
+            if self.scheduler.parallel.disabled {
+                self.scheduler.until = self.blocks;
+            }
+        }
+        Ok(())
+    }
+
+    fn next_voice(&mut self, sp: u64) -> Result<bool> {
+        let pools = &mut self.scheduler.pools;
+        if pools.voice.replace(0) != 0 && self.scheduler.blocked > 0 {
+            self.scheduler.until = self.blocks;
+        }
+        let Some([proc, a, b, c, d]) = self.sys.xaudio_next(&self.image) else {
+            return Ok(false);
+        };
+        pools.voice = Rc::new(Cell::new(1));
+        self.image.put64(sp, RETURN)?;
+        self.cpu.gpr[4] = sp;
+        for (r, v) in [1, 2, 8, 9].into_iter().zip([a, b, c, d]) {
+            self.cpu.gpr[r] = v;
+        }
+        self.ip = proc;
+        Ok(true)
+    }
+
     fn activate_workers(&mut self, id: u64) -> Result<()> {
+        let demand = self.scheduler.pools.open(id)?.demand();
+        self.start_workers(id, demand)
+    }
+
+    fn start_workers(&mut self, id: u64, demand: usize) -> Result<()> {
         let pool = self.scheduler.pools.open(id)?;
-        let demand = pool.demand();
         if demand <= pool.active {
             return Ok(());
         }
         for _ in pool.active..demand {
             let worker = if let Some(child) = self.scheduler.pools.open(id)?.idle.pop() {
+                self.scheduler.parallel.wake_thread(child.tid);
                 child
             } else {
                 let child = self.new_context(RETURN, 0, 0, 0, false)?;
@@ -240,11 +328,13 @@ impl Vm<'_> {
                         pool: id,
                         sp: child.cpu.gpr[4],
                         current: None,
+                        instance: Default::default(),
                     },
                 );
                 child
             };
             self.scheduler.queue.push_back(worker);
+            self.scheduler.launch = true;
             self.scheduler.pools.open(id)?.active += 1;
         }
         self.scheduler.until = self.blocks;
@@ -263,6 +353,19 @@ impl Vm<'_> {
 
     // The sentinel runs after DLL_THREAD_ATTACH, which can clobber the callback arguments.
     pub(super) fn finish_callback(&mut self, tid: u32, retire: bool) -> Result<Next> {
+        self.end_instance(tid)?;
+        let worker = &self.scheduler.pools.workers[&tid];
+        if worker.pool == AUDIO {
+            if retire {
+                self.sys.xaudio_abandoned();
+                self.scheduler.pools.voice.set(0);
+                self.scheduler.server = 0;
+            } else if self.next_voice(worker.sp)? {
+                return Ok(Next::Run);
+            } else {
+                return Ok(Next::Serve);
+            }
+        }
         let pools = &mut self.scheduler.pools;
         let worker = pools.workers.get_mut(&tid).unwrap();
         let id = worker.pool;
@@ -284,7 +387,8 @@ impl Vm<'_> {
             self.cpu.gpr[9] = job.wait_result.unwrap_or_default();
             self.ip = job.start;
             worker.current = Some(job);
-            self.cpu.gpr[1] = pools.id();
+            let instance = pools.id();
+            pools.begin_instance(tid, instance, &mut self.cpu);
             return Ok(Next::Run);
         }
         pool.active -= 1;
@@ -345,7 +449,11 @@ impl Vm<'_> {
                 let pool = pools.open(a)?;
                 pool.closing = true;
                 pool.active += pool.idle.len();
-                self.scheduler.queue.extend(pool.idle.drain(..));
+                for worker in pool.idle.drain(..) {
+                    self.scheduler.parallel.wake_thread(worker.tid);
+                    self.scheduler.queue.push_back(worker);
+                }
+                self.scheduler.launch = true;
                 if pool.active == 0 {
                     pools.entries.remove(&a);
                 } else {
@@ -423,7 +531,7 @@ impl Vm<'_> {
                 pools.work.remove(&a).ok_or("unknown threadpool work")?;
                 0
             }
-            _ => unreachable!(),
+            _ => return self.extended_pool(op),
         };
         Ok(None)
     }
@@ -518,12 +626,18 @@ mod tests {
 
     #[test]
     fn last_user_exit_ignores_armed_wait_and_idle_workers() {
-        let (mut v, _) = armed(finish(0x1234_5678_fedc_ba98, true));
-        v.cpu.gpr[1] = 0;
-        v.cpu.gpr[2] = 2;
-        v.threadpool("SetThreadpoolThreadMinimum").unwrap();
-        exited(&mut v, 0xfedc_ba98);
-        assert_eq!(v.thread_counts(), (3, 3));
+        for serial in [true, false] {
+            let (mut v, _) = armed(finish(0x1234_5678_fedc_ba98, true));
+            v.scheduler.parallel.disabled = serial;
+            v.cpu.gpr[1] = 0;
+            v.cpu.gpr[2] = 2;
+            v.threadpool("SetThreadpoolThreadMinimum").unwrap();
+            exited(&mut v, 0xfedc_ba98);
+            assert_eq!(v.thread_counts().0, 3);
+            if serial {
+                assert_eq!(v.thread_counts().1, 3);
+            }
+        }
     }
 
     #[test]

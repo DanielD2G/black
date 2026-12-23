@@ -251,10 +251,18 @@ impl Builder {
             .get(&(BUFFER_BASE + slot))
             .ok_or("undeclared DXBC constant buffer")?;
         let add = if offset { take(src)? } else { 0 };
-        let (mut index, uniform) = self.relative_index(src)?;
+        let (mut index, uniform, highest) = self.relative_index(src)?;
         if add != 0 {
             let offset = self.uint(add);
             index = self.op(128, UINT, &[index, offset]);
+        }
+        let register = |value| Register {
+            uniform: if uniform { 15 } else { 0 },
+            ..Register::all(value)
+        };
+        if self.uniform_zero || within(highest, add, vectors) {
+            let ptr = self.op(65, UNIFORM_PTR, &[id, ZERO, index]);
+            return Ok(register(self.op(61, VECTOR, &[ptr])));
         }
         // Never expose memory beyond the declared cbuffer, even on GPUs without robust access.
         self.math.masks = true;
@@ -266,10 +274,7 @@ impl Builder {
         let mask = self.op(80, CONDITIONS, &[valid; 4]);
         let zero = self.literal([0; 4]);
         let value = self.op(169, VECTOR, &[mask, value, zero]);
-        Ok(Register {
-            uniform: if uniform { 15 } else { 0 },
-            ..Register::all(value)
-        })
+        Ok(register(value))
     }
 
     fn sample(
@@ -594,13 +599,18 @@ impl Builder {
         let position = coordinate.read(11)?;
         let (token, image) = self.texture_2d(src, dimension)?;
         let bits = self.op(124, BITS, &[position]);
-        let mip = self.op(81, UINT, &[bits, 3]);
-        let levels = self.op(106, UINT, &[image]);
-        let valid = self.op(176, BOOL, &[mip, levels]);
-        let mip = self.op(169, UINT, &[valid, mip, ZERO]);
+        // Every image has a level 0, and the size of an unbound one is already zero.
+        let (mip, valid) = if coordinate.ceiling.lane(3) == 0 {
+            (ZERO, None)
+        } else {
+            let mip = self.op(81, UINT, &[bits, 3]);
+            let levels = self.op(106, UINT, &[image]);
+            let valid = self.op(176, BOOL, &[mip, levels]);
+            (self.op(169, UINT, &[valid, mip, ZERO]), Some(valid))
+        };
         let size = self.op(103, self.math.fetch, &[image, mip]);
         let xy = [0, 1].map(|lane| self.op(81, UINT, &[bits, lane]));
-        let value = self.fetch_bounded::<VECTOR>(image, [2, mip], size, xy, Some(valid));
+        let value = self.fetch_bounded::<VECTOR>(image, [2, mip], size, xy, valid);
         Ok(self.swizzle(token, Register::all(value))?.value)
     }
 

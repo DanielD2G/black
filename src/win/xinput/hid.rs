@@ -27,6 +27,7 @@ struct File {
     overlapped: bool,
     reads: u8,
     report_len: u32,
+    buffers: u32,
 }
 
 #[derive(Default)]
@@ -232,6 +233,7 @@ impl System {
                     shared,
                     overlapped,
                     reads: 0,
+                    buffers: 32,
                     report_len: self.input.slots[index].layout().len() as u32,
                 });
                 return Ok(h);
@@ -397,14 +399,29 @@ impl System {
             self.free(a);
             return Ok(1);
         }
-        let Some(file) = self.input.hid.files.get(&a) else {
+        let Some(file) = self.input.hid.files.get_mut(&a) else {
             return fail(img, 6, 0);
         };
         let Some(index) = file.index else {
             return fail(img, 1167, 0);
         };
         match op {
-            "HidD_GetFeature" | "HidD_SetFeature" => {
+            "HidD_SetNumInputBuffers" => {
+                if !(2..=512).contains(&(b as u32)) {
+                    return fail(img, 87, 0);
+                }
+                file.buffers = b as u32;
+            }
+            "HidD_GetNumInputBuffers" => {
+                if put32(img, b, file.buffers).is_err() {
+                    return fail(img, 998, 0);
+                }
+            }
+            "HidD_GetIndexedString" => {
+                // The virtual collections have no indexed string descriptors.
+                return fail(img, if c == 0 || d as u32 == 0 { 87 } else { 50 }, 0);
+            }
+            "HidD_GetFeature" | "HidD_SetFeature" | "HidD_SetOutputReport" => {
                 // The virtual pad advertises a zero FeatureReportByteLength.
                 let size = c as u32 as usize;
                 if b == 0 || size == 0 {

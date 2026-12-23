@@ -187,12 +187,10 @@ mod receiver {
     use staging::receiver as transfer;
     unsafe extern "C" {
         fn black_gpu_material_pressure11(raw: *mut c_void, out: *mut u8, capacity: usize) -> i32;
-        fn black_gpu_grow_material11(raw: *mut c_void, total: u64, available: u64) -> i32;
     }
 
     fn create_material(raw: *mut c_void, id: u32, source: u32, kind: Kind) -> Result<()> {
         let mut drained = false;
-        let mut grew = false;
         loop {
             let status = kind.create(raw, id, source, None)?;
             if status != -2 {
@@ -223,13 +221,6 @@ mod receiver {
                 )
             };
             if drained || recoverable == 0 {
-                if !grew {
-                    let (total, available) = crate::win::memory::host_memory();
-                    if unsafe { black_gpu_grow_material11(raw, total, available) } != 0 {
-                        grew = true;
-                        continue;
-                    }
-                }
                 return Err(error());
             }
             // Only the budget check failed. No driver object was created for this ID.
@@ -396,7 +387,7 @@ mod receiver {
             } else {
                 9
             };
-            return matches!(kind, View { dimension, format: 21, unordered: false, .. }
+            return matches!(kind, View { dimension, format: 21 | 41 | 46 | 56, unordered: false, .. }
                 if *dimension == expected);
         }
         let expected = match kind {
@@ -595,7 +586,7 @@ mod receiver {
             if next == self.bound_depth && face == self.depth_face {
                 return Ok(false);
             }
-            gpu.bind_depth(id, face)?;
+            gpu.bind_depth(id, face, false)?;
             self.depth_face = face;
             self.bound_depth = next;
             Ok(true)
@@ -720,7 +711,7 @@ mod receiver {
                 ATTACHMENT_VIEW => {
                     let [_, source, format] = header(data)?;
                     let Texture {
-                        bind: 0x28 | 0x48,
+                        bind: bind @ (0x28 | 0x48),
                         format: base,
                         layers,
                         samples,
@@ -729,10 +720,10 @@ mod receiver {
                     else {
                         return Err("expected D3D11 display sampled attachment".into());
                     };
-                    if attachment::sample_format(base, format) != Some(format) {
+                    if attachment::sample_format(bind, base, format) != Some(format) {
                         return Err("invalid D3D11 display attachment SRV".into());
                     }
-                    attachment::srv(raw, id, source, format, None)?;
+                    attachment::srv(raw, id, source, format, bind == 0x48, None)?;
                     attachment::sampled_layers(u64::from(source), format, layers, samples)
                 }
                 SAMPLER => {
@@ -860,7 +851,7 @@ mod receiver {
             if let View {
                 texture,
                 dimension: 6,
-                format: 21,
+                format: 21 | 41 | 46 | 56,
                 unordered: false,
                 ..
             } = entry.kind
@@ -1376,7 +1367,7 @@ mod receiver {
                 assert!(r.view(&packet(&[2, 0, 0, 1, 0, 1, 4, 0])).is_err());
                 for format in [0, 9, 10, 11, 27, 28, 29, 87] {
                     let valid = if matches!(base, 9 | 10) {
-                        format == 10
+                        format == 10 || (base, format) == (9, 11)
                     } else {
                         matches!(format, 28 | 29) && (base == 27 || base == format)
                     };

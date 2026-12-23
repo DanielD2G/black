@@ -1,18 +1,15 @@
 use super::*;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;
 
-const SLOTS: usize = 12;
-const CHUNK: u64 = 64 << 10;
-// Keep one page in common so unaligned SIMD loads fit a single guard window.
-const SLOT_BYTES: usize = CHUNK as usize + 4096;
 const WINDOW_LIMIT: usize = crate::pe::MAX_WINDOWS;
 const MAX_VIEWS: usize = 128;
 const MAX_HANDLES: usize = 256;
-const MAX_VIEW_BYTES: u64 = 1 << 40;
+
 const MAP_READ: u32 = 4;
 const MAP_WRITE: u32 = 2;
 const MAP_EXECUTE: u32 = 0x20;
@@ -41,9 +38,22 @@ fn map_access(flags: u32) -> Option<u32> {
 enum Backing {
     File {
         path: String,
-        file: Option<std::fs::File>,
+        file: Option<Arc<std::fs::File>>,
     },
-    Pagefile(usize),
+    Pagefile(OwnedFd),
+}
+
+enum Prepared {
+    Pagefile {
+        size: u64,
+        fd: Option<OwnedFd>,
+    },
+    File {
+        section: Arc<Section>,
+        offset: u64,
+        len: u64,
+        tail: io::Result<Vec<u8>>,
+    },
 }
 
 struct Section {
@@ -54,7 +64,7 @@ struct Section {
 }
 
 struct SectionHandle {
-    section: Rc<Section>,
+    section: Arc<Section>,
     access: u32,
 }
 
@@ -76,7 +86,7 @@ impl SectionHandle {
 }
 
 struct View {
-    section: Rc<Section>,
+    section: Arc<Section>,
     offset: u64,
     len: u64,
     span: u64,
@@ -107,9 +117,136 @@ impl View {
     }
 }
 
-struct Slot {
-    start: Option<u64>,
-    offset: usize,
+// The fd survives CloseHandle while any view or other handle owns the section.
+// All guest views use MAP_SHARED, including small views on 16 KiB hosts.
+fn pagefile(size: u64) -> Option<OwnedFd> {
+    #[cfg(target_os = "macos")]
+    let raw = {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name =
+            std::ffi::CString::new(format!("/black-{:x}-{id:x}", std::process::id())).ok()?;
+        let fd = unsafe {
+            libc::shm_open(
+                name.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                0o600u32,
+            )
+        };
+        if fd >= 0 {
+            unsafe {
+                libc::shm_unlink(name.as_ptr());
+            }
+        }
+        fd
+    };
+    #[cfg(not(target_os = "macos"))]
+    let raw = unsafe {
+        libc::syscall(libc::SYS_memfd_create, c"black".as_ptr(), libc::MFD_CLOEXEC) as i32
+    };
+    if raw < 0 {
+        return None;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let span = size.next_multiple_of(crate::pe::arena::page_size() as u64);
+    (unsafe { libc::ftruncate(raw, span as _) } == 0).then_some(fd)
+}
+
+/// The bytes of a file in memory, for a view that only reads them.
+fn snapshot(bytes: &[u8]) -> io::Result<std::fs::File> {
+    #[cfg(target_os = "macos")]
+    let mut file = {
+        // The shared memory of macOS cannot be read as a file.
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("black-map-{}-{id}", std::process::id()));
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        std::fs::remove_file(path)?;
+        file
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut file = std::fs::File::from(pagefile(0).ok_or(io::ErrorKind::OutOfMemory)?);
+    io::Write::write_all(&mut file, bytes)?;
+    Ok(file)
+}
+
+impl View {
+    fn install(
+        &self,
+        img: &mut Image,
+        base: u64,
+        source: &[u8],
+        tail: Option<&[u8]>,
+    ) -> Result<()> {
+        let span = self.span as usize;
+        let page = crate::pe::arena::page_size();
+        let mut direct = 0;
+        match &self.section.backing {
+            Backing::Pagefile(fd) => {
+                if !img.mem.map_file(
+                    base as usize,
+                    span,
+                    fd.as_raw_fd(),
+                    self.offset as usize,
+                    Some(Arc::as_ptr(&self.section) as usize),
+                    self.protection as u8,
+                ) {
+                    return Err("shared guest mapping failed".into());
+                }
+                return Ok(());
+            }
+            Backing::File {
+                file: Some(file), ..
+            } => {
+                // A partial last page must not expose bytes past the requested
+                // view, even if the file has more data.
+                let prefix = self.len as usize / page * page;
+                if prefix > 0
+                    && img.mem.map_file(
+                        base as usize,
+                        prefix,
+                        file.as_raw_fd(),
+                        self.offset as usize,
+                        None,
+                        self.protection as u8,
+                    )
+                {
+                    direct = prefix;
+                }
+            }
+            _ => {}
+        }
+        if direct < span {
+            let start = base + direct as u64;
+            let p = img.mem.offset(start);
+            img.protect_pages(start, base + self.span, 4);
+            let dst = &mut img.mem[p..p + span - direct];
+            let result = if let Some(bytes) = tail {
+                // MAP_FIXED and page permissions are published with the arena
+                // under the VM lock. The host read has already completed.
+                if bytes.len() != dst.len() {
+                    Err("failed direct mapping".into())
+                } else {
+                    dst.copy_from_slice(bytes);
+                    Ok(())
+                }
+            } else {
+                self.read(direct as u64, dst, source)
+            };
+            if let Err(err) = result {
+                img.unmap_pages(base, self.span);
+                return Err(err);
+            }
+            img.protect_pages(start, base + self.span, self.protection as u64);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -117,8 +254,6 @@ pub(in crate::win) struct Mappings {
     handles: BTreeMap<u64, SectionHandle>,
     views: BTreeMap<u64, View>,
     pagefile_span: u64,
-    slots: Vec<Slot>,
-    next: usize,
 }
 
 impl Mappings {
@@ -144,68 +279,11 @@ impl Mappings {
             .is_some_and(|(start, v)| len <= v.span - (addr - start))
     }
 
-    pub(in crate::win) fn comparing(&self, a: u64, b: u64) -> bool {
-        !self.views.is_empty() && (self.view(a).is_some() || self.view(b).is_some())
-    }
-
-    fn slice<'a>(
-        &self,
-        img: &'a Image,
-        ptr: u64,
-        out: &'a mut [u8],
-        source: &[u8],
-    ) -> Result<&'a [u8]> {
-        if let Some((base, view)) = self.view(ptr)
-            && matches!(view.section.backing, Backing::File { .. })
-        {
-            view.read(ptr - base, out, source)?;
-            Ok(out)
-        } else {
-            let p = img.offset(ptr, out.len())?;
-            Ok(&img.mem[p..p + out.len()])
-        }
-    }
-
-    pub(in crate::win) fn compare(
-        &self,
-        img: &Image,
-        a: u64,
-        b: u64,
-        len: u64,
-        source: &[u8],
-    ) -> Result<u64> {
-        if len > MAX_IO as u64 {
-            return Err("file mapping comparison budget".into());
-        }
-        let mut left = [0u8; 8192];
-        let mut right = [0u8; 8192];
-        for delta in (0..len).step_by(left.len()) {
-            let n = ((len - delta) as usize).min(left.len());
-            let l = self.slice(
-                img,
-                a.checked_add(delta).ok_or("comparison overflow")?,
-                &mut left[..n],
-                source,
-            )?;
-            let r = self.slice(
-                img,
-                b.checked_add(delta).ok_or("comparison overflow")?,
-                &mut right[..n],
-                source,
-            )?;
-            if l != r {
-                let i = l.iter().zip(r).position(|(x, y)| x != y).unwrap();
-                return Ok((l[i] as i32 - r[i] as i32) as u32 as u64);
-            }
-        }
-        Ok(0)
-    }
-
     pub(in crate::win) fn owns(&self, id: u64) -> bool {
         self.handles.contains_key(&id)
     }
 
-    fn named(&self, name: &str) -> Option<Rc<Section>> {
+    fn named(&self, name: &str) -> Option<Arc<Section>> {
         self.handles
             .values()
             .map(|h| &h.section)
@@ -214,7 +292,7 @@ impl Mappings {
             .cloned()
     }
 
-    fn handle(&mut self, img: &mut Image, section: Rc<Section>, access: u32) -> Result<u64> {
+    fn handle(&mut self, img: &mut Image, section: Arc<Section>, access: u32) -> Result<u64> {
         let Some(id) =
             (0x6000..0x6000 + MAX_HANDLES as u64).find(|id| !self.handles.contains_key(id))
         else {
@@ -225,55 +303,14 @@ impl Mappings {
         Ok(id)
     }
 
-    fn slot(&mut self, img: &mut Image) -> Result<usize> {
-        let active = self.slots.iter().any(|s| s.start.is_some());
-        if img.windows.len() < WINDOW_LIMIT - 4 || !active && img.windows.len() < WINDOW_LIMIT {
-            if let Some(i) = self.slots.iter().position(|s| s.start.is_none()) {
-                return Ok(i);
-            }
-            if self.slots.len() < SLOTS {
-                let offset = img.mem.len();
-                img.mem
-                    .try_reserve(SLOT_BYTES)
-                    .map_err(|_| "mapping arena limit")?;
-                img.mem.resize(offset + SLOT_BYTES, 0);
-                self.slots.push(Slot {
-                    start: None,
-                    offset,
-                });
-                return Ok(self.slots.len() - 1);
-            }
-        }
-        if !active {
-            return Err("file mapping window budget".into());
-        }
-        loop {
-            let i = self.next % self.slots.len();
-            self.next = (i + 1) % self.slots.len();
-            if let Some(addr) = self.slots[i].start.take() {
-                let w = img
-                    .windows
-                    .iter()
-                    .position(|w| w.start == addr && w.offset == self.slots[i].offset)
-                    .ok_or("lost mapping window")?;
-                img.windows.swap_remove(w);
-                return Ok(i);
-            }
-        }
-    }
-
-    fn unmap(&mut self, img: &mut Image, base: u64) -> Option<Rc<Section>> {
+    fn unmap(&mut self, img: &mut Image, base: u64) -> Option<Arc<Section>> {
         let view = self.views.remove(&base)?;
         if matches!(view.section.backing, Backing::Pagefile(_)) {
             self.pagefile_span -= view.span;
         }
         let in_view = |addr: u64| addr.wrapping_sub(base) < view.span;
         img.windows.retain(|w| !in_view(w.start));
-        for slot in &mut self.slots {
-            if slot.start.is_some_and(in_view) {
-                slot.start = None;
-            }
-        }
+        img.unmap_pages(base, view.span);
         Some(view.section)
     }
 }
@@ -283,14 +320,14 @@ fn pair(high: u64, low: u64) -> u64 {
 }
 
 impl System {
-    fn drop_section(&mut self, image: &mut Image, section: Rc<Section>) {
+    fn drop_section(&mut self, section: Arc<Section>) {
         if let Some(Section {
-            backing: Backing::Pagefile(offset),
+            backing: Backing::Pagefile(_),
             size,
             ..
-        }) = Rc::into_inner(section)
+        }) = Arc::into_inner(section)
         {
-            self.private.release_section(image, offset, size);
+            self.private.release_section(size);
         }
     }
 
@@ -357,46 +394,92 @@ impl System {
         }
     }
 
-    pub(crate) fn page_in(&mut self, img: &mut Image, fault: u64, source: &[u8]) -> Result<bool> {
-        let Some((base, view)) = self.maps.view(fault) else {
-            return Ok(false);
-        };
-        if matches!(view.section.backing, Backing::Pagefile(_)) {
-            return Ok(false);
-        }
-        let delta = (fault - base) & !(CHUNK - 1);
-        let addr = base + delta;
-        if self.maps.slots.iter().any(|s| s.start == Some(addr)) {
-            return Ok(false);
-        }
-        let n = (view.span - delta).min(SLOT_BYTES as u64) as usize;
-        let i = self.maps.slot(img)?;
-        let slot = &mut self.maps.slots[i];
-        let offset = slot.offset;
-        self.maps.views[&base].read(delta, &mut img.mem[offset..offset + n], source)?;
-        slot.start = Some(addr);
-        img.windows.push(crate::pe::Window {
-            start: addr,
-            size: n as u64,
-            offset,
-            protection: 2,
-        });
-        Ok(true)
-    }
-
-    pub(crate) fn copy_mapped(
+    pub(super) fn mapping_job(
         &self,
-        img: &mut Image,
-        ptr: u64,
-        dest: usize,
-        n: usize,
-        source: &[u8],
-    ) -> Result<()> {
-        let (base, view) = self
-            .maps
-            .view(ptr)
-            .ok_or_else(|| format!("guest memory {ptr:#x} ({n} bytes)"))?;
-        view.read(ptr - base, &mut img.mem[dest..dest + n], source)
+        op: &str,
+        img: &Image,
+        cpu: &Cpu,
+    ) -> Result<Option<host_io::Job>> {
+        let [a, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
+        let sp = cpu.gpr[4];
+        if op.starts_with("Create") {
+            if a != u64::MAX || section_access(c as u32).is_none() {
+                return Ok(None);
+            }
+            let Some(size) = pair(d, img.read64(sp + 40)?).checked_next_multiple_of(4096) else {
+                return Ok(None);
+            };
+            if size == 0 || size > crate::win::memory::COMMIT_LIMIT {
+                return Ok(None);
+            }
+            let op = if op.ends_with('W') {
+                "CreateFileMappingW"
+            } else {
+                "CreateFileMappingA"
+            };
+            return Ok(Some(Box::new(move || {
+                let pending = Prepared::Pagefile {
+                    size,
+                    fd: pagefile(size),
+                };
+                Box::new(move |sys, img, cpu| {
+                    sys.finish_mapping(op, cpu, img, &[], Some(pending))
+                        .map(Some)
+                })
+            })));
+        }
+        let Some(handle) = self.maps.handles.get(&a) else {
+            return Ok(None);
+        };
+        let section = handle.section.clone();
+        let Backing::File { file: Some(_), .. } = &section.backing else {
+            return Ok(None);
+        };
+        let offset = pair(c, d);
+        if offset & 65535 != 0 || offset >= section.size || handle.protection(b as u32).is_none() {
+            return Ok(None);
+        }
+        let count = img.read64(sp + 40)?;
+        if count > section.size - offset {
+            return Ok(None);
+        }
+        let len = if count == 0 {
+            section.size - offset
+        } else {
+            count
+        };
+        let page = crate::pe::arena::page_size() as u64;
+        let prefix = len / page * page;
+        if prefix == len {
+            return Ok(None);
+        }
+        let op = if op.ends_with("Ex") {
+            "MapViewOfFileEx"
+        } else {
+            "MapViewOfFile"
+        };
+        Ok(Some(Box::new(move || {
+            let Backing::File {
+                file: Some(file), ..
+            } = &section.backing
+            else {
+                unreachable!()
+            };
+            let mut buf = vec![0; (len.next_multiple_of(4096) - prefix) as usize];
+            let tail = file
+                .read_exact_at(&mut buf[..(len - prefix) as usize], offset + prefix)
+                .map(|_| buf);
+            let pending = Prepared::File {
+                section,
+                offset,
+                len,
+                tail,
+            };
+            Box::new(move |sys, img, cpu| {
+                sys.finish_mapping(op, cpu, img, &[], Some(pending))
+                    .map(Some)
+            })
+        })))
     }
 
     pub(in crate::win) fn mapping(
@@ -405,6 +488,17 @@ impl System {
         cpu: &Cpu,
         image: &mut Image,
         source: &[u8],
+    ) -> Result<u64> {
+        self.finish_mapping(op, cpu, image, source, None)
+    }
+
+    fn finish_mapping(
+        &mut self,
+        op: &str,
+        cpu: &Cpu,
+        image: &mut Image,
+        source: &[u8],
+        prepared: Option<Prepared>,
     ) -> Result<u64> {
         let [a, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         let sp = cpu.gpr[4];
@@ -436,12 +530,21 @@ impl System {
                         return failure(image, 8, 0);
                     };
                     set_error(image, 0)?;
-                    let Some(offset) = self.private.take_section(image, size) else {
+                    if !self.private.take_section(size) {
+                        return failure(image, 8, 0);
+                    }
+                    let fd = match prepared {
+                        Some(Prepared::Pagefile { size: expected, fd }) if expected == size => fd,
+                        Some(_) => None,
+                        None => pagefile(size),
+                    };
+                    let Some(fd) = fd else {
+                        self.private.release_section(size);
                         return failure(image, 8, 0);
                     };
-                    let section = Rc::new(Section {
+                    let section = Arc::new(Section {
                         name,
-                        backing: Backing::Pagefile(offset),
+                        backing: Backing::Pagefile(fd),
                         access,
                         size,
                     });
@@ -465,13 +568,17 @@ impl System {
                         Ok(file) => (Some(file), h.path.clone()),
                         Err(e) => return failure(image, io_error(&e), 0),
                     },
+                    Data::Temp(path) => match snapshot(&self.files.files[path]) {
+                        Ok(file) => (Some(Arc::new(file)), h.path.clone()),
+                        Err(_) => return failure(image, 8, 0),
+                    },
                     Data::Exe => (None, self.files.executable().to_owned()),
                     _ => return failure(image, 5, 0),
                 };
                 set_error(image, 0)?;
                 self.maps.handle(
                     image,
-                    Rc::new(Section {
+                    Arc::new(Section {
                         name,
                         backing: Backing::File { path, file },
                         access: MAP_READ,
@@ -496,18 +603,43 @@ impl System {
                 }
                 self.maps.handle(image, section, access)
             }
-            "MapViewOfFile" | "MapViewOfFileEx" => {
-                let offset = pair(c, d);
+            "MapViewOfFile" | "MapViewOfFileEx" | "MapViewOfFile3" => {
                 let count = image.read64(sp + 40)?;
-                let hint = if op.ends_with("Ex") {
-                    image.read64(sp + 48)?
+                let (offset, hint, access) = if op == "MapViewOfFile3" {
+                    if self
+                        .startup
+                        .process_handles
+                        .get(&b)
+                        .is_some_and(|access| access & 8 == 0)
+                    {
+                        return failure(image, 5, 0);
+                    }
+                    if !matches!(self.startup.process_handle(b), 0 | u64::MAX) {
+                        return failure(image, 6, 0);
+                    }
+                    let flags = image.read64(sp + 48)? as u32;
+                    if flags != 0 {
+                        return failure(image, if flags & 0x20000000 != 0 { 1314 } else { 87 }, 0);
+                    }
+                    let Some(access) = section_access(image.read64(sp + 56)? as u32) else {
+                        return failure(image, 87, 0);
+                    };
+                    (d, c, access)
                 } else {
-                    0
+                    (
+                        pair(c, d),
+                        if op.ends_with("Ex") {
+                            image.read64(sp + 48)?
+                        } else {
+                            0
+                        },
+                        b as u32,
+                    )
                 };
                 let Some(handle) = self.maps.handles.get(&a) else {
                     return failure(image, 6, 0);
                 };
-                let Some(protection) = handle.protection(b as u32) else {
+                let Some(protection) = handle.protection(access) else {
                     return failure(image, 5, 0);
                 };
                 let section = handle.section.clone();
@@ -523,46 +655,74 @@ impl System {
                     count
                 };
                 if self.maps.views.len() >= MAX_VIEWS
-                    || len > MAX_VIEW_BYTES
-                    || hint > 0x7fff_ffff_0000 - len
+                    || len > image.jit_len() as u64
+                    || hint > image.jit_len() as u64 - len
                 {
                     return failure(image, 8, 0);
                 }
                 let span = len.next_multiple_of(4096);
-                // Each alias has a separate dispatch guard per 64 KiB, even for shared pages.
-                if matches!(section.backing, Backing::Pagefile(_))
-                    && (image.windows.len() >= WINDOW_LIMIT
-                        || span > crate::win::memory::COMMIT_LIMIT - self.maps.pagefile_span)
+                if image.windows.len() >= WINDOW_LIMIT
+                    || (matches!(section.backing, Backing::Pagefile(_))
+                        && span > crate::win::memory::COMMIT_LIMIT - self.maps.pagefile_span)
                 {
                     return failure(image, 8, 0);
                 }
+                let tail = match prepared {
+                    Some(Prepared::File {
+                        section: original,
+                        offset: start,
+                        len: bytes,
+                        tail,
+                    }) => {
+                        if !Arc::ptr_eq(&section, &original) || offset != start || len != bytes {
+                            return failure(image, 6, 0);
+                        }
+                        let Ok(tail) = tail else {
+                            return failure(image, 8, 0);
+                        };
+                        Some(tail)
+                    }
+                    _ => None,
+                };
+                let hint = if op == "MapViewOfFile3" {
+                    match self.extended_address(
+                        image,
+                        hint,
+                        span,
+                        image.read64(sp + 64)?,
+                        image.read64(sp + 72)? as u32,
+                    ) {
+                        Ok(p) => p,
+                        Err(code) => return failure(image, code, 0),
+                    }
+                } else {
+                    hint
+                };
                 let base = self.reserve_view(image, hint, span)?;
                 if base == 0 {
                     return Ok(0);
                 }
-                if base > 0x7fff_ffff_0000 - span {
+                let view = View {
+                    section,
+                    offset,
+                    len,
+                    span,
+                    protection,
+                };
+                if view.install(image, base, source, tail.as_deref()).is_err() {
                     self.reservations.remove(&base);
                     return failure(image, 8, 0);
                 }
-                if let Backing::Pagefile(p) = &section.backing {
-                    image.windows.push(crate::pe::Window {
-                        start: base,
-                        size: span,
-                        offset: *p + offset as usize,
-                        protection: protection.into(),
-                    });
+                if matches!(view.section.backing, Backing::Pagefile(_)) {
                     self.maps.pagefile_span += span;
                 }
-                self.maps.views.insert(
-                    base,
-                    View {
-                        section,
-                        offset,
-                        len,
-                        span,
-                        protection,
-                    },
-                );
+                image.windows.push(crate::pe::Window {
+                    start: base,
+                    size: span,
+                    offset: image.mem.offset(base),
+                    protection: protection.into(),
+                });
+                self.maps.views.insert(base, view);
                 Ok(base)
             }
             "UnmapViewOfFile" | "UnmapViewOfFileEx" => {
@@ -573,7 +733,7 @@ impl System {
                     return failure(image, 487, 0);
                 };
                 self.reservations.remove(&a);
-                self.drop_section(image, section);
+                self.drop_section(section);
                 Ok(1)
             }
             "FlushViewOfFile" => {
@@ -587,10 +747,35 @@ impl System {
                 let Some(handle) = self.maps.handles.remove(&a) else {
                     return failure(image, 6, 0);
                 };
-                self.drop_section(image, handle.section);
+                self.drop_section(handle.section);
                 Ok(1)
             }
             _ => unreachable!(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Image {
+    pub(crate) fn test_shared_views(&mut self, views: &[(u64, usize, usize, u64)]) {
+        let size = views.iter().map(|&(_, off, n, _)| off + n).max().unwrap();
+        let fd = pagefile(size as u64).unwrap();
+        let section = views[0].0 as usize;
+        for &(start, offset, len, protection) in views {
+            assert!(self.mem.map_file(
+                start as usize,
+                len,
+                fd.as_raw_fd(),
+                offset,
+                Some(section),
+                protection as u8
+            ));
+            self.windows.push(crate::pe::Window {
+                start,
+                offset: self.mem.offset(start),
+                size: len as u64,
+                protection,
+            });
         }
     }
 }

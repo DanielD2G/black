@@ -1,14 +1,84 @@
 #include "presenter.h"
 #include "../android/channel.h"
+#include "../android/shared_input.h"
 
+#include <android/sharedmem.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <sys/time.h>
 
 struct BlackPresenter {
     int fd;
     unsigned registered, busy;
+    BlackInput *input;
 };
+
+static pthread_mutex_t input_lock = PTHREAD_MUTEX_INITIALIZER;
+static BlackInput *active_input;
+
+// Opened by the first controller read when it comes before the swapchain.
+static BlackPresenter *early;
+static BlackPresenter *open_presenter(uid_t uid, int local);
+
+static int read_active(BlackPad *pad) {
+    pthread_mutex_lock(&input_lock);
+    int state = active_input ? black_input_read(active_input, pad) : -1;
+    pthread_mutex_unlock(&input_lock);
+    return state;
+}
+
+static void open_early(void) {
+    if (!getenv("BLACK_PRESENT_FD"))
+        return;
+    BlackPresenter *p = open_presenter(getuid(), 1);
+    pthread_mutex_lock(&input_lock);
+    early = p;
+    pthread_mutex_unlock(&input_lock);
+}
+
+// Games look for controllers once at startup, before they create a window. The
+// inherited display already knows, so connect to it without waiting for a chain.
+int black_local_input(BlackPad *pad) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    int state = read_active(pad);
+    if (state >= 0)
+        return state;
+    pthread_once(&once, open_early);
+    return read_active(pad);
+}
+
+int black_present_input(BlackPresenter *p, BlackPad *pad) {
+    return p && p->input ? black_input_read(p->input, pad) : -1;
+}
+
+static int map_input(BlackPresenter *p) {
+    const char *stats = getenv("BLACK_PRESENT_STATS");
+    Message msg = {.type = INPUT_REQUEST, .connected = getenv("BLACK_LOAD_STATS") != NULL ||
+                   (stats && !strcmp(stats, "1"))};
+    msg.slot = black_target_fps(getenv("BLACK_TARGET_FPS"));
+    int fd, rc = send_packet(p->fd, &msg, -1);
+    if (rc || (rc = recv_packet(p->fd, &msg, &fd)))
+        return rc;
+    if (fd < 0)
+        return -EPROTO;
+    if (msg.type != INPUT_READY || ASharedMemory_getSize(fd) < sizeof(BlackInput)) {
+        close(fd);
+        return -EPROTO;
+    }
+    void *input = mmap(NULL, sizeof(BlackInput), PROT_READ, MAP_SHARED, fd, 0);
+    rc = input == MAP_FAILED ? -errno : 0;
+    close(fd);
+    if (rc)
+        return rc;
+    pthread_mutex_lock(&input_lock);
+    p->input = active_input = input;
+    pthread_mutex_unlock(&input_lock);
+    return 0;
+}
 
 static int response(int fd, int type, unsigned slot) {
     Message msg;
@@ -21,12 +91,41 @@ static int response(int fd, int type, unsigned slot) {
     return msg.type == type && msg.slot == slot && fence < 0 ? 0 : -EPROTO;
 }
 
-BlackPresenter *black_present_open(uid_t uid) {
+static int number(const char *value) {
+    if (!value || !*value || strspn(value, "0123456789") != strlen(value))
+        return -1;
+    long n = strtol(value, NULL, 10);
+    return n > INT32_MAX ? -1 : (int)n;
+}
+
+static BlackPresenter *open_presenter(uid_t uid, int local) {
+    const char *inherited = local ? getenv("BLACK_PRESENT_FD") : NULL;
+    if (local && getenv("BLACK_PRESENT_UID"))
+        uid = number(getenv("BLACK_PRESENT_UID"));
     if (uid < 10000 || uid > INT32_MAX) {
         errno = EINVAL;
         return NULL;
     }
-    int fd = channel(uid, 0);
+    int fd;
+    if (inherited) {
+        // The provider connected inside the display app and passed this endpoint via Binder.
+        // Claim it only once. Its number can be reused by an unrelated file after close.
+        static atomic_flag claimed = ATOMIC_FLAG_INIT;
+        if (atomic_flag_test_and_set(&claimed)) {
+            errno = EBUSY;
+            return NULL;
+        }
+        fd = number(inherited);
+        int type;
+        socklen_t size = sizeof(type);
+        if (fd < 3 || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) ||
+            type != SOCK_SEQPACKET || fcntl(fd, F_SETFD, FD_CLOEXEC)) {
+            errno = EINVAL;
+            return NULL;
+        }
+    } else {
+        fd = channel(uid, 0);
+    }
     if (fd < 0)
         return NULL;
     struct timeval timeout = {.tv_sec = 3};
@@ -44,7 +143,22 @@ BlackPresenter *black_present_open(uid_t uid) {
         return NULL;
     }
     p->fd = fd;
+    if (local && (rc = map_input(p))) {
+        black_present_close(p);
+        errno = -rc;
+        return NULL;
+    }
     return p;
+}
+
+BlackPresenter *black_present_open(uid_t uid) { return open_presenter(uid, 0); }
+
+BlackPresenter *black_present_open_local(void) {
+    pthread_mutex_lock(&input_lock);
+    BlackPresenter *p = early;
+    early = NULL;
+    pthread_mutex_unlock(&input_lock);
+    return p ? p : open_presenter(getuid(), 1);
 }
 
 int black_present_register(BlackPresenter *p, unsigned slot, AHardwareBuffer *buffer) {
@@ -61,16 +175,26 @@ int black_present_register(BlackPresenter *p, unsigned slot, AHardwareBuffer *bu
     return rc > 0 ? -rc : rc;
 }
 
-int black_present_submit(BlackPresenter *p, unsigned slot, int acquire_fd) {
+static int submit_packet(BlackPresenter *p, unsigned slot, int acquire_fd, Message msg) {
     if (!p || slot >= BLACK_SLOTS || !(p->registered & (1u << slot)) || acquire_fd < -1)
         return -EINVAL;
     if (p->busy & (1u << slot))
         return -EBUSY;
-    Message msg = {.type = PRESENT, .slot = slot};
     int rc = send_packet(p->fd, &msg, acquire_fd);
     if (!rc)
         p->busy |= 1u << slot;
     return rc;
+}
+
+int black_present_submit(BlackPresenter *p, unsigned slot, int acquire_fd) {
+    return submit_packet(p, slot, acquire_fd, (Message){.type = PRESENT, .slot = slot});
+}
+
+int black_present_submit_policy(BlackPresenter *p, unsigned slot, int acquire_fd,
+                                uint32_t sync_interval, uint32_t flags) {
+    if (!p || !p->input || sync_interval > 4)
+        return -EINVAL;
+    return submit_packet(p, slot, acquire_fd, black_present_message(slot, sync_interval, flags));
 }
 
 int black_present_wait(BlackPresenter *p, BlackFrame *frame, int timeout_ms) {
@@ -95,12 +219,23 @@ int black_present_wait(BlackPresenter *p, BlackFrame *frame, int timeout_ms) {
     }
     if (prev >= 0)
         p->busy &= ~(1u << prev);
-    *frame = (BlackFrame){msg.slot, prev, fence, msg.pad, msg.connected != 0};
+    *frame = (BlackFrame){msg.slot, prev, fence, msg.pad, msg.connected != 0, 0};
+    if (p->input) {
+        memcpy(&frame->present_ns, &msg.pad, sizeof(frame->present_ns));
+        frame->connected = black_present_input(p, &frame->pad);
+    }
     return 0;
 }
 
 void black_present_close(BlackPresenter *p) {
     if (p) {
+        if (p->input) {
+            pthread_mutex_lock(&input_lock);
+            if (active_input == p->input)
+                active_input = NULL;
+            pthread_mutex_unlock(&input_lock);
+            munmap(p->input, sizeof(BlackInput));
+        }
         close(p->fd);
         free(p);
     }

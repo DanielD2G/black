@@ -20,7 +20,7 @@ impl Dispatch {
     pub(super) fn linear_dispatch(
         &self,
         raw: *mut c_void,
-        surfaces: &mut BTreeMap<u64, surfaces::Surface>,
+        surfaces: &mut surfaces::Surfaces,
         #[cfg(feature = "lab")] mut remote: Option<&mut lab::Client>,
         samples: &mut Execution<'_>,
         memory: &mut memory::Memory,
@@ -77,7 +77,7 @@ impl Dispatch {
                         }
                     }
                     (_, roots::Sample::StorageBuffer(address)) => {
-                        let pos = image.offset(address, 64)?;
+                        let encoded = image.bytes(address, 64)?;
                         descriptor = Some(address);
                         let mut binding = shader.bindings[i];
                         if binding.layers == d3d11::Binding::SCATTER {
@@ -86,7 +86,7 @@ impl Dispatch {
                         samples.views.push(memory::BufferRequest {
                             binding,
                             counter: false,
-                            encoded: image.mem[pos..pos + 64].try_into().unwrap(),
+                            encoded: encoded.try_into().unwrap(),
                         });
                     }
                     _ => (),
@@ -100,6 +100,8 @@ impl Dispatch {
         let bytes = bytes.ok_or("missing linear RAW upload")?;
         let base = base.ok_or("missing linear base")?;
         match (shader.linear, shader.scatter, records) {
+            // The device itself drops the writes past an exactly bounded buffer.
+            (Some(_), None, None) if crate::dxil_spirv::bounded() => (),
             (Some(offset), None, None) => {
                 check_extent(bytes, base, offset, self.groups[2], length)?
             }

@@ -99,6 +99,23 @@ static void draw(ID3D12GraphicsCommandList *list, UINT layer, LONG left, LONG ri
     ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 3 * layer, 0);
 }
 
+static UINT64 serial;
+
+#ifdef BLACK_SPLIT
+// Finishes what the list holds, so that a clear and the draws after it are apart.
+static int split(ID3D12CommandQueue *queue, ID3D12Fence *fence, ID3D12CommandAllocator *allocator,
+                 ID3D12GraphicsCommandList *list, ID3D12PipelineState *state) {
+    ID3D12CommandList *commands[] = {(ID3D12CommandList *)list};
+    if (FAILED(ID3D12GraphicsCommandList_Close(list)))
+        return 0;
+    ID3D12CommandQueue_ExecuteCommandLists(queue, 1, commands);
+    return SUCCEEDED(ID3D12CommandQueue_Signal(queue, fence, ++serial)) &&
+           SUCCEEDED(ID3D12Fence_SetEventOnCompletion(fence, serial, NULL)) &&
+           SUCCEEDED(ID3D12CommandAllocator_Reset(allocator)) &&
+           SUCCEEDED(ID3D12GraphicsCommandList_Reset(list, allocator, state));
+}
+#endif
+
 static HRESULT resource(ID3D12Device *dev, D3D12_HEAP_TYPE type, const D3D12_RESOURCE_DESC *info,
                         D3D12_RESOURCE_STATES state, ID3D12Resource **out) {
     D3D12_HEAP_PROPERTIES heap = {.Type = type, .CreationNodeMask = 1, .VisibleNodeMask = 1};
@@ -111,7 +128,7 @@ static int placed_depth(ID3D12Device *dev, D3D12_RESOURCE_DESC texture) {
     texture.Width = 1920;
     texture.Height = 1080;
     D3D12_RESOURCE_ALLOCATION_INFO size = ID3D12Device_GetResourceAllocationInfo(dev, 0, 1, &texture);
-    if (size.SizeInBytes != 254 * 65536 || size.Alignment != 65536)
+    if (size.SizeInBytes < 254 * 65536 || size.Alignment != 65536)
         return 0;
     D3D12_HEAP_DESC heap = {.SizeInBytes = size.SizeInBytes, .Alignment = size.Alignment,
         .Properties.Type = D3D12_HEAP_TYPE_DEFAULT, .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES};
@@ -206,6 +223,9 @@ uint64_t entry(void) {
         return 5;
     heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
     heap.NumDescriptors = VIEWS;
+#ifdef BLACK_TILE_SCOPE
+    heap.NumDescriptors++;
+#endif
     if (FAILED(ID3D12Device_CreateDescriptorHeap(dev, &heap, &IID_ID3D12DescriptorHeap, (void **)&ds_heap)))
         return 6;
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(rt_heap);
@@ -222,6 +242,14 @@ uint64_t entry(void) {
     view.Flags = D3D12_DSV_FLAG_READ_ONLY_STENCIL;
 #endif
     ID3D12Device_CreateDepthStencilView(dev, depth, &view, dsv);
+#ifdef BLACK_TILE_SCOPE
+    ID3D12Resource *spare;
+    if (FAILED(resource(dev, D3D12_HEAP_TYPE_DEFAULT, &texture, D3D12_RESOURCE_STATE_DEPTH_WRITE, &spare)))
+        return 25;
+    D3D12_CPU_DESCRIPTOR_HANDLE other = {dsv.ptr +
+        ID3D12Device_GetDescriptorHandleIncrementSize(dev, D3D12_DESCRIPTOR_HEAP_TYPE_DSV)};
+    ID3D12Device_CreateDepthStencilView(dev, spare, &view, other);
+#endif
 #if defined(BLACK_DEPTH_READ) || defined(BLACK_DEPTH_SAMPLE)
     UINT stride = ID3D12Device_GetDescriptorHandleIncrementSize(dev, D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     if (!stride)
@@ -398,6 +426,13 @@ uint64_t entry(void) {
     D3D12_VERTEX_BUFFER_VIEW vb = {ID3D12Resource_GetGPUVirtualAddress(upload), sizeof(vertices),
                                    sizeof(vertices[0][0])};
     buffer.Width = SIDE * SIDE * 4;
+#ifdef BLACK_TILE_COPY
+    ID3D12Resource *scratch;
+    buffer.Width = sizeof(vertices);
+    if (FAILED(resource(dev, D3D12_HEAP_TYPE_DEFAULT, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, &scratch)))
+        return 94;
+    buffer.Width = SIDE * SIDE * 4 + sizeof(vertices);
+#endif
     if (FAILED(resource(dev, D3D12_HEAP_TYPE_READBACK, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, &readback)))
         return 13;
     if (FAILED(ID3D12Device_CreateCommandList(dev, 0, direct.Type, allocator, less,
@@ -411,14 +446,35 @@ uint64_t entry(void) {
     ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, root);
     ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &rtv, FALSE, &dsv);
     ID3D12GraphicsCommandList_ClearRenderTargetView(list, rtv, black, 0, NULL);
+    ID3D12GraphicsCommandList_RSSetViewports(list, 1, &viewport);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList_IASetVertexBuffers(list, 0, 1, &vb);
 #ifdef BLACK_DEPTH_S8
     ID3D12GraphicsCommandList_ClearDepthStencilView(list, dsv,
         D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.25f, 17, 0, NULL);
 #endif
+#ifdef BLACK_TILE_STENCIL
+    // The first draw fails depth, inverting 0x11 to 0x1e only on the right.
+    // A transfer closes the pass. Clearing depth must preserve both stencil values.
+    ID3D12GraphicsCommandList_OMSetStencilRef(list, 0x12);
+    draw(list, RED, 56, SIDE);
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, 0, upload, 0, 4);
+#endif
+#ifdef BLACK_TILE_SCOPE
+    ID3D12GraphicsCommandList_ClearDepthStencilView(list, dsv, D3D12_CLEAR_FLAG_DEPTH, 0.125f, 0, 0, NULL);
+    draw(list, GREEN, 0, SIDE);
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, 0, upload, 0, 4);
+#endif
     ID3D12GraphicsCommandList_ClearDepthStencilView(list, dsv, D3D12_CLEAR_FLAG_DEPTH, 0.75f, 0, 0, NULL);
+#ifdef BLACK_SPLIT
+    if (!split(queue, fence, allocator, list, less))
+        return 40;
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, root);
+    ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &rtv, FALSE, &dsv);
     ID3D12GraphicsCommandList_RSSetViewports(list, 1, &viewport);
     ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D12GraphicsCommandList_IASetVertexBuffers(list, 0, 1, &vb);
+#endif
 #ifdef BLACK_DEPTH_ONLY
     ID3D12GraphicsCommandList_OMSetRenderTargets(list, 0, NULL, FALSE, &dsv);
     ID3D12GraphicsCommandList_ClearDepthStencilView(list, dsv, D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0, 0, NULL);
@@ -456,6 +512,11 @@ uint64_t entry(void) {
         draw(list, RED, 8 * i, 8 * (i + 1));
     }
 #elif defined(BLACK_STENCIL)
+#ifdef BLACK_TILE_STENCIL
+    // Invert the low nibble again. The comparison draws below check it.
+    ID3D12GraphicsCommandList_OMSetStencilRef(list, 0x12);
+    draw(list, WHITE, 56, SIDE);
+#endif
     // The depth-only clear must preserve 0x11. Only the low nibble may change on any outcome.
     ID3D12GraphicsCommandList_OMSetStencilRef(list, 0x12);
     draw(list, RED, 0, 16);
@@ -474,8 +535,26 @@ uint64_t entry(void) {
         ID3D12GraphicsCommandList_OMSetStencilRef(list, refs[i]);
         draw(list, colors[i], 0, SIDE);
     }
+#ifdef BLACK_TILE_STENCIL
+    ID3D12GraphicsCommandList_DiscardResource(list, depth, NULL);
+#endif
 #else
     draw(list, RED, 0, 56);
+#ifdef BLACK_TILE_SCOPE
+    ID3D12GraphicsCommandList_ClearDepthStencilView(list, other, D3D12_CLEAR_FLAG_DEPTH, 0.125f, 0, 0, NULL);
+#endif
+#ifdef BLACK_TILE_COPY
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, scratch, 0, upload, 0, sizeof(vertices));
+    transition(list, scratch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, SIDE * SIDE * 4, scratch, 0, sizeof(vertices));
+#endif
+#ifdef BLACK_TILE_RESOLVE
+    // Reuse the resolve destination in the same command list. The red
+    // pixels outside the next draws must survive in the multisample source.
+    transition(list, color, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+    ID3D12GraphicsCommandList_ResolveSubresource(list, resolved, 0, color, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+    transition(list, color, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+#endif
 #ifdef BLACK_DEPTH_S8
     ID3D12GraphicsCommandList_ClearDepthStencilView(list, dsv, D3D12_CLEAR_FLAG_STENCIL, 0.f, 33, 0, NULL);
 #endif
@@ -483,6 +562,10 @@ uint64_t entry(void) {
     draw(list, BLUE, 8, 32);
     draw(list, YELLOW, 8, 32);
     draw(list, WHITE, 0, SIDE);
+#ifdef BLACK_TILE_SCOPE
+    ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &rtv, FALSE, &other);
+    draw(list, GREEN, 0, SIDE); // Fails everywhere only if the delayed clear survived.
+#endif
 #endif
 #ifdef BLACK_DEPTH_SAMPLE
     const D3D12_RESOURCE_STATES write = D3D12_RESOURCE_STATE_DEPTH_WRITE;
@@ -549,10 +632,11 @@ uint64_t entry(void) {
     IDXGISwapChain1_Release(swap);
     IDXGIFactory2_Release(factory);
 #endif
-    if (FAILED(ID3D12CommandQueue_Signal(queue, fence, 1)) ||
-        FAILED(ID3D12Fence_SetEventOnCompletion(fence, 1, NULL)) || ID3D12Fence_GetCompletedValue(fence) != 1)
+    if (FAILED(ID3D12CommandQueue_Signal(queue, fence, ++serial)) ||
+        FAILED(ID3D12Fence_SetEventOnCompletion(fence, serial, NULL)) ||
+        ID3D12Fence_GetCompletedValue(fence) != serial)
         return 16;
-    const D3D12_RANGE range = {0, SIDE * SIDE * 4};
+    const D3D12_RANGE range = {0, buffer.Width};
     if (FAILED(ID3D12Resource_Map(readback, 0, &range, &mapped)))
         return 17;
     for (UINT y = 0; y < SIDE; ++y) {
@@ -561,6 +645,15 @@ uint64_t entry(void) {
             if (row[x] != rgba[strips[x / 8]])
                 return (0xeeull << 56) | ((uint64_t)y << 40) | ((uint64_t)x << 32) | row[x];
     }
+#ifdef BLACK_TILE_COPY
+    for (UINT i = 0; i < sizeof(vertices); ++i)
+        if (((const BYTE *)mapped)[SIDE * SIDE * 4 + i] != ((const BYTE *)vertices)[i])
+            return 95;
+    ID3D12Resource_Release(scratch);
+#endif
+#ifdef BLACK_TILE_SCOPE
+    ID3D12Resource_Release(spare);
+#endif
     ID3D12Resource_Unmap(readback, 0, &none);
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {.Format = DSV_FORMAT};
     UINT required = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL;

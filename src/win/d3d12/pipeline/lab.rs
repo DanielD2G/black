@@ -2,6 +2,7 @@ use super::*;
 use crate::win::load::frame::Stamp;
 use crate::win::xinput::BlackPad;
 use d3d11::lab::{FINISH, INITIAL_INPUT, Link, MAX, append, publish, read_ack};
+use dxgi::jobs::{Job, Lane};
 use std::{ffi::OsStr, path::Path, time::Instant};
 
 mod geometry;
@@ -104,7 +105,7 @@ enum Pass {
 }
 
 type Source = [Box<[u8]>; 2];
-pub(super) fn source(img: &Image, ptr: u64) -> Result<Option<Source>> {
+pub(super) fn source(img: &dyn Guest, ptr: u64) -> Result<Option<Source>> {
     if std::env::var_os("BLACK_LAB_DIR").is_none() {
         return Ok(None);
     }
@@ -117,13 +118,12 @@ pub(super) fn source(img: &Image, ptr: u64) -> Result<Option<Source>> {
         if !(1..=MAX_SHADERS).contains(&len) {
             return Ok(None);
         }
-        let p = img.offset(img.read64(ptr + offset)?, len)?;
-        *shader = img.mem[p..p + len].into();
+        *shader = img.bytes(img.read64(ptr + offset)?, len)?.into();
     }
     Ok(Some(source))
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Stage {
     Idle,
     Auxiliary,
@@ -208,8 +208,25 @@ fn needs_display(command: &Command) -> bool {
     )
 }
 
+// Resource snapshots carry Rc references into the recording device. Only
+// the transport and byte buffers may leave it for a blocking operation.
+struct Transport(Option<Link>);
+
+impl std::ops::Deref for Transport {
+    type Target = Link;
+    fn deref(&self) -> &Link {
+        self.0.as_ref().expect("D3D12 link in use")
+    }
+}
+
+impl std::ops::DerefMut for Transport {
+    fn deref_mut(&mut self) -> &mut Link {
+        self.0.as_mut().expect("D3D12 link in use")
+    }
+}
+
 pub(in crate::win::d3d12) struct Client {
-    link: Link,
+    link: Transport,
     sequence: u32,
     frames: u32,
     programs: Vec<bool>,
@@ -287,7 +304,7 @@ impl Client {
         let link =
             publish(Path::new(folder)).map_err(|e| format!("Black display authorization: {e}"))?;
         Ok(Box::new(Self {
-            link,
+            link: Transport(Some(link)),
             sequence: 1,
             frames: 0,
             programs: vec![false; MAX_PROGRAMS],
@@ -429,7 +446,7 @@ impl Client {
         if program.tessellation.is_some() {
             return Err("D3D12 display protocol cannot transmit tessellation shaders".into());
         }
-        let (stream, limit) = if program.slots == 0 {
+        let (mut stream, limit) = if program.slots == 0 {
             (Stream::default(), 0)
         } else {
             (state.streams[0], state.limits[0])
@@ -471,6 +488,21 @@ impl Client {
             ctx.image,
             ctx.uploads,
         )?;
+        // Record upload ranges in guest coordinates first. The receiver
+        // issues Vulkan draws directly, so apply the same SV_VertexID
+        // adjustment as Call::issue when encoding the draw packet.
+        let mut args = *args;
+        if let Some(slots) = program.shaders.vertex_id_streams {
+            if slots != 0 {
+                let mut streams = state.streams;
+                args.shift_streams(&mut streams, slots)?;
+                stream = streams[0];
+            }
+            args.base = 0;
+            if !args.indexed {
+                args.first = 0;
+            }
+        }
         let id = match surface {
             Some(s) if call.depth_only() => self.output(s, program.depth_format, false)?,
             Some(s) => self.output(s, program.format, false)?,
@@ -660,6 +692,9 @@ impl Client {
             Action::ClearUav(view, color, rects) => {
                 view.validate(ctx.roots, ctx.image)?;
                 s.check_clear_target(view.desc[0])?;
+                if view.desc[1] == 8 && (view.desc[2] != 0 || view.desc[3] != s.desc[7] & 65535) {
+                    return Err("partial volume clears require local D3D12 execution".into());
+                }
                 if surfaces::float_mips(&s.desc) {
                     if !rects.is_empty() {
                         return Err("unsupported D3D12 display mip rectangles".into());
@@ -746,6 +781,11 @@ impl Client {
                     append(&mut self.batch, [OP_READBACK, 0]);
                 }
                 Command::Resolve(op) => {
+                    if op.subresource != 0 {
+                        return Err(
+                            "nonzero resolve subresources require local D3D12 execution".into()
+                        );
+                    }
                     let (src, dst) = op.validate(ctx.surfaces, state)?;
                     let source = self.output(src, op.format, false)?;
                     let target = match dst {
@@ -775,12 +815,6 @@ impl Client {
             self.upload_geometry(pipeline, &ctx)?;
         }
         self.batch[8..12].copy_from_slice(&self.readback.size().to_le_bytes());
-        let start = self.geometry_stats.as_ref().map(|_| Stamp::now());
-        send(&mut self.link, &self.batch)?;
-        if let (Some(stats), Some(start)) = (&mut self.geometry_stats, start) {
-            stats.batch.add(start, Stamp::now());
-            stats.batch_bytes += self.batch.len() as u64;
-        }
         self.stage = if rendering {
             Stage::Queued
         } else {
@@ -788,6 +822,109 @@ impl Client {
         };
         Ok(true)
     }
+    pub fn submit(&mut self, lane: Option<&mut Lane>) -> Result<Option<Job>> {
+        let start = self.geometry_stats.as_ref().map(|_| Stamp::now());
+        let Some(lane) = lane else {
+            send(&mut self.link, &self.batch)?;
+            self.sent(start);
+            return Ok(None);
+        };
+        let mut link = self.link.0.take().ok_or("missing D3D12 transport")?;
+        let batch = std::mem::take(&mut self.batch);
+        Ok(Some(lane.start(true, move || {
+            let result = send(&mut link, &batch);
+            move |sys: &mut System| {
+                let client = sys
+                    .gpu12
+                    .swap
+                    .remote
+                    .as_mut()
+                    .ok_or("missing D3D12 display")?;
+                client.link.0 = Some(link);
+                client.batch = batch;
+                result?;
+                client.sent(start);
+                Ok(())
+            }
+        })))
+    }
+
+    fn sent(&mut self, start: Option<Stamp>) {
+        if let (Some(stats), Some(start)) = (&mut self.geometry_stats, start) {
+            stats.batch.add(start, Stamp::now());
+            stats.batch_bytes += self.batch.len() as u64;
+        }
+    }
+
+    pub fn wait_job(&mut self, lane: &mut Lane) -> Result<Option<Job>> {
+        self.feedback_job(lane, false, None)
+    }
+
+    pub fn present_job(&mut self, lane: &mut Lane, start: Option<Stamp>) -> Result<Option<Job>> {
+        self.feedback_job(lane, true, start)
+    }
+
+    fn feedback_job(
+        &mut self,
+        lane: &mut Lane,
+        present: bool,
+        start: Option<Stamp>,
+    ) -> Result<Option<Job>> {
+        let mut link = self.link.0.take().ok_or("missing D3D12 transport")?;
+        let mut downloads = std::mem::take(&mut self.readback);
+        let sequence = self.sequence;
+        let stage = self.stage;
+        Ok(Some(lane.start(present, move || {
+            let result = (|| {
+                let control = |link: &mut Link, op| {
+                    let mut header = Vec::with_capacity(8);
+                    append(&mut header, [op, sequence]);
+                    send(link, &header)
+                };
+                if !present && stage == Stage::Queued {
+                    control(&mut link, WAIT)?;
+                }
+                if stage == Stage::Waiting
+                    || !present && matches!(stage, Stage::Auxiliary | Stage::Queued)
+                {
+                    downloads.buffer(&mut link, sequence)?;
+                    if read_ack(&mut link, sequence)?.is_some() {
+                        return Err("unexpected D3D12 fence feedback".to_owned());
+                    }
+                }
+                if !present {
+                    return Ok(None);
+                }
+                control(&mut link, PUBLISH)?;
+                if stage != Stage::Waiting {
+                    downloads.buffer(&mut link, sequence)?;
+                }
+                read_ack(&mut link, sequence)
+            })();
+            move |sys: &mut System| {
+                let g = &mut sys.gpu12;
+                let client = g.swap.remote.as_mut().ok_or("missing D3D12 display")?;
+                client.link.0 = Some(link);
+                client.readback = downloads;
+                let pad = result?;
+                client.readback.apply(&mut g.memory)?;
+                if present {
+                    client.submit_stats();
+                    client.commit_present()?;
+                } else if stage == Stage::Auxiliary {
+                    client.advance()?;
+                } else if matches!(stage, Stage::Queued | Stage::Waiting) {
+                    client.stage = Stage::Ready;
+                }
+                g.retire_submission();
+                if present {
+                    sys.finish_present12(start, pad);
+                }
+                Ok(())
+            }
+        })))
+    }
+
     pub fn complete(&mut self, wait: bool, mem: &mut memory::Memory) -> Result<i32> {
         if let Stage::Publishing(start) = self.stage {
             if let Some(stats) = &mut self.geometry_stats {

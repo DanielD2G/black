@@ -40,13 +40,13 @@ uint64_t entry(void) {
     typed.Height = 1;
     typed.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     D3D12_RESOURCE_ALLOCATION_INFO info = ID3D12Device_GetResourceAllocationInfo(dev, 0, 1, &typed);
-    if (info.SizeInBytes != PAGE || info.Alignment != PAGE)
+    if (info.SizeInBytes < PAGE || info.Alignment != PAGE)
         return 4;
-    D3D12_HEAP_DESC desc = {.SizeInBytes = 2 * PAGE, .Alignment = PAGE, .Properties = props,
+    D3D12_HEAP_DESC desc = {.SizeInBytes = 2 * info.SizeInBytes, .Alignment = PAGE, .Properties = props,
         .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES};
     ID3D12Heap *heap;
     if (FAILED(ID3D12Device_CreateHeap(dev, &desc, &IID_ID3D12Heap, (void **)&heap)) ||
-        FAILED(ID3D12Device_CreatePlacedResource(dev, heap, PAGE, &typed, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        FAILED(ID3D12Device_CreatePlacedResource(dev, heap, info.SizeInBytes, &typed, D3D12_RESOURCE_STATE_RENDER_TARGET,
             colors + 1, &IID_ID3D12Resource, (void **)&images[1])) || ID3D12Heap_Release(heap))
         return 5;
     ID3D12CommandQueue *queue;

@@ -1,5 +1,6 @@
 use super::*;
 use riff::{BAD_FILE, Chunks, UNSUPPORTED_FORMAT, dword, word};
+pub(super) mod acm;
 mod adpcm;
 use adpcm::Adpcm;
 

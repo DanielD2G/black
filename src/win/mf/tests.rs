@@ -120,7 +120,7 @@ impl Guest {
         self.sys
             .files
             .files
-            .insert(r"c:\samples\clip.wav".into(), bytes);
+            .insert(r"c:\samples\clip.wav".into(), bytes.into());
         url
     }
 }

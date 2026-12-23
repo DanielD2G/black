@@ -144,27 +144,17 @@ impl Emit {
             .as_ref()
             .unwrap_or(if mask_mem { &mask } else { &update });
         let second = preload.is_some() || mask_mem || add_mem;
-        let secondary = second && source.memory_base() != load.memory_base();
         self.forwarded = None;
         self.flag_words = None;
         self.nzcv = None;
         self.address(load, true)?;
-        // x28 tracks a previously written page relative to x22. A dword
-        // must fit both this page and the current unaliased mapping.
-        self.rr(0xcb000000, PTR, VA, 22);
-        self.rr(0xcb000000, 11, PTR, 28);
-        self.emit(0xf13ff57f); // cmp x11, #4093
-        self.emit(0xfa5731a2); // ccmp x13, x23, #2, lo
+        let first = self.faults.len();
+        self.mem(A, 4, true);
         if second {
+            self.mov(15, VA);
             self.address(source, true)?;
-            self.emit(if secondary { 0xcb19018b } else { 0xcb16018b });
-            self.emit(if secondary { 0xfa5a3162 } else { 0xfa573162 });
-        }
-        let miss = self.words.len();
-        self.emit(0);
-        self.emit(0xb86d6b05);
-        if second {
-            self.emit(if secondary { 0xb86b6b66 } else { 0xb86b6b06 });
+            self.mem(B, 4, true);
+            self.mov(VA, 15);
         }
         if add_mem {
             self.rr(0x0b000000, A, A, B);
@@ -202,44 +192,38 @@ impl Emit {
         for op in ops[..len].iter().filter(|op| sse_registers(op)) {
             self.vector(op)?;
         }
-        self.xmm_cache = xmm;
-        self.emit(0xb82d6b07);
-        let done = self.words.len();
-        self.emit(0);
-        self.words[miss] = 0x54000002 | (((self.words.len() - miss) as u32) << 5);
-        // On a miss the original instructions publish intermediate GPRs,
-        // flags, fault IP and store exits in program order.
-        for op in &ops[..len] {
-            self.ip = op.ip();
-            self.secondary_read = secondary && op.ip() == source.ip();
-            self.instruction(op, &[])?;
-            self.count += 1;
+        if second {
+            self.xmm_cache = xmm;
+            // Only the second read speculates past intermediate results.
+            // Retry from the start before any part of the group is committed.
+            let skip = self.words.len();
+            self.emit(0);
+            self.retry_at(first + 1, self.words.len());
+            for op in &ops[..len - 1] {
+                self.ip = op.ip();
+                self.instruction(op, &[])?;
+                self.count += 1;
+            }
+            self.get(OUT, slot(dst)?);
+            self.address(&store, true)?;
+            self.words[skip] = 0x14000000 | (self.words.len() - skip) as u32;
+        } else {
+            self.count += len as u64 - 1;
         }
-        self.continue_after_store(store.next_ip());
-        self.remember_write();
-        self.words[done] = 0x14000000 | (self.words.len() - done) as u32;
+        self.forwarded = None;
+        self.flag_words = None;
+        self.nzcv = None;
+        self.ip = store.ip();
+        self.mem(OUT, 4, false);
+        self.count += 1;
+        self.wrote = false;
         Ok(true)
-    }
-    pub(super) fn remember_write(&mut self) {
-        // A second load can replace the primary hint. Only retain pages in
-        // that view, above the executable limit and clear of a protection edge.
-        self.rr(0xcb000000, 11, VA, 22);
-        self.emit(0x9274cd7c); // and x28, x11, #-4096
-        self.rr(0x8b000000, 14, 22, 28);
-        self.rr(0xeb000000, 31, 11, 23);
-        self.emit(0xfa5131c0); // ccmp x14, x17, #0, lo
-        self.emit(0xd2f0000f); // mov x15, #1 << 63
-        self.rr(0x9a802000, 28, 28, 15);
-        self.get(11, 24);
-        self.rr(0xcb000000, 11, 11, 14);
-        self.emit(0xf13ffd7f); // cmp x11, #4095
-        self.rr(0x9a808000, 28, 28, 15);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{pe::Window, tests::vm};
+    use crate::tests::vm;
     const LOOP: &[u8] = &[
         0x8b, 0x17, // mov edx,[rdi]
         0x8b, 0x07, // mov eax,[rdi]
@@ -254,15 +238,8 @@ mod tests {
         let run = |split, protection, input: u32, mask: u32, invalid| {
             let mut v = vm(LOOP);
             v.split_stores = split;
-            let base = 0x6700_0000_0000;
-            let offset = v.image.mem.len();
-            v.image.mem.resize(offset + 131072, 0);
-            v.image.windows.push(Window {
-                start: base,
-                size: 131072,
-                offset,
-                protection,
-            });
+            let base = 0x6_0000_0000;
+            let offset = crate::arm::test_region(&mut v.image, base, 131072, protection, 0);
             v.image.mem[offset..offset + 4].copy_from_slice(&input.to_le_bytes());
             v.image.mem[offset + 65536..offset + 65540].copy_from_slice(&mask.to_le_bytes());
             v.cpu.gpr[7] = base;
@@ -307,21 +284,13 @@ mod tests {
                 0xc3,
             ]);
             v.split_stores = split;
-            let base = 0x6700_0000_0000;
-            let offset = v.image.mem.len();
-            v.image.mem.resize(offset + 8192, 0);
-            for (i, start) in [base, base + 0x10000].into_iter().enumerate() {
-                v.image.windows.push(Window {
-                    start,
-                    size: 4096,
-                    offset: offset + i * 4096,
-                    protection: 4,
-                });
-            }
+            let base = crate::arm::TEST_PAGE;
+            let offset = crate::arm::test_region(&mut v.image, base, 4096, 4, 0);
+            let other = crate::arm::test_region(&mut v.image, base + 65536, 4096, 4, 0);
             v.image.mem[offset..offset + 4].copy_from_slice(&input.to_le_bytes());
             v.image.mem[offset + 4..offset + 8].copy_from_slice(&input.to_le_bytes());
             v.image.mem[offset + 8..offset + 12].copy_from_slice(&41u32.to_le_bytes());
-            v.image.mem[offset + 4096..offset + 4100].copy_from_slice(&mask.to_le_bytes());
+            v.image.mem[other..other + 4].copy_from_slice(&mask.to_le_bytes());
             v.cpu.gpr[7] = base;
             v.cpu.gpr[6] = base + 0x10000;
             let result = v.run().unwrap();
@@ -352,10 +321,8 @@ mod tests {
             0x8b, 7, 0xff, 0xc0, 0x83, 0xe0, 127, 0x89, 7, 0x8b, 6, 0xff, 0xc0, 0x83, 0xe0, 127,
             0x89, 6, 0xc3,
         ]);
-        let start = v.image.base + 0x8000;
-        v.image.permissions[8] = 4;
-        v.image.permissions[9] = 2;
-        v.image.readonly_end = start + 8192;
+        let start = v.image.base + 0x2f000;
+        v.image.protect_pages(start + 4096, start + 4096 + 65536, 2);
         v.cpu.gpr[7] = start;
         v.cpu.gpr[6] = start + 4093;
         assert!(v.run().unwrap_err().contains("memory access"));
@@ -364,8 +331,8 @@ mod tests {
             (v.image.entry + 16, 7, start + 4093)
         );
         assert_eq!(v.cpu.gpr[0], 1);
-        assert_eq!(v.image.mem[0x8000], 1);
-        assert_eq!(v.image.mem[0x8ffd], 0);
+        assert_eq!(v.image.mem[0x2f000], 1);
+        assert_eq!(v.image.mem[0x2fffd], 0);
     }
 
     #[test]
@@ -379,12 +346,11 @@ mod tests {
             ]);
             v.split_stores = split;
             let base = v.image.base + 0x20000;
-            v.image.permissions[32] = 4;
-            v.image.permissions[33] = 2;
+            v.image.protect_pages(base + 65536, base + 131072, 2);
             v.image.readonly_end = base + 8192;
             v.cpu.gpr[7] = base;
             v.cpu.gpr[6] = base + 128;
-            v.cpu.gpr[5] = base + if readonly { 4096 } else { 64 };
+            v.cpu.gpr[5] = base + if readonly { 65536 } else { 64 };
             v.cpu.gpr[3] = if bad_mask { 1 } else { base + 128 };
             v.image.mem[0x20080] = 127;
             v.cpu.ymm[4] = [2f32.to_bits() as u64, 2, 3, 4];
@@ -402,7 +368,7 @@ mod tests {
                 v.cpu.ymm,
                 v.cpu.flags(),
                 v.cpu.fault,
-                v.image.mem[0x20000..0x21004].to_vec(),
+                v.image.mem[0x20000..0x30004].to_vec(),
                 v.steps,
             )
         };
@@ -428,10 +394,9 @@ mod tests {
             v.split_stores = split;
             let base = v.image.base + 0x20000;
             v.image.readonly_end = base + 8192;
-            v.image.permissions[32] = 4;
-            v.image.permissions[33] = 2;
+            v.image.protect_pages(base + 65536, base + 131072, 2);
             v.cpu.gpr[7] = base;
-            v.cpu.gpr[6] = base + if protected { 4096 } else { 16 };
+            v.cpu.gpr[6] = base + if protected { 65536 } else { 16 };
             v.cpu.gpr[3] = if invalid { 1 } else { base + 128 };
             v.cpu.gpr[8] = u64::MAX;
             v.cpu.gpr[9] = 1;

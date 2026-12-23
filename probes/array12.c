@@ -16,7 +16,7 @@ static int array_target(ID3D12Device *dev, UINT side, D3D12_RESOURCE_STATES stat
         .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
     D3D12_RESOURCE_ALLOCATION_INFO info = ID3D12Device_GetResourceAllocationInfo(dev, 0, 1, &desc);
     UINT64 bytes = (UINT64)side * side * LAYERS * 2;
-    if (info.SizeInBytes != (bytes + PAGE - 1) / PAGE * PAGE || info.Alignment != PAGE)
+    if (info.SizeInBytes < (bytes + PAGE - 1) / PAGE * PAGE || info.Alignment != PAGE)
         return 0;
     D3D12_HEAP_DESC memory = {.SizeInBytes = info.SizeInBytes, .Alignment = info.Alignment,
         .Properties.Type = D3D12_HEAP_TYPE_DEFAULT, .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES};

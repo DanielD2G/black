@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Run a checked x64 D3D12/XInput replay with a prebuilt Black CLI, without Steam."""
+import argparse
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+import tempfile
+import time
+
+import black_bench as bench
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def build(folder, events):
+    states = []
+    for event in events[:-1]:
+        if not states or states[-1] != event[2:]:
+            states.append(event[2:])
+    (folder / "expected.h").write_text("".join("{%d,%d,%d},\n" % state for state in states))
+    (folder / "input.pad").write_bytes(bench.encode(events))
+    subprocess.run(["x86_64-w64-mingw32-gcc", "-O2", "-fno-tree-vectorize", "-nostdlib",
+                    "-Wall", "-Wextra", "-Werror", "-Wl,--entry,entry,--no-insert-timestamp",
+                    "-I", folder, "-o", folder / "probe.exe", ROOT / "probes/bench_pad.c",
+                    "-ld3d12", "-ldxgi", "-luser32", "-lxinput1_4", "-lkernel32"], check=True)
+
+
+def execute(args, folder, flags, timeout):
+    opts = dict(text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    if not args.android:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+        return subprocess.run([args.cli.resolve(), "probe.exe"], cwd=folder, env=dict(env, **flags), **opts)
+    adb = ["adb", "-s", args.android]
+    lock = runpy.run_path(str(ROOT / "tools/legion-cycle"))["tablet_lock"]
+    with lock(args.android) as check:
+        remote = subprocess.check_output([*adb, "shell", "umask 077 && mktemp -d /data/local/tmp/black.XXXXXXXX"],
+                                         timeout=10, text=True).strip()
+        if not re.fullmatch(r"/data/local/tmp/black\.[A-Za-z0-9]{8}", remote):
+            raise ValueError("invalid test directory")
+        try:
+            for path, name in ((args.cli, "black"), (folder / "probe.exe", "probe.exe"), (folder / "input.pad", "input.pad")):
+                check()
+                subprocess.run([*adb, "push", path, f"{remote}/{name}"], check=True, timeout=45, stdout=subprocess.DEVNULL)
+            options = " ".join(f"{k}={v}" for k, v in flags.items())
+            check()
+            return subprocess.run([*adb, "shell", f"cd {remote} && chmod 700 black && {options} "
+                                   f"timeout -k 1 {timeout-5} ./black probe.exe"], **opts)
+        finally:
+            check()
+            subprocess.run([*adb, "shell", f"rm -rf -- {remote}"], check=True, timeout=10)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--android", metavar="SERIAL", help="run on an Android emulator instead of this Mac")
+    parser.add_argument("--cli", type=Path, help="prebuilt Black executable")
+    parser.add_argument("--quick", action="store_true", help="compress event spacing to 200 ms for a smoke test")
+    args = parser.parse_args()
+    if args.android is not None and not re.fullmatch(r"emulator-[0-9]+", args.android):
+        parser.error("expected emulator-NNNN serial")
+    args.cli = args.cli or ROOT / "target" / ("aarch64-linux-android" if args.android else "mac") / "release/black"
+    if not args.cli.is_file():
+        parser.error(f"missing prebuilt CLI {args.cli}")
+    events = bench.read(quick=args.quick)
+    bench.runtime_options(os.environ)
+    flags = dict(bench.FLAGS, BLACK_OFFSCREEN="1", BLACK_GUEST_DEBUG="1", BLACK_BENCH_FILE="input.pad")
+    flags.update({k: os.environ[k] for k in ("BLACK_AFFINITY", "BLACK_PARALLEL", "BLACK_TIER2") if k in os.environ})
+    logs = ROOT / ".local/cycles"
+    logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        before = time.monotonic()
+        build(Path(tmp), events)
+        launch = time.monotonic()
+        label = f"proposed quick={int(args.quick)} sha256={bench.digest(events)} pe_build_ms={(launch-before)*1000:.3f}"
+        print(label, flush=True)
+        result = execute(args, Path(tmp), flags, events[-1].ms // 1000 + 60)
+        elapsed = time.monotonic() - launch
+    with tempfile.NamedTemporaryFile(mode="w", dir=logs, prefix="bench-probe-", suffix=".log", delete=False) as log:
+        print(label, file=log)
+        log.write(result.stdout)
+        times = f"total_ms={elapsed*1000:.3f} exit={result.returncode}"
+        if match := re.search(r"^elapsed_us=(\d+) ", result.stdout, re.M):
+            vm_ms = int(match[1]) / 1000
+            times += f" black_ms={vm_ms:.3f} outside_vm_ms={elapsed*1000-vm_ms:.3f}"
+        print(times, file=log)
+        print(f"log={log.name} {times}", flush=True)
+        result.check_returncode()
+        counters = " ".join(bench.process_metrics(result.stdout))
+        report = bench.summary(result.stdout, events, probe=True)
+        print(report, counters, file=log)
+        print(report, counters)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        sys.exit(f"bench-probe: {exc}")

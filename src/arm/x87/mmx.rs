@@ -47,7 +47,7 @@ impl Emit {
             .filter(|(end, _)| *end == self.words.len());
         let empty = matches!(m, M::Emms | M::Femms);
         let transition = chain.is_none() && (empty || src.is_mm() || i.op0_register().is_mm());
-        if transition {
+        if transition && !self.x87_checked {
             self.pending_x87();
         }
         if empty {

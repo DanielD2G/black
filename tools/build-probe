@@ -33,9 +33,8 @@ build() {
     name=$1
     shift
     wanted "$name" || return 0
-    if [ -n "$recipe_mode" ]; then
-        set -- -MMD -MF "target/$name.d" -MT "target/$name.exe" "$@"
-    fi
+    # tools/probe-suite.py rebuilds a probe when one of these files is newer.
+    set -- -MMD -MF "target/$name.d" -MT "target/$name.exe" "$@"
     set -- x86_64-w64-mingw32-gcc -O2 -fno-tree-vectorize -nostdlib -o "target/$name.exe" "$@"
     if [ "$recipe_mode" = "--plan" ]; then
         printf '%s\0' "$@" ''
@@ -52,11 +51,29 @@ build() {
 if wanted gdi; then
     x86_64-w64-mingw32-windres -i probes/gdi.rc -O coff -o target/gdi.o
 fi
+if wanted imports; then
+    x86_64-w64-mingw32-dlltool -d probes/imports.def -l target/libimports.a
+    build imports -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/imports.c target/libimports.a -lkernel32
+fi
 if wanted exception4 || wanted exception4-bad; then
     x86_64-w64-mingw32-dlltool -d probes/exception4.def -l target/libexception4.a
     build exception4 -Wl,--entry,entry,--no-insert-timestamp probes/exception4.S target/libexception4.a -lkernel32
     build exception4-bad -DBAD_SELECTOR -Wl,--entry,entry,--no-insert-timestamp probes/exception4.S target/libexception4.a -lkernel32
 fi
+if wanted fast-strstr || wanted fast-setjmp; then
+    x86_64-w64-mingw32-dlltool -d probes/fast-vc.def -l target/libfast-vc.a
+    build fast-strstr -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/fast-strstr.c target/libfast-vc.a -lkernel32
+    build fast-setjmp -Wl,--entry,entry,--no-insert-timestamp probes/fast-setjmp.S target/libfast-vc.a
+fi
+build fast-registry -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/fast-registry.c -ladvapi32 -lshlwapi -lkernel32
+build fast-sync -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/fast-sync.c -lkernel32 -lwinmm
+build fast-sync-time -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/fast-sync-time.c -lkernel32 -lwinmm
+build fast-sync-atomic -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/fast-sync-atomic.c -lkernel32 -lwinmm
+build fast-crt -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/fast-crt.c -lkernel32 -lmsvcrt
+build fast-crt-load -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/fast-crt-load.c -lucrt
+build fast-crt-scale -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/fast-crt-scale.c -lucrtbase
+build fast-crt-aligned -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/fast-crt-aligned.c -lucrt -lkernel32
+build fast-crt-heap -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/fast-crt-heap.c -lkernel32 -lmsvcrt
 build backtrace -Wall -Wextra -Werror -fasynchronous-unwind-tables -fno-optimize-sibling-calls -Wl,--entry,entry,--no-insert-timestamp probes/backtrace.c -lkernel32
 build semaphores-sparse -DSPARSE -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/semaphores.c -lkernel32
 build lock-views -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/lock-views.c -lkernel32
@@ -103,6 +120,9 @@ build predictor-bits -DBITS -Wl,--entry,entry,--no-insert-timestamp probes/predi
 build predictor-conditions -DCONDITIONS -Wl,--entry,entry,--no-insert-timestamp probes/predictor.S
 build stereo-write -DMAIN -DPAIR -Wl,--entry,entry,--no-insert-timestamp probes/stereo-write.S
 build stereo-write-sparse -DSPARSE -DPAIR -Wl,--entry,entry,--no-insert-timestamp probes/stereo-write.S -lkernel32
+for probe in job-objects fiber-slots pool-timers legacy-pool thread-group extended-memory file-apc; do
+    build "$probe" -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp "probes/$probe.c" -lkernel32
+done
 for probe in global private-heap heap-stress iocp-race iocp-apc rotate threadpool poolwait pool-exit semaphores timers alertable timer-apc; do
     build "$probe" -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp "probes/$probe.c" -lkernel32
 done
@@ -143,10 +163,52 @@ build reg-enum -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-
 build gdibits -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/gdibits.c -lgdi32 -luser32 -lkernel32
 build segments -Wl,--entry,entry,--no-insert-timestamp probes/segments.S
 build crt-exit -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/crt-exit.c -lucrt
+build winsock -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/winsock.c -lws2_32 -liphlpapi -lnormaliz -lkernel32
+build winsock-host -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/winsock-host.c -lws2_32 -lkernel32
+build ldap -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/ldap.c -lwldap32 -lkernel32
+build wininet -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/wininet.c -lwininet -lkernel32
+build cng -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/cng.c -lbcrypt -lncrypt -lkernel32
+build crypt-binary -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/crypt-binary.c -lcrypt32 -lkernel32
+build crypt-aes -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/crypt-aes.c -ladvapi32 -lkernel32
 build winhttp -Wall -Wextra -Werror -fno-builtin -fno-tree-vectorize -Wl,--entry,entry,--no-insert-timestamp probes/winhttp.c -lwinhttp -lkernel32
 build tokenize -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/tokenize.c -lucrt
 build wsprintf -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/wsprintf.c -luser32
+if wanted optional-sdk; then
+    sdk_libs=
+    sdk_imports() {
+        dll=$1
+        shift
+        { echo "LIBRARY $dll.dll"; echo EXPORTS; printf '%s\n' "$@"; } > "target/$dll.def"
+        x86_64-w64-mingw32-dlltool -d "target/$dll.def" -l "target/lib$dll.a"
+        sdk_libs="$sdk_libs target/lib$dll.a"
+    }
+    sdk_imports amd_ags_x64 agsInitialize
+    sdk_imports amd_fidelityfx_dx12 ffxCreateContext
+    sdk_imports sl.interposer slInit slGetFeatureFunction
+    sdk_imports libxess xessD3D12CreateContext
+    sdk_imports gfsdk_ssao_d3d12.win64 GFSDK_SSAO_CreateContext_D3D12
+    sdk_imports gfsdk_aftermath_lib.x64 GFSDK_Aftermath_DX12_Initialize
+    sdk_imports granny2_x64 GrannyVersionsMatch_ GrannyReadEntireFileFromMemory
+    sdk_imports dxcompiler DxcCreateInstance
+    sdk_imports d3dcompiler_47 D3DCreateLinker D3DLoadModule
+    sdk_imports steam_api64 SteamAPI_Init SteamAPI_IsSteamRunning SteamInternal_SteamAPI_Init SteamInternal_FindOrCreateUserInterface SteamAPI_Shutdown
+    sdk_imports crs-client crs_get_client_id
+    build optional-sdk -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/optional-sdk.c $sdk_libs -ld3d12 -ld3d9 -lkernel32
+fi
+if wanted file-metadata; then
+    x86_64-w64-mingw32-windres -i probes/file-metadata.rc -O coff -o target/file-metadata.o
+    build file-metadata -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/file-metadata.c target/file-metadata.o -lversion -lwintrust -lkernel32
+fi
+build reg-values -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/reg-values.c -ladvapi32 -lkernel32
+build administration -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/administration.c -ladvapi32 -lkernel32
+build diagnostics -Wall -Wextra -Werror -fno-builtin -fasynchronous-unwind-tables -Wl,--entry,entry,--no-insert-timestamp probes/diagnostics.c -ldbghelp -lpsapi -lfaultrep -lkernel32
+build power-info -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/power-info.c -lpowrprof -lkernel32
 build power-numa -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/power-numa.c -lkernel32
+build automation -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/automation.c -loleaut32 -lole32 -lkernel32
+build com-context -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/com-context.c -lole32 -lkernel32
+build desktop-api -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/desktop-api.c -limm32 -luxtheme -lshell32 -luser32 -lkernel32
+build desktop-gdi -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/desktop-gdi.c -lgdi32 -luser32 -lkernel32
+build shell-files -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/shell-files.c -lshlwapi -lshell32 -ladvapi32 -lkernel32
 build ime-context -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/ime-context.c -limm32 -luser32 -lkernel32
 build console-guest -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/console-guest.c -lkernel32
 build shift-logic -std=c11 -Wall -Wextra -Werror -DWORKERS=1 -DBLACK_SERIAL -Wl,--entry,entry,--no-insert-timestamp probes/thread-scaling.c
@@ -161,11 +223,31 @@ build xsave -Wl,--entry,entry,--no-insert-timestamp probes/xsave.S
 build stack-loop -DSTACK_LOOP -Wl,--entry,entry,--no-insert-timestamp probes/carry-stack.S
 build nls -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/nls.c -lkernel32
 build nls-number -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/nls-number.c -lkernel32
+build calendar -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/calendar.c -lkernel32
+build kernel-startup -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/kernel-startup.c -lkernel32
+build files-extended -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/files-extended.c -lkernel32
+if wanted baselib-loader; then
+    x86_64-w64-mingw32-dlltool -d probes/baselib-loader.def -l target/libbaselib-loader.a
+    build baselib-loader -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/baselib-loader.c target/libbaselib-loader.a -lkernel32
+fi
+build crt-startup -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/crt-startup.c -lkernel32 -lucrtbase
+build ro-errors -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/ro-errors.c -lruntimeobject -lkernel32
 build crt-streams -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/crt-streams.c -lkernel32 -lucrtbase
 build crt-position -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/crt-position.c -lkernel32 -lucrtbase
 build enter-frame -Wl,--entry,entry,--no-insert-timestamp probes/enter-frame.S
 build leave-word -DLEAVE_ONLY -Wl,--entry,entry,--no-insert-timestamp probes/enter-frame.S
 build enter-fault -DBADFRAME -Wl,--entry,entry,--no-insert-timestamp probes/enter-frame.S
+for workers in 1 2 4 8; do
+    build "thread-work-$workers" -Wall -Wextra -Werror "-DWORKERS=$workers" -Wl,--entry,entry,--no-insert-timestamp probes/thread-work.c -lkernel32
+done
+build thread-mixer -Wall -Wextra -Werror -DWORKERS=1 -DMIXER -Wl,--entry,entry,--no-insert-timestamp probes/thread-work.c -lkernel32
+build thread-exit -Wl,--entry,entry,--no-insert-timestamp probes/thread-exit.S
+for probe in thread-deque thread-jobs thread-load-chain; do
+    build "$probe" -Wall -Wextra -Werror -Wl,--section-alignment,16384,--entry,entry,--no-insert-timestamp "probes/$probe.c" -lkernel32
+done
+for probe in thread-atomic thread-code thread-channel thread-store-load; do
+    build "$probe" -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp "probes/$probe.c" -lkernel32
+done
 for workers in 1 2 4; do
     build "thread-scaling-$workers" -std=c11 -Wall -Wextra -Werror "-DWORKERS=$workers" -Wl,--entry,entry,--no-insert-timestamp probes/thread-scaling.c -lkernel32
 done
@@ -192,6 +274,12 @@ build unwind-ex-badrecord -DBADRECORD -Wl,--entry,entry,--no-insert-timestamp pr
 build unwind-ex-history -DHISTORY -Wl,--entry,entry,--no-insert-timestamp probes/unwind-ex.S -lkernel32
 build unwind-ex-badframe -DBADFRAME -Wl,--entry,entry,--no-insert-timestamp probes/unwind-ex.S -lkernel32
 build unwind-ex-badtarget -DBADTARGET -Wl,--entry,entry,--no-insert-timestamp probes/unwind-ex.S -lkernel32
+build audio-codecs -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/audio-codecs.c -lmsacm32 -lkernel32
+build media-startup -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/media-startup.c -lmfreadwrite -lmf -lmfplat -lmfuuid -luuid -lkernel32
+build gaming-input -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/gaming-input.c -lruntimeobject -lkernel32
+build device-config -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/device-config.c -lsetupapi -lhid -lkernel32
+build audio-tasks -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/audio-tasks.c -lavrt -lwinmm -lkernel32
+build audio-endpoint -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/audio-endpoint.c -luuid -lkernel32 -lole32
 build hid-detail -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/hid-detail.c -lhid -lsetupapi -lkernel32
 build wave-play -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/wave-play.c -lwinmm -lkernel32
 build wave-input -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/wave-input.c -lwinmm
@@ -324,7 +412,11 @@ build clear12 -Wl,--entry,entry,--no-insert-timestamp probes/clear12.c -ld3d12
 build surfaces12 -Wl,--entry,entry,--no-insert-timestamp probes/surfaces12.c -ld3d12
 build surfaces12swap -DBLACK_WITH_SWAP -Wl,--entry,entry,--no-insert-timestamp probes/surfaces12.c -ld3d12 -ldxgi -luser32
 build lists12 -Wl,--entry,entry,--no-insert-timestamp -DBLACK_MULTI_LIST probes/clear12.c -ld3d12 -lkernel32
+build frames12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/frames12.c -ld3d12
+build queue12 -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/queue12.c -ld3d12 -lkernel32
+build queue12-exit -DBLACK_QUEUE_EXIT -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/queue12.c -ld3d12 -lkernel32
 build fence-wait -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/fence-wait.c -ld3d12 -lkernel32
+build fence-event -Wall -Wextra -Werror -fno-builtin -Wl,--entry,entry,--no-insert-timestamp probes/fence-event.c -ld3d12 -lkernel32
 build features12 -Wl,--entry,entry,--no-insert-timestamp probes/features12.c -ld3d12
 build layout12 -Wl,--entry,entry,--no-insert-timestamp probes/layout12.c -ld3d12
 build experiment12 -Wl,--entry,entry,--no-insert-timestamp -DEXPECT_EXPERIMENT probes/features12.c -ld3d12
@@ -334,7 +426,7 @@ build adapter-info -Wl,--entry,entry,--no-insert-timestamp probes/adapter-info.c
 build device-poll -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/device-poll.c -lsetupapi -lkernel32
 build indirect12 -Wl,--entry,entry,--no-insert-timestamp probes/indirect12.c -ld3d12
 build query12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/query12.c -ld3d12
-for op in begin end resolve ticks unwritten index range align released; do
+for op in begin end resolve ticks async unwritten index range align released; do
     define=$(printf '%s' "$op" | tr '[:lower:]' '[:upper:]')
     build "query12-$op" -DBLACK_QUERY_COMMANDS "-DBLACK_QUERY_$define" -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/query12.c -ld3d12
 done
@@ -343,6 +435,7 @@ build buffersrv12 -Wl,--entry,entry,--no-insert-timestamp probes/buffersrv12.c -
 build buffersrv12-cbv-invalid -DBLACK_CBV_INVALID -Wl,--entry,entry,--no-insert-timestamp probes/buffersrv12.c -ld3d12
 build buffersrv12-oob -DBLACK_SRV_OOB -Wl,--entry,entry,--no-insert-timestamp probes/buffersrv12.c -ld3d12
 build memory12 -Wl,--entry,entry,--no-insert-timestamp probes/memory12.c -ld3d12
+build tokens12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/tokens12.c -ld3d12
 build rg16_mips12 -DBLACK_COMMON_UPLOAD -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/rg16_mips12.c -ld3d12
 build rg16_mips12-state -DBLACK_COMMON_UPLOAD -DBLACK_MISSING_BARRIER -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/rg16_mips12.c -ld3d12
 build mips12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/mips12.c -ld3d12
@@ -379,6 +472,7 @@ build mip12-rg32-bad-level -DBLACK_RG32_MIPS -DBLACK_MIP_BAD_LEVEL -Wall -Wextra
 build mip12-rg32-bad-format -DBLACK_RG32_MIPS -DBLACK_MIP_BAD_FORMAT -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/miparray12.c -ld3d12
 build mip12-rg32-bad-plane -DBLACK_RG32_MIPS -DBLACK_MIP_BAD_PLANE -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/miparray12.c -ld3d12
 build array12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/array12.c -ld3d12
+build resources12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/resources12.c -ld3d12
 build placed12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/placed12.c -ld3d12
 build deptharray12-place -DBLACK_ARRAY_PLACE -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/deptharray12.c -ld3d12
 build_color_array12() {
@@ -394,6 +488,24 @@ build_color_array12 colorarray12-bad-view -DBLACK_ARRAY_BAD_VIEW
 build_color_array12 colorarray12-bad-mip -DBLACK_ARRAY_BAD_MIP
 build_color_array12 colorarray12-bad-uav -DBLACK_ARRAY_UAV -DBLACK_ARRAY_BAD_UAV
 python3 -I probes/shaders.py --d3d12 target/shaders12.h
+build volume-hdr12-partial -DBLACK_VOLUME_PARTIAL -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/volume_hdr12.c -ld3d12
+build device-api12 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/device-api12.c -ld3d12 -ldxgi -lkernel32
+build dxgi-api12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/dxgi-api12.c -ld3d12 -ldxgi -lkernel32 -luser32
+build heapbudget12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/heapbudget12.c -ld3d12
+build heapspans12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/heapspans12.c -ld3d12
+build resourceviews12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/resourceviews12.c -ld3d12
+build volumewindows12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/volumewindows12.c -ld3d12
+build layeredviews12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/layeredviews12.c -ld3d12 -lmsvcrt
+build aliasbytes12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/aliasbytes12.c -ld3d12
+build largepages12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/largepages12.c -ld3d12
+build visibility12 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/visibility12.c -ld3d12
+build overlap12 -DBLACK_OVERLAP -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/visibility12.c -ld3d12
+build gpu-indirect12 -DBLACK_GPU_INDIRECT -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/visibility12.c -ld3d12
+build compound12 -DBLACK_COMPOUND -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/visibility12.c -ld3d12
+build bundle12 -DBLACK_BUNDLE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/visibility12.c -ld3d12
+build dispatch-indirect12 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/dispatch-indirect12.c -ld3d12
+build regions12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/regions12.c -ld3d12
+build commands12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/commands12.c -ld3d12
 build volume-hdr12-place -DBLACK_VOLUME_PLACE -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/volume_hdr12.c -ld3d12
 build volume-hdr12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/volume_hdr12.c -ld3d12
 build samplevolume-hdr12 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/samplevolume_hdr12.c -ld3d12
@@ -442,14 +554,24 @@ build depth11-state -DBLACK_DEPTH_STATE -Itarget -Wall -Wextra -Werror -Wl,--ent
 build depth11-cube -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth_cube11.c -ld3d11
 build depth11-msaa -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth_msaa11.c -ld3d11
 build depth11-sample -DBLACK_DEPTH_SAMPLE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11
+build depth11-d16 -DBLACK_DEPTH_D16 -DBLACK_DEPTH_SAMPLE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11
+build depth11-d24 -DBLACK_DEPTH_D24 -DBLACK_DEPTH_SAMPLE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11
+build depth11-d32 -DBLACK_DEPTH_D32 -DBLACK_DEPTH_SAMPLE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11
 build stencil11 -DBLACK_DEPTH_STATE -DBLACK_STENCIL -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11
+build stencil11-d24 -DBLACK_DEPTH_D24 -DBLACK_DEPTH_STATE -DBLACK_STENCIL -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11
 build depth11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11
 build depth11-only -DBLACK_DEPTH_ONLY -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11 -ldxgi -luser32
 build depth11-sv -DBLACK_DEPTH_ONLY -DBLACK_SV_DEPTH -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11 -ldxgi -luser32
 build attachment11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/attachment11.c -ld3d11
 build vertexid11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/vertexid11.c -ld3d11
 build vertexid11-lab -DBLACK_REMOTE_BLIT -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/vertexid11.c -ld3d11 -ldxgi -luser32
+build prime11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/prime11.c -ld3d11 -ldxgi -luser32
+build draws11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/draws11.c -ld3d11 -ldxgi -luser32 -lkernel32
+build draws11-image -DBLACK_IMAGE=1 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/draws11.c -ld3d11 -ldxgi -luser32 -lkernel32
 build mrt11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/mrt11.c -ld3d11
+build skin11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/skin11.c -ld3d11
+build inflight11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/inflight11.c -ld3d11 -ldxgi -luser32 -lkernel32
+build colors11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/colors11.c -ld3d11
 build pixelstore11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/pixelstore11.c -ld3d11
 build bufferread11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/bufferread11.c -ld3d11
 build atomic11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/atomic11.c -ld3d11
@@ -482,6 +604,8 @@ for mode in static heap cbv root-cbv root-values mixed passes filter expired-hea
 done
 build render12-repeat -Itarget -DBLACK_RTV_REPEATS=64 -Wl,--entry,entry,--no-insert-timestamp probes/render12.c -ld3d12 -ldxgi -luser32
 build churn11 -DBLACK_SWITCH -DBLACK_CHURN -Itarget -Wl,--entry,entry,--no-insert-timestamp probes/embedded_draw.c -ld3d11
+build dynamic11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/dynamic11.c -ld3d11
+build dynamic11-overwrite -DBLACK_OVERWRITE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/dynamic11.c -ld3d11
 build instance11 -Itarget -Wl,--entry,entry,--no-insert-timestamp probes/instance11.c -ld3d11
 build instance11-step3 -DBLACK_STEP=3 -Itarget -Wl,--entry,entry,--no-insert-timestamp probes/instance11.c -ld3d11
 build instance11-oob -DBLACK_OOB -Itarget -Wl,--entry,entry,--no-insert-timestamp probes/instance11.c -ld3d11
@@ -515,8 +639,8 @@ build uniform-extent11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-ins
 build triangle -Itarget -Wl,--entry,entry,--no-insert-timestamp probes/triangle.c -ld3d11
 build present11 -Itarget -Wl,--entry,entry,--no-insert-timestamp -DBLACK_INTERACTIVE probes/triangle.c -ld3d11 -ldxgi -luser32 -lxinput1_4
 build presentshort11 -Itarget -Wl,--entry,entry,--no-insert-timestamp -DBLACK_INTERACTIVE -DBLACK_FRAMES=4 probes/triangle.c -ld3d11 -ldxgi -luser32 -lxinput1_4
-build queryburst11 -Itarget -Wl,--entry,entry,--no-insert-timestamp -DBLACK_INTERACTIVE -DBLACK_FRAMES=4 -DBLACK_QUERY -DBLACK_QUERY_BURST probes/triangle.c -ld3d11 -ldxgi -luser32 -lxinput1_4
-build presentquery11 -Itarget -Wl,--entry,entry,--no-insert-timestamp -DBLACK_INTERACTIVE -DBLACK_QUERY probes/triangle.c -ld3d11 -ldxgi -luser32 -lxinput1_4
+build queryburst11 -Itarget -Wl,--entry,entry,--no-insert-timestamp -DBLACK_INTERACTIVE -DBLACK_FRAMES=4 -DBLACK_QUERY -DBLACK_QUERY_BURST probes/triangle.c -ld3d11 -ldxgi -luser32 -lxinput1_4 -lkernel32
+build presentquery11 -Itarget -Wl,--entry,entry,--no-insert-timestamp -DBLACK_INTERACTIVE -DBLACK_QUERY probes/triangle.c -ld3d11 -ldxgi -luser32 -lxinput1_4 -lkernel32
 build wait11 -Itarget -Wl,--entry,entry,--no-insert-timestamp -DBLACK_INTERACTIVE -DBLACK_MODERN -DBLACK_WAITABLE -DBLACK_FRAMES=8 probes/triangle.c -lkernel32 -ld3d11 -ldxgi -luser32 -lxinput1_4
 build sampleback11 -DBLACK_SAMPLE_BACK -Itarget -Wl,--entry,entry,--no-insert-timestamp -DBLACK_INTERACTIVE -DBLACK_MODERN -DBLACK_WAITABLE -DBLACK_FRAMES=8 probes/triangle.c -lkernel32 -ld3d11 -ldxgi -luser32 -lxinput1_4
 build present11modern -Itarget -Wl,--entry,entry,--no-insert-timestamp -DBLACK_INTERACTIVE -DBLACK_MODERN probes/triangle.c -ld3d11 -ldxgi -luser32 -lxinput1_4
@@ -579,11 +703,17 @@ build depth12-only -DBLACK_DEPTH_ONLY -Itarget -Wall -Wextra -Werror -Wl,--entry
 build depth12-only-lab -DBLACK_REMOTE_BLIT -DBLACK_DEPTH_ONLY -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12 -ldxgi -luser32
 build depth12-msaa4 -DBLACK_MSAA4 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12
 build depth12-msaa4-lab -DBLACK_REMOTE_BLIT -DBLACK_MSAA4 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12 -ldxgi -luser32
+build tiles12-scope -DBLACK_REMOTE_BLIT -DBLACK_TILE_SCOPE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12 -ldxgi -luser32
+build tiles12-copy -DBLACK_REMOTE_BLIT -DBLACK_TILE_COPY -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12 -ldxgi -luser32
+build tiles12-stencil -DBLACK_REMOTE_BLIT -DBLACK_TILE_STENCIL -DBLACK_DEPTH_S8 -DBLACK_STENCIL -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12 -ldxgi -luser32
+build tiles12-resolve -DBLACK_REMOTE_BLIT -DBLACK_TILE_RESOLVE -DBLACK_MSAA4 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12 -ldxgi -luser32
 build depth12-stencil -DBLACK_DEPTH_S8 -DBLACK_STENCIL -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12
+build depth12-stencil-split -DBLACK_SPLIT -DBLACK_DEPTH_S8 -DBLACK_STENCIL -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12
 build depth12-stencil-lab -DBLACK_REMOTE_BLIT -DBLACK_DEPTH_S8 -DBLACK_STENCIL -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12 -ldxgi -luser32
 build depth12-variant -DBLACK_MS_VARIANT -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12
 build depth12-mismatch -DBLACK_MS_MISMATCH -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12
 build depth12-s8 -DBLACK_DEPTH_S8 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12
+build depth12-s8-split -DBLACK_SPLIT -DBLACK_DEPTH_S8 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12
 build depth12-s8-read -DBLACK_DEPTH_S8 -DBLACK_DEPTH_READ -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12
 for failure in view clear pipeline; do
     define=$(printf '%s' "$failure" | tr '[:lower:]' '[:upper:]')
@@ -660,14 +790,18 @@ done
 build linelist12 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/linelist12.c -ld3d12
 build linelist12-lab -Itarget -DBLACK_REMOTE_BLIT -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/linelist12.c -ld3d12 -ldxgi -luser32
 build triangle12 -Itarget -Wl,--entry,entry,--no-insert-timestamp probes/triangle12.c -ld3d12
+build geometry12-large -DBLACK_LARGE_VIEW -DBLACK_REMOTE_BLIT -Itarget -Wl,--entry,entry,--no-insert-timestamp probes/triangle12.c -ld3d12 -ldxgi -luser32
 python3 -I probes/dxil/generate.py target/dxil --bundle-lab
 build depth12-clamp -DBLACK_DEPTH_ONLY -DBLACK_DEPTH_CLAMP -Itarget -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12
 build depth12-clamp-lab -DBLACK_REMOTE_BLIT -DBLACK_DEPTH_ONLY -DBLACK_DEPTH_CLAMP -Itarget -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12 -ldxgi -luser32
 build depth12-output -DBLACK_DEPTH_OUTPUT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth12.c -ld3d12
 build indexed66 -DBLACK_INDEXED_ROWS -DBLACK_DXIL_SAMPLE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/sample12.c -ld3d12 -lkernel32
+build effect12 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/effect12.c -ld3d12 -lkernel32
+build effect12-strides -DBLACK_STRIDES -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/effect12.c -ld3d12 -lkernel32
 build sample66 -DBLACK_DXIL_SAMPLE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/sample12.c -ld3d12 -lkernel32
 build cbv66 -DBLACK_CBV -DBLACK_DXIL_CBV -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/sample12.c -ld3d12 -lkernel32
 build cast66 -DBLACK_CAST -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/triangle12.c -ld3d12
+build cast66-oob -DBLACK_CAST -DBLACK_INVALID_INDEX -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/triangle12.c -ld3d12
 build math66 -DBLACK_MATH -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/triangle12.c -ld3d12
 build math66-lab -DBLACK_MATH -DBLACK_REMOTE_BLIT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/triangle12.c -ld3d12 -ldxgi -luser32
 build angles66 -DBLACK_ANGLES -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/triangle12.c -ld3d12
@@ -682,11 +816,18 @@ build select66 -DBLACK_SELECT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,en
 build cutout66 -DBLACK_SCREEN -DBLACK_CUTOUT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/triangle12.c -ld3d12
 build screen66 -DBLACK_SCREEN -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/triangle12.c -ld3d12
 build gradients66 -DBLACK_SCREEN -DBLACK_GRADIENTS -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/triangle12.c -ld3d12
+build heap-early -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/heap-early.c -ld3d12 -lkernel32
 build csheap12-scalar -DBLACK_SCALAR -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/csheap12.c -ld3d12
 build csheap12-scalar-lab -DBLACK_SCALAR -DBLACK_REMOTE_BLIT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/csheap12.c -ld3d12 -ldxgi -luser32
 build csheap12-scalar-mismatch -DBLACK_SCALAR_MISMATCH -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/csheap12.c -ld3d12
 build csheap12-pair-mismatch -DBLACK_PAIR_MISMATCH -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/csheap12.c -ld3d12
+build views12 -DBLACK_SSBO_SUITE -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/ssbo_views12.c -ld3d12
+build views12-skew -DBLACK_SSBO_SUITE -DBLACK_SSBO_SKEW=4 -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/ssbo_views12.c -ld3d12
+build views12-root -DBLACK_SSBO_SUITE -DBLACK_SSBO_SKEW=12 -DBLACK_SSBO_ROOT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/ssbo_views12.c -ld3d12
+build views12-upload -DBLACK_SSBO_SUITE -DBLACK_SSBO_SKEW=8 -DBLACK_SSBO_ROOT -DBLACK_SSBO_UPLOAD -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/ssbo_views12.c -ld3d12
+build views12-short -DBLACK_SSBO_SUITE -DBLACK_SSBO_SHORT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/ssbo_views12.c -ld3d12
 build csheap12 -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/csheap12.c -ld3d12
+build residentimages12 -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/residentimages12.c -ld3d12
 build csheap12-sample -DBLACK_SAMPLE -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/csheap12.c -ld3d12
 build csheap12-pair -DBLACK_PAIR -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/csheap12.c -ld3d12
 build csheap12-extent -DBLACK_EXTENT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/csheap12.c -ld3d12
@@ -721,6 +862,7 @@ build csheap12-grid-lab -DBLACK_GRID -DBLACK_REMOTE_BLIT -Itarget/dxil -Wall -We
 build csheap12-reduce-lab -DBLACK_REDUCE -DBLACK_REMOTE_BLIT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/csheap12.c -ld3d12 -ldxgi -luser32
 build csheap12-window-lab -DBLACK_WINDOW -DBLACK_REMOTE_BLIT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/csheap12.c -ld3d12 -ldxgi -luser32
 build csheap12-linear-lab -DBLACK_LINEAR -DBLACK_BUNDLE -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/csheap12.c -ld3d12
+build csheap12-linear-half -DBLACK_LINEAR -DBLACK_BUNDLE -DBLACK_HALF_VIEW -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/csheap12.c -ld3d12
 build csheap12-linear-display -DBLACK_LINEAR -DBLACK_REMOTE_BLIT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/csheap12.c -ld3d12 -ldxgi -luser32
 build csheap12-linear-split -DBLACK_LINEAR -DBLACK_REMOTE_BLIT -DBLACK_SPLIT_LINEAR -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/csheap12.c -ld3d12 -ldxgi -luser32
 build csheap12-quad-lab -DBLACK_QUAD -DBLACK_QUAD_X=8 -DBLACK_QUAD_Y=8 -DBLACK_REMOTE_BLIT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/csheap12.c -ld3d12 -ldxgi -luser32
@@ -737,6 +879,11 @@ for mode in alignment offset index view; do
     build "csheap12-$mode" "-D$define" -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/csheap12.c -ld3d12
 done
 build raw12-heap -DBLACK_RAW_HEAP -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/raw12.c -ld3d12
+build replay12 -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/replay12.c -ld3d12
+build replay12-long -DBLACK_FRAMES=300 -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/replay12.c -ld3d12
+build raw12-million -DBLACK_RAW_MILLION -DBLACK_RAW_HEAP -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/raw12.c -ld3d12
+build images12 -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/images12.c -ld3d12
+build images12-null -DBLACK_NULL_VIEW -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/images12.c -ld3d12
 build raw12-heap-lab -DBLACK_RAW_HEAP -DBLACK_REMOTE_BLIT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/raw12.c -ld3d12 -ldxgi -luser32
 build raw12-fold -DBLACK_RAW_HEAP -DBLACK_RAW_FOLD -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/raw12.c -ld3d12
 build raw12-uint -DBLACK_RAW_HEAP -DBLACK_RAW_UINT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/raw12.c -ld3d12
@@ -746,11 +893,18 @@ build raw12-lod -DBLACK_RAW_HEAP -DBLACK_RAW_LOD -Itarget/dxil -Wall -Wextra -We
 build raw12-lod-lab -DBLACK_RAW_HEAP -DBLACK_RAW_LOD -DBLACK_REMOTE_BLIT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/raw12.c -ld3d12 -ldxgi -luser32
 build raw12-void -DBLACK_VOID -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/raw12.c -ld3d12
 build raw12-struct -DBLACK_STRUCTURED -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/raw12.c -ld3d12
+build raw12-indirect -DBLACK_STRUCTURED -DBLACK_RAW_INDIRECT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/raw12.c -ld3d12
 build raw12-struct-lab -DBLACK_STRUCTURED -DBLACK_REMOTE_BLIT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/raw12.c -ld3d12 -ldxgi -luser32
 build raw12 -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/raw12.c -ld3d12
 build raw12-root -DBLACK_RAW_ROOT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/raw12.c -ld3d12
+build raw12-default -DBLACK_RAW_DEFAULT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/raw12.c -ld3d12
+build raw12-default-root -DBLACK_RAW_DEFAULT -DBLACK_RAW_ROOT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/raw12.c -ld3d12
+build raw12-default-struct -DBLACK_RAW_DEFAULT -DBLACK_STRUCTURED -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/raw12.c -ld3d12
 build raw12-lab -DBLACK_REMOTE_BLIT -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/raw12.c -ld3d12 -ldxgi -luser32
 build triangle66 -Itarget/dxil -Wl,--entry,entry,--no-insert-timestamp probes/triangle12.c -ld3d12
+build swapbgra12 -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/swapbgra12.c -ld3d12 -ldxgi -luser32 -lmsvcrt
+build swapbgra12-d24 -DBLACK_D24 -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/swapbgra12.c -ld3d12 -ldxgi -luser32 -lmsvcrt
+build swapbgra12-d16 -DBLACK_D16 -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/swapbgra12.c -ld3d12 -ldxgi -luser32 -lmsvcrt
 build triangle12-oob -Itarget -DBLACK_INVALID_INDEX -Wl,--entry,entry,--no-insert-timestamp probes/triangle12.c -ld3d12
 for mode in r16 r32 oob negative partial stale state; do
     define=$(printf '%s' "$mode" | tr '[:lower:]' '[:upper:]')
@@ -762,7 +916,12 @@ build_display_pass() {
     build "$name" -Itarget -DBLACK_LAB "$@" -Wall -Wextra -Werror \
         -Wl,--entry,entry,--no-insert-timestamp probes/sample12.c -ld3d12 -lkernel32 -ldxgi -luser32 -lxinput1_4
 }
+build_display_pass flight12-lab -DBLACK_DXIL_SAMPLE -DBLACK_IN_FLIGHT -DBLACK_FRAMES=64
+build_display_pass thread12-lab -DBLACK_DXIL_SAMPLE -DBLACK_IN_FLIGHT -DBLACK_RENDER_THREAD -DBLACK_FRAMES=248
 build_display_pass passes12-lab -DBLACK_PASSES -DBLACK_FRAMES=8
+build_display_pass tiles12-read-lab -DBLACK_TILE_READ -DBLACK_PASSES -DBLACK_FRAMES=8
+build tiles12-read -Itarget -DBLACK_PASSES -DBLACK_TILE_READ -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/sample12.c -ld3d12 -lkernel32
+build_display_pass indexed66-lab -DBLACK_DXIL_SAMPLE -DBLACK_INDEXED_ROWS
 build_display_pass filter12-lab -DBLACK_FILTER -DBLACK_FRAMES=8
 build_display_pass filter12-live -DBLACK_FILTER -DBLACK_FRAMES=1800
 build_display_pass filter12-split -DBLACK_FILTER -DBLACK_SPLIT -DBLACK_FRAMES=8
@@ -781,6 +940,13 @@ build textured12-grid -Itarget -DBLACK_GRID -Wall -Wextra -Werror -Wl,--entry,en
 build textured12-large -Itarget -DBLACK_LARGE_DRAW -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/textured12.c -ld3d12 -ldxgi -luser32 -lxinput1_4
 build textured12-live -Itarget -DBLACK_FRAMES=1800 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/textured12.c -ld3d12 -ldxgi -luser32 -lxinput1_4
 build textured12 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/textured12.c -ld3d12 -ldxgi -luser32 -lxinput1_4
+build creations12 -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/creations12.c -ld3d12 -lkernel32
+build creations12-time -Itarget/dxil -DBLACK_TIMES -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/creations12.c -ld3d12 -lkernel32
+build copies12 -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/copies12.c -ld3d12 -lkernel32
+build copies12-small -DHEAP=60000 -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/copies12.c -ld3d12 -lkernel32
+build writable12 -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/writable12.c -ld3d12 -lkernel32
+build storedraw12 -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/storedraw12.c -ld3d12 -lkernel32
+build threads12 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/threads12.c -ld3d12 -ldxgi -luser32 -lkernel32
 build present12 -Itarget -Wl,--entry,entry,--no-insert-timestamp probes/present12.c -ld3d12 -ldxgi -luser32 -lxinput1_4 -lhid
 build present4 -Itarget -Wl,--entry,entry,--no-insert-timestamp -DBLACK_COMPACT_SWAP probes/present12.c -ld3d12 -ldxgi -luser32 -lxinput1_4 -lhid
 build presentbgra -Itarget -Wl,--entry,entry,--no-insert-timestamp -DBLACK_BGRA_SWAP probes/present12.c -ld3d12 -ldxgi -luser32 -lxinput1_4 -lhid

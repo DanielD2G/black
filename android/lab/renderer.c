@@ -1,5 +1,13 @@
 #include <jni.h>
 #include <stdint.h>
+#include "../channel.h"
+
+JNIEXPORT jint JNICALL Java_com_danielg_droiddeck_black_LabProvider_connectDisplay(
+    JNIEnv *env, jclass klass) {
+    (void)env;
+    (void)klass;
+    return channel(getuid(), 0);
+}
 
 typedef uint8_t Key[32];
 int black_lab_prepare(Key *local);

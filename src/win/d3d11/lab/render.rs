@@ -1,6 +1,6 @@
 use super::super::{
     Attribute, Binding, Graphics, Index, STREAMS, Stream, black_gpu_clear, black_gpu_flush11,
-    blend, check, draw, dxgi, geometry, material, swap::black_swap,
+    blend, check, draw, dxgi, geometry, material, state, swap::black_swap,
 };
 use super::*;
 use dxbc::{Shader, Stage};
@@ -339,8 +339,11 @@ impl Device {
                 return Err("retired D3D11 display shader".into());
             };
             ps.link(vs)?;
-            let mut target = target;
-            target[7] &= ps.color_mask(self.resources.color_count())?;
+            let targets = blend::Blend::masked([target; 4], &ps.color_masks12());
+            let mut raster = state::DEFAULT_RASTER;
+            if let Some(state) = self.raster {
+                raster[..3].copy_from_slice(&state);
+            }
             check(
                 unsafe {
                     draw::black_gpu_pipeline(
@@ -355,8 +358,8 @@ impl Device {
                         program.bindings.as_ptr(),
                         program.bindings.len() as u32,
                         id,
-                        target.as_ptr(),
-                        self.raster.as_ref().unwrap_or(&[2, 0, 19]).as_ptr(),
+                        targets.as_flattened().as_ptr(),
+                        raster.as_ptr(),
                         self.stencil[0],
                     )
                 },
@@ -697,6 +700,8 @@ pub(super) fn run(link: &mut Link, data: &mut [u8], n: usize) -> Result<()> {
     if !dxgi::Catalog::default().device(0, &mut device.gpu.raw)? {
         return Err("no D3D11 display device".into());
     }
+    #[cfg(black_mac_vulkan)]
+    let mut profile = profile::Profile::open();
     let mut sequence = 1u32;
     let mut large = Vec::new();
     let mut read = false;
@@ -708,8 +713,16 @@ pub(super) fn run(link: &mut Link, data: &mut [u8], n: usize) -> Result<()> {
         if seq != sequence {
             return Err("invalid display sequence".into());
         }
+        #[cfg(black_mac_vulkan)]
+        let start = profile.as_ref().map(|_| Instant::now());
         match tag {
-            BATCH if !b.is_empty() => device.batch(b)?,
+            BATCH if !b.is_empty() => {
+                device.batch(b)?;
+                #[cfg(black_mac_vulkan)]
+                if let (Some(p), Some(start)) = (&mut profile, start) {
+                    p.execute += start.elapsed();
+                }
+            }
             FRAME | TIMED_FRAME => {
                 let (commands, ids) = if tag == FRAME {
                     (b, &[][..])
@@ -717,7 +730,19 @@ pub(super) fn run(link: &mut Link, data: &mut [u8], n: usize) -> Result<()> {
                     timed_frame(b)?
                 };
                 device.batch(commands)?;
+                #[cfg(black_mac_vulkan)]
+                if let (Some(p), Some(start)) = (&mut profile, start) {
+                    p.execute += start.elapsed();
+                    p.draws += device.draws;
+                }
+                #[cfg(black_mac_vulkan)]
+                let start = profile.as_ref().map(|_| Instant::now());
                 device.present(link, seq, ids)?;
+                #[cfg(black_mac_vulkan)]
+                if let (Some(p), Some(start)) = (&mut profile, start) {
+                    p.present += start.elapsed();
+                    p.frame();
+                }
                 sequence = sequence.checked_add(1).ok_or("display sequence overflow")?;
             }
             RESET if !device.swap => {
@@ -783,7 +808,13 @@ pub(super) fn run(link: &mut Link, data: &mut [u8], n: usize) -> Result<()> {
                 large.resize(len + 16, 0);
                 link.recv_bulk(&mut large[args.len()..])
                     .map_err(|e| e.to_string())?;
+                #[cfg(black_mac_vulkan)]
+                let start = profile.as_ref().map(|_| Instant::now());
                 device.execute(op, &large[..len])?;
+                #[cfg(black_mac_vulkan)]
+                if let (Some(p), Some(start)) = (&mut profile, start) {
+                    p.execute += start.elapsed();
+                }
             }
             FINISH
                 if b.is_empty()
@@ -792,6 +823,10 @@ pub(super) fn run(link: &mut Link, data: &mut [u8], n: usize) -> Result<()> {
             {
                 if device.gpu.submitted {
                     device.gpu.resume(false)?;
+                }
+                #[cfg(black_mac_vulkan)]
+                if let Some(p) = &profile {
+                    p.report("receiver", seq - 1);
                 }
                 if seq > 1 {
                     let (mut fps, mut queued) = (0., 0);

@@ -1,6 +1,8 @@
 use super::{Cpu, Image, Result, System};
 pub(super) mod hid;
+mod snapshot;
 mod sony;
+pub(crate) use snapshot::Snapshot;
 
 pub(in crate::win) use sony::Identity;
 pub use sony::{HidBus, HidMode, HidPad};
@@ -188,6 +190,7 @@ impl Slot {
 
 #[derive(Default)]
 pub(super) struct Input {
+    revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
     disabled: bool,
     slots: [Slot; 4],
     hid: hid::Devices,
@@ -205,11 +208,40 @@ impl Drop for Input {
 }
 
 impl System {
+    // The display owns the shared input page. It can change while the game
+    // is paused between Present calls, or disappear before the GPU is freed.
+    #[cfg(target_os = "android")]
+    pub(super) fn poll_local_pad(&mut self) {
+        if let Some(sample) = Self::local_sample() {
+            self.update_pad(0, sample);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn local_sample() -> Option<Option<BlackPad>> {
+        unsafe extern "C" {
+            fn black_local_input(pad: *mut BlackPad) -> i32;
+        }
+        let mut sample = BlackPad::default();
+        let connected = unsafe { black_local_input(&mut sample) };
+        (connected >= 0).then_some((connected != 0).then_some(sample))
+    }
+
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "entry point for presenter frames")
     )]
-    pub(crate) fn update_pad(&mut self, index: u32, mut pad: Option<BlackPad>) -> bool {
+    pub(crate) fn update_pad(&mut self, index: u32, pad: Option<BlackPad>) -> bool {
+        #[cfg(any(target_os = "android", black_mac_vulkan, test))]
+        if index == 0
+            && let Some(replay) = self.load.as_ref().and_then(|s| s.replay.as_ref())
+        {
+            return self.apply_pad(index, Some(replay.pad));
+        }
+        self.apply_pad(index, pad)
+    }
+
+    fn apply_pad(&mut self, index: u32, mut pad: Option<BlackPad>) -> bool {
         if pad.is_some()
             && self
                 .input
@@ -217,7 +249,7 @@ impl System {
                 .get(index as usize)
                 .is_some_and(|slot| slot.source.is_some())
         {
-            self.update_pad(index, None);
+            self.apply_pad(index, None);
         }
         let Some(slot) = self.input.slots.get_mut(index as usize) else {
             return false;
@@ -249,9 +281,13 @@ impl System {
             slot.speeds = [0; 2];
         }
         let new_connection = slot.raw.is_none();
+        self.input
+            .revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         slot.raw = pad;
         slot.publish(self.input.disabled, new_connection);
         if new_connection || pad.is_none() {
+            self.notify_interface(index as usize, new_connection);
             self.pad_changed(index as usize, new_connection);
             if pad.is_none() {
                 let slot = &mut self.input.slots[index as usize];
@@ -283,12 +319,16 @@ impl System {
         image: &mut Image,
         cpu: &mut Cpu,
         op: Operation,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let (index, b, c) = if op == Operation::CapsEx {
             (cpu.gpr[2] as u32, cpu.gpr[8], cpu.gpr[9])
         } else {
             (cpu.gpr[1] as u32, cpu.gpr[2], cpu.gpr[8])
         };
+        #[cfg(target_os = "android")]
+        if index == 0 && !matches!(op, Operation::Enable | Operation::Set) {
+            self.poll_local_pad();
+        }
         let result = self.input.execute(image, op, index, b, c)?;
         if self.guest_debug
             && matches!(op, Operation::State | Operation::StateEx)
@@ -298,17 +338,7 @@ impl System {
         }
         cpu.gpr[0] = u64::from(result);
         cpu.gpr[4] += 8;
-        if result != 0 {
-            return Ok(false);
-        }
-        let (start, size) = match op {
-            Operation::State | Operation::StateEx => (b, 16),
-            Operation::Caps => (c, 20),
-            Operation::CapsEx => (c, 32),
-            Operation::Battery => (c, 2),
-            _ => return Ok(false),
-        };
-        Ok(image.touches_code(start, size, cpu.watch_end))
+        Ok(())
     }
 }
 
@@ -319,11 +349,32 @@ impl Input {
             .filter(|_| slot.connection() == identity.generation)
     }
 
+    pub(super) fn vibration(&self, index: usize) -> [u16; 2] {
+        self.slots[index].speeds
+    }
+
+    pub(super) fn vibrate(&mut self, index: usize, speeds: [u16; 2]) -> u32 {
+        let slot = &mut self.slots[index];
+        let Some(motor) = slot.motor else {
+            return NOT_SUPPORTED;
+        };
+        if !self.disabled {
+            let status = motor(index as u32, speeds[0], speeds[1]);
+            if status != 0 {
+                return status;
+            }
+        }
+        slot.speeds = speeds;
+        0
+    }
+
     fn enable(&mut self, enabled: bool) {
         let disabled = !enabled;
         if self.disabled == disabled {
             return;
         }
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.disabled = disabled;
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if slot.raw.is_none() {
@@ -399,19 +450,13 @@ impl Input {
                 image.mem[p..p + 2].copy_from_slice(&info);
             }
             Operation::Set => {
-                let Some(motor) = slot.motor else {
+                if slot.motor.is_none() {
                     return Ok(NOT_SUPPORTED);
-                };
+                }
                 let p = image.offset(b, 4)?;
                 let [a, b, c, d] = image.mem[p..p + 4].try_into().unwrap();
                 let speeds = [u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d])];
-                if !self.disabled {
-                    let status = motor(index, speeds[0], speeds[1]);
-                    if status != 0 {
-                        return Ok(status);
-                    }
-                }
-                slot.speeds = speeds;
+                return Ok(self.vibrate(index as usize, speeds));
             }
             Operation::Enable => unreachable!(),
         }
@@ -601,27 +646,24 @@ mod tests {
                 .is_err()
         );
         assert!(sys.input.execute(&mut image, Caps, 0, 0, end - 19).is_err());
-        let mut cpu = Cpu {
-            watch_end: image.exec[0].end,
-            ..Default::default()
-        };
+        let mut cpu = Cpu::default();
         cpu.gpr[4] = valid;
         cpu.gpr[2] = valid;
-        assert_eq!(sys.xinput_call(&mut image, &mut cpu, State), Ok(false));
+        assert_eq!(sys.xinput_call(&mut image, &mut cpu, State), Ok(()));
         assert_eq!(cpu.gpr[4], valid + 8);
         assert_eq!(cpu.gpr[0], 0);
         image.permissions[0] = 4;
         cpu.gpr[2] = image.entry - 16;
-        assert_eq!(sys.xinput_call(&mut image, &mut cpu, State), Ok(false));
+        assert_eq!(sys.xinput_call(&mut image, &mut cpu, State), Ok(()));
         cpu.gpr[2] += 1;
-        assert_eq!(sys.xinput_call(&mut image, &mut cpu, State), Ok(true));
+        assert_eq!(sys.xinput_call(&mut image, &mut cpu, State), Ok(()));
         cpu.gpr[2] = 0;
         cpu.gpr[8] = image.entry;
-        assert_eq!(sys.xinput_call(&mut image, &mut cpu, Caps), Ok(true));
+        assert_eq!(sys.xinput_call(&mut image, &mut cpu, Caps), Ok(()));
         let executable = sys
             .virtual_alloc(&mut image, 0, 4096, 0x3000, 0x40)
             .unwrap();
         cpu.gpr[2] = executable;
-        assert_eq!(sys.xinput_call(&mut image, &mut cpu, State), Ok(true));
+        assert_eq!(sys.xinput_call(&mut image, &mut cpu, State), Ok(()));
     }
 }

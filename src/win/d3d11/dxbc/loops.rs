@@ -37,7 +37,7 @@ impl Builder {
         }
         let lane = flag.2.trailing_zeros();
         let mut limit_register = None;
-        let mut bound = |args: &mut &[u32]| {
+        let mut bound = |args: &mut &[u32]| -> Result<(u32, u32)> {
             if args.first().is_some_and(|op| op & !0xff0 == 0x10000a) {
                 let mut peek = *args;
                 limit_register = Some(loop_source(&mut peek, lane)?);
@@ -47,9 +47,10 @@ impl Builder {
             {
                 return Err("unsupported DXBC loop bound".into());
             }
-            self.source(args, flag.2)
+            let limit = self.operand(args)?;
+            Ok((limit.read(flag.2)?, limit.ceiling.lane(lane)))
         };
-        let (counter, limit) = if test != 34 {
+        let (counter, (limit, highest)) = if test != 34 {
             (loop_source(&mut cmp, lane)?, bound(&mut cmp)?)
         } else {
             let limit = bound(&mut cmp)?;
@@ -175,6 +176,9 @@ impl Builder {
         let ty = self.integer_vector(test != 80);
         let limit = self.op(124, ty, &[limit]);
         let [entry, header, body, next, merge] = std::array::from_fn(|_| self.id());
+        let start = self.temps[counter.0]
+            .ceiling
+            .lane(counter.1.trailing_zeros());
         let patches = self.loop_phis(entry, header, next, changed);
         let value = self.temps[counter.0].read(counter.1)?;
         let value = self.op(124, ty, &[value]);
@@ -209,10 +213,23 @@ impl Builder {
         let result = self.op(124, VECTOR, &[result]);
         self.write(flag, result, 0)?;
         let done = self.op(81, BOOL, &[cmp, lane]);
-        emit(&mut self.body, 246, &[merge, next, 0]);
+        // A few turns over constants become static reads, which can live in constant memory.
+        let control = u32::from(self.unroll && highest <= 8);
+        emit(&mut self.body, 246, &[merge, next, control]);
         emit(&mut self.body, 250, &[done, merge, body]);
         emit(&mut self.body, 248, &[body]);
         let exit = self.temps.clone();
+        // The body only runs while the counter is short of the limit. A signed counter also has
+        // to start at zero or above, and must not wrap on the way there.
+        let last = match test {
+            80 => Some(highest.saturating_sub(1)),
+            _ if start > SIGNED || highest > SIGNED => None,
+            33 => Some(highest.saturating_sub(1)),
+            _ => (highest < SIGNED).then_some(highest),
+        };
+        if let Some(last) = last {
+            self.temps[counter.0].ceiling.set(source_lane, last);
+        }
         let mut label = body;
         let mut branches = Vec::new();
         loop {

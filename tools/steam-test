@@ -5,6 +5,7 @@ Opt in to incremental loop builds with BLACK_TEST_INCREMENTAL=1.
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import argparse
 import fcntl
 import hashlib
 import json
@@ -22,6 +23,8 @@ import termios
 import time
 import tty
 
+import black_bench as bench
+
 ROOT = Path(__file__).resolve().parents[1]
 CTL = os.environ.get("DROIDDECKCTL", str(ROOT.parent / "DroidDeck/tools/droiddeckctl"))
 STEAM = "/root/.local/share/Steam"
@@ -36,6 +39,11 @@ DETAILS = """new Promise(done=>{
 
 CRT = os.environ.get("BLACK_TEST_CRT")
 PROGRAM_DATA = os.environ.get("BLACK_TEST_PROGRAM_DATA")
+# Records one D3D12 frame under this name when `tools/frame12 go` asks for it. docs/frame12.md
+FRAME12 = os.environ.get("BLACK_TEST_FRAME12")
+FRAME12_ROOT = "/root/.cache/black-frame12"
+if FRAME12 is not None and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", FRAME12):
+    sys.exit("invalid BLACK_TEST_FRAME12")
 RUNTIME_DLLS = (
     "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
     "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll",
@@ -52,20 +60,46 @@ PROCESSORS = os.environ.get("BLACK_PROCESSORS")
 if PROCESSORS is not None and (not re.fullmatch(r"[1-9][0-9]?", PROCESSORS) or int(PROCESSORS) > 64):
     sys.exit("invalid BLACK_PROCESSORS")
 DISPLAY_MODE = os.environ.get("BLACK_DISPLAY_MODE")
+display_width, display_height = 1920, 1080
 if DISPLAY_MODE is not None:
     mode = re.fullmatch(r"([1-9][0-9]{2,3})x([1-9][0-9]{2,3})@([1-9][0-9]{1,2})", DISPLAY_MODE)
     if not mode or not (320 <= int(mode[1]) <= 4096 and 200 <= int(mode[2]) <= 4096
                         and 24 <= int(mode[3]) <= 360):
         sys.exit("invalid BLACK_DISPLAY_MODE")
+    display_width, display_height = int(mode[1]), int(mode[2])
+RENDER_SCALE = os.environ.get("BLACK_RENDER_SCALE")
+if RENDER_SCALE is not None:
+    if not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", RENDER_SCALE):
+        sys.exit("invalid BLACK_RENDER_SCALE")
+    scale = float(RENDER_SCALE)
+    if not (319.5 <= display_width * scale < 4096.5 and 199.5 <= display_height * scale < 4096.5):
+        sys.exit("invalid BLACK_RENDER_SCALE for display mode")
+USER_FILES = "/root/.local/share/Steam/steamapps/compatdata/{}/pfx/drive_c/users/steamuser"
 GUEST_DEBUG = os.environ.get("BLACK_GUEST_DEBUG") == "1"
-DISPLAY = os.environ.get("BLACK_TEST_DISPLAY") == "1"
+UPSCALE = os.environ.get("BLACK_UPSCALE")
+if UPSCALE is not None and UPSCALE not in ("bilinear", "fsr1", "fsr1-fused", "surface", "cubic"):
+    sys.exit("invalid BLACK_UPSCALE")
+OUTPUT_SIZE = os.environ.get("BLACK_OUTPUT_SIZE")
+if OUTPUT_SIZE is not None:
+    size = re.fullmatch(r"([1-9][0-9]{0,3})x([1-9][0-9]{0,3})", OUTPUT_SIZE)
+    if not size or max(int(size[1]), int(size[2])) > 4096:
+        sys.exit("invalid BLACK_OUTPUT_SIZE")
+SHARPNESS = os.environ.get("BLACK_SHARPNESS")
+if SHARPNESS is not None and not re.fullmatch(r"(?:0|0?\.[0-9]+|1(?:\.0+)?)", SHARPNESS):
+    sys.exit("invalid BLACK_SHARPNESS")
+DISPLAY = os.environ.get("BLACK_TEST_DISPLAY", "0" if os.environ.get("BLACK_OFFSCREEN") == "1" else "1") == "1"
+LOCAL_GPU = DISPLAY and os.environ.get("BLACK_LOCAL_GPU") != "0"
 ITERATE = (
     os.environ.get("BLACK_TEST_LOOP") == "1"
     and os.environ.get("BLACK_TEST_INCREMENTAL") == "1"
     and os.environ.get("BLACK_PROFILE") != "1"
 )
-if DISPLAY:
-    import lab
+# Seconds for one loop round, and to wait for the next request between rounds.
+LOOP_SECONDS = min(int(os.environ.get("BLACK_TEST_LOOP_SECONDS", "25")), 3600)
+LOOP_WAIT = min(int(os.environ.get("BLACK_TEST_LOOP_WAIT", "90")), 3600)
+STAGE = os.environ.get("BLACK_TEST_STAGE")
+if DISPLAY and STAGE and not re.fullmatch("[0-9a-f]{40}", STAGE):
+    sys.exit("invalid staged core revision")
 
 
 class CdpUnavailable(RuntimeError):
@@ -216,6 +250,8 @@ def build_command():
 
 
 def binary(probe=False):
+    if DISPLAY and STAGE and not probe:
+        return ROOT / ".local/stage" / f"black-android-arm64-{STAGE}"
     target = ROOT / ("target/lab" if DISPLAY else "target")
     profile = "iterate" if ITERATE and not probe else "release"
     return target / "aarch64-linux-android" / profile / "black"
@@ -282,7 +318,7 @@ def program_libraries(root):
         raise ValueError("no DLLs in BLACK_TEST_PROGRAM_DATA")
 
 
-def upload(folder, rerun=False, probe=None, startup=None):
+def upload(folder, rerun=False, probe=None, startup=None, recording=None):
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
         ndk = os.environ.get("ANDROID_NDK_HOME") or os.path.join(
             os.environ["ANDROID_HOME"], "ndk", "27.3.13750724"
@@ -301,7 +337,8 @@ def upload(folder, rerun=False, probe=None, startup=None):
         )
         data = exe.read_bytes()
     with transfer() as (server, port, key):
-        launcher = lab.bootstrap(folder, probe) if probe is not None else ""
+        local = lab.local_launcher(serial) if LOCAL_GPU and probe is not None else None
+        launcher = lab.bootstrap(folder, probe, local) if probe is not None else ""
         cleanup = (
             """    for f in ('offer','peer','offer.tmp','peer.tmp'):
         try: os.unlink(f)
@@ -312,6 +349,9 @@ def upload(folder, rerun=False, probe=None, startup=None):
         )
         runtime = []
         payload = bytearray()
+        if recording is not None:
+            payload.extend(bench.encode(recording))
+            runtime.append(("input.pad", len(payload), hashlib.sha256(payload).hexdigest()))
         if CRT and not rerun and probe is None:
             for name in RUNTIME_DLLS:
                 path = Path(CRT) / name
@@ -328,6 +368,10 @@ def upload(folder, rerun=False, probe=None, startup=None):
             for name, library in program_libraries(PROGRAM_DATA):
                 runtime.append((name, len(library), hashlib.sha256(library).hexdigest()))
                 payload.extend(library)
+        if FRAME12 and not rerun and probe is None:
+            library = (ROOT / "target/frame12/frame12.dll").read_bytes()
+            runtime.append(("frame12.dll", len(library), hashlib.sha256(library).hexdigest()))
+            payload.extend(library)
         if startup is not None:
             launcher = f"with open('start','x') as f: f.write({startup!r})\n"
             if os.environ.get("BLACK_TEST_LOOP") == "1":
@@ -357,7 +401,7 @@ with socket.create_connection(('127.0.0.1',{port}),timeout=20) as s:
             conn.sendall(data)
             if payload:
                 conn.sendall(payload)
-            if probe is not None:
+            if probe is not None and not LOCAL_GPU:
                 lab.attach_probe(serial, conn, stream)
 
 
@@ -366,16 +410,17 @@ def loop_script(work, link):
 exec 3<>request || exit 2
 round=0
 while :; do
-    /system/bin/toybox timeout -k 1 25 {link} 3>&-
+    /system/bin/toybox timeout -k 1 {LOOP_SECONDS} {link} 3>&-
     echo "exit=$?" >"done.$round"
-    IFS= read -r -t 90 -u 3 request && [ "$request" = run ] || break
+    IFS= read -r -t {LOOP_WAIT} -u 3 request && [ "$request" = run ] || break
     ((round+=1))
     exec >run.log 2>&1
 done
 """
 
 
-REPORT_LIMIT = 8 << 20
+DETAILED_REPLAY = bool(os.environ.get("BLACK_TEST_BENCH_SHA256")) and os.environ.get("BLACK_GPU_STATS") == "1"
+REPORT_LIMIT = (128 if DETAILED_REPLAY else 32) << 20
 
 
 def unpack_report(work, result):
@@ -406,7 +451,7 @@ def unpack_report(work, result):
 
 def report(work, trace, round_no=None):
     ready = "done" if round_no is None else f"done.{round_no}"
-    remaining = SECONDS + 5 if round_no is None else 30
+    remaining = SECONDS + 5 if round_no is None else LOOP_SECONDS + 5
     # DroidDeck accepts at most 600 seconds per native command.
     while remaining > 595:
         status = native(f"""import os,time
@@ -445,17 +490,30 @@ def emit(line):
         output[begin:end]=b'[Black] report omitted middle lines'+bytes([10])
 diagnostics=deque(maxlen=25)
 debug=deque(maxlen=12)
+# Reserve space for per-pass and per-thread samples from the measured scene.
+in_play=not {DETAILED_REPLAY}
 for line in open('run.log',errors='replace'):
-    if {GUEST_DEBUG} and line.startswith('guest debug '):
+    if line.startswith('compat bench phase=erebo '): in_play=True
+    if not in_play and line.startswith(('compat gpu_pass ', 'compat frame_time ')): continue
+    if line.startswith(("Black fatal ", "FATAL ", "Error:", "Exception ", "Caused by:", "java.lang.", "android.", "Vulkan adapter:", "Vulkan GPU:", "Vulkan limits:", "Black lab ", "panic", "thread '")):
+        emit(line.strip()[:512])
+    elif {GUEST_DEBUG} and line.startswith('guest debug '):
         debug.append(line.strip()[:256])
     elif {trace} and line.startswith(('Steam registry','module ','lookup ','call ')):
         limit = 256 if line.startswith('call ') and ' slot=' in line else 105
         diagnostics.append(line.split(' from ')[0].strip()[:limit])
-    elif line.startswith(('compat pacing11 ', 'compat pacing12 ', 'compat pso12-v4 ')):
+    elif line.startswith(('compat gpu_time ', 'compat gpu_batch ', 'compat gpu_pass ', 'compat pc12 ', 'compat routepc12 ',
+                          'compat world_site ', 'compat exitsite12 ', 'compat frame_time ', 'compat cpu11 ', 'compat cpu12 ', 'compat cpu_ns11 ', 'compat cpu_ns12 ',
+                          'compat frame11 ', 'compat frame12 ', 'compat exits11 ', 'compat exits12 ',
+                          'compat native_exit11 ', 'compat native_exit12 ', 'compat import_calls11 ',
+                          'compat import_calls12 ', 'compat sleep_calls11 ', 'compat sleep_calls12 ')):
+        emit(line.strip()[:8192])
+    elif line.startswith(('compat pacing11 ', 'compat pacing12 ', 'compat display11 ', 'compat display12 ',
+                          'compat pso12-v4 ', 'compat gpu ', 'Vulkan display sync=', 'Vulkan upscale=')):
         emit(line.strip()[:1600])
     elif line.startswith(('compat pso12-v1 ', 'compat pso12-v2 ', 'compat pso12-v3 ')):
         emit(line.strip()[:512])
-    elif line.startswith(('display ','experimental D3D12 ','profile ','compat ','Steam','guest stack','entry=','elapsed_us=','threads=','phase=','stopped:','returned','CANNOT LINK','dlopen','Aborted','Segmentation')): emit(line.strip()[:1200 if line.startswith('stopped:') else 320])
+    elif line.startswith(('display ','experimental D3D12 ','profile ','parallel_invocations=','parallel_batches=','tier2 ','tier2_thread ','tier2_routes ','tier2_route_bug ','compat ','Steam','guest stack','entry=','elapsed_us=','threads=','phase=','stopped:','returned','CANNOT LINK','dlopen','Aborted','Segmentation')): emit(line.strip()[:1200 if line.startswith('stopped:') else 320])
 for line in debug: emit(line)
 for line in diagnostics: emit(line)
 emit(open(ready).read(64))
@@ -480,7 +538,7 @@ def native_file(work, name, limit, minimum=64):
     import base64
 
     data = bytearray()
-    chunk = 12288
+    chunk = 96 << 10
     while True:
         result = native(f"""import base64,hashlib,os,stat
 os.chdir({work!r})
@@ -669,6 +727,30 @@ def report_diagnostics12(work, compute_mask=None):
         print("DXIL diagnostics unavailable (transfer)", file=sys.stderr)
 
 
+def fetch_perf(work):
+    """Compress the host sampler output on the device and save it locally."""
+    if native(f"""import os,zlib
+os.chdir({work!r})
+try:
+    data=open('black.perf','rb').read()
+except FileNotFoundError:
+    raise SystemExit
+open('black.perf.z','wb').write(zlib.compress(data,6))
+print('ok')""") != "ok":
+        return None
+    result = native_file(work, "black.perf.z", 256 << 20, minimum=8)
+    if not result:
+        return None
+    packed, digest = result
+    import zlib
+    data = zlib.decompress(packed)
+    if not data.startswith(b"black-perf "):
+        raise ValueError("unexpected perf data")
+    folder = ROOT / ".local" / "perf"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return save_blob(folder, data, digest[:16], "perf").relative_to(ROOT)
+
+
 def save_shader(data, digest, suffix):
     folder = ROOT / ".local" / ("shaders11" if suffix == "dxbc" else "shader-pairs")
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -785,7 +867,7 @@ def next_run(deadline):
         if saved:
             tty.setcbreak(fd, termios.TCSANOW)
         print(
-            "[Black] Enter para recompilar y ejecutar, q para salir (90 s)", flush=True
+            f"[Black] Enter para recompilar y ejecutar, q para salir ({LOOP_WAIT} s)", flush=True
         )
         valid = True
         while (remaining := deadline - time.monotonic()) > 0:
@@ -809,10 +891,10 @@ def next_run(deadline):
 def interact(work, trace):
     round_no = 0
     while True:
-        if DISPLAY:
+        if DISPLAY and not LOCAL_GPU:
             lab.launch(serial, native, work, round_no)
         print(report(work, trace, round_no), flush=True)
-        deadline = time.monotonic() + 90
+        deadline = time.monotonic() + LOOP_WAIT
         while next_run(deadline):
             if subprocess.run(build_command()).returncode:
                 print("Build failed", file=sys.stderr)
@@ -834,7 +916,7 @@ except OSError as e:
 else:
     with open(fd,'wb',buffering=0) as f:
         f.write(b'quit\\n')
-    deadline=time.monotonic()+28
+    deadline=time.monotonic()+{LOOP_SECONDS + 3}
     while os.path.isdir(work) and time.monotonic()<deadline: time.sleep(.05)
 try:
     shutil.rmtree(work)
@@ -854,7 +936,58 @@ def device_lock(device):
     return os.fdopen(fd, "r+")
 
 
-def run():
+def require_cloud_off():
+    if client("return d.bCloudEnabledForApp === false || d.bCloudEnabledForAccount === false") is not True:
+        raise RuntimeError("benchmark requires Steam Cloud disabled and confirmed for this app")
+
+
+def prepare_pair(work):
+    # Reuse only Black's authenticated translations, never a guest profile.
+    pair = os.environ.get("BLACK_BENCH_AOT")
+    if pair is None:
+        return None
+    match = re.fullmatch(r"(cold|warm):([0-9a-f]{32})", pair)
+    if not match:
+        raise ValueError("expected cold or warm and a 128-bit cache ID")
+    cache = "/root/.cache/black-aot-" + match[2]
+    warm = match[1] == "warm"
+    native(f"""import os, stat
+cache = {cache!r}
+if {warm}:
+    st = os.lstat(cache)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise RuntimeError('invalid benchmark cache')
+    if not os.path.isfile(cache + '/black/n2.key'):
+        raise RuntimeError('no cold run available')
+else:
+    os.mkdir(cache, 0o700)
+    os.mkdir(cache+'/black', 0o700)
+    os.mkdir(cache+'/black/aot', 0o700)
+    os.mkdir(cache+'/shaders', 0o700)
+    # Create the per-pair key exclusively before either launch. Android may
+    # prohibit the hard link used to publish a key from concurrent guests.
+    with os.fdopen(os.open(cache+'/black/n2.key', os.O_CREAT|os.O_EXCL|os.O_WRONLY, 0o600), 'wb') as f:
+        f.write(os.urandom(32))
+os.mkdir({work!r}+'/home', 0o700)
+os.mkdir({work!r}+'/home/.local', 0o700)
+os.symlink('../../../'+os.path.basename(cache), {work!r}+'/home/.local/share')""")
+    return cache if warm else None
+
+
+def benchmark_script(work):
+    create = "" if os.environ.get("BLACK_BENCH_AOT") else f"mkdir -m 700 {work}/home || {{ echo exit=2 >done; exit 2; }}"
+    return f"""
+{create}
+export HOME="$root{work}/home" USERPROFILE="$root{work}/home"
+export XDG_DATA_HOME="$HOME/data" XDG_CONFIG_HOME="$HOME/config" XDG_CACHE_HOME="$HOME/cache"
+unset WINEPREFIX STEAM_COMPAT_DATA_PATH BLACK_FRAME_DIR BLACK_SHADER_FAILURE_DIR BLACK_PROGRAM_DATA
+export BLACK_BENCH_FILE="$root{work}/input.pad"
+{'export BLACK_SHADER_CACHE="$HOME/.local/share/shaders"' if os.environ.get('BLACK_BENCH_AOT') else ""}
+[ -d {work}/home ] && [ ! -L {work}/home ] && [ -s {work}/input.pad ] || {{ echo exit=2 >done; exit 2; }}
+"""
+
+
+def run(recording=None):
     session = ctl("state")["session"]
     check_session(session, session, False)
     restored = restore_option(session)
@@ -871,6 +1004,12 @@ def run():
         raise RuntimeError(
             "requires an owned, subscribed, installed game with empty launch options"
         )
+    if recording is not None:
+        if (os.environ.get("BLACK_TEST_LOOP") == "1" or os.environ.get("BLACK_GAME_ARGS", "") not in ("", "/MSAA=false")
+                or PROGRAM_DATA or os.environ.get("BLACK_TEST_SHADER_PAIR") == "1"
+                or os.environ.get("BLACK_TEST_SHADER_BATCH") == "1" or os.environ.get("BLACK_TEST_FRAMES") == "1"):
+            raise ValueError("benchmark requires isolated launch without extra data, arguments, loop or exports")
+        require_cloud_off()
     folder_path = PurePosixPath(status[4])
     if (
         not folder_path.is_relative_to(STEAM + "/steamapps/common")
@@ -891,12 +1030,12 @@ def run():
     if not re.fullmatch(r"/root/\.cache/black-[a-z0-9_]+", work):
         raise RuntimeError("invalid staging path")
     opt = f"/bin/bash {work}/start %command%"
-    trace = os.environ.get("BLACK_TEST_TRACE") == "1"
+    trace = os.environ.get("BLACK_TEST_TRACE") == "1" or os.environ.get("BLACK_TEST_RECENT") == "1"
     loop = os.environ.get("BLACK_TEST_LOOP") == "1"
     frames = (not loop and not DISPLAY and os.environ.get("BLACK_OFFSCREEN") == "1"
               and os.environ.get("BLACK_TEST_FRAMES") == "1")
     capture = not loop and os.environ.get("BLACK_TEST_SHADER_PAIR") == "1"
-    batch = not loop and not DISPLAY and os.environ.get("BLACK_TEST_SHADER_BATCH") == "1"
+    batch = not loop and os.environ.get("BLACK_TEST_SHADER_BATCH") == "1"
     link = f'/system/bin/linker64 "$root{work}/black" "$root"{shlex.quote(exe)}'
     script = f"""#!/bin/bash
 set -u
@@ -912,20 +1051,49 @@ fi
 export BLACK_GAME_ROOT="$root"{shlex.quote(str(folder_path))} BLACK_GAME_EXE={shlex.quote(str(filename))}
 export BLACK_GAME_ARGS={shlex.quote(os.environ.get("BLACK_GAME_ARGS", ""))}
 unset LD_PRELOAD LD_LIBRARY_PATH
+unset BLACK_LAB_DIR BLACK_OFFSCREEN
 export BLACK_MAX_BLOCKS={MAX_BLOCKS}
 {f"export BLACK_PROCESSORS={PROCESSORS}" if PROCESSORS else ""}
 {f"export BLACK_DISPLAY_MODE={DISPLAY_MODE}" if DISPLAY_MODE else ""}
+{f"export BLACK_RENDER_SCALE={RENDER_SCALE}" if RENDER_SCALE else ""}
+{f"export BLACK_UPSCALE={UPSCALE}" if UPSCALE else ""}
+{f"export BLACK_OUTPUT_SIZE={OUTPUT_SIZE}" if OUTPUT_SIZE else ""}
+{f"export BLACK_SHARPNESS={SHARPNESS}" if SHARPNESS else ""}
 {"export BLACK_LOAD_STATS=1" if os.environ.get("BLACK_LOAD_STATS") == "1" else ""}
-{"export BLACK_LOAD_THREADS=1" if os.environ.get("BLACK_LOAD_THREADS") == "1" else ""}
+{f"export BLACK_LOAD_THREADS={os.environ['BLACK_LOAD_THREADS']}" if os.environ.get("BLACK_LOAD_THREADS") in ("0", "1") else ""}
+{"export BLACK_TIER2_STATS=1" if os.environ.get("BLACK_TIER2_STATS") == "1" else ""}
+{bench.runtime_options(os.environ)}
 {"export BLACK_LOG=recent" if trace else ""}
 {"export BLACK_GUEST_DEBUG=1" if GUEST_DEBUG else ""}
 {"export BLACK_PROFILE=1" if os.environ.get("BLACK_PROFILE") == "1" else ""}
 {"export BLACK_EXPERIMENTAL_D3D12=1" if os.environ.get("BLACK_EXPERIMENTAL_D3D12") == "1" else ""}
-{"export BLACK_OFFSCREEN=1" if os.environ.get("BLACK_OFFSCREEN") == "1" else ""}
+{"export BLACK_OFFSCREEN=1" if not DISPLAY and os.environ.get("BLACK_OFFSCREEN") == "1" else ""}
 export BLACK_STEAM_ROOT="$root{STEAM}" BLACK_EXPERIMENTAL_AVX=1
 """
     if frames:
         script += f'export BLACK_FRAME_DIR="$root{work}"\n'
+    if os.environ.get("BLACK_DUMP11") == "1":
+        # One D3D11 frame for each file called `go` that appears there.
+        script += f'export BLACK_DUMP11="$root{work}"\n'
+    if os.environ.get("BLACK_TEST_SHADER_CACHE") == "1":
+        # HOME of the guest system is not a path of Android, where Black runs.
+        script += 'export BLACK_SHADER_CACHE="$root/root/.cache/black-shaders"\n'
+    saves = os.environ.get("BLACK_TEST_SAVES")
+    if saves == "shared":
+        # Black and Proton would share these. The test takes a copy of the prefix the first time.
+        pfx, copy = USER_FILES.format(appid), f"/root/.cache/black-saves/{appid}-prefix"
+        script += f"""if [ ! -d {copy} ]; then
+    mkdir -p {copy}.new/drive_c/users && cp -a {pfx} {copy}.new/drive_c/users/ && mv {copy}.new {copy} || {{ echo exit=2 >done; exit 2; }}
+fi
+export BLACK_USER_FILES="$root{copy}/drive_c/users/steamuser" BLACK_SAVE_DIR="$root/root/.cache/black-saves/{appid}-shared"
+unset BLACK_SAVE_SHARED
+"""
+    elif os.environ.get("BLACK_TEST_USER_FILES") == "1":
+        # Black copies the saves of the Proton prefix and never writes them back.
+        script += f'export BLACK_USER_FILES="$root{USER_FILES.format(appid)}"\n'
+    if saves == "1":
+        # A folder of its own, so the saves of the prefix are only read.
+        script += f'export BLACK_SAVE_DIR="$root/root/.cache/black-saves/{appid}" BLACK_SAVE_SHARED=0\n'
     if batch:
         script += "export BLACK_SHADER_BATCH=1\n"
         if os.environ.get("BLACK_TEST_CS_ONLY") == "1":
@@ -935,19 +1103,46 @@ export BLACK_STEAM_ROOT="$root{STEAM}" BLACK_EXPERIMENTAL_AVX=1
         print("diagnostic shader11 and DXIL batches enabled", flush=True)
     if capture or batch:
         script += f'export BLACK_SHADER_FAILURE_DIR="$root{work}"\n'
+    if os.environ.get("BLACK_TEST_SURVEY") == "1":
+        # Name every unsupported call once and go on, instead of stopping at the first one.
+        script += "export BLACK_SURVEY=1\n"
+        print("diagnostic survey enabled", flush=True)
+    if os.environ.get("BLACK_TEST_NO_RESIDENT") == "1":
+        script += "export BLACK_NO_RESIDENT=1\n"
+        print("diagnostic resident descriptor sets disabled", flush=True)
+    if os.environ.get("BLACK_SHADER_DUMP12") == "1":
+        script += f'export BLACK_SHADER_DUMP_DIR="$root{work}/shaders"\n'
+    if os.environ.get("BLACK_IMAGE_DUMP12") == "1":
+        script += f'mkdir -p "$root{work}/images"\nexport BLACK_IMAGE_DUMP_DIR="$root{work}/images"\n'
     if PROGRAM_DATA:
         script += f'export BLACK_PROGRAM_DATA="$root{work}/ProgramData"\n'
     if CRT:
         script += f'export BLACK_CRT_DIR="$root{work}"\n'
-    if DISPLAY:
+    if FRAME12:
+        # The recording outlives the folder of the run.
+        folder = f"{FRAME12_ROOT}/{FRAME12}"
+        script += (f"mkdir -p {folder} && rm -f {folder}/* && cp {work}/frame12.dll {folder}/ || exit 2\n"
+                   f'export BLACK_FRAME12="$root{folder}"\n')
+    if LOCAL_GPU:
+        apk, prefix = lab.local_launcher(serial)
+        script += f"export BLACK_LOCAL_GPU=1 CLASSPATH={shlex.quote(apk)}\n"
+        link = f"{shlex.join(prefix)} {link}"
+    else:
+        script += "export BLACK_LOCAL_GPU=0\n"
+    if DISPLAY and not LOCAL_GPU:
         if os.environ.get("BLACK_LAB_BUFFERED11") == "1":
             script += "export BLACK_LAB_BUFFERED11=1\n"
         if os.environ.get("BLACK_LAB_COOPERATIVE12") == "1":
             script += "export BLACK_LAB_COOPERATIVE12=1\n"
         script += f'export BLACK_LAB_DIR="$root{work}"\n'
+    if recording is not None:
+        script += benchmark_script(work)
     script += loop_script(work, link) if loop else f'/system/bin/toybox timeout -k 1 {SECONDS} {link}' + '\necho "exit=$?" >done\n'
+    consumed_cache = None
     try:
-        upload(work, startup=script)
+        if recording is not None:
+            consumed_cache = prepare_pair(work)
+        upload(work, startup=script, recording=recording)
         check = f"""import os,time
 os.chdir('{work}')
 deadline=time.monotonic()+45
@@ -959,15 +1154,26 @@ while not os.path.isfile('run.log'):
         remember_option(opt)
         try:
             launch_option("", opt, session)
+            if recording is not None:
+                require_cloud_off()
             ctl("launch", str(appid))
             native(check)
         finally:
             restore_option(session)
         if loop:
             return interact(work, trace)
-        if DISPLAY:
+        if DISPLAY and not LOCAL_GPU:
             lab.launch(serial, native, work)
         result = report(work, trace)
+        if LOCAL_GPU and result.endswith("exit=0") and not re.search(r"^entry=", result, re.M):
+            print(result)
+            raise RuntimeError("Android app_process exited before Black reported PE entry")
+        if os.environ.get("BLACK_PERF") == "1":
+            try:
+                path = fetch_perf(work)
+                print(f"perf saved {path}" if path else "perf unavailable (no black.perf)", flush=True)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                print(f"perf unavailable ({type(exc).__name__})", file=sys.stderr)
         if frames and any(f"compat D3D{api} capture frame=" in result for api in (11, 12)):
             try:
                 folder = fetch_frames(work)
@@ -992,6 +1198,12 @@ while not os.path.isfile('run.log'):
                     print(f"tools/check-embedded-shaders --{mode} {path}")
             except (OSError, RuntimeError, ValueError) as exc:
                 print(f"shader replay unavailable ({type(exc).__name__})", file=sys.stderr)
+        if recording is not None and result.endswith("exit=0"):
+            try:
+                print(bench.summary(result, recording))
+            except ValueError:
+                print(result)
+                raise
         print(result)
         if not result.endswith("exit=0"):
             sys.exit(1 if result.endswith("exit=1") else 2)
@@ -1000,6 +1212,8 @@ while not os.path.isfile('run.log'):
             stop_loop(work)
         else:
             native(f"import shutil;shutil.rmtree('{work}')")
+            if consumed_cache:
+                native(f"import shutil;shutil.rmtree({consumed_cache!r})")
 
 
 def probe_display():
@@ -1020,12 +1234,19 @@ def probe_display():
         upload(work, probe=payload)
         output = report(work, False)
         print(output)
-        lab.validate(output)
+        lab.validate(output, LOCAL_GPU)
     finally:
         native(f"import shutil;shutil.rmtree('{work}')")
 
 
 if __name__ == "__main__":
+    # Keep the build directory in sync with binary(), including loop rebuilds.
+    os.environ["BLACK_TEST_DISPLAY"] = "1" if DISPLAY else "0"
+    if DISPLAY:
+        import lab
+        if STAGE:
+            lab.APK = ROOT / ".local/stage" / f"DroidDeck-Black-{STAGE}.apk"
+
     if DISPLAY and len(sys.argv) == 3 and sys.argv[1] == "--verify-display":
         lab.verify(sys.argv[2])
         sys.exit(0)
@@ -1034,9 +1255,38 @@ if __name__ == "__main__":
         with device_lock(serial):
             probe_display()
         sys.exit(0)
-    if len(sys.argv) != 4:
-        sys.exit("usage: tools/steam-test SERIAL APPID RELATIVE_GAME_EXE")
-    serial, appid, filename = sys.argv[1], int(sys.argv[2]), PurePosixPath(sys.argv[3])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("serial")
+    parser.add_argument("appid", type=int)
+    parser.add_argument("filename", type=PurePosixPath)
+    parser.add_argument("--bench", action="store_true", help="play proposed Hades II inputs with Steam Cloud off")
+    parser.add_argument("--recording", type=Path, help="private replay replacing the proposal")
+    args = parser.parse_args()
+    serial, appid, filename = args.serial, args.appid, args.filename
+    recording = None
+    if args.recording and not args.bench:
+        parser.error("--recording requires --bench")
+    if args.bench:
+        if appid != 1145350 or str(filename) != "Ship/Hades2.exe":
+            parser.error("the proposed replay requires Hades II")
+        recording = bench.read(args.recording or bench.PROPOSAL)
+        expected = os.environ.get("BLACK_TEST_BENCH_SHA256")
+        if expected and expected != bench.digest(recording):
+            parser.error("replay changed since preflight")
+        if "BLACK_TEST_SECONDS" not in os.environ:
+            SECONDS = 600
+        if "BLACK_MAX_BLOCKS" not in os.environ:
+            MAX_BLOCKS = "500000000000"
+        if SECONDS * 1000 <= recording[-1].ms:
+            parser.error("timeout must exceed the replay duration")
+        os.environ.update(bench.FLAGS)
+        if not DISPLAY:
+            os.environ["BLACK_OFFSCREEN"] = "1"
+        origin = "local" if args.recording else "proposed"
+        print(f"bench_source={origin} sha256={bench.digest(recording)} scene_unverified=1", flush=True)
+    bench.runtime_options(os.environ)
+    for name in bench.ignored_options(os.environ, __file__):
+        print(f"warning: {name} does not reach the game, see RUNTIME_SWITCHES", file=sys.stderr, flush=True)
     if (
         not 0 < appid < 2**32
         or filename.is_absolute()
@@ -1045,6 +1295,8 @@ if __name__ == "__main__":
     ):
         sys.exit("invalid app or relative game executable")
     with device_lock(serial):
+        if FRAME12:
+            subprocess.run([ROOT / "frame12/build"], check=True)
         if os.environ.get("BLACK_TEST_RECOVER") != "1":
             if DISPLAY:
                 lab.verify(serial)
@@ -1055,4 +1307,4 @@ if __name__ == "__main__":
                     sys.exit("Prebuilt Black binary missing")
             else:
                 subprocess.run(build_command(), check=True)
-        run()
+        run(recording)

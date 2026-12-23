@@ -1,11 +1,11 @@
 use super::*;
 
-impl Stream {
+impl<F: std::ops::Deref<Target = OpenFile>> Stream<F> {
     fn pushed_width(&self) -> u16 {
         self.pushback.last().map_or(0, |&(_, total)| total)
     }
 
-    fn position(&self) -> usize {
+    pub(in crate::win::files) fn position(&self) -> usize {
         self.file
             .pos
             .get()
@@ -17,7 +17,7 @@ impl Stream {
         self.writing = false;
     }
 
-    fn reposition(&mut self, pos: usize) {
+    pub(in crate::win::files) fn reposition(&mut self, pos: usize) {
         self.reset_buffer();
         self.eof = false;
         self.text_end = None;
@@ -84,7 +84,7 @@ impl System {
                 return fail(image, 9, bad);
             };
             id
-        } else if op == "ungetc" {
+        } else if matches!(op, "ungetc" | "ungetwc") {
             b
         } else {
             a
@@ -92,7 +92,8 @@ impl System {
         if id == 0 {
             return fail(image, 22, bad);
         }
-        let Some(s) = self.files.streams.get_mut(&id) else {
+        let local = &mut *self.files;
+        let Some(s) = local.streams.get_mut(&id) else {
             return fail(image, 9, if op == "clearerr_s" { 9 } else { bad });
         };
         match op {
@@ -111,8 +112,24 @@ impl System {
                 Ok(0)
             }
             "_fileno" => Ok(s.fd as u64),
+            "ungetwc" => {
+                let ch = a as u16;
+                let bytes = ch.to_le_bytes();
+                if ch == 0xffff
+                    || (!s.binary && ch > 255)
+                    || s.pushback.len() + 1 + s.binary as usize > CACHE
+                {
+                    return Ok(0xffff);
+                }
+                for &byte in bytes[..1 + s.binary as usize].iter().rev() {
+                    if s.push(byte, source, &local.files, &local.locks) == EOF {
+                        return Ok(0xffff);
+                    }
+                }
+                Ok(ch as u64)
+            }
             "ungetc" if a as i32 == -1 => Ok(EOF),
-            "ungetc" => Ok(s.push(a as u8, source, &self.files.files, &self.files.locks)),
+            "ungetc" => Ok(s.push(a as u8, source, &local.files, &local.locks)),
             "ftell" | "_ftelli64" | "fgetpos" => {
                 let pos = s.position() as u64;
                 if op == "fgetpos" {
@@ -141,7 +158,7 @@ impl System {
                     0 => 0,
                     1 if low => s.file.pos.get(),
                     1 => s.position(),
-                    2 => s.file.data.size(source, &self.files.files),
+                    2 => s.file.data.size(source, &local.files),
                     _ => return fail(image, 22, bad),
                 };
                 let Some(pos) =
@@ -185,7 +202,8 @@ impl System {
         let Some(id) = self.descriptor(image, fd)? else {
             return error(image, 9);
         };
-        let s = self.files.streams.get_mut(&id).unwrap();
+        let local = &mut *self.files;
+        let s = local.streams.get_mut(&id).unwrap();
         match op {
             "_setmode" => {
                 let old = if s.binary { 0x8000 } else { 0x4000 };
@@ -200,12 +218,12 @@ impl System {
             "_eof" => {
                 let pos = s.file.pos.get();
                 Ok(u64::from(
-                    s.text_end == Some(pos) || pos == s.file.data.size(source, &self.files.files),
+                    s.text_end == Some(pos) || pos == s.file.data.size(source, &local.files),
                 ))
             }
             "_filelength" | "_filelengthi64" | "_tell" | "_telli64" => {
                 let n = if op.starts_with("_file") {
-                    s.file.data.size(source, &self.files.files)
+                    s.file.data.size(source, &local.files)
                 } else {
                     s.file.pos.get()
                 };
@@ -230,7 +248,7 @@ impl System {
                 if truncate {
                     file.pos.set(size as usize);
                 }
-                let result = self.files.finish_file(image, handle, truncate);
+                let result = local.finish_file(image, handle, truncate);
                 file.pos.set(saved);
                 if result? != 0 {
                     return Ok(0);

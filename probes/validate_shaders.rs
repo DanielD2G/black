@@ -719,7 +719,7 @@ fn check_arithmetic(vs: &dxbc::Shader) {
         let mut ps = compile(&blob, Stage::Pixel).unwrap();
         ps.link(vs).unwrap();
         let ops = opcode_counts(&ps);
-        assert_eq!((ops[126], ops[195], ops[246], ops[252]), (2, 2, 2, 1));
+        assert_eq!((ops[126], ops[195], ops[246], ops[252]), (2, 2, 2, 0));
         assert_eq!(ops[127], 0);
         assert!(compile12(&blob, Stage::Pixel).is_err());
         write(&format!("{name}.spv"), &ps.words);

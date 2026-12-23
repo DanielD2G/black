@@ -35,14 +35,22 @@ impl dxbc::ComputeShader {
     pub(super) fn dispatch(
         &self,
         raw: *mut c_void,
+        img: &dyn d3d12::Guest,
         program: u32,
-        material: &material::Material,
+        material: &mut material::Material,
         groups: [u32; 3],
-        #[cfg(feature = "lab")] remote: Option<&mut lab::Client>,
+        #[cfg(feature = "lab")] mut remote: Option<&mut lab::Client>,
     ) -> Result<()> {
         validate_dispatch(self.threads, groups)?;
         let mut ids = [0; 64];
-        material.compute_ids(&self.bindings, &mut ids)?;
+        material.compute_ids(
+            raw,
+            img,
+            &self.bindings,
+            &mut ids,
+            #[cfg(feature = "lab")]
+            remote.as_deref_mut(),
+        )?;
         let ids = &ids[..self.bindings.len()];
         #[cfg(feature = "lab")]
         if let Some(client) = remote {

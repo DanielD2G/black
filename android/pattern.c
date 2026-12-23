@@ -51,7 +51,9 @@ static double now(void) {
 
 static int run(uid_t app, int frames, char *report, size_t capacity) {
     int status = 1;
-    int release[BLACK_SLOTS] = {-1, -1, -1};
+    int release[BLACK_SLOTS];
+    for (int i = 0; i < BLACK_SLOTS; ++i)
+        release[i] = -1;
     EGLContext context = EGL_NO_CONTEXT;
     EGLSurface surface = EGL_NO_SURFACE;
     BlackPresenter *p = black_present_open(app);

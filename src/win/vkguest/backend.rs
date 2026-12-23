@@ -21,10 +21,21 @@ fn header(ty: u32) -> Header {
 
 #[repr(C)]
 #[derive(Default)]
+struct ApplicationInfo {
+    header: Header,
+    name: Ptr,
+    version: u32,
+    engine: Ptr,
+    engine_version: u32,
+    api_version: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct InstanceInfo {
     header: Header,
     flags: u32,
-    app: Ptr,
+    app: *const ApplicationInfo,
     layer_count: u32,
     layers: Ptr,
     extension_count: u32,
@@ -125,6 +136,14 @@ struct Barrier {
 #[repr(C, align(8))]
 struct Properties<const N: usize>([u8; N]);
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ExtensionProperties {
+    name: [u8; 256],
+    version: u32,
+}
+
 unsafe extern "C" {
     fn vkCreateInstance(info: &InstanceInfo, alloc: Ptr, instance: &mut Handle) -> i32;
     fn vkDestroyInstance(instance: Handle, alloc: Ptr);
@@ -136,6 +155,13 @@ unsafe extern "C" {
         count: &mut u32,
         families: *mut [u32; 6],
     );
+    #[cfg(target_os = "macos")]
+    fn vkEnumerateDeviceExtensionProperties(
+        physical: Handle,
+        layer: Ptr,
+        count: &mut u32,
+        properties: *mut ExtensionProperties,
+    ) -> i32;
     fn vkCreateDevice(physical: Handle, info: &DeviceInfo, alloc: Ptr, device: &mut Handle) -> i32;
     fn vkGetDeviceQueue(device: Handle, family: u32, index: u32, queue: &mut Handle);
     fn vkDeviceWaitIdle(device: Handle) -> i32;
@@ -196,8 +222,24 @@ impl Drop for Instance {
 
 impl Instance {
     pub fn open() -> Vk<Rc<Self>> {
+        // Android can accept a null pApplicationInfo yet expose no adapters.
+        // Request the Vulkan 1.0 contract advertised by the guest bridge.
+        let app = ApplicationInfo {
+            header: header(0),
+            api_version: API_1_0,
+            ..Default::default()
+        };
+        // The Mac backend links MoltenVK. Its mandatory portability subset
+        // requires properties2 even for a guest restricted to Vulkan 1.0.
+        #[cfg(target_os = "macos")]
+        let extension = c"VK_KHR_get_physical_device_properties2".as_ptr();
         let info = InstanceInfo {
             header: header(1),
+            app: &app,
+            #[cfg(target_os = "macos")]
+            extension_count: 1,
+            #[cfg(target_os = "macos")]
+            extensions: std::ptr::from_ref(&extension).cast(),
             ..Default::default()
         };
         let mut raw = null_mut();
@@ -293,6 +335,44 @@ impl Adapter {
         })
     }
 
+    #[cfg(target_os = "macos")]
+    fn portability_subset(&self) -> Vk<bool> {
+        // VkExtensionProperties holds a 256-byte name and a version word.
+        // Portability devices require this extension. Other ICDs can reject it.
+        let mut count = 0;
+        unsafe {
+            check(vkEnumerateDeviceExtensionProperties(
+                self.raw,
+                null(),
+                &mut count,
+                null_mut(),
+            ))?;
+        }
+        if count == 0 {
+            return Ok(false);
+        }
+        let mut entries = vec![
+            ExtensionProperties {
+                name: [0; 256],
+                version: 0
+            };
+            count as usize
+        ];
+        unsafe {
+            check(vkEnumerateDeviceExtensionProperties(
+                self.raw,
+                null(),
+                &mut count,
+                entries.as_mut_ptr(),
+            ))?;
+        }
+        Ok(entries.iter().take(count as usize).any(|entry| {
+            entry
+                .name
+                .starts_with(c"VK_KHR_portability_subset".to_bytes_with_nul())
+        }))
+    }
+
     pub fn open(&self, priority: f32) -> Vk<Rc<Device>> {
         let queue = QueueInfo {
             header: header(2),
@@ -301,8 +381,14 @@ impl Adapter {
             count: 1,
             priorities: &priority,
         };
+        #[cfg(target_os = "macos")]
+        let extension = c"VK_KHR_portability_subset".as_ptr();
         let info = DeviceInfo {
             header: header(3),
+            #[cfg(target_os = "macos")]
+            extension_count: u32::from(self.portability_subset()?),
+            #[cfg(target_os = "macos")]
+            extensions: std::ptr::from_ref(&extension).cast(),
             queue_count: 1,
             queues: &queue,
             ..Default::default()

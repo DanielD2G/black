@@ -11,7 +11,7 @@ mod mixer;
 mod voice;
 
 use abi::*;
-use callback::Callbacks;
+use callback::{Callbacks, hears};
 use format::Sample;
 use mixer::{Pass, Source};
 use voice::{Change, Kind, Voice};
@@ -24,19 +24,25 @@ const POINTER: u64 = 0x80004003;
 const OOM: u64 = 0x8007000e;
 const MAX_LEVEL: f32 = 16777216.;
 
+pub(super) const LEGACY: &str = "xaudio2_7.dll";
+pub(super) const CLASS: [u8; 16] = super::mf::guid(0x5a508685_a254_4fba_9b82_9a24b00306af);
+
 struct Engine {
     refs: u32,
-    modern: bool,
+    version: u8,
+    initialized: bool,
     master: u64,
     started: bool,
     lost: bool,
     callbacks: Vec<u64>,
+    /// One of the callbacks follows the passes, with or without voices.
+    hears: bool,
     changes: Vec<(u32, u64, Change)>,
 }
 
 #[derive(Default)]
 pub(super) struct State {
-    tables: [u64; 8],
+    tables: [u64; 12],
     engines: BTreeMap<u64, Engine>,
     voices: BTreeMap<u64, Voice>,
     sources: BTreeMap<u64, Source>,
@@ -50,10 +56,23 @@ pub(super) fn exports(dll: &str, op: &str) -> bool {
     matches!(dll, "xaudio2_8.dll" | "xaudio2_9.dll") && (factory(op) || method(op))
 }
 
+impl Engine {
+    fn runs(&self) -> bool {
+        self.started && !self.lost
+    }
+
+    fn follows(&self) -> bool {
+        self.runs() && self.hears && self.master != 0
+    }
+}
+
 impl State {
-    fn ready(&self, id: u64, src: &Source) -> bool {
-        let engine = &self.engines[&self.voices[&id].owner];
-        engine.started && !engine.lost && src.ready()
+    fn busy(&self) -> bool {
+        self.engines.values().any(Engine::follows)
+            || self
+                .sources
+                .iter()
+                .any(|(id, src)| src.live() && self.engines[&self.voices[id].owner].runs())
     }
 
     fn change(&mut self, id: u64, set: u32, change: Change) -> Result<()> {
@@ -101,28 +120,33 @@ impl State {
         };
         let mut written = 0;
         for (&id, engine) in &self.engines {
-            if engine.started && !engine.lost {
+            if engine.runs() {
                 pass.callbacks.engine(id, &engine.callbacks, 0, 0);
+            }
+            if engine.follows() {
+                written = frames;
             }
         }
         for (&id, src) in &mut self.sources {
-            if !src.ready() {
+            if !src.live() {
                 continue;
             }
             let voice = &self.voices[&id];
-            let engine = &self.engines[&voice.owner];
-            if !engine.started || engine.lost {
+            if !self.engines[&voice.owner].runs() {
                 continue;
             }
             let gains = voice.gains(&self.voices);
             written = written.max(src.mix(id, voice, &gains, &mut pass));
         }
         for (&id, engine) in &self.engines {
-            if engine.started && !engine.lost {
+            if engine.runs() {
                 pass.callbacks.engine(id, &engine.callbacks, 1, 0);
             }
         }
         let data = self.scratch[..written].as_flattened_mut();
+        if super::audio::work::recording() {
+            return &data[..written * channels];
+        }
         if channels == 1 {
             for i in 0..written {
                 data[i] = 0.5 * data[2 * i] + 0.5 * data[2 * i + 1];
@@ -152,7 +176,7 @@ impl System {
 
     fn xaudio_wake(&mut self) -> Result<()> {
         let state = &self.xaudio;
-        if !state.active && state.sources.iter().any(|(&id, s)| state.ready(id, s)) {
+        if !state.active && state.busy() {
             let (rate, channels) = state.format.ok_or(DEVICE_LOST)?;
             #[cfg(test)]
             if self.audio.pcm_padding(XAudio).is_none() {
@@ -179,12 +203,7 @@ impl System {
         if padding >= (rate as usize).div_ceil(100) {
             return;
         }
-        if !self
-            .xaudio
-            .sources
-            .iter()
-            .any(|(&id, s)| self.xaudio.ready(id, s))
-        {
+        if !self.xaudio.busy() {
             if padding == 0 {
                 self.audio.close_pcm(XAudio);
                 self.xaudio.active = false;
@@ -268,7 +287,10 @@ impl System {
                 } else if cfg!(test) {
                     (48_000, 2)
                 } else {
-                    pcm::format().ok_or(DEVICE_LOST)?
+                    self.audio
+                        .pcm_device(XAudio)
+                        .map(|(rate, channels, _, _)| (rate, channels))
+                        .ok_or(DEVICE_LOST)?
                 };
                 let count = if c as u32 == 0 {
                     channels
@@ -310,7 +332,8 @@ impl System {
                 if d as u32 & !0x16 != 0 || stack(img, cpu, 8)? != 0 {
                     return Err(UNSUPPORTED);
                 }
-                source = Some(Source::new(sample, channels, max_ratio, callback));
+                let hears = hears(img, callback);
+                source = Some(Source::new(sample, channels, max_ratio, callback, hears));
                 Voice::new(owner, Kind::Source, channels, rate, d as u32)
             }
         };
@@ -332,6 +355,50 @@ impl System {
             .unwrap_or_else(|hr| hr)
     }
 
+    pub(super) fn xaudio_legacy_live(&self) -> bool {
+        self.xaudio.engines.values().any(|e| e.version == 7)
+    }
+
+    pub(super) fn xaudio_legacy_instance(
+        &mut self,
+        img: &mut Image,
+        context: u32,
+        iid: u64,
+        out: u64,
+    ) -> u64 {
+        if context & 1 == 0 {
+            return 0x80040154;
+        }
+        identity(img, iid, 7)
+            .and_then(|()| self.xaudio_engine(img, LEGACY, out))
+            .unwrap_or_else(|hr| hr)
+    }
+
+    fn xaudio_engine(&mut self, img: &mut Image, dll: &str, id: u64) -> Result<u64> {
+        if self.xaudio.engines.len() >= 32 {
+            return Err(OOM);
+        }
+        let ptr = self.xaudio_object(img, dll, None, id)?;
+        self.xaudio.engines.insert(
+            ptr,
+            Engine {
+                refs: 1,
+                version: match dll {
+                    LEGACY => 7,
+                    "xaudio2_9.dll" => 9,
+                    _ => 8,
+                },
+                initialized: dll != LEGACY,
+                master: 0,
+                started: dll != LEGACY,
+                lost: false,
+                callbacks: Vec::new(),
+                hears: false,
+                changes: Vec::new(),
+            },
+        );
+        Ok(0)
+    }
     fn xaudio_dispatch(&mut self, dll: &str, op: &str, cpu: &Cpu, img: &mut Image) -> Result<u64> {
         let [id, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         if factory(op) {
@@ -339,30 +406,14 @@ impl System {
             if b as u32 & !1 != 0 {
                 return Err(INVALID);
             }
-            if self.xaudio.engines.len() >= 32 {
-                return Err(OOM);
-            }
-            let ptr = self.xaudio_object(img, dll, None, id)?;
-            self.xaudio.engines.insert(
-                ptr,
-                Engine {
-                    refs: 1,
-                    modern: dll == "xaudio2_9.dll",
-                    master: 0,
-                    started: true,
-                    lost: false,
-                    callbacks: Vec::new(),
-                    changes: Vec::new(),
-                },
-            );
-            return Ok(0);
+            return self.xaudio_engine(img, dll, id);
         }
         let op = op.strip_prefix("XA::").ok_or(UNSUPPORTED)?;
         if let Some(engine) = self.xaudio.engines.get_mut(&id) {
             match op {
                 "QueryInterface" => {
                     img.put64(c, 0).map_err(|_| POINTER)?;
-                    identity(img, b, engine.modern)?;
+                    identity(img, b, engine.version)?;
                     img.put64(c, id).map_err(|_| POINTER)?;
                     engine.refs = engine.refs.saturating_add(1);
                 }
@@ -371,6 +422,27 @@ impl System {
                     return Ok(engine.refs.into());
                 }
                 "Release" => return Ok(self.xaudio_release(id)),
+                "GetDeviceCount" if engine.version == 7 => words(
+                    img,
+                    b,
+                    &[u32::from(self.audio.pcm_device(XAudio).is_some())],
+                )?,
+                "GetDeviceDetails" if engine.version == 7 => {
+                    if b as u32 != 0 {
+                        return Err(INVALID);
+                    }
+                    self.audio
+                        .device_details(output(img, c, 1068)?)
+                        .ok_or(INVALID)?;
+                }
+                "Initialize" if engine.version == 7 => {
+                    if engine.initialized || b as u32 & !1 != 0 {
+                        return Err(INVALID);
+                    }
+                    engine.initialized = true;
+                    engine.started = true;
+                }
+                _ if !engine.initialized => return Err(INVALID),
                 "RegisterForCallbacks" => {
                     read(img, img.read64(b).map_err(|_| POINTER)?, 24)?;
                     if engine.callbacks.contains(&b) {
@@ -380,13 +452,17 @@ impl System {
                         return Err(OOM);
                     }
                     engine.callbacks.push(b);
+                    engine.hears = engine.callbacks.iter().any(|&r| hears(img, r));
+                    self.xaudio_wake()?;
                 }
                 "UnregisterForCallbacks" => {
                     engine.callbacks.retain(|&r| r != b);
+                    engine.hears = engine.callbacks.iter().any(|&r| hears(img, r));
                     self.xaudio.callbacks.cancel(id, Some(b));
                 }
                 "CreateSourceVoice" | "CreateSubmixVoice" | "CreateMasteringVoice" => {
-                    self.xaudio_create_voice(dll, op, cpu, img)?
+                    self.xaudio_create_voice(dll, op, cpu, img)?;
+                    self.xaudio_wake()?;
                 }
                 "StartEngine" => {
                     if engine.lost {
@@ -434,6 +510,9 @@ impl System {
                 if !self.xaudio.voices.values().any(|v| v.dest == id) {
                     self.xaudio_destroy(id);
                 }
+            }
+            "GetVoiceDetails" if dll == LEGACY => {
+                words(img, b, &[v.flags, v.channels as u32, v.rate])?
             }
             "GetVoiceDetails" => words(img, b, &[v.flags, 0, v.channels as u32, v.rate])?,
             "GetChannelMask" if v.kind == Kind::Master => {
@@ -519,7 +598,9 @@ impl System {
                             return Err(DEVICE_LOST);
                         }
                         src.submit(img, b)?;
-                        if src.started {
+                        let started = src.started;
+                        self.xaudio.callbacks.submitted(id);
+                        if started {
                             self.xaudio_wake()?;
                         }
                     }
@@ -530,12 +611,12 @@ impl System {
                         let s = self
                             .xaudio
                             .callbacks
-                            .snapshot(id)
+                            .snapshot(id, img.tid)
                             .unwrap_or_else(|| src.snapshot());
                         let data = output(img, b, 20)?;
                         data[..8].copy_from_slice(&s.context.to_le_bytes());
                         data[8..12].copy_from_slice(&s.queued.to_le_bytes());
-                        if c & 0x100 == 0 {
+                        if dll == LEGACY || c & 0x100 == 0 {
                             data[12..].copy_from_slice(&s.played.to_le_bytes());
                         }
                     }

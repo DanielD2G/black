@@ -116,13 +116,7 @@ impl Memory {
             return Err("D3D12 buffer SRV binding mismatch".into());
         }
         let (region, offset, bytes) = self.srv_region(handle, &view)?;
-        if region.serial != serial
-            || self.blocks[&region.block].desc.props[0] != DEFAULT
-            || region.state & !GENERIC_READ != 0
-            || region.state != 0
-                && region.state & NON_PIXEL_SHADER_RESOURCE == 0
-                && !region.promoted
-        {
+        if region.serial != serial || self.blocks[&region.block].desc.props[0] != DEFAULT {
             return Err("stale D3D12 buffer SRV or incompatible heap or state".into());
         }
         self.storage_range(

@@ -208,18 +208,28 @@ const CP437: [u16; 128] = [
     0x3b4, 0x221e, 0x3c6, 0x3b5, 0x2229, 0x2261, 0xb1, 0x2265, 0x2264, 0x2320, 0x2321, 0xf7,
     0x2248, 0xb0, 0x2219, 0xb7, 0x221a, 0x207f, 0xb2, 0x25a0, 0xa0,
 ];
+pub(in crate::win) fn cp437_decode(b: u8) -> u16 {
+    if b < 128 {
+        b.into()
+    } else {
+        CP437[b as usize - 128]
+    }
+}
+
+pub(in crate::win) fn cp437_encode(c: u16) -> Option<u8> {
+    if c < 128 {
+        return Some(c as u8);
+    }
+    let at = CP437.iter().position(|&v| v == c)?;
+    Some(at as u8 + 128)
+}
+
 fn convert_text(input: &[u8], from: u32, to: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut encode = |c: u16| match to {
         UNICODE => bytes.extend_from_slice(&c.to_le_bytes()),
         TEXT => bytes.push(cp1252_encode(c).unwrap_or(b'?')),
-        _ if c < 128 => bytes.push(c as u8),
-        _ => bytes.push(
-            CP437
-                .iter()
-                .position(|&v| v == c)
-                .map_or(b'?', |i| i as u8 + 128),
-        ),
+        _ => bytes.push(cp437_encode(c).unwrap_or(b'?')),
     };
     if from == UNICODE {
         for c in input
@@ -233,8 +243,8 @@ fn convert_text(input: &[u8], from: u32, to: u32) -> Vec<u8> {
         }
     } else {
         for &b in input.iter().take_while(|&&b| b != 0) {
-            encode(if from == OEM && b >= 128 {
-                CP437[(b - 128) as usize]
+            encode(if from == OEM {
+                cp437_decode(b)
             } else {
                 cp1252_decode(b)
             });
@@ -461,10 +471,8 @@ mod tests {
     fn registration_bounds_and_dll_scope() {
         let mut img = crate::tests::vm(&[0xc3]).image;
         let mut sys = System::new(&img);
-        let mut cpu = Cpu::default();
-        cpu.gpr[4] = img.stack;
         for alias in ["kernel32.dll!OpenClipboard", "user32.dll!OpenClipboardA"] {
-            assert!(sys.call(alias, &mut cpu, &mut img, false, &[]).is_err());
+            assert!(!System::builtin_import(alias));
         }
         let p = sys.alloc(&mut img, 514).unwrap();
         let at = img.writable(p, 514).unwrap();

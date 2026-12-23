@@ -55,7 +55,7 @@ fn kernel(m: M, bits: u32, mode: Mode) -> Vec<u32> {
     let mut e = Emit::default();
     e.get(9, 14);
     e.put(FLAGS, 9);
-    e.instruction(&i, &code).unwrap();
+    e.locked_alu(&i, bits as usize / 8, false).unwrap();
 
     let size = (bits / 8).trailing_zeros() << 30;
     let exclusive = [
@@ -92,7 +92,7 @@ fn kernel(m: M, bits: u32, mode: Mode) -> Vec<u32> {
     }
     e.words.splice(after..after, capture.words);
 
-    e.emit(0xd1000694); // SUB x20, x20, #1
+    e.account();
     e.loop_back(0);
     if mode == Mode::CountRetries {
         // Redirect only the failed-store edge. ADD and B preserve the incoming C.
@@ -284,5 +284,69 @@ fn contended_exclusive_store_retries() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn four_lanes_exchange_pairs_without_torn_reads_or_lost_updates() {
+    #[repr(align(16))]
+    struct Pair([AtomicU64; 2]);
+
+    for wide in [false, true] {
+        let shared = Pair([AtomicU64::new(0), AtomicU64::new(!0)]);
+        let start = Barrier::new(4);
+        let lane = || {
+            // Each host owns its CPU, mappings and table. Only the aligned
+            // operand is shared, always at the same width until all four join.
+            let bytes = [0xf0, if wide { 0x49 } else { 0x41 }, 0x0f, 0xc7, 0x0f];
+            let mut v = crate::tests::vm(&bytes);
+            let mut table = Dispatch::new();
+            let ip = v.image.entry;
+            let (_, block) = crate::arm::translate(
+                ip,
+                &bytes,
+                false,
+                &mut v.pages,
+                &mut table,
+                &Default::default(),
+            )
+            .unwrap()
+            .next()
+            .unwrap();
+            v.cpu.concurrent = 1;
+            v.cpu.gpr[15] = (shared.0[0].as_ptr() as u64).wrapping_sub(v.image.jit_base() as u64);
+            let mut expected = 0;
+            start.wait();
+            for _ in 0..1024 {
+                loop {
+                    let next = expected + 1;
+                    v.cpu.gpr[0] = expected;
+                    v.cpu.gpr[2] = if wide { !expected } else { 0 };
+                    v.cpu.gpr[3] = next;
+                    v.cpu.gpr[1] = if wide { !next } else { 0 };
+                    v.cpu.remaining = 1;
+                    let pc = block.code.run(&mut v.cpu, &mut v.image, &table);
+                    assert_eq!((pc, v.cpu.trap), (ip + 5, 0));
+                    let old = v.cpu.gpr[0];
+                    assert_eq!(v.cpu.gpr[2], if wide { !old } else { 0 });
+                    assert_eq!(v.cpu.flags() & 64 != 0, old == expected);
+                    if old == expected {
+                        expected = next;
+                        break;
+                    }
+                    expected = old;
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(lane);
+            }
+        });
+        assert_eq!(shared.0[0].load(Ordering::Relaxed), 4096);
+        assert_eq!(
+            shared.0[1].load(Ordering::Relaxed),
+            if wide { !4096 } else { !0 }
+        );
     }
 }

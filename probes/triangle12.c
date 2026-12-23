@@ -1,3 +1,11 @@
+#if defined(BLACK_INVALID_INDEX) || defined(BLACK_IA_OOB)
+// Direct3D 12 reads zero past the end of a vertex view, so the last index of a
+// second triangle collapses it. The vertex that follows the view would show it.
+#define BLACK_HIDDEN_VERTEX
+enum { COUNT = 6 };
+#else
+enum { COUNT = 3 };
+#endif
 #include "pipeline12.h"
 #ifdef BLACK_REMOTE_BLIT
 #include <dxgi1_4.h>
@@ -68,7 +76,12 @@ static const D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {.Type = D3D12_DESCRIPTOR_HE
 
 static const D3D12_RECT scissors[] = {{0, 0, 51, HEIGHT}, {51, 0, 80, HEIGHT}, {80, 0, WIDTH, HEIGHT}};
 static const D3D12_VIEWPORT viewport = {0, 0, WIDTH, HEIGHT, 0, 1};
+#ifdef BLACK_OOB
+// No instance has this color, so a missing draw does not look like a black one.
+static const float black[4] = {1, 0, 0, 1};
+#else
 static const float black[4] = {0, 0, 0, 1};
+#endif
 
 #ifdef BLACK_INDIRECT_DRAW
 #ifdef BLACK_INDIRECT_INDEXED
@@ -338,13 +351,20 @@ uint64_t entry(void) {
                                        .PlacedFootprint = layout};
 
     enum { START = 32 };
+#ifdef BLACK_LARGE_VIEW
+    buffer.Width = 48ull << 20;
+#else
     buffer.Width = 1024;
+#endif
     if (FAILED(ID3D12Device_CreateCommittedResource(device, &writer, D3D12_HEAP_FLAG_NONE, &buffer,
                                                     D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
                                                     &IID_ID3D12Resource, (void **)&upload)))
         return 15;
     D3D12_GPU_VIRTUAL_ADDRESS address = ID3D12Resource_GetGPUVirtualAddress(upload) + START;
     D3D12_VERTEX_BUFFER_VIEW vb = {address, sizeof(geometry.vertex), sizeof(geometry.vertex[0])};
+#ifdef BLACK_LARGE_VIEW
+    vb.SizeInBytes = (UINT)buffer.Width - START;
+#endif
     D3D12_INDEX_BUFFER_VIEW ib = {address + offsetof(Geometry, index), sizeof(geometry.index),
                                   sizeof(geometry.index[0]) == 2 ? DXGI_FORMAT_R16_UINT
                                                                  : DXGI_FORMAT_R32_UINT};
@@ -426,14 +446,14 @@ uint64_t entry(void) {
         const UINT count = frame ? 1 : (BLACK_STEP ? BLACK_STEP + 1 : 3);
         ID3D12GraphicsCommandList_DrawIndexedInstanced(list, 3, count, 1, -1, frame ? 2 : 1);
 #else
-        ID3D12GraphicsCommandList_DrawIndexedInstanced(list, 3, 1, 1, -1, 0);
+        ID3D12GraphicsCommandList_DrawIndexedInstanced(list, COUNT, 1, 1, -1, 0);
 #endif
         ID3D12GraphicsCommandList_SetPipelineState(list, scaled);
         ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &scissors[2]);
 #ifdef BLACK_REMOTE_BLIT
-        ID3D12GraphicsCommandList_DrawIndexedInstanced(list, 3, 1, 1, -1, 0);
+        ID3D12GraphicsCommandList_DrawIndexedInstanced(list, COUNT, 1, 1, -1, 0);
 #else
-        ID3D12GraphicsCommandList_DrawIndexedInstanced(list, 3, 2, 1, -1, 4);
+        ID3D12GraphicsCommandList_DrawIndexedInstanced(list, COUNT, 2, 1, -1, 4);
 #endif
         transition(list, target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
         ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &src, NULL);
@@ -474,9 +494,7 @@ uint64_t entry(void) {
                 __builtin_memcpy(color, bits, sizeof(bits));
             }
 #endif
-#if defined(BLACK_INVALID_INDEX) || defined(BLACK_IA_OOB)
-            data->index[3] = 5;
-#elif defined(BLACK_IA_NEGATIVE)
+#ifdef BLACK_IA_NEGATIVE
             data->index[1] = 0;
 #endif
             const D3D12_RANGE written = {START, START + sizeof(geometry)};
@@ -516,10 +534,17 @@ uint64_t entry(void) {
                 int right = 3 * (2 * x - 31) - bottom / 2;
                 int left = 576 - right - bottom;
                 const BYTE *p = row + 4 * x;
+#ifdef BLACK_OOB
+                // The four components of the format read zero, alpha included.
+                int inside = x >= scissors[1].left && x < scissors[1].right && left >= 0 && right >= 0 && bottom >= 0;
+                if (p[3] != (inside ? 0 : 255))
+                    return 22;
+#else
                 if (p[3] != 255)
                     return 22;
+#endif
                 if (left < 0 || right < 0 || bottom < 0) {
-                    if (p[0] || p[1] || p[2])
+                    if (p[0] != 255 * (int)black[0] || p[1] || p[2])
                         return 23;
                 } else {
                     int r = frame ? bottom : left;
@@ -553,6 +578,14 @@ uint64_t entry(void) {
 #endif
 #ifdef BLACK_INSTANCES
                     if (middle) {
+#ifdef BLACK_OOB
+                        // The view has two elements and the last instance reads a later
+                        // one. It keeps its place and the blue of its SV_InstanceID.
+                        if (p[0] || p[1] || p[2] != (frame ? 0 : 255))
+                            return 26;
+                        ++verified;
+                        continue;
+#endif
                         int red = !frame && BLACK_STEP == 0;
                         if (p[0] != (red ? 255 : 0) || p[1] != (red ? 0 : 255) || p[2] != (frame ? 0 : 255))
                             return 26;

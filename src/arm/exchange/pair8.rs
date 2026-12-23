@@ -1,27 +1,20 @@
 use super::*;
 
 impl Emit {
-    pub(in crate::arm) fn exchange8(&mut self, i: &Instruction) -> Result<()> {
+    pub(in crate::arm) fn exchange8(&mut self, i: &Instruction, use_lse: bool) -> Result<()> {
         self.address(i, true)?;
-        self.memory_guard::<false, true, false>(8, true, 1, false, None);
-        self.atomic_update(
-            8,
-            |e| {
-                e.emit(0xa9402806); // LDP x6, x10, [x0] (RAX, RCX)
-                e.emit(0xa9411c0b); // LDP x11, x7, [x0, #16] (RDX, RBX)
-                e.emit(0xb3607d66); // BFI x6, x11, #32, #32
-                e.emit(0xb3607d47); // BFI x7, x10, #32, #32
-            },
-            |e| {
-                e.rr(0xeb000000, 31, A, B);
-                e.emit(0x9a8500e8); // CSEL x8, x7, x5, EQ
-                8
-            },
-        );
-        self.get(10, FLAGS);
-        self.emit(0x1a9f17e9); // CSET w9, EQ
-        self.emit(0xb362012a); // BFI x10, x9, #30, #1
-        self.put(FLAGS, 10);
+        self.pointer();
+        self.emit(0xa9402806); // LDP x6, x10, [x0] (RAX, RCX)
+        self.emit(0xa9411c0b); // LDP x11, x7, [x0, #16] (RDX, RBX)
+        self.emit(0xb3607d66); // BFI x6, x11, #32, #32
+        self.emit(0xb3607d47); // BFI x7, x10, #32, #32
+        self.atomic_update(M::Cmpxchg8b, 8, use_lse, |e| {
+            e.rr(0xeb000000, 31, A, B);
+            e.emit(0x9a8500e8); // CSEL x8, x7, x5, EQ
+            8
+        });
+        self.rr(0xeb000000, 31, A, B);
+        self.pair_zero_flag();
         // Only a mismatch writes EDX:EAX and thus clears their upper halves.
         let equal = self.words.len();
         self.emit(0);
@@ -30,6 +23,7 @@ impl Emit {
         self.put(0, A);
         self.put(2, B);
         self.words[equal] = 0x54000000 | (((self.words.len() - equal) as u32) << 5);
+        self.saved_zero = Some(self.words.len());
         Ok(())
     }
 }
@@ -105,7 +99,7 @@ mod tests {
 
     #[test]
     fn both_match_and_mismatch_require_write_access_to_the_entire_operand() {
-        for (offset, page) in [(0x100, 0), (0x1ffd, 2)] {
+        for (offset, page) in [(0x20100, 32), (0x2fffd, 48)] {
             for old in [EXPECTED, DESIRED] {
                 let mut code = LOAD_ARGS.to_vec();
                 code.extend([0xf0, 0x41, 0x0f, 0xc7, 0x0f, 0xc3]);
@@ -113,7 +107,8 @@ mod tests {
                 let p = v.image.base + offset;
                 v.image.mem[offset as usize..offset as usize + 8]
                     .copy_from_slice(&old.to_le_bytes());
-                v.image.permissions[page] = 2;
+                let start = v.image.base + page * 4096;
+                v.image.protect_pages(start, start + 65536, 2);
                 v.image.readonly_end = v.image.gs + 4096;
                 v.cpu.gpr[..4].copy_from_slice(&INPUT);
                 v.cpu.gpr[6..8].copy_from_slice(&INPUT[1..3]);
@@ -148,7 +143,7 @@ mod tests {
             v.image.put64(p, old).unwrap();
 
             let mut e = Emit::default();
-            e.instruction(&i, &code).unwrap();
+            e.exchange8(&i, false).unwrap();
             let load = e.words.iter().position(|&word| word == 0xc85ffda5).unwrap();
             // CLREX then use zero or EDX:EAX instead of the first LDAXR.
             e.words.splice(load..load, [0xd5033f5f, stale, 0x14000002]);
@@ -183,7 +178,9 @@ mod tests {
         let expected = initial + u64::from(n);
         for offset in [0, 7, 63] {
             let mut v = vm(&code);
-            let p = v.image.gs + 0x500 + offset;
+            // Keep the small mixed-page correctness case. For timing, separate
+            // the operand from the code watch on hosts with 16 KiB pages.
+            let p = v.image.gs + if measure { 0x10500 } else { 0x500 } + offset;
             v.cpu.gpr[15] = p;
             v.limit = 100_000_000;
             let mut times = Vec::new();
@@ -203,6 +200,41 @@ mod tests {
                     times[4]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn repeated_locked_increment_crosses_the_low_qword() {
+        let measure = std::env::var_os("BLACK_MEASURE_LOCKED").is_some();
+        let n: u32 = if measure { 500_000 } else { 64 };
+        let mut code = vec![0x31, 0xc0, 0x41, 0xb8];
+        code.extend(n.to_le_bytes());
+        // Retry RCX:RBX = RDX:RAX + 1 until CMPXCHG16B succeeds.
+        code.extend([
+            0x48, 0x89, 0xc3, 0x48, 0x89, 0xd1, 0x48, 0x83, 0xc3, 1, 0x48, 0x83, 0xd1, 0, 0xf0,
+            0x49, 0x0f, 0xc7, 0x0f, 0x75, 0xeb, 0x41, 0xff, 0xc8, 0x75, 0xe6, 0xc3,
+        ]);
+        let initial = 0x1234_5678_9abc_def0_ffff_ffff_ffff_fffeu128;
+        let expected = initial + u128::from(n);
+        let mut v = vm(&code);
+        let p = v.image.gs + if measure { 0x10500 } else { 0x500 };
+        v.cpu.gpr[15] = p;
+        v.limit = 100_000_000;
+        let mut times = Vec::new();
+        for _ in 0..if measure { 8 } else { 1 } {
+            v.image.put64(p, initial as u64).unwrap();
+            v.image.put64(p + 8, (initial >> 64) as u64).unwrap();
+            let start = std::time::Instant::now();
+            v.run().unwrap();
+            times.push(start.elapsed().as_nanos());
+            assert_eq!(v.image.read64(p), Ok(expected as u64));
+            assert_eq!(v.image.read64(p + 8), Ok((expected >> 64) as u64));
+            assert_eq!(v.cpu.gpr[0], (expected - 1) as u64);
+            assert_eq!(v.cpu.gpr[2], ((expected - 1) >> 64) as u64);
+        }
+        if measure {
+            times[1..].sort_unstable();
+            println!("LOCK CMPXCHG16B increments={n} warm_median_ns={}", times[4]);
         }
     }
 }

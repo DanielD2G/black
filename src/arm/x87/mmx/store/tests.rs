@@ -68,23 +68,19 @@ fn masked_bytes_use_only_the_sign_bit_and_leave_the_address_intact() {
 fn sparse_views_check_only_active_lanes_before_any_store() {
     for protections in [[4, 2], [1, 4], [4, 4]] {
         let mut v = vm(&[0x0f, 0xf7, 0xc1, 0xc3]);
-        let page = 0x6f40_0010_0000;
-        let p = v.image.mem.len();
-        v.image.mem.resize(p + 8192, 0x33);
-        for (j, protection) in protections.into_iter().enumerate() {
-            v.image.windows.push(crate::pe::Window {
-                start: page + j as u64 * 4096,
-                size: 4096,
-                offset: p + (1 - j) * 4096,
-                protection,
-            });
-        }
+        let page = crate::arm::TEST_PAGE;
+        let p = v.image.mem.offset(page);
+        v.image.protect_pages(page, page + 8192, 4);
         v.cpu.gpr[7] = page + 4092;
         v.cpu.x87.stack[0] = pack(DATA, 5);
         for active in [0, 0x09, 0x90, 0x81, 0xff] {
             v.cpu.trap = 0;
             v.cpu.fault = 0;
             v.image.mem[p..p + 8192].fill(0x33);
+            for (j, prot) in protections.into_iter().enumerate() {
+                let start = page + j as u64 * 4096;
+                v.image.protect_pages(start, start + 4096, prot);
+            }
             v.cpu.x87.stack[1] = pack(mask(active), 9);
             v.cpu.x87.status = TOP | C2;
             v.cpu.x87.used = 1;
@@ -98,8 +94,9 @@ fn sparse_views_check_only_active_lanes_before_any_store() {
                 assert_eq!(v.run(), Ok(0), "{protections:?} mask={active:x}");
                 assert_eq!(v.cpu.x87.used, 255);
             }
+            v.image.protect_pages(page, page + 8192, 4);
             for (j, byte) in DATA.to_le_bytes().into_iter().enumerate() {
-                let offset = p + (8192 - 4 + j) % 8192;
+                let offset = p + 4092 + j;
                 let write = fault.is_none() && active & (1 << j) != 0;
                 assert_eq!(v.image.mem[offset], if write { byte } else { 0x33 });
             }

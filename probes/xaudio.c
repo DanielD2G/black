@@ -20,7 +20,8 @@ static const uintptr_t tag = UINT64_C(0xcafe123456789000);
 
 static void WINAPI pass_start(IXAudio2VoiceCallback *self, UINT32 needed) {
     (void)self;
-    if (needed) failed = 1;
+    // A voice that has played everything keeps asking for more.
+    if (needed && !streams) failed = 1;
 }
 static void WINAPI pass_end(IXAudio2VoiceCallback *self) { (void)self; }
 static void WINAPI stream_end(IXAudio2VoiceCallback *self) { (void)self; ++streams; }
@@ -50,6 +51,37 @@ static IXAudio2VoiceCallbackVtbl calls = {
     pass_start, pass_end, stream_end, buffer_start, buffer_end, loop_end, voice_error
 };
 static IXAudio2VoiceCallback callback = {&calls};
+
+#ifdef BLACK_XAUDIO_RENDER
+// A voice that starts empty and only gets data when it asks for it.
+static IXAudio2SourceVoice *puller;
+static volatile unsigned passes, asked, given;
+static DWORD starter;
+static CRITICAL_SECTION lock;
+static CONDITION_VARIABLE turn;
+static short silence[4096];
+static void WINAPI pull_start(IXAudio2VoiceCallback *self, UINT32 needed) {
+    (void)self;
+    // Not on the thread that owns the voice: it may hold what this one needs.
+    if (GetCurrentThreadId() == starter) { failed = 8; return; }
+    EnterCriticalSection(&lock);
+    ++passes;
+    SleepConditionVariableCS(&turn, &lock, 1);
+    LeaveCriticalSection(&lock);
+    if (!needed) return;
+    ++asked;
+    if (needed > sizeof(silence)) { failed = 6; return; }
+    XAUDIO2_BUFFER buf = {.AudioBytes = needed, .pAudioData = (BYTE *)silence};
+    if (IXAudio2SourceVoice_SubmitSourceBuffer(puller, &buf, NULL)) failed = 7;
+}
+static void WINAPI pull_nothing(IXAudio2VoiceCallback *self) { (void)self; }
+static void WINAPI pull_start_buffer(IXAudio2VoiceCallback *self, void *context) { (void)self; (void)context; }
+static void WINAPI pull_end(IXAudio2VoiceCallback *self, void *context) { (void)self; (void)context; ++given; }
+static IXAudio2VoiceCallbackVtbl pulls = {
+    pull_start, pull_nothing, pull_nothing, pull_start_buffer, pull_end, pull_start_buffer, voice_error
+};
+static IXAudio2VoiceCallback pull = {&pulls};
+#endif
 
 uint64_t entry(void) {
     IXAudio2 *engine;
@@ -118,9 +150,29 @@ uint64_t entry(void) {
     ULONGLONG deadline = GetTickCount64() + 2000;
     while (!streams) CHECK(GetTickCount64() < deadline);
     CHECK(starts == 2 && loops == 1 && streams == 1);
+    starter = GetCurrentThreadId();
+    InitializeCriticalSection(&lock);
+    InitializeConditionVariable(&turn);
+    CHECK(!IXAudio2_CreateSourceVoice(engine, &puller, &fmt, 0, 2.f, &pull, NULL, NULL));
+    CHECK(!IXAudio2SourceVoice_Start(puller, 0, 0));
+    deadline = GetTickCount64() + 2000;
+    while (given < 20) {
+        CHECK(GetTickCount64() < deadline && !failed);
+        EnterCriticalSection(&lock);
+        unsigned before = passes;
+        Sleep(3);
+        CHECK(before == passes);
+        LeaveCriticalSection(&lock);
+        WakeConditionVariable(&turn);
+        Sleep(1); // The lock is not fair: leave it free for the callback.
+    }
+    CHECK(asked >= given && passes >= asked);
+    IXAudio2SourceVoice_DestroyVoice(puller);
 #else
     CHECK(!IXAudio2SourceVoice_Stop(source, 0, 0));
     CHECK(!IXAudio2SourceVoice_FlushSourceBuffers(source));
+    // The thread of the engine calls back, so this one has to wait for it.
+    for (ULONGLONG deadline = GetTickCount64() + 2000; ends < 2; Sleep(1)) CHECK(GetTickCount64() < deadline);
     CHECK(!starts && !loops && !streams);
 #endif
     IXAudio2SourceVoice_GetState(source, &state, 0);

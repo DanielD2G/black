@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Records a D3D12 frame and repeats it without the program. docs/frame12.md
+
+  tools/frame12 build
+  tools/frame12 record DIR PROGRAM.exe [--at N|all]
+  tools/frame12 repeat DIR [exact=2] [loops=60] [flights=1] [serial=0]
+  tools/frame12 image DIR [OUT.png] [--again]
+  tools/frame12 check PROGRAM.exe... [--at N|all] [--jobs N]
+  tools/frame12 suite DIR [NAME...] [--part 1/4] [--jobs N]   vkd3d-proton tests
+
+On a tablet, in the turn of whoever holds it:
+
+  tools/frame12 go SERIAL NAME            records now, in a game started with BLACK_TEST_FRAME12=NAME
+  tools/frame12 pull SERIAL NAME [DIR]    brings the recording to .local/frame12/NAME
+  tools/frame12 drop SERIAL NAME          deletes the recording of the game folder
+  tools/frame12 tablet SERIAL DIR [exact=2] [loops=60] ... [--cli FILE] [--driver DRIVER] [--forget]
+
+DRIVER is another Vulkan driver, such as target/turnip/libvulkan_freedreno.so, or system for the one of the device
+through the same library, to compare both. The options of Mesa go in variables. See tools/vulkan-shim/push.
+
+BLACK names the binary that runs (target/mac/release/black)."""
+import argparse, concurrent.futures, importlib.machinery, importlib.util, json, os, pathlib, re, shlex, shutil, struct
+import subprocess, sys, time, zlib
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+BUILT = ROOT / "target/frame12"
+PRIVATE = ROOT / ".local/frame12"
+HEADER = "<4I4I4Q2I6IQ2I"
+NAMES = ("magic version threads whole objects contents slots skipped objects_at contents_at slots_at events_bytes "
+         "lost unsupported width height format buffers flags index image pitch addresses").split()
+FILES = ["blobs.bin", "events.bin", "data.bin", "frame.bin", "report.bin", "again.bin"]
+
+
+def header(folder):
+    path = folder / "frame.bin"
+    size = struct.calcsize(HEADER)
+    data = path.read_bytes()[-size:] if path.exists() else b""
+    if len(data) != size or data[:4] != b"FR12":
+        return None
+    return dict(zip(NAMES, struct.unpack(HEADER, data)))
+
+
+def run(args, timeout, **extra):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_FRAME12")}
+    env.update(BLACK_GUEST_DEBUG="1", BLACK_OFFSCREEN=env.get("BLACK_OFFSCREEN", "1"),
+               BLACK_LOCAL_GPU=env.get("BLACK_LOCAL_GPU", "0"), **extra)
+    black = env.get("BLACK", str(ROOT / "target/mac/release/black"))
+    try:
+        done = subprocess.run([black, *map(str, args)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              timeout=timeout)
+        return done.stdout.decode(errors="replace")
+    except subprocess.TimeoutExpired as late:
+        return (late.stdout or b"").decode(errors="replace") + "\ntimed out"
+
+
+def prepare(folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in FILES:
+        (folder / name).unlink(missing_ok=True)
+    shutil.copyfile(BUILT / "frame12.dll", folder / "frame12.dll")
+
+
+def record(folder, program, at, timeout=120):
+    prepare(folder)
+    return run([program], timeout, BLACK_FRAME12=str(folder), BLACK_FRAME12_AT=at)
+
+
+def repeat(folder, words, timeout=600):
+    shutil.copyfile(BUILT / "repeat.exe", folder / "repeat.exe")
+    (folder / "repeat.cfg").write_text(" ".join(words) + "\n")
+    return run([folder / "repeat.exe"], timeout, BLACK_GAME_ROOT=str(folder), BLACK_GAME_EXE="repeat.exe",
+               BLACK_FRAME12_OUT=str(folder))
+
+
+def said(log):
+    return re.findall(r'guest debug "((?:repeat|frame12): .*?)(?:\\n)?"', log)
+
+
+def png(path, head, pixels):
+    rows = bytearray()
+    for y in range(head["height"]):
+        row = bytearray(pixels[y * head["pitch"]:y * head["pitch"] + head["width"] * 4])
+        if head["format"] in (87, 91):
+            row[0::4], row[2::4] = row[2::4], row[0::4]
+        row[3::4] = b"\xff" * head["width"]
+        rows += b"\0" + row
+    chunk = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" +
+                     chunk(b"IHDR", struct.pack(">2I5B", head["width"], head["height"], 8, 6, 0, 0, 0)) +
+                     chunk(b"IDAT", zlib.compress(bytes(rows), 1)) + chunk(b"IEND", b""))
+
+
+def image(folder, out, again):
+    head = header(folder)
+    if not head or not head["image"]:
+        sys.exit("the recording has no image")
+    with open(folder / ("again.bin" if again else "data.bin"), "rb") as f:
+        f.seek(0 if again else head["image"] - 1)
+        png(out, head, f.read(head["pitch"] * head["height"]))
+
+
+def check_test(base, name):
+    """The same for a test of the suite: its name goes inside the program."""
+    folder = PRIVATE / "suite" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    at, text = base.index(b"@@MATCH@@"), name.encode() + b"\0"
+    program = folder / "d3d12.exe"
+    program.write_bytes(base[:at] + text + base[at + len(text):])
+    result = check_one(program, "all", folder, name)
+    for path in folder.iterdir():
+        if result[1] in ("same", "nothing", "norecord") or path.suffix in (".exe", ".dll"):
+            path.unlink()
+    if not any(folder.iterdir()):
+        folder.rmdir()
+    return result
+
+
+def check_one(program, at, folder=None, name=None):
+    """One line that says whether a program can be recorded and repeated."""
+    name = name or pathlib.Path(program).stem
+    folder = folder or PRIVATE / "check" / name
+    first = record(folder, program, at, 60)
+    (folder / "record.log").write_text(first)
+    head = header(folder)
+    if not head:
+        return name, "norecord", (said(first) or first.strip().splitlines() or ["?"])[-1]
+    log = repeat(folder, ["exact=2", "loops=8"], 60)
+    code = re.search(r"returned 0x(\w+)", log) or re.search(r"ExitProcess\((\d+)\)", log)
+    lines = said(log)
+    (folder / "repeat.log").write_text(log)
+    bad = [x for x in lines if "differs" in x or "failed" in x or "no image" in x]
+    gaps = f"lost={head['lost']} unsupported={head['unsupported']} skipped={head['skipped']}"
+    if code and int(code.group(1), 16) == 0:
+        good = [x for x in lines if "matches" in x or "memory checks" in x]
+        return name, "same", f"{gaps} {' '.join(x[8:] for x in good[-2:])}"
+    if code and int(code.group(1), 16) == 5:
+        return name, "nothing", gaps
+    if bad:
+        return name, "differs", f"{gaps} {bad[0]}"
+    return name, "broken", f"{gaps} {(lines or ['?'])[-1]} | {log.strip().splitlines()[-1][:160]}"
+
+
+def steam(serial, name):
+    """tools/steam-test knows how to talk to the system of the game."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", name):
+        sys.exit("invalid name")
+    sys.path.insert(0, str(ROOT / "tools"))
+    loader = importlib.machinery.SourceFileLoader("steam_test", str(ROOT / "tools/steam-test"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("steam_test", loader))
+    loader.exec_module(module)
+    module.serial = serial
+    return module, f"{module.FRAME12_ROOT}/{name}"
+
+
+def go(serial, name, seconds=240):
+    device, folder = steam(serial, name)
+    device.native(f"import os; os.stat({folder + '/frame12.dll'!r}); open({folder + '/go'!r}, 'x').close()")
+    shown, limit = "", time.monotonic() + seconds
+    while time.monotonic() < limit:
+        text = device.native(f"""import os
+path = {folder + '/report.bin'!r}
+print(open(path, errors='replace').read() if os.path.exists(path) else '')""")
+        if text != shown:
+            print(text[len(shown):] if text.startswith(shown) else text, end="", flush=True)
+            shown = text
+        last = text[text.rfind("recording lists"):]
+        if "frame12: complete" in last:
+            print()
+            return
+        time.sleep(1)
+    sys.exit("the recording did not finish")
+
+
+SLICE = 1 << 30  # What one call brings: they may take ten minutes at most.
+
+
+def pull_slice(device, path, out, count):
+    with device.transfer() as (server, port, key):
+        sender = f"""import socket
+with socket.create_connection(('127.0.0.1', {port}), timeout=20) as s, open({path!r}, 'rb') as f:
+    s.settimeout(120)
+    s.sendall(b'{key}')
+    s.sendfile(f, {out.tell()}, {count})
+    if s.recv(1) != b'1': raise RuntimeError('missing acknowledgment')
+"""
+        with device.peer(server, key, sender, 600) as (conn, stream):
+            conn.settimeout(120)
+            while count:
+                block = stream.read(min(count, 1 << 20))
+                if not block:
+                    raise SystemExit("the transfer stopped, call pull again to go on")
+                out.write(block)
+                count -= len(block)
+            conn.sendall(b"1")
+
+
+def pull(serial, name, target):
+    device, folder = steam(serial, name)
+    target.mkdir(parents=True, exist_ok=True)
+    stamp = f"""import json, os
+os.chdir({folder!r})
+print(json.dumps([[n, os.path.getsize(n), os.stat(n).st_mtime_ns] for n in {FILES[:5]!r} if os.path.exists(n)]))"""
+    wanted = json.loads(device.native(stamp))
+    # What an earlier call left counts only if the recording is still the same.
+    known = target / "pulled.json"
+    if not known.exists() or json.loads(known.read_text()) != wanted:
+        for file in FILES:
+            (target / file).unlink(missing_ok=True)
+        known.write_text(json.dumps(wanted))
+    for file, size, _ in wanted:
+        with open(target / file, "ab") as out:
+            if size - out.tell() > shutil.disk_usage(target).free - (4 << 30):
+                raise SystemExit(f"{file} has {size >> 20} MB, too much for this disk")
+            while out.tell() < size:
+                pull_slice(device, f"{folder}/{file}", out, min(size - out.tell(), SLICE))
+                if size > SLICE:
+                    print(f"{file}: {out.tell() >> 20} of {size >> 20} MB", flush=True)
+    if json.loads(device.native(stamp)) != wanted:
+        sys.exit("the recording changed meanwhile")
+    head = header(target)
+    if not head:
+        sys.exit("the recording is not complete")
+    print(f"{target}: {sum((target / f).stat().st_size for f, _, _ in wanted) >> 20} MB, {head['objects']} objects, "
+          f"{head['threads']} threads, lost={head['lost']} unsupported={head['unsupported']} skipped={head['skipped']}")
+
+
+def tablet(serial, folder, words, cli, forget, driver):
+    """Repeats a recording on a device, with neither Steam nor the game. The
+    recording stays there, so only the first time copies it."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", folder.name):
+        sys.exit("invalid name of a recording")
+    if not header(folder):
+        sys.exit("the recording is not complete")
+    remote = f"/data/local/tmp/black-frame12/{folder.name}"
+    adb = lambda *a, **k: subprocess.run(["adb", "-s", serial, *map(str, a)], check=True, **k)
+    if forget:
+        adb("shell", f"rm -rf {remote}")
+        return
+    if not cli:
+        subprocess.run([ROOT / "tools/android-build"], check=True, env={**os.environ, "BLACK_TEST_DISPLAY": "0"})
+        cli = ROOT / "target/aarch64-linux-android/release/black"
+    adb("shell", f"umask 077; mkdir -p {remote}")
+    sizes = adb("shell", f"cd {remote} && stat -c '%n %s' * 2>/dev/null; true", stdout=subprocess.PIPE).stdout.decode()
+    there = dict(line.rsplit(" ", 1) for line in sizes.split("\n") if " " in line)
+    stamp = f"{zlib.crc32((folder / 'frame.bin').read_bytes()):08x}"
+    seen = adb("shell", f"cat {remote}/stamp 2>/dev/null; true", stdout=subprocess.PIPE).stdout.decode().strip()
+    for name in FILES[:4]:
+        path = folder / name
+        if path.exists() and (seen != stamp or there.get(name, "").strip() != str(path.stat().st_size)):
+            adb("push", path, f"{remote}/{name}", stdout=subprocess.DEVNULL)
+    (folder / "stamp").write_text(stamp)
+    (folder / "repeat.cfg").write_text(" ".join(words) + "\n")
+    shutil.copyfile(BUILT / "repeat.exe", folder / "repeat.exe")
+    adb("push", folder / "stamp", folder / "repeat.cfg", folder / "repeat.exe", f"{remote}/", stdout=subprocess.DEVNULL)
+    adb("push", cli, f"{remote}/black", stdout=subprocess.DEVNULL)
+    keep = " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(os.environ.items())
+                    if k.startswith("BLACK_") and k not in ("BLACK_LOCAL_GPU", "BLACK_OFFSCREEN", "BLACK_FRAME12",
+                                                             "BLACK_VULKAN_DRIVER"))
+    if driver:
+        keep += " " + subprocess.run([ROOT / "tools/vulkan-shim/push", serial, remote, driver], check=True,
+                                     stdout=subprocess.PIPE, text=True).stdout.strip()
+    done = adb("shell", f"cd {remote} && chmod 700 black && rm -f again.bin && echo cpuset=$(cat /proc/self/cpuset) && "
+               f"BLACK_LOCAL_GPU=0 BLACK_OFFSCREEN=1 BLACK_GUEST_DEBUG=1 BLACK_GAME_ROOT={remote} "
+               f"BLACK_GAME_EXE=repeat.exe BLACK_FRAME12_OUT={remote} {keep} ./black repeat.exe 2>&1; true",
+               stdout=subprocess.PIPE)
+    log = done.stdout.decode(errors="replace")
+    (folder / "tablet.log").write_text(log)
+    print("\n".join(re.findall(r"^(?:cpuset=|Vulkan adapter: |vulkan driver: ).*", log, re.M) + said(log)))
+    if driver and "vulkan driver: in use " not in log:
+        sys.exit(f"the recording did not run on {driver}")
+    if "returned 0x0" not in log:
+        subprocess.run(["adb", "-s", serial, "pull", f"{remote}/again.bin", str(folder / "again.bin")],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        sys.exit(log.strip().splitlines()[-1])
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("command", choices=["build", "record", "repeat", "image", "check", "suite",
+                                       "go", "pull", "drop", "tablet"])
+    p.add_argument("args", nargs="*")
+    p.add_argument("--at", default="60")
+    p.add_argument("--jobs", type=int, default=3)
+    p.add_argument("--cli", type=pathlib.Path)
+    p.add_argument("--driver", help="Vulkan driver for the device, see tools/vulkan-shim/push")
+    p.add_argument("--forget", action="store_true", help="delete the copy of the device")
+    p.add_argument("--part", default="1/1")
+    p.add_argument("--again", action="store_true")
+    a = p.parse_args()
+    if a.command == "build" or not (BUILT / "repeat.exe").exists():
+        subprocess.run([ROOT / "frame12/build"], check=True)
+    if a.command == "build":
+        return
+    if a.command in ("check", "suite"):
+        work, items = (lambda x: check_one(x, a.at)), a.args
+        if a.command == "suite":
+            suite = pathlib.Path(a.args[0])
+            base, (part, parts) = (suite / "base.exe").read_bytes(), map(int, a.part.split("/"))
+            work, items = (lambda x: check_test(base, x)), a.args[1:] or (suite / "names").read_text().split()
+            items = items[part - 1::parts]
+        start, counts = time.time(), {}
+        with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
+            for name, state, detail in pool.map(work, items):
+                counts[state] = counts.get(state, 0) + 1
+                print(f"{state:9} {name:20} {detail[:400]}", flush=True)
+        print(" ".join(f"{k}={v}" for k, v in sorted(counts.items())), f"seconds={time.time() - start:.0f}")
+        sys.exit(bool(set(counts) & {"differs", "broken"}))
+    if a.command == "go":
+        return go(*a.args)
+    if a.command == "pull":
+        return pull(a.args[0], a.args[1], pathlib.Path(a.args[2]) if len(a.args) > 2 else PRIVATE / a.args[1])
+    if a.command == "drop":
+        device, folder = steam(*a.args)
+        return device.native(f"import shutil; shutil.rmtree({folder!r})")
+    if a.command == "tablet":
+        return tablet(a.args[0], pathlib.Path(a.args[1]).resolve(), a.args[2:], a.cli, a.forget, a.driver)
+    folder = pathlib.Path(a.args[0]).resolve()
+    if a.command == "record":
+        print("\n".join(said(record(folder, pathlib.Path(a.args[1]).resolve(), a.at, 600))))
+        sys.exit(header(folder) is None)
+    if a.command == "repeat":
+        log = repeat(folder, a.args[1:])
+        (folder / "repeat.log").write_text(log)
+        print("\n".join(said(log)))
+        sys.exit("returned 0x0" not in log)
+    image(folder, pathlib.Path(a.args[1]) if len(a.args) > 1 else folder / ("again.png" if a.again else "image.png"),
+          a.again)
+
+
+if __name__ == "__main__":
+    main()

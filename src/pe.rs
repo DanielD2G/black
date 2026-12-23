@@ -1,5 +1,7 @@
 mod aliases;
 pub mod arena;
+#[cfg(feature = "import-audit")]
+mod audit;
 pub(crate) mod dll;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -9,7 +11,7 @@ use std::rc::Rc;
 pub type Result<T> = std::result::Result<T, String>;
 pub const RETURN: u64 = 0xffff_ffff_ffff_ff00;
 pub const IMPORTS: u64 = 0xffff_0000_0000_0000;
-pub(crate) const MAX_WINDOWS: usize = 1024;
+pub(crate) const MAX_WINDOWS: usize = 16384;
 const MAX_IMAGE: usize = 384 << 20;
 const RESERVE: usize = 16 << 20;
 const TLS_DATA: u64 = 0x8000;
@@ -42,6 +44,16 @@ fn name(b: &[u8], p: usize) -> Result<String> {
     Ok(String::from_utf8(s.to_vec()).unwrap())
 }
 
+fn import_symbol(img: &[u8], thunk: u64) -> Result<String> {
+    if thunk >> 63 != 0 {
+        Ok(format!("#{}", thunk & 65535))
+    } else if thunk >= img.len() as u64 {
+        Err("invalid import RVA".into())
+    } else {
+        name(img, thunk as usize + 2)
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct Window {
@@ -53,7 +65,6 @@ pub struct Window {
 #[derive(Debug)]
 pub struct Regions<T> {
     entries: Vec<T>,
-    revision: Rc<()>,
     order: OnceCell<ViewOrder>,
 }
 
@@ -61,15 +72,8 @@ impl<T> From<Vec<T>> for Regions<T> {
     fn from(entries: Vec<T>) -> Self {
         Self {
             entries,
-            revision: Rc::new(()),
             order: OnceCell::new(),
         }
-    }
-}
-
-impl<T> Regions<T> {
-    pub(crate) fn revision(&self) -> &Rc<()> {
-        &self.revision
     }
 }
 
@@ -83,9 +87,7 @@ impl<T> std::ops::Deref for Regions<T> {
 
 impl<T> std::ops::DerefMut for Regions<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        // Dispatch holds the last published revision. Only the first edit after publication forks it.
         self.order.take();
-        Rc::make_mut(&mut self.revision);
         &mut self.entries
     }
 }
@@ -103,31 +105,12 @@ impl<T> IntoIterator for Regions<T> {
 pub(crate) struct ViewOrder {
     keys: Vec<(u64, usize)>,
     pub(crate) distinct: Vec<bool>,
-    overlapping_backing: bool,
-    min_offset: usize,
 }
 
 impl Regions<Window> {
     pub(crate) fn order(&self) -> &ViewOrder {
         self.order.get_or_init(|| {
-            let mut keys: Vec<_> = self
-                .iter()
-                .enumerate()
-                .map(|(i, w)| (w.offset as u64, i))
-                .collect();
-            keys.sort_unstable_by_key(|&(offset, _)| offset);
-            let mut last = 0;
-            let mut min_offset = usize::MAX;
-            let mut overlapping_backing = false;
-            for (key, i) in &mut keys {
-                let w = &self[*i];
-                *key = w.start;
-                if w.protection != 1 {
-                    min_offset = min_offset.min(w.offset);
-                    overlapping_backing |= w.offset < last;
-                    last = w.offset.saturating_add(w.size as usize);
-                }
-            }
+            let mut keys: Vec<_> = self.iter().enumerate().map(|(i, w)| (w.start, i)).collect();
             keys.sort_unstable_by_key(|&(start, _)| start);
             let mut distinct = vec![false; keys.len()];
             let mut high = 0;
@@ -137,12 +120,7 @@ impl Regions<Window> {
                     start >= high && keys.get(pos + 1).is_none_or(|&(next, _)| end <= next);
                 high = high.max(end);
             }
-            ViewOrder {
-                keys,
-                distinct,
-                overlapping_backing,
-                min_offset,
-            }
+            ViewOrder { keys, distinct }
         })
     }
 
@@ -170,6 +148,7 @@ pub(crate) enum Export {
 }
 
 pub struct Image {
+    pub(crate) pe_hashes: Vec<(u64, usize, [u8; 32])>,
     pub main_len: usize,
     pub(crate) permissions: Vec<u8>,
     pub(crate) readonly_end: u64,
@@ -207,7 +186,15 @@ impl Image {
     pub fn parse(file: &[u8]) -> Result<Self> {
         Self::parse_mapped(file, None)
     }
+    // A standalone DLL can consist entirely of resources or forwarders.
+    #[cfg(feature = "import-audit")]
+    pub fn parse_for_imports(file: &[u8]) -> Result<Self> {
+        Self::parse_image(file, None, true)
+    }
     fn parse_mapped(file: &[u8], mapping: Option<dll::Mapping>) -> Result<Self> {
+        Self::parse_image(file, mapping, false)
+    }
+    fn parse_image(file: &[u8], mapping: Option<dll::Mapping>, inspect: bool) -> Result<Self> {
         if bytes(file, 0, 2)? != b"MZ" {
             return Err("missing MZ header".into());
         }
@@ -228,16 +215,28 @@ impl Image {
         let dirs = dword(file, opt + 108)?;
         if !(4096..=MAX_IMAGE).contains(&len)
             || !(65536..=0x7fff_0000_0000).contains(&base)
+            || !base.is_multiple_of(4096)
+            || !len.is_multiple_of(4096)
             || headers > len
             || headers < opt + size + n * 40
             || 112 + dirs * 8 > size
         {
             return Err("invalid image layout or image exceeds 384 MiB".into());
         }
-        let mut mem = arena::Arena::new(
-            len + if mapping.is_some() { 0 } else { RESERVE },
+        let mut mem = arena::Arena::reserve(
+            if mapping.is_some() {
+                len
+            } else {
+                (len + RESERVE).next_multiple_of(arena::page_size())
+            },
+            base as usize,
             mapping.is_none(),
         )?;
+        let base = if mapping.is_none() {
+            mem.origin() as u64
+        } else {
+            base
+        };
         mem[..headers].copy_from_slice(bytes(file, 0, headers)?);
         let mut exec = vec![];
         let mut permissions = vec![4u8; mem.len().div_ceil(4096)];
@@ -277,12 +276,18 @@ impl Image {
             }
         };
         let entry = base + dword(file, opt + 16)? as u64;
-        if !(mapping.is_some() && entry == base || exec.iter().any(|r| r.contains(&entry))) {
+        let dll = mapping.is_some() || inspect && word(file, pe + 22)? & 0x2000 != 0;
+        if !(dll && entry == base || exec.iter().any(|r| r.contains(&entry))) {
             return Err("entry outside executable section".into());
         }
         let gs = base + len as u64;
         let stack = base + mem.len() as u64 - 0x108;
         let mut image = Self {
+            pe_hashes: vec![(
+                base,
+                len,
+                <sha2::Sha256 as sha2::Digest>::digest(file).into(),
+            )],
             main_len: mem.len(),
             permissions,
             readonly_end: gs,
@@ -319,19 +324,25 @@ impl Image {
             let size = dword(file, opt + 112 + 2 * 8 + 4)?;
             image.version = find_version(&image.mem[..len], dir(2)?, size)?;
         }
-        if mapping.is_some() && base != preferred {
+        if base != preferred {
             if dir(5)? == 0 {
-                return Err("DLL requires relocation records".into());
+                if word(file, pe + 22)? & 1 != 0 || word(file, opt + 70)? & 0x40 == 0 {
+                    return Err("PE requires relocation records".into());
+                }
+            } else {
+                dll::relocate(
+                    &mut image.mem[..len],
+                    dir(5)?,
+                    dword(file, opt + 116 + 5 * 8)?,
+                    base.wrapping_sub(preferred),
+                )?;
             }
-            dll::relocate(
-                &mut image.mem,
-                dir(5)?,
-                dword(file, opt + 116 + 5 * 8)?,
-                base.wrapping_sub(preferred),
-            )?;
         }
         image.load_imports(dir(1)?, len, mapping.map_or(0, |m| m.first_import))?;
         image.init_thread(dir(9)?, len, mapping.map_or(0, |m| m.tls_index))?;
+        if mapping.is_none() {
+            image.mem.sections(base as usize, &image.permissions);
+        }
         Ok(image)
     }
 
@@ -429,14 +440,7 @@ impl Image {
                 if first + self.imports.len() >= 65536 {
                     return Err("too many imports".into());
                 }
-                let symbol = if t >> 63 != 0 {
-                    format!("#{}", t & 65535)
-                } else {
-                    if t >= len as u64 {
-                        return Err("invalid import RVA".into());
-                    }
-                    name(img, t as usize + 2)?
-                };
+                let symbol = import_symbol(img, t)?;
                 let addr = IMPORTS + (first + self.imports.len()) as u64 * 16;
                 self.imports.insert(addr, format!("{dll}!{symbol}").into());
                 let slot = iat + i * 8;
@@ -523,14 +527,34 @@ impl Image {
     }
 
     fn mapped(&self, va: u64, n: usize) -> Result<(usize, Option<u64>)> {
+        // A single access may cross adjacent committed Windows regions.
+        if n > 0 && va < self.jit_len() as u64 && n <= self.jit_len() - va as usize {
+            let p = self.mem.offset(va);
+            if p >= self.main_len
+                && p <= self.mem.len()
+                && n <= self.mem.len() - p
+                && let pages = self.mem.page_span(va as usize, n)
+                && pages.iter().all(|&prot| prot > 1)
+            {
+                return Ok((
+                    p,
+                    Some(if pages.iter().all(|p| matches!(p, 4 | 0x40)) {
+                        4
+                    } else {
+                        2
+                    }),
+                ));
+            }
+        }
         if let Some(w) = self.windows.distinct_view(va, n)
-            && w.protection != 1
+            && !matches!(w.protection, 1 | 0x104)
         {
             return Ok((w.offset + (va - w.start) as usize, Some(w.protection)));
         }
         for w in self.windows.iter() {
             let delta = va.wrapping_sub(w.start);
-            if w.protection != 1 && delta <= w.size && (n as u64) <= w.size - delta {
+            if !matches!(w.protection, 1 | 0x104) && delta <= w.size && (n as u64) <= w.size - delta
+            {
                 return Ok((w.offset + delta as usize, None));
             }
         }
@@ -540,10 +564,17 @@ impl Image {
     pub fn offset(&self, va: u64, n: usize) -> Result<usize> {
         let p = va.wrapping_sub(self.base) as usize;
         if p <= self.main_len && n <= self.main_len - p {
+            if n > 0
+                && va < self.readonly_end
+                && self.permissions[p >> 12..=(p + n - 1) >> 12].contains(&1)
+            {
+                return Err(format!("guest read protection {va:#x}"));
+            }
             return Ok(p);
         }
         self.mapped(va, n).map(|(p, _)| p)
     }
+    #[inline]
     pub fn writable(&self, va: u64, n: usize) -> Result<usize> {
         let p = va.wrapping_sub(self.base) as usize;
         let (p, unique_protection) = if p <= self.main_len && n <= self.main_len - p {
@@ -573,33 +604,24 @@ impl Image {
         Ok(p)
     }
     pub fn read64(&self, va: u64) -> Result<u64> {
-        quad(&self.mem, self.offset(va, 8)?)
+        let p = self.offset(va, 8)?;
+        Ok(u64::from_le_bytes(self.mem[p..p + 8].try_into().unwrap()))
     }
     pub fn put64(&mut self, va: u64, v: u64) -> Result<()> {
         let p = self.writable(va, 8)?;
         self.mem[p..p + 8].copy_from_slice(&v.to_le_bytes());
         Ok(())
     }
-    #[inline]
-    pub(crate) fn touches_code(&self, start: u64, size: u64, main_watch_end: u64) -> bool {
+    #[cfg(test)]
+    pub(crate) fn touches_code(&self, start: u64, size: u64) -> bool {
         if size == 0 {
-            return false;
-        }
-        let in_main = start.wrapping_sub(self.base) < self.main_len as u64;
-        if in_main
-            && start >= main_watch_end
-            && (self.windows.is_empty() || self.windows.order().min_offset >= self.main_len)
-        {
             return false;
         }
         let end = start.saturating_add(size);
         if self.exec.iter().any(|r| start < r.end && end > r.start) {
             return true;
         }
-        if self.can_alias_code()
-            && let Ok(p) = self.offset(start, size as usize)
-            && self.backing_code_end(p, size as usize) > 0
-        {
+        if self.shared_code(start, end) {
             return true;
         }
         if let Some(w) = self.windows.distinct_view(start, size as usize) {
@@ -626,7 +648,11 @@ impl Image {
             })
             .ok_or_else(|| format!("non-executable guest address {va:#x}"))?;
         let p = self.offset(va, 1)?;
-        Ok(&self.mem[p..p + (end - va).min(1024) as usize])
+        let n = ((end - va).min(1024) as usize).min(self.mem.end(p) - p);
+        if n == 0 {
+            return Err(format!("unmapped code at {va:#x}"));
+        }
+        Ok(&self.mem[p..p + n])
     }
 }
 
@@ -665,7 +691,7 @@ pub(crate) fn version_entry(tree: &[u8]) -> Result<Option<Range<usize>>> {
 #[test]
 fn view_index_preserves_aliases_and_protection_across_edits() {
     let mut img = crate::tests::vm(&[0xc3]).image;
-    let begin = 0x6400_0000_0000;
+    let begin = 0x6400_0000;
     let backing = img.mem.len();
     img.mem.resize(backing + 32 * 8192, 0);
     for i in (0..24).rev() {
@@ -682,7 +708,9 @@ fn view_index_preserves_aliases_and_protection_across_edits() {
                 let va = begin + i * 4096 + delta;
                 for n in [0usize, 1, 4, 8, 4096, 4097, 8193] {
                     let first = img.windows.iter().find(|w| {
-                        w.protection != 1 && va >= w.start && va + n as u64 <= w.start + w.size
+                        !matches!(w.protection, 1 | 0x104)
+                            && va >= w.start
+                            && va + n as u64 <= w.start + w.size
                     });
                     let expected = first.map(|w| w.offset + (va - w.start) as usize);
                     assert_eq!(img.offset(va, n).ok(), expected);
@@ -696,7 +724,7 @@ fn view_index_preserves_aliases_and_protection_across_edits() {
                                 && va + n as u64 > w.start
                                 && w.protection & 0x60 != 0
                         });
-                    assert_eq!(img.touches_code(va, n as u64, 0), executable);
+                    assert_eq!(img.touches_code(va, n as u64), executable);
                 }
             }
         }

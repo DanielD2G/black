@@ -100,14 +100,9 @@ unsafe extern "C" fn transfer(
 }
 
 impl Emit {
-    fn xsave_span(&mut self, len: usize, write: bool, dst: u32) -> usize {
-        let fault = self.checked_range::<false>(len, write, 1);
+    fn xsave_span(&mut self, len: usize, write: bool, dst: u32) {
+        self.probe(len, write);
         self.mov(dst, PTR);
-        if write {
-            self.words
-                .extend_from_slice(&[0xeb11019f, 0x9a9f27eb, 0xaa0b0129]);
-        }
-        fault
     }
 
     pub(super) fn xsave(&mut self, i: &Instruction) -> Result<bool> {
@@ -116,18 +111,14 @@ impl Emit {
         self.xmm_cache = Default::default();
         self.wrote |= write;
         self.address(i, true)?;
-        self.mov(A, VA);
-        self.mov(9, 31);
-        self.emit(0xf240159f);
-        let alignment = self.words.len();
-        self.emit(0);
-        self.emit(0x910800ac);
-        let fault = self.xsave_span(if write { 8 } else { 64 }, write, 6);
-        self.words[alignment] = 0x54000001 | (((fault - alignment) as u32) << 5);
-        self.mov(VA, A);
+        self.mov(9, VA);
+        self.alignment(64);
+        self.emit(0x9108012c);
+        self.xsave_span(if write { 8 } else { 64 }, write, 6);
+        self.access(0xf94000c5);
+        self.mov(VA, 9);
         self.get(10, 0);
         self.emit(0x9240094a);
-        self.emit(0xf94000c5);
         if !write {
             // x10 selects actual reads. SSE or AVX always loads MXCSR, even
             // when the header requests initial XMM or YMM state.
@@ -147,16 +138,16 @@ impl Emit {
         self.words[avx] = 0x3610000a | (((self.words.len() - avx) as u32) << 5);
 
         self.words
-            .extend_from_slice(&[0xa9bc07e0, 0xa9010fe2, 0xa9027be4, 0xa9037fe9]);
+            .extend_from_slice(&[0xa9bd07e0, 0xa9010fe2, 0xa9027be4]);
         self.mov(1, 7);
         self.mov(2, 6);
         self.mov(3, 8);
         self.imm(4, (u64::from(write) * SAVE) | (u64::from(wide) * WIDE));
         self.imm(16, transfer as *const () as u64);
-        self.emit(0xd63f0200);
+        self.call_helper(true);
         self.mov(A, 0);
         self.words
-            .extend_from_slice(&[0xa94333f1, 0xa9427be4, 0xa9410fe2, 0xa8c407e0]);
+            .extend_from_slice(&[0xa9427be4, 0xa9410fe2, 0xa8c307e0]);
         if write {
             return Ok(false);
         }
@@ -375,15 +366,8 @@ mod tests {
                 (0, 0, true, true),
             ] {
                 let mut v = vm(&code(false, save));
-                let page = 0x6f40_0010_0000;
-                let offset = v.image.mem.len();
-                v.image.mem.resize(offset + 4096, 0);
-                v.image.windows.push(crate::pe::Window {
-                    start: page,
-                    size: 4096,
-                    offset,
-                    protection: 4,
-                });
+                let page = crate::arm::TEST_PAGE;
+                crate::arm::test_region(&mut v.image, page, 4096, 4, 0);
                 let base = page + 4096 - 576 - u64::from(misaligned);
                 v.image.put64(base + 512, state).unwrap();
                 v.cpu.gpr[0] = mask;
@@ -401,7 +385,8 @@ mod tests {
         }
         let mut v = vm(&code(false, true));
         v.cpu.gpr[0] = 7;
-        v.cpu.gpr[3] = v.image.base;
+        v.cpu.gpr[3] = crate::arm::TEST_PAGE;
+        crate::arm::test_region(&mut v.image, v.cpu.gpr[3], 4096, 2, 0);
         assert!(v.run().unwrap_err().contains("memory access"));
     }
 }

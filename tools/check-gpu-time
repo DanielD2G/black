@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Check Vulkan timestamp reports and rendered x64 frames on Mac.
+
+Build probes first with tools/build-probe vertexid11-lab displayline12 passes12-lab flight12-lab thread12-lab.
+Select an ICD and validation externally with VK_ICD_FILENAMES and VK_INSTANCE_LAYERS.
+"""
+
+import argparse
+import os
+from pathlib import Path
+import runpy
+import statistics
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = ROOT / "target"
+local = runpy.run_path(str(ROOT / "tools/check-local-gpu"))
+
+
+def rows(log, tag):
+    for line in log.splitlines():
+        prefix = f"compat {tag} "
+        if line.startswith(prefix):
+            if len(line.encode()) >= 319:
+                raise SystemExit(f"Overlong Android diagnostic {line}")
+            yield {k: int(v) for k, v in (field.split("=") for field in line[len(prefix):].split())}
+
+
+def check(log, n, timing, load):
+    old = list(rows(log, "gpu"))
+    frames = list(rows(log, "gpu_time"))
+    passes = list(rows(log, "gpu_pass"))
+    if len(old) != n * load or len(frames) != n * timing:
+        raise SystemExit(log + "Unexpected number of frame reports")
+    if not timing:
+        if passes or "compat gpu_clock " in log:
+            raise SystemExit(log + "Disabled GPU timing produced output")
+        return
+    if len(passes) != sum(f["passes"] for f in frames):
+        raise SystemExit(log + "Inconsistent number of passes")
+    for number, f in enumerate(frames, 1):
+        if f["frame"] != number or not f["valid"] or not f["gpu_ns"] or f["dropped"]:
+            raise SystemExit(log + "Incomplete frame timestamps")
+        group = [p for p in passes if p["frame"] == number]
+        if not group or len(group) != f["passes"] or not f["targets"]:
+            raise SystemExit(log + "Missing passes or targets")
+        for i, p in enumerate(group, 1):
+            if (p["pass"] != i or not p["valid"] or not 1 <= p["submit"] <= f["submits"]
+                    or not 1 <= p["target"] <= f["targets"] or p["gpu_ns"] > f["gpu_ns"]):
+                raise SystemExit(log + f"Inconsistent pass {i}")
+        gaps = [g for g in rows(log, "gpu_gap") if g["frame"] == number]
+        if sorted(g["pass"] for g in gaps) != list(range(f["passes"] + 1)):
+            raise SystemExit(log + "Missing GPU gaps")
+        # Each span is rounded to the nearest nanosecond on its own.
+        covered = sum(g["gap_ns"] for g in gaps) + sum(p["gpu_ns"] for p in group)
+        if abs(covered - f["gpu_ns"]) > 2 * len(gaps):
+            raise SystemExit(log + "GPU gaps and passes do not cover the frame")
+        for field in ("loads", "stores", "clears", "dont_care", "reopens", "resolves"):
+            if sum(p[field] for p in group) != f[field]:
+                raise SystemExit(log + f"Inconsistent {field}")
+        keys = ("frame", "passes", "submits", "loads", "stores", "resolves")
+        if load and any(old[number - 1][k] != f[k] for k in keys):
+            raise SystemExit(log + "Inconsistent legacy counters")
+    if n > 1:
+        counts = [v["count"] for v in rows(log, "present d3d12")]
+        if counts != [1, 2, 4, 8] or not any(f["submits"] > 1 for f in frames):
+            raise SystemExit(log + "Expected eight Presents and a multi-submit frame")
+        print(f"frames={n} warm_median_gpu_ns={statistics.median(f['gpu_ns'] for f in frames[1:])}")
+
+
+def run(black, name, returned, timing, load, capture=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_") or k.startswith("BLACK_VULKAN_")}
+    env.update(BLACK_LOCAL_GPU="1", BLACK_GUEST_DEBUG="1")
+    if capture:
+        env["BLACK_LAB_CAPTURE"] = capture
+    if timing:
+        env["BLACK_GPU_STATS"] = "1"
+    if load:
+        env["BLACK_LOAD_STATS"] = "1"
+    proc = subprocess.run([black, TARGET / f"{name}.exe"], cwd=ROOT, env=env,
+                          capture_output=True, text=True, timeout=60)
+    log = proc.stderr + proc.stdout
+    if (proc.returncode or f"returned {returned}" not in proc.stdout.splitlines()
+            or any(tag in log for tag in ("VUID-", "Validation Error", "Validation Warning"))):
+        raise SystemExit(log + f"{name} failed")
+    check(proc.stderr, 1 if capture else 8, timing, load)
+
+
+def flight(black, enabled):
+    # Capture selected frames only. Capturing every frame adds a readback
+    # dependency and forces the very serialization we are trying to detect.
+    with tempfile.TemporaryDirectory() as directory:
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("BLACK_") or k.startswith("BLACK_VULKAN_")}
+        env.update(BLACK_GPU_STATS="1", BLACK_LOAD_STATS="1", BLACK_LOCAL_GPU="1",
+                   BLACK_FRAME_DIR=directory)
+        if enabled == 1:
+            env["BLACK_PRESENT_STATS"] = "1"
+        if enabled is not None:
+            env["BLACK_DEFER_GPU"] = str(enabled)
+        proc = subprocess.run([black, TARGET / "flight12-lab.exe"], cwd=ROOT, env=env,
+                              capture_output=True, text=True, timeout=60)
+        log = proc.stderr + proc.stdout
+        frames = list(rows(log, "gpu_time"))
+        retired = list(rows(log, "retire12"))
+        # The first Presents can fall back to dispatch. A fast-Present
+        # counter would not report a single sample in this 64-frame test.
+        cuts = [f["count"] for f in rows(log, "frame12")]
+        for group in ("record", "copies", "device", "list"):
+            samples = list(rows(log, f"latency12 cpu={group}"))
+            if [f["count"] for f in samples if f["count"] > 1] != (cuts if enabled == 1 else []):
+                raise SystemExit(log + f"Misaligned recording CPU samples for {group}")
+            if enabled == 1 and group == "record" and not any(f["calls"] for f in samples):
+                raise SystemExit(log + "Missing fast D3D12 recording calls")
+        if (proc.returncode or "returned 0xd1400040" not in log.splitlines()
+                or [r["frame"] for r in frames if r["valid"]] != list(range(1, 65))
+                or bool(retired) != (enabled != 0)
+                or any(tag in log for tag in ("VUID-", "Validation Error", "Validation Warning"))):
+            raise SystemExit(log + "Invalid frame retirement")
+        captures = [Path(directory, f"frame-{i}.rgb").read_bytes() for i in (1, 2, 4, 8, 16, 32, 64)]
+        if any(len(b) != 320 * 180 * 3 or len(set(b)) < 8 for b in captures):
+            raise SystemExit("Incomplete flight12-lab capture")
+        print(f"flight12-lab defer={enabled} frames={len(frames)} retired={len(retired)} "
+              f"already_signalled={sum(not r['wait_ns'] for r in retired)}")
+        return captures
+
+
+def thread_windows(black, direct):
+    # Use neutral replay input throughout. The first Present anchors replay
+    # and the worker then crosses two full 120-frame accounting windows.
+    with tempfile.TemporaryDirectory() as directory:
+        pad = Path(directory, "input.pad")
+        pad.write_text("0 menu 0 0 0\n61000 slot 0 0 0\n62000 erebo 0 0 0\n"
+                       "63000 route 0 0 0\n64000 end 0 0 0\n")
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("BLACK_") or k.startswith("BLACK_VULKAN_")}
+        env.update(BLACK_TIER2="0", BLACK_LOCAL_GPU="1", BLACK_BENCH_FILE=str(pad),
+                   BLACK_LOAD_STATS="1", BLACK_FRAME_DIR=directory)
+        if not direct:
+            env["BLACK_DIRECT_PRESENT12"] = "0"
+        proc = subprocess.run([black, TARGET / "thread12-lab.exe"], cwd=ROOT, env=env,
+                              capture_output=True, text=True, timeout=60)
+        log = proc.stderr + proc.stdout
+        cuts = [r["count"] for r in rows(log, "frame12")]
+        cpu = list(rows(log, "cpu12"))
+        detail = list(rows(log, "cpu_ns12"))
+        if (proc.returncode or "returned 0xd14100f8" not in log.splitlines()
+                or len(cuts) < 3 or cuts[-1] < 242
+                or any([r["count"] for r in group] != cuts for group in (cpu, detail))
+                or any(row.get("hosts", 1) < 2 or not part.get("t2")
+                       or row["ns"] != sum(n for k, n in part.items() if k.startswith("t"))
+                       for row, part in zip(cpu, detail))
+                or any(tag in log for tag in ("VUID-", "Validation Error", "Validation Warning"))):
+            raise SystemExit(log + "Invalid per-thread CPU accounting on Present")
+        print(f"thread12-lab direct={direct} windows={len(cuts)}")
+        return [Path(directory, f"frame-{i}.rgb").read_bytes() for i in (1, 2, 4, 8, 16, 32, 64)]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--black", type=Path, default=TARGET / "mac/release/black")
+    args = parser.parse_args()
+    for api, (name, returned, _, _) in local["CASES"].items():
+        for timing, load in ((False, False), (False, True), (True, False), (True, True)):
+            with tempfile.TemporaryDirectory() as directory:
+                run(args.black, name, returned, timing, load, directory)
+                local["verify"](api, Path(directory) / "frame-1.rgba")
+    run(args.black, "passes12-lab", "0xd1400008", True, False)
+    if thread_windows(args.black, False) != thread_windows(args.black, True):
+        raise SystemExit("Direct Present changed D3D12 pixels")
+    reference = flight(args.black, 0)
+    if any(flight(args.black, mode) != reference for mode in (None, 1)):
+        raise SystemExit("Deferred retirement changed D3D12 pixels")
+
+
+if __name__ == "__main__":
+    main()

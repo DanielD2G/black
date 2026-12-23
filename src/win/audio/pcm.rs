@@ -1,14 +1,10 @@
-use super::{Devices, Endpoint, capture::Loopback, host, ring::Ring, stream::Output};
+use super::{Devices, Endpoint, capture::Loopback, ring::Ring, stream::Output, work};
 use std::sync::{Arc, atomic::Ordering::Acquire};
 
 #[derive(Clone, Copy)]
 pub(in crate::win) enum Channel {
     DirectSound,
     XAudio,
-}
-
-pub(in crate::win) fn format() -> Option<(u32, usize)> {
-    host::output().map(|ep| (ep.rate, ep.channels as usize))
 }
 
 #[inline]
@@ -61,7 +57,7 @@ impl Devices {
         let ep = self.pcm[channel as usize]
             .as_ref()
             .map(|s| s.ep)
-            .or_else(host::output)?;
+            .or_else(|| self.endpoint())?;
         Some((ep.rate, ep.channels as usize, ep.id, ep.name))
     }
 
@@ -71,16 +67,18 @@ impl Devices {
         rate: u32,
         channels: usize,
     ) -> bool {
-        let slot = &mut self.pcm[channel as usize];
-        if let Some(sink) = slot {
+        if let Some(sink) = &self.pcm[channel as usize] {
             return sink.ep.rate == rate
                 && sink.ring.channels == channels
                 && !sink.ring.lost.load(Acquire);
         }
-        let Some(ep) = host::output().filter(|e| e.rate == rate && e.channels as usize == channels)
+        let Some(ep) = self
+            .endpoint()
+            .filter(|e| e.rate == rate && e.channels as usize == channels)
         else {
             return false;
         };
+        let slot = &mut self.pcm[channel as usize];
         *slot = Sink::new(ep, true);
         self.wave.changed |= slot.is_some();
         slot.is_some()
@@ -89,6 +87,17 @@ impl Devices {
     pub(in crate::win) fn pcm_padding(&self, channel: Channel) -> Option<usize> {
         let ring = &self.pcm[channel as usize].as_ref()?.ring;
         (!ring.lost.load(Acquire)).then(|| ring.padding())
+    }
+
+    /// What an output still has to play before less than a pass is left.
+    pub(super) fn pcm_spare(&self, channel: Channel) -> Option<std::time::Duration> {
+        let rate = self.pcm[channel as usize].as_ref()?.ep.rate;
+        let spare = self
+            .pcm_padding(channel)?
+            .saturating_sub((rate as usize).div_ceil(100));
+        Some(std::time::Duration::from_micros(
+            spare as u64 * 1_000_000 / u64::from(rate),
+        ))
     }
 
     pub(in crate::win) fn write_pcm(&mut self, channel: Channel, samples: &[f32]) -> bool {
@@ -107,7 +116,25 @@ impl Devices {
             return true;
         }
         self.captures.before_write();
-        ring.push_pcm(samples);
+        if work::recording() {
+            let ring = ring.clone();
+            work::push(move |mix| {
+                let out = work::span(mix, 0, frames).as_flattened_mut();
+                if matches!(channel, Channel::XAudio) && ring.channels == 1 {
+                    for i in 0..frames {
+                        out[i] = 0.5 * out[2 * i] + 0.5 * out[2 * i + 1];
+                    }
+                }
+                let out = &mut out[..frames * ring.channels];
+                for s in &mut *out {
+                    *s = if s.is_finite() { s.clamp(-1., 1.) } else { 0. };
+                }
+                ring.push_pcm(out);
+                mix.clear();
+            });
+        } else {
+            ring.push_pcm(samples);
+        }
         if !sink.running {
             if let Some(output) = &sink.output {
                 if !self.captures.start_output(sink.ep, output) {

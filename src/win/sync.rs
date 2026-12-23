@@ -1,9 +1,25 @@
 mod apc;
+pub(crate) mod atomic;
 mod baselib;
+mod directed;
+mod handles;
+pub(crate) use handles::{NativeWait, wait_reasons};
+pub(crate) mod interlocked;
+#[path = "thread_api.rs"]
+mod thread_api;
+pub(crate) use directed::Index;
+use directed::Key;
+use shared::take_group;
+use std::sync::Arc;
+mod parker;
+mod port;
 mod shared;
 use super::*;
-pub(super) use shared::Inherited;
-use std::cell::Cell;
+use atomic::Outcome;
+pub(crate) use parker::Parker;
+pub(super) use port::PortSignal;
+pub(super) use shared::{Inherited, Signal};
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -42,6 +58,7 @@ fn last_tick(due: Instant, period: u32, now: Instant) -> Instant {
 
 #[derive(Clone, Copy, Default)]
 struct Timer {
+    apc: bool,
     next: Option<Instant>,
     period: u32,
     manual: bool,
@@ -49,6 +66,14 @@ struct Timer {
 }
 
 impl Timer {
+    fn configure(&mut self, deadline: Option<Instant>, period: u32, cancel: bool, apc: bool) {
+        let fired = self.set || self.next.is_some_and(|at| at <= Instant::now());
+        self.set = fired && (cancel || !self.manual);
+        self.next = deadline;
+        self.period = if self.manual { 0 } else { period };
+        self.apc = apc && deadline.is_some();
+    }
+
     fn consume(&mut self, now: Instant) {
         if self.manual {
             return;
@@ -87,6 +112,8 @@ enum State {
     Child {
         thread: bool,
     },
+    /// A completion port, set while it holds packets.
+    Port(bool),
 }
 
 pub(crate) const TERMINATE: u32 = 1;
@@ -97,7 +124,8 @@ pub(crate) const SET_INFO: u32 = 0x400;
 pub(crate) const QUERY_INFO: u32 = 0x800;
 const SYNCHRONIZE: u32 = 0x100000;
 const THREAD_ALL: u32 = 0x1fffff;
-const TIMER_ALL: u32 = 0x1f0003;
+/// Every right to an event, semaphore or timer.
+pub(crate) const SYNC_ALL: u32 = 0x1f0003;
 const TIMER_MODIFY_STATE: u32 = 2;
 
 #[derive(Clone, Copy)]
@@ -139,7 +167,7 @@ impl HandleInfo {
     }
 
     fn timer(request: u32, inherit: bool) -> Option<Self> {
-        Self::mapped(request, inherit, TIMER_ALL, 1, TIMER_MODIFY_STATE)
+        Self::mapped(request, inherit, SYNC_ALL, 1, TIMER_MODIFY_STATE)
     }
 
     fn thread(request: u32, inherit: bool) -> Option<Self> {
@@ -161,19 +189,25 @@ impl HandleInfo {
 }
 
 struct Object {
-    shared: shared::Storage,
+    inherited: Cell<bool>,
+    directed: Cell<usize>,
     child: Option<Rc<process::Child>>,
-    state: Cell<State>,
+    state: Arc<shared::Core>,
     name: Option<Rc<str>>,
     handles: Cell<u32>,
 }
 
 impl Object {
     fn new(state: State, name: Option<Rc<str>>) -> Rc<Self> {
+        Self::with_core(shared::Core::new(state), name)
+    }
+
+    fn with_core(state: Arc<shared::Core>, name: Option<Rc<str>>) -> Rc<Self> {
         Rc::new(Self {
-            shared: Default::default(),
+            inherited: Cell::new(false),
+            directed: Cell::new(0),
             child: None,
-            state: Cell::new(state),
+            state,
             name,
             handles: Cell::new(1),
         })
@@ -187,61 +221,13 @@ impl Object {
 
     fn deadline(&self) -> Option<Instant> {
         match self.state.get() {
-            _ if self.shared.get().is_some() => Some(Instant::now() + Duration::from_millis(1)),
+            _ if self.inherited.get() => Some(Instant::now() + Duration::from_millis(1)),
             State::Child { .. } => Some(Instant::now() + Duration::from_millis(1)),
             State::Timer(Timer {
                 next, set: false, ..
             }) => next,
             _ => None,
         }
-    }
-
-    fn ready(&self, tid: u32) -> bool {
-        match self.state.get() {
-            State::Timer(mut timer) => {
-                if !timer.set && timer.next.is_some_and(|due| Instant::now() >= due) {
-                    timer.set = true;
-                    self.state.set(State::Timer(timer));
-                }
-                timer.set
-            }
-            State::Thread(_, code) => code.is_some(),
-            State::Child { .. } => self.child.as_ref().unwrap().code().is_some(),
-            State::Event { set, .. } => self.count(set.into()) != 0,
-            State::Semaphore { count, .. } => self.count(count) > 0,
-            State::Mutex { owner, .. } => owner == 0 || owner == tid,
-        }
-    }
-
-    fn acquire(&self, tid: u32) -> u64 {
-        match self.state.get() {
-            State::Timer(mut timer) => {
-                timer.consume(Instant::now());
-                self.state.set(State::Timer(timer));
-            }
-            State::Event { manual: false, .. } => self.publish(State::Event {
-                manual: false,
-                set: false,
-            }),
-            State::Semaphore { count, limit } => self.publish(State::Semaphore {
-                count: self.count(count) - 1,
-                limit,
-            }),
-            State::Mutex {
-                depth, abandoned, ..
-            } => {
-                self.state.set(State::Mutex {
-                    owner: tid,
-                    depth: depth + 1,
-                    abandoned: false,
-                });
-                if abandoned {
-                    return WAIT_ABANDONED;
-                }
-            }
-            _ => (),
-        }
-        0
     }
 }
 
@@ -257,7 +243,9 @@ enum Target {
         objects: Vec<Rc<Object>>,
         all: bool,
     },
-    Callbacks(Rc<Cell<usize>>),
+    Callbacks(Rc<Cell<usize>>, u64),
+    /// Of the thread that serves the audio: until there are callbacks to run.
+    Voices,
     #[cfg(all(feature = "lab", any(target_os = "android", black_mac_vulkan)))]
     Present12,
     Sleep,
@@ -271,6 +259,7 @@ enum Target {
     },
     Address {
         addr: u64,
+        compare: (usize, u64),
         teb: u64,
         signalled: Cell<Option<bool>>,
     },
@@ -287,7 +276,21 @@ enum Target {
     },
 }
 
+impl Target {
+    fn condition(addr: u64, lock: u64, shared: Option<bool>, teb: u64) -> Self {
+        Self::Condition {
+            addr,
+            lock,
+            shared,
+            teb,
+            reacquiring: Cell::new(false),
+            signalled: Cell::new(None),
+        }
+    }
+}
+
 pub(crate) struct Wait {
+    subscription: directed::Subscription,
     target: Target,
     pub(crate) alertable: bool,
     pub(crate) until: Option<Instant>,
@@ -301,24 +304,51 @@ enum Contention {
     Writer(u64),
 }
 
+impl Contention {
+    fn lock_addr(self) -> Option<u64> {
+        match self {
+            Self::Reader(a) | Self::Writer(a) | Self::Critical(a) => Some(a),
+            Self::Once(_) => None,
+        }
+    }
+}
+
 impl Wait {
-    pub(crate) fn passive(&self) -> bool {
-        let pending = |o: &Rc<Object>| {
-            o.shared.get().is_none()
-                && matches!(
-                    o.state.get(),
-                    State::Thread(_, None)
-                        | State::Event { set: false, .. }
-                        | State::Semaphore { count: 0, .. }
-                )
-        };
-        !self.alertable
-            && self.until.is_none()
-            && match &self.target {
-                Target::One(o) => pending(o),
-                Target::Group { objects, .. } => objects.iter().all(pending),
-                _ => false,
-            }
+    pub(crate) fn diagnostic(&self) -> String {
+        match &self.target {
+            Target::One(o) | Target::Token(o) => match o.state.get() {
+                State::Timer(_) => "timer".into(),
+                State::Event { manual, set } => format!("event manual={manual} set={set}"),
+                State::Semaphore { count, .. } => format!("semaphore count={count}"),
+                State::Mutex { owner, .. } => format!("mutex owner={owner}"),
+                State::Thread(t, _) => format!("thread owner={t}"),
+                State::Child { .. } => "child".into(),
+                State::Port(ready) => format!("port ready={ready}"),
+            },
+            Target::Completion(_) => "iocp".into(),
+            Target::FileLock { .. } => "file-lock".into(),
+            Target::Group { objects, all } => format!("group all={all} objects={}", objects.len()),
+            Target::Callbacks(..) => "callbacks".into(),
+            Target::Voices => "voices".into(),
+            #[cfg(all(feature = "lab", any(target_os = "android", black_mac_vulkan)))]
+            Target::Present12 => "present12".into(),
+            Target::Sleep => "sleep".into(),
+            Target::Messages(_) => "messages".into(),
+            Target::Input { .. } => "input".into(),
+            Target::Address { addr, .. } => format!("address addr={addr:#x}"),
+            Target::InitOnce(addr) => format!("init-once addr={addr:#x}"),
+            Target::Section(addr) => format!("critical-section addr={addr:#x}"),
+            Target::Lock(addr, shared) => format!("srw addr={addr:#x} shared={shared}"),
+            Target::Condition {
+                addr,
+                lock,
+                reacquiring,
+                ..
+            } => format!(
+                "condition addr={addr:#x} lock={lock:#x} reacquiring={}",
+                reacquiring.get()
+            ),
+        }
     }
 
     #[cfg(all(feature = "lab", any(target_os = "android", black_mac_vulkan)))]
@@ -327,9 +357,18 @@ impl Wait {
     }
 
     pub(crate) fn callbacks(count: Rc<Cell<usize>>) -> Self {
+        Self::endless(Target::Callbacks(count, 0))
+    }
+
+    pub(crate) fn voices() -> Self {
+        Self::endless(Target::Voices)
+    }
+
+    fn endless(target: Target) -> Self {
         Self {
             alertable: false,
-            target: Target::Callbacks(count),
+            subscription: Default::default(),
+            target,
             until: None,
         }
     }
@@ -365,29 +404,6 @@ impl Wait {
         }
     }
 
-    pub(crate) fn touches_code(&self, image: &Image, watch_end: u64) -> bool {
-        let code = |addr, bytes| image.touches_code(addr, bytes, watch_end);
-        match &self.target {
-            Target::Completion(request) => request.touches_code(image, watch_end),
-            Target::Address { teb, .. } | Target::FileLock { teb, .. } => code(*teb + 0x68, 4),
-            Target::Section(addr) => code(*addr, 24),
-            Target::Lock(addr, _) => code(*addr, 8),
-            Target::Condition {
-                lock, shared, teb, ..
-            } => code(*lock, if shared.is_some() { 8 } else { 24 }) || code(*teb + 0x68, 4),
-            Target::Messages(_) => true,
-            #[cfg(all(feature = "lab", any(target_os = "android", black_mac_vulkan)))]
-            Target::Present12 => false,
-            Target::One(_)
-            | Target::Callbacks(_)
-            | Target::Token(_)
-            | Target::Group { .. }
-            | Target::InitOnce(_)
-            | Target::Sleep
-            | Target::Input { .. } => false,
-        }
-    }
-
     pub(crate) fn signal(&self, address: u64, by_address: bool) -> bool {
         let (addr, signalled) = match (&self.target, by_address) {
             (
@@ -405,6 +421,9 @@ impl Wait {
             _ => return false,
         };
         if *addr == address && signalled.get().is_none() {
+            if self.directed() {
+                return self.signal_directed();
+            }
             if self.until.is_some_and(|t| Instant::now() >= t) {
                 signalled.set(Some(false));
                 return false;
@@ -416,9 +435,16 @@ impl Wait {
         }
     }
     pub(crate) fn deadline(&self) -> Option<Instant> {
+        let deadline = |obj: &Rc<Object>| {
+            if self.directed() && obj.inherited.get() {
+                None
+            } else {
+                obj.deadline()
+            }
+        };
         let next = match &self.target {
-            Target::One(obj) => obj.deadline(),
-            Target::Group { objects, .. } => objects.iter().filter_map(|obj| obj.deadline()).min(),
+            Target::One(obj) => deadline(obj),
+            Target::Group { objects, .. } => objects.iter().filter_map(deadline).min(),
             Target::Input { objects, timer, .. } => objects
                 .iter()
                 .filter_map(|obj| obj.deadline())
@@ -430,21 +456,18 @@ impl Wait {
         next.into_iter().chain(self.until).min()
     }
 }
-#[derive(Default)]
-struct Lock {
-    owner: u32,
-    readers: BTreeMap<u32, u32>,
-}
-
 const HANDLE_BASE: u64 = 0x1_0000;
 const HANDLE_SLOTS: usize = 4096;
 const MAX_SPARE_OBJECTS: usize = 64;
 
+type Slots = Box<[OnceCell<Rc<Object>>]>;
+
 #[derive(Default)]
 struct ObjectTable {
-    slots: Vec<Option<Rc<Object>>>,
+    slots: OnceCell<Slots>,
     threads: BTreeMap<u64, Rc<Object>>,
     spare: Vec<Rc<Object>>,
+    native: handles::Handles,
 }
 
 impl ObjectTable {
@@ -454,28 +477,37 @@ impl ObjectTable {
         (index < HANDLE_SLOTS as u64).then_some(index as usize)
     }
 
+    fn slots(&self) -> &Slots {
+        self.slots
+            .get_or_init(|| (0..HANDLE_SLOTS).map(|_| OnceCell::new()).collect())
+    }
+
     fn get(&self, h: &u64) -> Option<&Rc<Object>> {
-        match Self::index(*h) {
-            Some(i) => self.slots.get(i)?.as_ref(),
-            None => self.threads.get(h),
-        }
+        let Some(i) = Self::index(*h) else {
+            return self.threads.get(h);
+        };
+        let slot = &self.slots()[i];
+        slot.get().or_else(|| {
+            let state = self.native.adopt(*h)?;
+            Some(slot.get_or_init(|| Object::with_core(state, None)))
+        })
     }
 
     fn insert(&mut self, h: u64, obj: Rc<Object>) {
         if let Some(i) = Self::index(h) {
-            if self.slots.len() <= i {
-                self.slots
-                    .resize_with((i + 1).next_power_of_two().max(64), || None);
-            }
-            self.slots[i] = Some(obj);
+            self.native.mark(i);
+            self.slots();
+            self.slots.get_mut().unwrap()[i] = OnceCell::from(obj);
         } else {
             self.threads.insert(h, obj);
         }
     }
 
+    // The caller withdraws the shared entry, which also frees the number.
     fn remove(&mut self, h: &u64) -> Option<Rc<Object>> {
+        self.get(h)?;
         match Self::index(*h) {
-            Some(i) => self.slots.get_mut(i)?.take(),
+            Some(i) => self.slots.get_mut()?[i].take(),
             None => self.threads.remove(h),
         }
     }
@@ -492,18 +524,24 @@ impl ObjectTable {
     }
 
     fn values(&self) -> impl Iterator<Item = &Rc<Object>> {
-        self.threads.values().chain(self.slots.iter().flatten())
+        let slots = self.slots.get().into_iter().flatten();
+        self.threads.values().chain(slots.filter_map(OnceCell::get))
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Sync {
+    pub(crate) index: Index,
+    pub(crate) active: Arc<std::sync::atomic::AtomicUsize>,
+    interrupted: BTreeMap<u32, handles::Interrupted>,
+    // The last completion port that a poll found empty.
+    pub(crate) idle_port: Option<(u64, Arc<super::files::Idle>)>,
     objects: ObjectTable,
     names: BTreeMap<Rc<str>, Rc<Object>>,
-    locks: BTreeMap<u64, Lock>,
-    next: u64,
+    pub(crate) waiters: std::sync::Arc<atomic::Waiters>,
     running: BTreeMap<u32, Rc<Object>>,
     affinity: BTreeMap<u32, u64>,
+    ideal: BTreeMap<u32, u32>,
     handle_info: BTreeMap<u64, HandleInfo>,
     apcs: apc::Queue,
     completion_ports: BTreeMap<u32, std::rc::Weak<files::completion::Port>>,
@@ -545,20 +583,23 @@ impl FrameWait {
             handle,
             object: Rc::downgrade(&object),
         });
-        sync.objects.insert(handle, object);
+        sync.publish(handle, object);
         handle
     }
 
     pub(super) fn update(&self, sync: &mut Sync, new_limit: Option<u32>) {
-        if let Some(object) = self.object.upgrade()
-            && let State::Semaphore { count, limit } = object.state.get()
-        {
+        if let Some(object) = self.object.upgrade() {
+            let mut guard = object.state.lock();
+            let State::Semaphore { count, limit } = guard.state else {
+                return;
+            };
             let (count, limit) = if let Some(next) = new_limit {
                 (next.saturating_sub(limit - count), next)
             } else {
                 ((count + 1).min(limit), limit)
             };
-            object.state.set(State::Semaphore { count, limit });
+            guard.state = State::Semaphore { count, limit };
+            guard.notify();
             sync.wake |=
                 count != 0 && Rc::strong_count(&object) > object.handles.get() as usize + 1;
         }
@@ -587,10 +628,16 @@ impl Sync {
         }
         let until = due.and_then(timer_deadline).map(|(at, _)| at);
         Ok(Wait {
+            subscription: Default::default(),
             alertable: false,
             target: Target::One(obj.clone()),
             until,
-        })
+        }
+        .scanned())
+    }
+
+    pub(super) fn live_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.running.keys().copied()
     }
 
     pub(super) fn has_live_thread(&self, tid: u32) -> bool {
@@ -601,16 +648,23 @@ impl Sync {
         let tid = (h - 0x3000) as u32;
         let object = Object::new(State::Thread(tid, None), None);
         self.running.insert(tid, object.clone());
-        self.objects.insert(h, object);
+        self.publish(h, object);
     }
     fn handle_info(&self, h: u64) -> HandleInfo {
-        self.handle_info.get(&h).copied().unwrap_or(HandleInfo {
-            access: THREAD_ALL,
-            flags: 0,
-        })
+        self.handle_info
+            .get(&h)
+            .copied()
+            .unwrap_or_else(|| HandleInfo {
+                access: self.objects.native.access(h).unwrap_or(THREAD_ALL),
+                flags: 0,
+            })
+    }
+    // Whether any handle might grant less than every right.
+    fn restricted(&self) -> bool {
+        !self.handle_info.is_empty() || self.objects.native.restricted()
     }
     fn can_wait(&self, h: u64, obj: &Object) -> bool {
-        self.handle_info.is_empty()
+        !self.restricted()
             || self.handle_info(h).access & SYNCHRONIZE != 0
             || matches!(obj.state.get(), State::Mutex { .. })
     }
@@ -630,9 +684,10 @@ impl Sync {
             self.objects.insert(
                 h,
                 Rc::new(Object {
-                    shared: Default::default(),
+                    inherited: Cell::new(false),
+                    directed: Cell::new(0),
                     child: Some(child.clone()),
-                    state: Cell::new(State::Child { thread: n == 1 }),
+                    state: shared::Core::new(State::Child { thread: n == 1 }),
                     name: None,
                     handles: Cell::new(1),
                 }),
@@ -715,7 +770,7 @@ impl Sync {
         };
         self.handle_info.insert(h, info);
         obj.handles.set(obj.handles.get() + 1);
-        self.objects.insert(h, obj);
+        self.publish(h, obj);
         Ok(h)
     }
     pub(super) fn thread_exit_code(&self, image: &mut Image, handle: u64, out: u64) -> Result<u64> {
@@ -761,51 +816,66 @@ impl Sync {
     }
 
     pub(crate) fn exit_thread(&mut self, tid: u32, code: u32) {
+        self.interrupted.remove(&tid);
         self.discard_apcs(tid);
         self.completion_ports.remove(&tid);
         self.affinity.remove(&tid);
-        if let Some(thread) = self.running.remove(&tid) {
-            thread.state.set(State::Thread(tid, Some(code)));
-        }
+        self.ideal.remove(&tid);
         for obj in self.objects.values() {
-            if matches!(obj.state.get(), State::Mutex { owner, .. } if owner == tid) {
-                obj.state.set(State::Mutex {
+            let mut guard = obj.state.lock();
+            if matches!(guard.state, State::Mutex { owner, .. } if owner == tid) {
+                guard.state = State::Mutex {
                     owner: 0,
                     depth: 0,
                     abandoned: true,
-                });
+                };
+                guard.notify();
             }
+        }
+        // A native join can return as soon as the thread is signalled.
+        // Publish its exit only after its owned mutexes are abandoned.
+        if let Some(thread) = self.running.remove(&tid) {
+            thread.state.set(State::Thread(tid, Some(code)));
         }
         self.wake = true;
     }
     pub(crate) fn owns(&self, h: u64) -> bool {
-        self.objects.get(&h).is_some()
+        // The file layer closes completion ports, with the packets they hold.
+        self.objects
+            .get(&h)
+            .is_some_and(|obj| !matches!(obj.state.get(), State::Port(_)))
     }
-    pub(super) fn waiting_event(&self, h: u64) -> bool {
-        self.objects.get(&h).is_some_and(|obj| {
-            matches!(obj.state.get(), State::Event { set, .. } if obj.count(u32::from(set)) == 0)
-                && Object::waiting(obj)
+    pub(crate) fn needs_scan(&self, h: u64) -> bool {
+        // Pool and message waits retain an Rc but have no per-thread subscription.
+        self.objects.get(&h).is_none_or(|obj| {
+            Rc::strong_count(obj)
+                > obj.handles.get() as usize + usize::from(obj.name.is_some()) + obj.directed.get()
         })
     }
-    pub(super) fn is_event(&self, h: u64) -> bool {
+
+    pub(super) fn waiting_event(&self, h: u64) -> bool {
+        self.objects.get(&h).is_some_and(|obj| {
+            matches!(obj.state.get(), State::Event { set: false, .. }) && Object::waiting(obj)
+        })
+    }
+    pub(crate) fn is_event(&self, h: u64) -> bool {
         self.objects
             .get(&h)
             .is_some_and(|obj| matches!(obj.state.get(), State::Event { .. }))
     }
-    pub(super) fn signal(&mut self, h: u64, set: bool) -> bool {
+    pub(crate) fn signal(&mut self, h: u64, set: bool) -> bool {
         let Some(obj) = self.objects.get(&h) else {
             return false;
         };
-        let State::Event { manual, .. } = obj.state.get() else {
+        if !obj.state.lock().signal(set) {
             return false;
-        };
-        let _guard = obj.shared.get().map(|_| shared::lock());
-        obj.publish(State::Event { manual, set });
+        }
         self.wake |= set && Object::waiting(obj);
         true
     }
     pub(crate) fn close(&mut self, h: u64) {
         if let Some(mut obj) = self.objects.remove(&h) {
+            self.objects.native.remove(h);
             if !self.handle_info.is_empty() {
                 self.handle_info.remove(&h);
             }
@@ -818,7 +888,7 @@ impl Sync {
                     self.apcs.cancel(&obj, true);
                 } else if matches!(obj.state.get(), State::Event { .. } | State::Semaphore { .. })
                     && obj.name.is_none()
-                    && obj.shared.get().is_none()
+                    && !obj.inherited.get() && Arc::strong_count(&obj.state) == 1
                     && self.objects.spare.len() < MAX_SPARE_OBJECTS
                     // Waits keep strong references and frame latency handles keep weak ones.
                     && Rc::get_mut(&mut obj).is_some()
@@ -828,16 +898,9 @@ impl Sync {
             }
         }
     }
+    // Reserved until close, so fail for any other reason first.
     fn next_handle(&mut self) -> Option<u64> {
-        for _ in 0..HANDLE_SLOTS {
-            // OVERLAPPED.hEvent reserves its low bit for suppressing completion packets.
-            let index = self.next as usize & (HANDLE_SLOTS - 1);
-            self.next = self.next.wrapping_add(1);
-            if !matches!(self.objects.slots.get(index), Some(Some(_))) {
-                return Some(HANDLE_BASE + ((index as u64) << 2));
-            }
-        }
-        None
+        self.objects.native.reserve()
     }
 
     fn create(&mut self, op: &str, cpu: &Cpu, image: &mut Image) -> Result<u64> {
@@ -907,7 +970,7 @@ impl Sync {
             } else if ex {
                 d as u32
             } else {
-                TIMER_ALL
+                SYNC_ALL
             };
             let Some(info) = HandleInfo::timer(access, open && b as u32 != 0) else {
                 return failure(image, 5, 0);
@@ -929,12 +992,12 @@ impl Sync {
             } else if ex {
                 d as u32
             } else {
-                TIMER_ALL
+                SYNC_ALL
             };
             let Some(info) = HandleInfo::timer(access, inherit) else {
                 return failure(image, 5, 0);
             };
-            (info.access != TIMER_ALL || inherit).then_some(info)
+            (info.access != SYNC_ALL || inherit).then_some(info)
         } else {
             None
         };
@@ -943,20 +1006,25 @@ impl Sync {
             .then(|| string(image, ptr, op.ends_with('W')))
             .transpose()?
             .filter(|s| !s.is_empty());
+        let existing = key.as_ref().and_then(|s| self.names.get(s.as_str()));
+        if existing.is_some_and(|e| {
+            std::mem::discriminant(&e.state.get()) != std::mem::discriminant(&state)
+        }) {
+            return failure(image, 6, 0);
+        }
+        if open && existing.is_none() {
+            return failure(image, if ptr == 0 { 87 } else { 2 }, 0);
+        }
+        let existing = existing.cloned();
         let Some(h) = self.next_handle() else {
             return failure(image, 4, 0);
         };
-        let obj = if let Some(existing) = key.as_ref().and_then(|s| self.names.get(s.as_str())) {
-            if std::mem::discriminant(&existing.state.get()) != std::mem::discriminant(&state) {
-                return failure(image, 6, 0);
-            }
+        let obj = if let Some(existing) = existing {
             if !open {
                 set_error(image, 183)?;
             }
             existing.handles.set(existing.handles.get() + 1);
-            existing.clone()
-        } else if open {
-            return failure(image, if ptr == 0 { 87 } else { 2 }, 0);
+            existing
         } else if let Some(key) = key {
             let name = Rc::<str>::from(key);
             let obj = Object::new(state, Some(name.clone()));
@@ -969,7 +1037,7 @@ impl Sync {
         if let Some(info) = info {
             self.handle_info.insert(h, info);
         }
-        self.objects.insert(h, obj);
+        self.publish(h, obj);
         Ok(h)
     }
 
@@ -977,17 +1045,17 @@ impl Sync {
         let Some(obj) = self.objects.get(&cpu.gpr[1]) else {
             return failure(image, 6, 0);
         };
-        let State::Timer(mut timer) = obj.state.get() else {
+        if !matches!(obj.state.get(), State::Timer(_)) {
             return failure(image, 6, 0);
-        };
+        }
         if self.handle_info(cpu.gpr[1]).access & TIMER_MODIFY_STATE == 0 {
             return failure(image, 5, 0);
         }
-        if op == "CancelWaitableTimer" {
-            self.apcs.cancel(obj, false);
-            timer.set = obj.ready(image.tid);
-            timer.next = None;
-            timer.period = 0;
+        // Validate guest memory before locking. A write to a watched page
+        // may join a native worker that is itself waiting for this lock.
+        let cancel = op == "CancelWaitableTimer";
+        let (deadline, period, callback, data) = if cancel {
+            (None, 0, 0, 0)
         } else {
             let period = cpu.gpr[8] as i32;
             if period < 0 || cpu.gpr[2] == 0 {
@@ -1019,19 +1087,25 @@ impl Sync {
             if op == "SetWaitableTimer" && image.read64(cpu.gpr[4].wrapping_add(48))? as u32 != 0 {
                 set_error(image, 50)?;
             }
-            self.apcs.cancel(obj, false);
-            timer.set = !timer.manual && obj.ready(image.tid);
-            timer.next = deadline.map(|(at, _)| at);
-            timer.period = if timer.manual { 0 } else { period as u32 };
-            if callback != 0
-                && let Some(deadline) = deadline
-            {
-                self.apcs
-                    .arm(obj, image.tid, deadline, timer.period, callback, data);
-            }
-            self.wake |= Object::waiting(obj);
+            (deadline, period as u32, callback, data)
+        };
+        let mut guard = obj.state.lock();
+        let State::Timer(timer) = &mut guard.state else {
+            unreachable!()
+        };
+        self.apcs.cancel(obj, false);
+        timer.configure(deadline.map(|(at, _)| at), period, cancel, callback != 0);
+        if callback != 0
+            && let Some(deadline) = deadline
+        {
+            self.apcs
+                .arm(obj, image.tid, deadline, timer.period, callback, data);
+            self.index.notify(Key::Apc(image.tid));
         }
-        obj.state.set(State::Timer(timer));
+        guard.notify();
+        // Cancelling also changes a parked waiter's deadline and can leave the
+        // timer signalled if its previous deadline has already passed.
+        self.wake |= Object::waiting(obj);
         Ok(1)
     }
 
@@ -1039,49 +1113,37 @@ impl Sync {
         let Some(obj) = self.objects.get(&cpu.gpr[1]) else {
             return failure(image, 6, 0);
         };
-        let wake = match (op, obj.state.get()) {
-            ("ReleaseSemaphore", State::Semaphore { count, limit }) => {
-                if !self.handle_info.is_empty() && self.handle_info(cpu.gpr[1]).access & 2 == 0 {
-                    return failure(image, 5, 0);
-                }
-                let _guard = obj.shared.get().map(|_| shared::lock());
-                let count = obj.count(count);
-                let add = cpu.gpr[2] as i32;
-                if add <= 0 {
-                    return failure(image, 87, 0);
-                }
-                if add as u32 > limit - count {
-                    return failure(image, 298, 0);
-                }
-                if cpu.gpr[8] != 0 {
-                    let p = image.writable(cpu.gpr[8], 4)?;
-                    image.mem[p..p + 4].copy_from_slice(&count.to_le_bytes());
-                }
-                obj.publish(State::Semaphore {
-                    count: count + add as u32,
-                    limit,
-                });
-                true
-            }
-            ("ReleaseMutex", State::Mutex { owner, depth, .. }) => {
-                if owner != image.tid {
-                    return failure(image, 288, 0);
-                }
-                obj.state.set(State::Mutex {
-                    owner: if depth == 1 { 0 } else { owner },
-                    depth: depth - 1,
-                    abandoned: false,
-                });
-                depth == 1
-            }
-            _ => return failure(image, 6, 0),
+        let add = (op == "ReleaseSemaphore").then_some(cpu.gpr[2] as i32);
+        if add.is_some()
+            && self.restricted()
+            && self.handle_info(cpu.gpr[1]).access & 2 == 0
+            && matches!(obj.state.get(), State::Semaphore { .. })
+        {
+            return failure(image, 5, 0);
+        }
+        let out = if add.is_some() && cpu.gpr[8] != 0 {
+            Some(image.writable(cpu.gpr[8], 4)?)
+        } else {
+            None
         };
-        self.wake |= wake && Object::waiting(obj);
+        let mut guard = obj.state.lock();
+        let result = guard.release(add, image.tid);
+        let notify = !matches!(guard.state, State::Mutex { depth: 1.., .. });
+        drop(guard);
+        let previous = match result {
+            Ok(n) => n,
+            Err(code) => return failure(image, code, 0),
+        };
+        if let Some(p) = out {
+            image.mem[p..p + 4].copy_from_slice(&previous.to_le_bytes());
+        }
+        self.wake |= notify && Object::waiting(obj);
         Ok(1)
     }
 
     pub(super) fn park_messages(&mut self, filter: windows::Filter, until: Option<Instant>) {
         self.pending = Some(Wait {
+            subscription: Default::default(),
             alertable: false,
             target: Target::Messages(filter),
             until,
@@ -1094,7 +1156,7 @@ impl Sync {
         port: &Rc<files::completion::Port>,
         alertable: bool,
     ) -> bool {
-        let due = alertable && self.has_apc(tid, &mut None);
+        let due = alertable && self.has_apc(tid, &mut None, None);
         let current = self.completion_ports.entry(tid).or_default();
         let same = std::ptr::eq(current.as_ptr(), Rc::as_ptr(port));
         // Wine gives queued work priority only on the thread's associated port.
@@ -1133,7 +1195,7 @@ impl Sync {
         if addr == 0 || flags > 2 || (!execute && pending == 0) {
             return failure(image, 87, 0);
         }
-        let value = image.read64(addr)?;
+        let value = atomic::load_once(image, addr)?;
         let state = value & 3;
         let initialized = state == 2;
         if initialized {
@@ -1150,7 +1212,7 @@ impl Sync {
             if execute && arg == 0 {
                 return failure(image, 87, 0);
             }
-            image.put64(addr, u64::from(flags | 1))?;
+            atomic::store_once(image, addr, u64::from(flags | 1))?;
             if execute {
                 self.once_callback = true;
                 return Ok(0);
@@ -1173,13 +1235,23 @@ impl Sync {
         if addr == 0
             || context & 3 != 0
             || (flags == 4 && context != 0)
-            || !matches!((flags, image.read64(addr)? & 3), (0 | 4, 1) | (2, 3))
+            || !matches!(
+                (flags, atomic::load_once(image, addr)? & 3),
+                (0 | 4, 1) | (2, 3)
+            )
         {
             return failure(image, 87, 0);
         }
-        image.put64(addr, if flags == 4 { 0 } else { context | 2 })?;
+        atomic::store_once(image, addr, if flags == 4 { 0 } else { context | 2 })?;
         self.wake |= self.contended.contains(&Contention::Once(addr));
         Ok(1)
+    }
+
+    fn track(&mut self, target: Contention) {
+        if let Some(addr) = target.lock_addr() {
+            self.waiters.add(addr);
+        }
+        self.contended.push(target);
     }
 
     pub(crate) fn finish_wait(&mut self, wait: &Wait) {
@@ -1190,6 +1262,9 @@ impl Sync {
                 .position(|&key| key == target)
                 .unwrap();
             self.contended.swap_remove(index);
+            if let Some(addr) = target.lock_addr() {
+                self.waiters.remove(addr);
+            }
         }
     }
 
@@ -1200,14 +1275,21 @@ impl Sync {
 
     fn park(&mut self, target: Target, ms: u32) -> u64 {
         let wait = Wait {
+            subscription: Default::default(),
             alertable: false,
             target,
             until: (ms != INFINITE).then(|| Instant::now() + Duration::from_millis(ms as u64)),
         };
         if let Some(target) = wait.contention() {
-            self.contended.push(target);
+            self.track(target);
         }
-        self.pending = Some(wait);
+        self.pending = Some(match &wait.target {
+            Target::Input { .. } => wait.scanned(),
+            Target::Group { objects, .. } if objects.iter().any(|obj| obj.child.is_some()) => {
+                wait.scanned()
+            }
+            _ => wait,
+        });
         0
     }
 }
@@ -1217,42 +1299,21 @@ fn failure(image: &mut Image, code: u32, result: u64) -> Result<u64> {
     Ok(result)
 }
 
-fn take_input(objects: &[Rc<Object>], tid: u32, all: bool, present: bool) -> Option<u64> {
+fn take_input(
+    objects: &[Rc<Object>],
+    tid: u32,
+    all: bool,
+    present: bool,
+    until: Option<Instant>,
+) -> Option<u64> {
     if all && !present {
         for obj in objects {
-            obj.ready(tid);
+            obj.state.lock().ready(obj.child.as_deref(), tid, until);
         }
         return None;
     }
-    take_group(objects, tid, all).or_else(|| present.then_some(objects.len() as u64))
-}
-
-fn take_group(objects: &[Rc<Object>], tid: u32, all: bool) -> Option<u64> {
-    let _guard = objects
-        .iter()
-        .any(|o| o.shared.get().is_some())
-        .then(shared::lock);
-    if all {
-        // Poll even the later timers so a signaled timer no longer schedules wakeups.
-        if !objects
-            .iter()
-            .fold(true, |ready, obj| obj.ready(tid) & ready)
-        {
-            return None;
-        }
-        let mut result = 0;
-        for (i, obj) in objects.iter().enumerate() {
-            if obj.acquire(tid) == WAIT_ABANDONED && result == 0 {
-                result = WAIT_ABANDONED + i as u64;
-            }
-        }
-        Some(result)
-    } else {
-        objects
-            .iter()
-            .enumerate()
-            .find_map(|(i, obj)| obj.ready(tid).then(|| i as u64 + obj.acquire(tid)))
-    }
+    take_group(objects, tid, all, until)
+        .or_else(|| (!all && present).then_some(objects.len() as u64))
 }
 
 #[derive(Clone, Copy)]
@@ -1281,17 +1342,12 @@ impl LockOp {
             _ => return None,
         })
     }
-
-    pub(crate) fn bytes(self) -> u64 {
-        match self {
-            Self::Enter | Self::TryEnter | Self::Leave => 24,
-            _ => 8,
-        }
-    }
 }
 
 impl System {
     pub(crate) fn lock_call(&mut self, op: LockOp, addr: u64, image: &mut Image) -> Result<u64> {
+        let _reservation = matches!(op, LockOp::Enter | LockOp::Acquire { .. })
+            .then(|| self.sync.waiters.reserve(addr));
         let target = match op {
             LockOp::Enter | LockOp::TryEnter | LockOp::Leave => {
                 if self.section(image, addr, image.tid, matches!(op, LockOp::Leave))? {
@@ -1319,52 +1375,29 @@ impl System {
         &mut self,
         image: &mut Image,
         addr: u64,
-        tid: u32,
+        _tid: u32,
         shared: bool,
         release: bool,
     ) -> Result<bool> {
-        let at = image.writable(addr, 8)?;
-        let state = self.sync.locks.entry(addr).or_default();
-        if release {
-            if shared {
-                let n = state
-                    .readers
-                    .get_mut(&tid)
-                    .ok_or("SRW shared lock not owned")?;
-                *n -= 1;
-                if *n == 0 {
-                    state.readers.remove(&tid);
-                }
-            } else {
-                if state.owner != tid {
-                    return Err("SRW exclusive lock not owned".into());
-                }
-                state.owner = 0;
-            }
-            if state.owner == 0 && state.readers.is_empty() {
-                self.sync.locks.remove(&addr);
-                image.mem[at..at + 8].fill(0);
+        match atomic::srw(atomic::word(image, addr)?, shared, release) {
+            Outcome::Invalid => return Err("invalid SRW ownership".into()),
+            Outcome::Busy => return Ok(false),
+            Outcome::Released => {
+                self.sync.waiters.notify_native(addr);
+                self.sync.index.notify(Key::Reacquire(addr, true));
                 self.sync.wake |= self.sync.contended.iter().any(|&waiter| {
                     waiter == Contention::Writer(addr)
                         || !shared && waiter == Contention::Reader(addr)
                 });
             }
-        } else {
-            if state.owner != 0 || (!shared && !state.readers.is_empty()) {
-                return Ok(false);
-            }
-            if shared {
-                *state.readers.entry(tid).or_default() += 1;
-            } else {
-                state.owner = tid;
-            }
-            image.mem[at..at + 8].copy_from_slice(&1u64.to_le_bytes());
+            Outcome::Held => (),
         }
         Ok(true)
     }
 
     pub(super) fn locale_lock(&mut self, image: &mut Image, release: bool) -> Result<u64> {
         let addr = image.gs + 0x3040;
+        let _reservation = (!release).then(|| self.sync.waiters.reserve(addr));
         if self.section(image, addr, image.tid, release)? {
             Ok(0)
         } else {
@@ -1372,33 +1405,26 @@ impl System {
         }
     }
 
-    fn section(&mut self, image: &mut Image, addr: u64, tid: u32, release: bool) -> Result<bool> {
-        let depth = self
-            .sections
-            .get_mut(&addr)
-            .ok_or("unknown critical section")?;
-        if *depth > 0 && image.read64(addr + 16)? != tid as u64 {
-            if release {
-                return Err("critical section not owned".into());
+    pub(super) fn section(
+        &mut self,
+        image: &mut Image,
+        addr: u64,
+        tid: u32,
+        release: bool,
+    ) -> Result<bool> {
+        if !self.sections.contains_key(&addr) {
+            return Err("unknown critical section".into());
+        }
+        let (counts, owner) = atomic::section_words(image, addr)?;
+        match atomic::section(counts, owner, self.visible_thread_id(tid).into(), release) {
+            Outcome::Invalid => return Err("critical section not owned".into()),
+            Outcome::Busy => return Ok(false),
+            Outcome::Released => {
+                self.sync.waiters.notify_native(addr);
+                self.sync.index.notify(Key::Reacquire(addr, false));
+                self.sync.wake |= self.sync.contended.contains(&Contention::Critical(addr));
             }
-            return Ok(false);
-        }
-        if release {
-            *depth = depth.checked_sub(1).ok_or("unbalanced critical section")?;
-            self.sync.wake |=
-                *depth == 0 && self.sync.contended.contains(&Contention::Critical(addr));
-        } else {
-            *depth += 1;
-        }
-        let counts = ((*depth as u64) << 32) | depth.wrapping_sub(1) as u64;
-        let owner = u64::from(*depth > 0) * tid as u64;
-        if let Ok(at) = image.writable(addr + 8, 16) {
-            image.mem[at..at + 8].copy_from_slice(&counts.to_le_bytes());
-            image.mem[at + 8..at + 16].copy_from_slice(&owner.to_le_bytes());
-        } else {
-            // Consecutive fields can span two guest mappings.
-            image.put64(addr + 8, counts)?;
-            image.put64(addr + 16, owner)?;
+            Outcome::Held => (),
         }
         Ok(true)
     }
@@ -1419,7 +1445,10 @@ impl System {
         wait: &Wait,
         now: &mut Option<Instant>,
     ) -> Result<Option<u64>> {
-        if wait.alertable && self.sync.has_apc(tid, now) {
+        if wait.alertable {
+            wait.index(&self.sync.index, Key::Apc(tid));
+        }
+        if wait.alertable && self.sync.has_apc(tid, now, wait.until) {
             if let Target::Completion(request) = &wait.target
                 && let Some(result) = request.poll(image, false)?
             {
@@ -1432,11 +1461,8 @@ impl System {
                 .is_some_and(|end| *now.get_or_insert_with(Instant::now) >= end)
         };
         let done = match &wait.target {
-            Target::One(obj) => obj.take(tid),
-            Target::Token(obj) => obj.ready(tid).then(|| {
-                obj.acquire(tid);
-                1
-            }),
+            Target::One(obj) => wait.take_one(obj, tid),
+            Target::Token(obj) => wait.take_one(obj, tid).map(|_| 1),
             Target::Completion(request) => {
                 return request.poll(image, expired());
             }
@@ -1444,35 +1470,39 @@ impl System {
                 let error = match result.get() {
                     Some(0) => return Ok(Some(1)),
                     Some(code) => code,
-                    None if wait.until.is_some_and(|end| Instant::now() >= end) => {
-                        WAIT_TIMEOUT as u32
-                    }
+                    None if expired() => WAIT_TIMEOUT as u32,
                     None => return Ok(None),
                 };
                 let p = image.writable(*teb + 0x68, 4)?;
                 image.mem[p..p + 4].copy_from_slice(&error.to_le_bytes());
                 Some(0)
             }
-            Target::Group { objects, all } => take_group(objects, tid, *all),
-            Target::InitOnce(addr) => (image.read64(*addr)? & 3 != 1).then_some(0),
-            Target::Section(addr) => self.section(image, *addr, tid, false)?.then_some(1),
+            Target::Group { objects, all } => wait.take_group(objects, tid, *all),
+            Target::InitOnce(addr) => (atomic::load_once(image, *addr)? & 3 != 1).then_some(0),
+            Target::Section(addr) => {
+                wait.index(&self.sync.index, Key::Reacquire(*addr, false));
+                self.section(image, *addr, tid, false)?.then_some(1)
+            }
             Target::Lock(addr, shared) => {
+                wait.index(&self.sync.index, Key::Reacquire(*addr, true));
                 self.lock(image, *addr, tid, *shared, false)?.then_some(1)
             }
             Target::Condition {
+                addr,
                 lock,
                 reacquiring,
                 shared,
                 teb,
                 signalled,
-                ..
             } => {
-                if signalled.get().is_none() && expired() {
-                    signalled.set(Some(false));
-                }
-                let Some(success) = signalled.get() else {
+                let Some(success) = wait.outcome(signalled, expired()) else {
+                    wait.index(&self.sync.index, Key::Address(*addr, false));
                     return Ok(None);
                 };
+                let _reservation = (!reacquiring.get()).then(|| self.sync.waiters.reserve(*lock));
+                // A native unlock can happen between a failed try and parking.
+                // Publish the subscription before retesting ownership.
+                wait.index(&self.sync.index, Key::Reacquire(*lock, shared.is_some()));
                 let acquired = if let Some(shared) = shared {
                     self.lock(image, *lock, tid, *shared, false)?
                 } else {
@@ -1480,7 +1510,7 @@ impl System {
                 };
                 if !acquired {
                     if !reacquiring.replace(true) {
-                        self.sync.contended.push(wait.contention().unwrap());
+                        self.sync.track(wait.contention().unwrap());
                     }
                     return Ok(None);
                 }
@@ -1491,19 +1521,27 @@ impl System {
                 }
                 return Ok(Some(success as u64));
             }
-            Target::Address { teb, signalled, .. } => {
-                if signalled.get() == Some(true) {
-                    return Ok(Some(1));
-                }
-                if signalled.get() == Some(false) || expired() {
-                    signalled.set(Some(false));
+            Target::Address {
+                addr,
+                compare,
+                teb,
+                signalled,
+            } => {
+                let Some(success) = wait.outcome(signalled, expired()) else {
+                    if wait.publish_address(&self.sync.index, image, *addr, *compare)? {
+                        signalled.set(Some(true));
+                        return Ok(Some(1));
+                    }
+                    return Ok(None);
+                };
+                if !success {
                     let p = image.writable(*teb + 0x68, 4)?;
                     image.mem[p..p + 4].copy_from_slice(&1460_u32.to_le_bytes());
-                    return Ok(Some(0));
                 }
-                return Ok(None);
+                return Ok(Some(u64::from(success)));
             }
-            Target::Callbacks(n) => (n.get() == 0).then_some(0),
+            Target::Callbacks(n, result) => (n.get() == 0).then_some(*result),
+            Target::Voices => self.xaudio_waits().then_some(0),
             #[cfg(all(feature = "lab", any(target_os = "android", black_mac_vulkan)))]
             Target::Present12 => return self.resume_present12(false),
             Target::Sleep => None,
@@ -1517,7 +1555,7 @@ impl System {
             } => {
                 let (present, next) = self.windows.input(tid, *mask, *available);
                 timer.set(next);
-                take_input(objects, tid, *all, present)
+                take_input(objects, tid, *all, present, wait.until)
             }
         };
         if done.is_some()
@@ -1529,6 +1567,13 @@ impl System {
             self.sync.finish_wait(wait);
         }
         if done.is_none() && expired() {
+            if let Some(grant) = wait.expire_grant() {
+                return Ok(Some(if matches!(wait.target, Target::Token(_)) {
+                    1
+                } else {
+                    grant
+                }));
+            }
             return Ok(Some(
                 if matches!(wait.target, Target::Sleep | Target::Token(_)) {
                     0
@@ -1543,9 +1588,16 @@ impl System {
     pub(crate) fn synchronize(&mut self, op: &str, cpu: &Cpu, image: &mut Image) -> Result<u64> {
         let [a, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         let tid = image.tid;
+        if !self.sync.interrupted.is_empty()
+            && let Some(retry) = self.sync.interrupted.remove(&tid)
+            && retry.matches(op, cpu)
+        {
+            self.sync.pending = Some(retry.resume(&self.sync));
+            return Ok(0);
+        }
         match op {
             "InitOnceInitialize" => {
-                image.put64(a, 0)?;
+                atomic::store_once(image, a, 0)?;
                 Ok(0)
             }
             "InitOnceBeginInitialize" | "InitOnceExecuteOnce" => {
@@ -1558,9 +1610,8 @@ impl System {
                     return failure(image, 87, 0);
                 }
                 let n = c as usize;
-                let x = image.offset(a, n)?;
-                let y = image.offset(b, n)?;
-                if image.mem[x..x + n] != image.mem[y..y + n] {
+                let expected = atomic::address_value(image, b, n)?;
+                if atomic::address_value(image, a, n)? != expected {
                     return Ok(1);
                 }
                 if d as u32 == 0 {
@@ -1569,6 +1620,7 @@ impl System {
                 Ok(self.sync.park(
                     Target::Address {
                         addr: a,
+                        compare: (n, expected),
                         teb: image.teb,
                         signalled: Cell::new(None),
                     },
@@ -1579,7 +1631,7 @@ impl System {
                 self.sync.timer(op, cpu, image)
             }
             "SetEvent" | "ResetEvent" => {
-                if !self.sync.handle_info.is_empty() && self.sync.handle_info(a).access & 2 == 0 {
+                if self.sync.restricted() && self.sync.handle_info(a).access & 2 == 0 {
                     return failure(image, 5, 0);
                 }
                 if !self.sync.signal(a, op == "SetEvent") {
@@ -1626,13 +1678,12 @@ impl System {
                         return failure(image, 6, 0);
                     };
                     obj.clone()
-                } else if let Some(obj) = self.sync.objects.get(&b) {
+                } else if self.sync.owns(b)
+                    && let Some(obj) = self.sync.objects.get(&b)
+                {
                     obj.clone()
                 } else {
                     return failure(image, 6, 0);
-                };
-                let Some(h) = self.sync.next_handle() else {
-                    return failure(image, 4, 0);
                 };
                 let info = if !matches!(obj.state.get(), State::Mutex { .. }) {
                     let mut source = self.sync.handle_info(b);
@@ -1640,7 +1691,7 @@ impl System {
                         obj.state.get(),
                         State::Event { .. } | State::Semaphore { .. }
                     ) {
-                        source.access &= TIMER_ALL;
+                        source.access &= SYNC_ALL;
                     }
                     if options & 1 != 0 && source.flags & 2 != 0 {
                         return failure(image, 5, 0);
@@ -1668,12 +1719,16 @@ impl System {
                 } else {
                     None
                 };
+                image.writable(d, 8)?;
+                let Some(h) = self.sync.next_handle() else {
+                    return failure(image, 4, 0);
+                };
                 image.put64(d, h)?;
                 if let Some(info) = info {
                     self.sync.handle_info.insert(h, info);
                 }
                 obj.handles.set(obj.handles.get() + 1);
-                self.sync.objects.insert(h, obj);
+                self.sync.publish(h, obj);
                 if options & 1 != 0 && b != u64::MAX - 1 {
                     self.sync.close(b)
                 }
@@ -1700,7 +1755,7 @@ impl System {
                 if !self.sync.can_wait(a, obj) {
                     return failure(image, 5, WAIT_FAILED);
                 }
-                if let Some(result) = obj.take(tid) {
+                if let Some(result) = obj.take(tid, None) {
                     return Ok(result);
                 }
                 if b as u32 == 0 {
@@ -1730,7 +1785,10 @@ impl System {
                     if !self.sync.can_wait(handle, obj) {
                         return failure(image, 5, WAIT_FAILED);
                     }
-                    if objects.iter().any(|o| Rc::ptr_eq(obj, o)) {
+                    if objects
+                        .iter()
+                        .any(|o: &Rc<Object>| Arc::ptr_eq(&obj.state, &o.state))
+                    {
                         return failure(image, 87, WAIT_FAILED);
                     }
                     objects.push(obj.clone());
@@ -1748,7 +1806,7 @@ impl System {
                     let all = flags & 1 != 0;
                     let available = flags & 4 != 0;
                     let (present, next) = self.windows.input(tid, mask, available);
-                    if let Some(status) = take_input(&objects, tid, all, present) {
+                    if let Some(status) = take_input(&objects, tid, all, present, None) {
                         return Ok(status);
                     }
                     if ms == 0 {
@@ -1766,7 +1824,7 @@ impl System {
                     ));
                 }
                 let all = c as u32 != 0;
-                if let Some(status) = take_group(&objects, tid, all) {
+                if let Some(status) = take_group(&objects, tid, all, None) {
                     return Ok(status);
                 }
                 if d as u32 == 0 {
@@ -1785,30 +1843,37 @@ impl System {
             "SleepConditionVariableCS" | "SleepConditionVariableSRW" => {
                 image.writable(a, 8)?;
                 let shared = if op == "SleepConditionVariableCS" {
-                    if self.sections.get(&b) != Some(&1) {
+                    let (counts, owner) = atomic::section_words(image, b)?;
+                    if counts.load(std::sync::atomic::Ordering::Relaxed) >> 32 != 1
+                        || owner.load(std::sync::atomic::Ordering::Relaxed)
+                            != u64::from(self.visible_thread_id(tid))
+                    {
                         return Err("condition variable requires nonrecursive ownership".into());
                     }
-                    self.section(image, b, tid, true)?;
                     None
                 } else {
                     if d as u32 > 1 {
                         return failure(image, 87, 0);
                     }
-                    let shared = d & 1 != 0;
-                    self.lock(image, b, tid, shared, true)?;
-                    Some(shared)
+                    Some(d & 1 != 0)
                 };
-                Ok(self.sync.park(
-                    Target::Condition {
-                        addr: a,
-                        lock: b,
-                        reacquiring: Cell::new(false),
-                        shared,
-                        teb: image.teb,
-                        signalled: Cell::new(None),
-                    },
-                    c as u32,
-                ))
+                let until = handles::deadline(c as u32);
+                // A native signal may race the dispatcher before it even
+                // attaches the parker. Keep the outcome in the subscription.
+                let subscription =
+                    directed::Subscription::condition(&self.sync.index, a, until, None);
+                if let Some(shared) = shared {
+                    self.lock(image, b, tid, shared, true)?;
+                } else {
+                    self.section(image, b, tid, true)?;
+                }
+                self.sync.pending = Some(Wait {
+                    target: Target::condition(a, b, shared, image.teb),
+                    until,
+                    alertable: false,
+                    subscription,
+                });
+                Ok(0)
             }
             _ => match LockOp::parse(op) {
                 Some(lock) => self.lock_call(lock, a, image),
@@ -1837,37 +1902,170 @@ mod tests {
         cpu.gpr[0]
     }
 
+    fn subscribe(sys: &mut System, image: &mut Image) -> Wait {
+        let wait = sys.sync.pending.take().unwrap();
+        wait.subscribe(&Arc::default());
+        assert!(wait.directed());
+        let tid = image.tid;
+        assert_eq!(sys.poll_wait(image, tid, &wait), Ok(None));
+        wait
+    }
+
     #[test]
-    fn parallel_wait_excludes_timers_alerts_and_ready_objects() {
-        let thread = Object::new(State::Thread(2, None), None);
-        let mut wait = Wait {
-            target: Target::One(thread.clone()),
-            until: None,
-            alertable: false,
+    fn sleep_and_alertable_sleep_use_a_one_millisecond_deadline() {
+        let mut image = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&image);
+        for op in ["Sleep", "SleepEx"] {
+            let start = Instant::now();
+            invoke(&mut sys, &mut image, op, &[1, 1]);
+            let end = Instant::now();
+            let wait = sys.sync.pending.take().unwrap();
+            let parker = Arc::<Parker>::default();
+            wait.subscribe(&parker);
+            let due = wait.deadline().unwrap();
+            assert!(due >= start + Duration::from_millis(1));
+            assert!(due <= end + Duration::from_millis(1));
+            parker.park(Some(due));
+            assert_eq!(sys.poll_wait(&mut image, 1, &wait), Ok(Some(0)));
+        }
+    }
+
+    #[test]
+    fn automatic_signals_choose_live_waiters_and_survive_reset() {
+        let mut image = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&image);
+        let event = invoke(&mut sys, &mut image, "CreateEventW", &[0, 0, 0, 0]);
+        let mut wait = || {
+            invoke(
+                &mut sys,
+                &mut image,
+                "WaitForSingleObject",
+                &[event, INFINITE.into()],
+            );
+            subscribe(&mut sys, &mut image)
         };
-        assert!(wait.passive());
-        wait.alertable = true;
-        assert!(!wait.passive());
-        wait.alertable = false;
-        wait.until = Some(Instant::now() + Duration::from_secs(1));
-        assert!(!wait.passive());
-        wait.until = None;
-        let event = Object::new(
-            State::Event {
-                manual: true,
-                set: false,
-            },
-            None,
+        let suspended = wait();
+        suspended.suspend();
+        let first = wait();
+        drop(wait());
+        let second = wait();
+        let mut cpu = Cpu::default();
+        cpu.gpr[1] = event;
+        let signal = || sys.sync.object_action("SetEvent", &cpu, 1).unwrap();
+        let action = signal();
+        assert_eq!(
+            std::thread::spawn(move || action.run()).join().unwrap(),
+            Ok(0)
         );
-        wait.target = Target::Group {
-            objects: vec![thread.clone(), event],
-            all: false,
+        assert!(first.notified());
+        assert!(!suspended.notified() && !second.notified());
+        assert_eq!(signal().run(), Ok(0));
+        assert!(second.notified());
+        assert!(sys.sync.signal(event, false));
+        for w in [first, second] {
+            assert_eq!(sys.poll_wait(&mut image, 1, &w), Ok(Some(0)));
+        }
+        assert_eq!(sys.poll_wait(&mut image, 1, &suspended), Ok(None));
+    }
+
+    #[test]
+    fn inherited_signals_notify_wait_all_without_periodic_deadlines() {
+        let mut image = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&image);
+        let list = image.stack - 256;
+        let a = invoke(&mut sys, &mut image, "CreateEventW", &[0, 0, 0, 0]);
+        let b = invoke(&mut sys, &mut image, "CreateSemaphoreW", &[0, 1, 1, 0]);
+        invoke(&mut sys, &mut image, "SetHandleInformation", &[a, 1, 1]);
+        let handles = sys.sync.inherit().unwrap();
+        image.put64(list, a).unwrap();
+        image.put64(list + 8, b).unwrap();
+        invoke(
+            &mut sys,
+            &mut image,
+            "WaitForMultipleObjects",
+            &[2, list, 1, INFINITE.into()],
+        );
+        let wait = subscribe(&mut sys, &mut image);
+        assert!(wait.external());
+        assert_eq!(wait.deadline(), None);
+        std::thread::spawn(move || {
+            let mut child = Sync::default();
+            child.import_handles(handles);
+            assert!(child.signal(a, true));
+        })
+        .join()
+        .unwrap();
+        assert!(wait.notified());
+        assert_eq!(sys.poll_wait(&mut image, 1, &wait), Ok(Some(0)));
+        assert_eq!(
+            invoke(&mut sys, &mut image, "WaitForSingleObject", &[b, 0]),
+            WAIT_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn address_actions_skip_cancelled_waiters_and_expire_with_their_address() {
+        let mut image = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&image);
+        let addr = image.stack - 256;
+        let mut wait = |p| {
+            invoke(
+                &mut sys,
+                &mut image,
+                "WaitOnAddress",
+                &[p, p, 8, INFINITE.into()],
+            );
+            subscribe(&mut sys, &mut image)
         };
-        assert!(wait.passive());
-        thread.state.set(State::Thread(2, Some(0)));
-        assert!(!wait.passive());
-        wait.target = Target::Sleep;
-        assert!(!wait.passive());
+        let cancelled = wait(addr);
+        let first = wait(addr);
+        let second = wait(addr);
+        let unrelated = wait(addr + 8);
+        let action = sys.sync.address_action(addr, true, false).unwrap();
+        drop(cancelled);
+        assert_eq!(
+            std::thread::spawn(move || action.run()).join().unwrap(),
+            Ok(0)
+        );
+        assert!(first.notified() && !second.notified() && !unrelated.notified());
+        assert!(sys.sync.address_action(addr, false, true).is_none());
+        assert_eq!(sys.poll_wait(&mut image, 1, &first), Ok(Some(1)));
+        assert_eq!(
+            sys.sync.address_action(addr, true, true).unwrap().run(),
+            Ok(0)
+        );
+        assert!(second.notified() && !unrelated.notified());
+        drop((first, second));
+        assert!(sys.sync.address_action(addr, true, false).is_none());
+    }
+
+    #[test]
+    fn condition_reacquisition_replaces_the_condition_subscription() {
+        let mut image = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&image);
+        let lock = image.stack - 256;
+        let cv = lock + 32;
+        sys.lock(&mut image, lock, 1, false, false).unwrap();
+        invoke(
+            &mut sys,
+            &mut image,
+            "SleepConditionVariableSRW",
+            &[cv, lock, INFINITE.into(), 0],
+        );
+        let wait = subscribe(&mut sys, &mut image);
+        sys.lock(&mut image, lock, 2, false, false).unwrap();
+        assert_eq!(
+            sys.sync.address_action(cv, false, false).unwrap().run(),
+            Ok(0)
+        );
+        assert!(wait.notified());
+        wait.subscribe(&Arc::default());
+        assert_eq!(sys.poll_wait(&mut image, 1, &wait), Ok(None));
+        assert!(sys.sync.address_action(cv, false, false).is_none());
+        assert!(!wait.notified());
+        sys.lock(&mut image, lock, 2, false, true).unwrap();
+        assert!(wait.notified());
+        assert_eq!(sys.poll_wait(&mut image, 1, &wait), Ok(Some(1)));
     }
 
     #[test]
@@ -1943,7 +2141,7 @@ mod tests {
                     &mut sys,
                     &mut image,
                     "CreateSemaphoreExW",
-                    &[0, 0, 1, 0, 0, TIMER_ALL.into()],
+                    &[0, 0, 1, 0, 0, SYNC_ALL.into()],
                 )
             })
             .collect();
@@ -2215,6 +2413,7 @@ mod tests {
         let mut sys = System::new(&image);
         let mut now = None;
         let mut wait = Wait {
+            subscription: Default::default(),
             target: Target::Sleep,
             alertable: false,
             until: None,
@@ -2328,8 +2527,10 @@ mod tests {
         image.put64(teb + 0x68, 41)?;
         let due = Instant::now();
         let wait = Wait {
+            subscription: Default::default(),
             target: Target::Address {
                 addr: teb,
+                compare: (1, 0),
                 teb,
                 signalled: Cell::new(None),
             },
@@ -2345,6 +2546,138 @@ mod tests {
         );
         assert_eq!(image.read64(teb + 0x68)?, 1460);
         Ok(())
+    }
+
+    #[test]
+    fn remote_apc_wakes_only_alertable_waits_that_have_not_expired() {
+        let mut image = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&image);
+        let callback = image.entry;
+        sys.sync.thread(0x3002);
+        image.tid = 2;
+        invoke(&mut sys, &mut image, "SleepEx", &[1000, 1]);
+        let mut wait = subscribe(&mut sys, &mut image);
+        assert!(wait.alertable);
+        image.tid = 1;
+        assert_eq!(
+            invoke(&mut sys, &mut image, "QueueUserAPC", &[callback, 0x3002, 9]),
+            1
+        );
+        assert!(sys.sync.wake);
+        assert!(wait.notified());
+        let at = sys.sync.apc_deadline(2).unwrap();
+        wait.until = Some(at - Duration::from_nanos(1));
+        assert_eq!(sys.poll_wait(&mut image, 2, &wait), Ok(Some(0)));
+        assert_eq!(sys.pop_apc(1), None);
+        image.tid = 2;
+        assert_eq!(invoke(&mut sys, &mut image, "SleepEx", &[0, 0]), 0);
+        assert_eq!(
+            invoke(&mut sys, &mut image, "SleepEx", &[0, 1]),
+            WAIT_IO_COMPLETION
+        );
+        assert!(!sys.sync.yielding && sys.sync.deliver_apcs);
+        assert_eq!(sys.pop_apc(2), Some((callback, 9, None)));
+    }
+
+    #[test]
+    fn delayed_poll_does_not_consume_a_timer_due_after_timeout() {
+        let due = Instant::now();
+        let timer = Object::new(
+            State::Timer(Timer {
+                next: Some(due),
+                ..Timer::default()
+            }),
+            None,
+        );
+        let expired = Some(due - Duration::from_nanos(1));
+        let group = std::slice::from_ref(&timer);
+        assert_eq!(timer.take(1, expired), None);
+        assert_eq!(take_group(group, 1, false, expired), None);
+        assert_eq!(take_group(group, 1, true, expired), None);
+        assert_eq!(timer.take(1, Some(due)), Some(0));
+        assert_eq!(timer.take(1, None), None);
+    }
+
+    #[test]
+    fn detached_timer_rearm_preserves_a_racing_apc() {
+        let mut image = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&image);
+        let timer = invoke(&mut sys, &mut image, "CreateWaitableTimerW", &[0, 0, 0]);
+        let callback = image.entry;
+        let due = image.stack - 128;
+        image.put64(due, 0).unwrap();
+        let mut cpu = Cpu::default();
+        cpu.gpr[1] = timer;
+        cpu.gpr[2] = due;
+        let set = "SetWaitableTimerEx";
+        let cancel = "CancelWaitableTimer";
+        let arm = sys.sync.timer_action(set, &cpu, &image).unwrap();
+        assert!(std::thread::spawn(arm).join().unwrap());
+        assert_eq!(
+            invoke(&mut sys, &mut image, "WaitForSingleObject", &[timer, 0]),
+            0
+        );
+        let pending = sys.sync.timer_action(cancel, &cpu, &image).unwrap();
+        assert_eq!(
+            invoke(
+                &mut sys,
+                &mut image,
+                set,
+                &[timer, due, 0, callback, 1, 0, 0]
+            ),
+            1
+        );
+        assert!(!pending());
+        assert!(sys.sync.timer_action(cancel, &cpu, &image).is_none());
+        assert_eq!(sys.pop_apc(image.tid).map(|v| v.0), Some(callback));
+        assert_eq!(invoke(&mut sys, &mut image, cancel, &[timer]), 1);
+        assert!(sys.sync.timer_action(cancel, &cpu, &image).unwrap()());
+    }
+
+    #[test]
+    fn timer_rearm_and_cancel_refresh_parked_group_deadlines() {
+        let mut image = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&image);
+        let timer = invoke(&mut sys, &mut image, "CreateWaitableTimerW", &[0, 0, 0]);
+        let list = image.stack - 128;
+        let due = list + 8;
+        image.put64(list, timer).unwrap();
+        invoke(
+            &mut sys,
+            &mut image,
+            "WaitForMultipleObjects",
+            &[1, list, 0, INFINITE.into()],
+        );
+        let wait = subscribe(&mut sys, &mut image);
+        assert_eq!(wait.deadline(), None);
+        for delay in [-600_000_000i64, 0] {
+            image.put64(due, delay as u64).unwrap();
+            assert_eq!(
+                invoke(
+                    &mut sys,
+                    &mut image,
+                    "SetWaitableTimer",
+                    &[timer, due, 0, 0, 0, 0]
+                ),
+                1
+            );
+            assert!(std::mem::take(&mut sys.sync.wake));
+            assert!(wait.deadline().is_some());
+            assert!(wait.notified());
+            wait.subscribe(&Arc::default());
+            assert_eq!(
+                invoke(&mut sys, &mut image, "CancelWaitableTimer", &[timer]),
+                1
+            );
+            assert!(std::mem::take(&mut sys.sync.wake));
+            assert!(wait.notified());
+            wait.subscribe(&Arc::default());
+            assert_eq!(wait.deadline(), None);
+            assert_eq!(
+                sys.poll_wait(&mut image, 1, &wait),
+                Ok((delay == 0).then_some(0))
+            );
+        }
     }
 
     #[test]
@@ -2464,6 +2797,7 @@ mod tests {
     fn periodic_timer_keeps_phase_after_missed_ticks() {
         let start = Instant::now();
         let mut timer = Timer {
+            apc: false,
             next: Some(start),
             set: true,
             period: 10,
@@ -2623,11 +2957,11 @@ mod tests {
                 sync.import_handles(imported);
                 let group = copies.map(|h| sync.objects.get(&h).unwrap().clone());
                 gate.wait();
-                take_group(&group, 1, true).is_some()
+                take_group(&group, 1, true, None).is_some()
             });
             let group = [a, b].map(|h| sys.sync.objects.get(&h).unwrap().clone());
             gate.wait();
-            u8::from(take_group(&group, 1, true).is_some()) + u8::from(worker.join().unwrap())
+            u8::from(take_group(&group, 1, true, None).is_some()) + u8::from(worker.join().unwrap())
         });
         assert_eq!(wins, 1);
         for h in [a, b] {
@@ -2652,7 +2986,27 @@ mod tests {
             );
         }
         assert!(matches!(sys.sync.inherit(), Err(50)));
-        assert!(sys.sync.objects.get(&a).unwrap().shared.get().is_none());
+        assert!(!sys.sync.objects.get(&a).unwrap().inherited.get());
+    }
+
+    #[test]
+    fn input_wait_all_needs_both_messages_and_objects() {
+        let objects = [Object::new(
+            State::Event {
+                manual: false,
+                set: false,
+            },
+            None,
+        )];
+        assert_eq!(take_input(&objects, 1, true, true, None), None);
+        assert_eq!(take_input(&objects, 1, false, true, None), Some(1));
+        objects[0].state.set(State::Event {
+            manual: false,
+            set: true,
+        });
+        assert_eq!(take_input(&objects, 1, true, false, None), None);
+        assert_eq!(take_input(&objects, 1, true, true, None), Some(0));
+        assert_eq!(take_input(&objects, 1, true, true, None), None);
     }
 
     #[test]
@@ -2823,6 +3177,7 @@ mod tests {
             });
         }
         sys.sections.insert(base, 0);
+        image.put64(base + 16, 0).unwrap();
         assert!(sys.section(&mut image, base, 2, false).unwrap());
         assert_eq!(image.read64(base + 8).unwrap(), 1 << 32);
         assert_eq!(image.read64(base + 16).unwrap(), 2);
@@ -2860,3 +3215,6 @@ mod tests {
         assert_eq!(invoke(&mut sys, &mut image, "ReleaseMutex", &[h]), 1);
     }
 }
+
+#[cfg(test)]
+mod handoff;

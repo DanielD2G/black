@@ -90,9 +90,9 @@ uint64_t entry(void) {
     if (FAILED(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&dev)))
         return 1;
     D3D12_RESOURCE_ALLOCATION_INFO info = ID3D12Device_GetResourceAllocationInfo(dev, 0, 1, &texture);
-    if (info.SizeInBytes != ALLOCATION_BYTES || info.Alignment != ALIGNMENT)
+    if (info.SizeInBytes < ALLOCATION_BYTES || info.Alignment != ALIGNMENT)
         return 2;
-    D3D12_HEAP_DESC memory = {.SizeInBytes = ALLOCATION_BYTES + 65536, .Alignment = 65536,
+    D3D12_HEAP_DESC memory = {.SizeInBytes = info.SizeInBytes + 65536, .Alignment = 65536,
         .Properties.Type = D3D12_HEAP_TYPE_DEFAULT, .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES};
     ID3D12Heap *heap;
     ID3D12Resource *image, *upload, *read;

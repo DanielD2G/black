@@ -71,6 +71,54 @@ impl Device {
         }
     }
 
+    pub fn reject_command(&mut self, id: u64) -> bool {
+        if let Some(command) = self.commands.get_mut(&id) {
+            command.reject();
+            return true;
+        }
+        false
+    }
+
+    fn mapped_ranges(&mut self, img: &mut Image, count: u32, addr: u64, upload: bool) -> Vk {
+        if !(1..=4096).contains(&count) {
+            return Err(INVALID);
+        }
+        let mut copies = Vec::with_capacity(count as usize);
+        for r in read(img, addr, count as usize * 40)?.as_chunks::<40>().0 {
+            if word(r, 0) != 6 || quad(r, 8) != 0 {
+                return Err(INVALID);
+            }
+            let id = quad(r, 16);
+            let mem = self.memory.get(&id).ok_or(INVALID)?;
+            let map = mem.mapping.as_ref().ok_or(INVALID)?;
+            let start = quad(r, 24);
+            let len = match quad(r, 32) {
+                u64::MAX => mem.host.size().checked_sub(start).ok_or(INVALID)?,
+                n => n,
+            };
+            let range = range(start, len, mem.host.size())?;
+            if range.start < map.range.start || range.end > map.range.end {
+                return Err(INVALID);
+            }
+            let guest = map
+                .address
+                .checked_add((range.start - map.range.start) as u64)
+                .ok_or(INVALID)?;
+            let offset = img.writable(guest, range.len()).map_err(|_| INVALID)?;
+            copies.push((id, range, offset));
+        }
+        for (id, range, p) in copies {
+            let guest = &mut img.mem[p..p + range.len()];
+            let host = &mut self.memory.get_mut(&id).unwrap().host.bytes()[range];
+            if upload {
+                host.copy_from_slice(guest);
+            } else {
+                guest.copy_from_slice(host);
+            }
+        }
+        Ok(())
+    }
+
     pub fn has_command(&self, id: u64) -> bool {
         self.commands.contains_key(&id)
     }
@@ -283,6 +331,9 @@ impl Device {
                     .get_mut(&a)
                     .ok_or(INVALID)?
                     .record(img, cpu, limits)?;
+            }
+            "vkFlushMappedMemoryRanges" | "vkInvalidateMappedMemoryRanges" => {
+                self.mapped_ranges(img, b as u32, c, op == "vkFlushMappedMemoryRanges")?;
             }
             "vkQueueSubmit" => {
                 let command = submit_command(img, b as u32, c, d)?;

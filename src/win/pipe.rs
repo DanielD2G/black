@@ -32,6 +32,21 @@ impl Pipes {
     }
     pub(super) fn call(&mut self, name: &str, cpu: &Cpu, img: &mut Image) -> Result<u64> {
         let [a, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
+        if matches!(name, "WaitNamedPipeW" | "WaitNamedPipeA") {
+            let path = string(img, a, name.ends_with('W'))?.to_ascii_lowercase();
+            let mut code = 2;
+            for pipe in self
+                .0
+                .values()
+                .filter(|pipe| pipe.path.as_ref() == Some(&path))
+            {
+                if pipe.ends[0].is_some() && pipe.ends[1].is_none() {
+                    return Ok(1);
+                }
+                code = 121;
+            }
+            return fail(img, code);
+        }
         if matches!(name, "CreateNamedPipeW" | "CreateNamedPipeA") {
             let path = string(img, a, name.ends_with('W'))?.to_ascii_lowercase();
             if !path.starts_with(r"\\.\pipe\")
@@ -136,6 +151,21 @@ impl Pipes {
         };
         match name {
             "GetFileType" => return Ok(3),
+            "SetNamedPipeHandleState" => {
+                if b != 0 {
+                    let p = img.offset(b, 4)?;
+                    let mode = u32::from_le_bytes(img.mem[p..p + 4].try_into().unwrap());
+                    if mode != 0 {
+                        return fail(img, 87);
+                    }
+                }
+                if c != 0 || d != 0 {
+                    return fail(img, 87);
+                }
+            }
+            // These handles support byte streams only. A transaction requires
+            // a message pipe in message read mode.
+            "TransactNamedPipe" => return fail(img, 230),
             "GetHandleInformation" => write(img, b, flags)?,
             "SetHandleInformation" => {
                 let mask = b as u32 & 3;

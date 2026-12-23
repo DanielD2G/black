@@ -32,21 +32,6 @@ fn outputs(image: &Image, sp: u64) -> Result<[u64; 4]> {
     ])
 }
 
-pub(crate) fn unwind_preserves_code(image: &Image, cpu: &Cpu, op: &str) -> bool {
-    let safe = |p, n| !image.touches_code(p, n, cpu.watch_end);
-    match op {
-        "RtlLookupFunctionEntry" => safe(cpu.gpr[2], 8),
-        "RtlCaptureContext" => safe(cpu.gpr[1], CONTEXT_SIZE as u64),
-        "RtlVirtualUnwind" => outputs(image, cpu.gpr[4]).is_ok_and(|[ctx, data, frame, ptrs]| {
-            safe(ctx, CONTEXT_SIZE as u64)
-                && safe(data, 8)
-                && safe(frame, 8)
-                && (ptrs == 0 || safe(ptrs, 256))
-        }),
-        _ => false,
-    }
-}
-
 fn write_context(context: &mut [u8], cpu: &Cpu, regs: &[u64; 16], ret: u64) {
     context[48..52].copy_from_slice(&0x10000fu32.to_le_bytes());
     context[52..56].copy_from_slice(&(cpu.mxcsr as u32).to_le_bytes());

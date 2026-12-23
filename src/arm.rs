@@ -6,17 +6,20 @@ pub(crate) mod division;
 mod double_shift;
 mod exchange;
 mod flags;
+pub(crate) mod fragment;
 mod frame;
+mod import;
 pub(crate) mod inspect;
+mod order;
 mod relative;
 mod repeat;
 mod ring;
 mod segments;
 mod shifted;
-mod vector;
+pub(crate) mod vector;
 pub(crate) mod x87;
 mod xsave;
-use crate::native::Native;
+use crate::native::{FaultSite, Native};
 use crate::pe::Result;
 use iced_x86::{
     ConditionCode as Cond, Decoder, DecoderOptions, Instruction, Mnemonic as M, OpKind as Op,
@@ -29,7 +32,6 @@ const USER_FLAGS: u32 = std::mem::offset_of!(crate::native::Cpu, user_flags) as 
 const FAULT: u32 = 19;
 const DONE: u32 = 20;
 const TRAP: u32 = 21;
-const DIRTY: u32 = 90;
 const RSP: u32 = 4;
 const RET: u32 = 0xd65f03c0;
 const A: u32 = 5;
@@ -37,14 +39,39 @@ const B: u32 = 6;
 const OUT: u32 = 7;
 const VA: u32 = 12;
 const PTR: u32 = 13;
-const STORE_END: u32 = 17;
+// JIT ABI: x0 Cpu, x4 Dispatch, x12 guest VA, x27 BASE, x20/x21 budget/steps.
+// x13 holds BASE + VA for instructions without register-offset addressing.
+// A2 can allocate x19, x22..x26, x28 (callee-saved), x1..x3 across ordinary instructions
+// only (helper calls use AAPCS64). x18 belongs to the platform.
+const JIT_BASE: u32 = 27;
 const CF: u64 = 1 << 29;
 
 pub struct Block {
+    pub(crate) mixed: std::cell::OnceCell<Box<Native>>,
     pub code: Native,
     pub bytes: Vec<u8>,
     pub count: u64,
     pub slots: usize,
+}
+
+impl Block {
+    // A watched store exits before it mutates memory. Only its retry and
+    // writable mixed pages need a version that ends at the first store.
+    // Keep this version unlinked, for exactly the lifetime of these bytes.
+    pub(crate) fn through_store(
+        &self,
+        ip: u64,
+        pages: &mut crate::native::Pages,
+        table: &mut crate::native::Dispatch,
+    ) -> Result<&Native> {
+        if let Some(code) = self.mixed.get() {
+            return Ok(code);
+        }
+        let (_, block) = translate(ip, &self.bytes, true, pages, table, &Default::default())?
+            .next()
+            .ok_or("missing store retry translation")?;
+        Ok(self.mixed.get_or_init(|| Box::new(block.code)))
+    }
 }
 #[derive(Clone, Copy, Default)]
 struct XmmCache {
@@ -70,16 +97,17 @@ impl Branch {
 
 #[derive(Default)]
 struct Emit {
+    tso: bool,
     words: Vec<u32>,
-    cold: Vec<u32>,
-    secondary_read: bool,
-    misses: Vec<(usize, usize, bool)>,
+    faults: Vec<FaultSite>,
     wrote: bool,
     dispatch: bool,
+    pause: bool,
     entry: u64,
     jcc: Option<(Branch, u64, u64)>,
     saved_zero: Option<usize>,
     direct: Option<u64>,
+    indirect_call: Option<import::Call>,
     ip: u64,
     count: u64,
     flag_words: Option<std::ops::Range<usize>>,
@@ -90,6 +118,7 @@ struct Emit {
     x87_checked: bool,
     // Valid low bytes of XMM0..15 mirrored in caller-saved V16..31 within this block.
     xmm_cache: [XmmCache; 16],
+    xmm_address: Option<(u64, R, R, u32, i64)>,
 }
 
 fn shift_immediate(i: &Instruction, w: usize) -> Option<u32> {
@@ -230,228 +259,75 @@ impl Emit {
         }
         Ok(())
     }
-    // x0..x3 hold CPU, arena, length and virtual base. Guest pointers never become branch targets.
-    fn guard(&mut self, n: usize, write: bool) {
-        self.guard_range(n, write, false)
-    }
-    fn guard_range(&mut self, n: usize, write: bool, aligned: bool) {
-        self.checked_range::<false>(n, write, if aligned { n } else { 1 });
-    }
-    fn checked_range<const REPEAT: bool>(&mut self, n: usize, write: bool, align: usize) -> usize {
-        self.span_guard::<REPEAT>(n, write, align, false)
-    }
-    fn span_guard<const REPEAT: bool>(
-        &mut self,
-        n: usize,
-        write: bool,
-        align: usize,
-        fallback: bool,
-    ) -> usize {
-        self.memory_guard::<REPEAT, false, false>(n, write, align, fallback, None)
-    }
-    fn memory_guard<const REPEAT: bool, const RMW: bool, const BATCH: bool>(
-        &mut self,
-        n: usize,
-        write: bool,
-        align: usize,
-        fallback: bool,
-        read_hint: Option<u32>,
-    ) -> usize {
-        debug_assert!(align.is_power_of_two());
-        debug_assert!(
-            read_hint.is_none() || (matches!(n, 1 | 2 | 4 | 8 | 16) && !write && !REPEAT && !RMW)
-        );
-        let alignment = if align > 1 {
-            self.emit(0xf240019f | ((align.trailing_zeros() - 1) << 10));
-            self.emit(0);
-            self.words.len() - 1
-        } else {
-            0
-        };
-        self.rr(0xcb000000, PTR, VA, 3);
-        let in_main = if n == 1 {
-            self.rr(0xeb000000, 31, PTR, 2);
-            0x54000003 // b.lo
-        } else {
-            self.emit(0xd1000000 | (n as u32) << 10 | (2 << 5) | 11);
-            self.rr(0xeb000000, 31, PTR, 11);
-            0x54000009 // b.ls
-        };
-        let jump = self.words.len();
-        self.emit(0);
-        // Hash 64 KiB chunks as in Dispatch::sync. Verify the full range on every collision.
-        self.emit(if write { 0x9140908e } else { 0x9140808e });
-        self.emit(0xca4c2d8f);
-        self.emit(0xd35069ef);
-        self.emit(0xf86f79ce);
-        let missing = self.words.len();
-        self.emit(0);
-        let alias = BATCH.then(|| {
-            debug_assert!(fallback && n <= 512);
-            // Only disjoint sparse views have a nonzero hint span.
-            self.emit(0xf94019cf); // ldr x15, [x14, #48]
-            self.emit(0);
-            self.words.len() - 1
+    // Every guest access that can trap has its own PC. CPU loads and spills do not.
+    fn faulting(&mut self, word: u32) {
+        self.faults.push(FaultSite {
+            word: self.words.len(),
+            ip: self.ip,
+            completed: self.count,
         });
-        self.emit(0xa94045d0);
-        self.emit(0xcb10018d);
-        if n != 1 {
-            self.emit(0xd1000231 | ((n as u32) << 10));
+        self.emit(word);
+    }
+    // Speculation is confined to a side-effect-free prefix. A signal there
+    // resumes at the ordinary implementation, which has precise guest PCs.
+    fn retry_at(&mut self, first: usize, target: usize) {
+        for site in &mut self.faults[first..] {
+            site.completed = u64::MAX;
+            site.ip = target.wrapping_sub(site.word) as u64;
         }
-        self.emit(0xeb1101bf);
-        if let Some(base) = read_hint {
-            self.emit(0xa9430000 | ((base + 2) << 10) | (14 << 5) | (base + 1));
-        } else {
-            // Load backing offset and executable limit as a pair. Keep x17 live until store exit.
-            self.emit(0xa94145d0);
-        }
-        self.emit(if write { 0xf94015ce } else { 0xf94011ce });
-        let miss = in_main ^ 1;
-        self.emit(miss | (((missing.wrapping_sub(self.words.len()) as u32) & 0x7ffff) << 5));
-        if write && (REPEAT || RMW) {
-            self.emit(0x9140a08e);
-            self.emit(0x912801ce);
-            self.emit(0xf86f79ce);
-            if REPEAT {
-                self.emit(0xb500006e);
-            } else {
-                // A hash collision alone does not imply a restricted alias at VA.
-                self.emit(0xb40000ee);
-                self.emit(0xa9402dca);
-                self.rr(0xcb000000, 10, VA, 10);
-                self.rr(0xeb000000, 31, 10, 11);
-                self.emit(0x540000a3);
-                self.emit(0xf94015ce);
-                self.emit(0xb5ffff6e);
-            }
-        }
-        if let Some(base) = read_hint {
-            self.mov(base, 16);
-            self.rr(0x8b000000, base + 2, 1, base + 2);
-        } else {
-            self.emit(0x8b1001ad);
-        }
-        let found = self.words.len();
+    }
+    fn pointer(&mut self) {
+        self.rr(0x8b000000, PTR, JIT_BASE, VA);
+    }
+    fn alignment(&mut self, align: usize) {
+        self.emit(0xf240019f | ((align.trailing_zeros() - 1) << 10));
+        let ok = self.words.len();
         self.emit(0);
-        let fault = self.words.len();
-        if let Some(alias) = alias {
-            self.words[alias] = 0xb400000f | (((fault - alias) as u32) << 5);
-        }
-        self.words[missing] = 0xb400000e | (((fault - missing) as u32) << 5);
-        if align > 1 {
-            self.words[alignment] = 0x54000001 | (((fault - alignment) as u32) << 5);
-        }
-        if fallback {
-            self.emit(0);
-        } else if REPEAT {
-            self.imm(B, 0);
-            self.emit(RET);
-        } else {
-            self.imm(10, 1);
-            self.put(TRAP, 10);
-            self.imm(10, self.count);
-            self.emit(0xa909a80c); // stp x12, x10, [x0, #152] (fault, completed)
-            self.imm(0, self.ip);
-            self.emit(RET);
-        }
-        self.words[jump] = in_main | (((self.words.len() - jump) as u32) << 5);
-        if let Some(base) = read_hint {
-            self.mov(base, 3);
-            self.emit(0xd1003c40 | (base + 1)); // sub span, x2, #15
-            self.mov(base + 2, 1);
-        }
-        if write {
-            // The stack and heap usually lie above every read-only main page.
-            self.emit(0xa94c4410);
-            self.emit(0xeb10019f);
-            let fast = self.words.len();
-            self.emit(0);
-            self.emit(0xf9416c10);
-            self.emit(0xd34cfdae);
-            self.emit(0x386e6a0f);
-            if n > 1 {
-                self.emit(0x910001ae | (((n - 1) as u32) << 10));
-                self.emit(0xd34cfdce);
-                self.emit(0x386e6a0e);
-                self.emit(0x2a0e01ef);
+        self.memory_fault();
+        self.words[ok] = 0x54000000 | (((self.words.len() - ok) as u32) << 5);
+    }
+    fn memory_fault(&mut self) {
+        self.imm(10, 1);
+        self.put(TRAP, 10);
+        self.imm(10, self.count);
+        self.emit(0xa909a80c); // stp x12, x10, [x0, #152] (fault, completed)
+        self.imm(0, self.ip);
+        self.emit(RET);
+    }
+    // Multi-access instructions and Rust helpers must validate both endpoints
+    // before the first architectural effect. All spans are shorter than a page.
+    // An exclusive write-back probes write access without losing a concurrent update.
+    fn probe(&mut self, len: usize, write: bool) {
+        debug_assert!((1..=4096).contains(&len));
+        self.pointer();
+        for off in [0, len - 1].into_iter().take(if len == 1 { 1 } else { 2 }) {
+            if write {
+                let ptr = if off == 0 {
+                    PTR
+                } else {
+                    self.emit(0x91000000 | ((off as u32) << 10) | (PTR << 5) | 14);
+                    14
+                };
+                self.access(0x085f7c0f | ptr << 5); // ldxrb w15, [ptr]
+                self.access(0x08107c0f | ptr << 5); // stxrb w16, w15, [ptr]
+                self.emit(0x35ffffd0); // cbnz w16, retry
+            } else {
+                self.access(0x3940001f | ((off as u32) << 10) | (PTR << 5));
             }
-            // PAGE_READONLY and PAGE_EXECUTE_READ use bits 1 and 5.
-            self.emit(0x7203e1ff);
-            self.emit(
-                0x54000001
-                    | (((fault as u32).wrapping_sub(self.words.len() as u32) & 0x7ffff) << 5),
-            );
-            // Sign-extend PAGE_EXECUTE_READWRITE to the limit compared by the store exit.
-            self.emit(0x934619f1);
-            self.words[fast] = 0x54000002 | (((self.words.len() - fast) as u32) << 5);
         }
-        self.words[found] = 0x14000000 | (self.words.len() - found) as u32;
-        if read_hint == Some(22) {
-            self.emit(0xd2f0001c); // Invalidate the writable page on every primary refill.
-        }
-        if read_hint.is_none() {
-            self.rr(0x8b000000, PTR, 1, PTR);
-        }
-        fault
     }
     fn mem(&mut self, reg: u32, n: usize, load: bool) {
         self.wrote |= !load;
-        self.guard(n, !load);
-        let opcode = if load { 0x39400000 } else { 0x39000000 };
-        self.emit(opcode | (n.trailing_zeros() << 30) | (PTR << 5) | reg);
+        let opcode = if load { 0x38606800 } else { 0x38206800 };
+        self.indexed(opcode | (n.trailing_zeros() << 30) | reg);
     }
     fn scalar_read(&mut self, i: &Instruction, n: usize, load: u32) -> Result<()> {
         if i.memory_size().size() != n {
             return Err("scalar width mismatch".into());
         }
         self.address(i, true)?;
-        self.scalar_read_at(i, n, load);
+        self.indexed(load);
         Ok(())
-    }
-    fn scalar_read_at(&mut self, i: &Instruction, n: usize, load: u32) {
-        let hint = if i.memory_index() == R::None && !self.secondary_read {
-            22
-        } else {
-            25
-        };
-        self.rr(0xcb000000, PTR, VA, hint);
-        self.rr(0xeb000000, 31, PTR, hint + 1);
-        // Keep both the alternate read and the full mapping check off the hit path.
-        let alternate =
-            hint == 25 && (i.op0_register().is_xmm() || i.memory_index() != R::None && n >= 4);
-        self.misses
-            .push((self.words.len(), self.cold.len(), alternate));
-        self.emit(0);
-        std::mem::swap(&mut self.words, &mut self.cold);
-        if alternate {
-            // An indexed read in the primary view need not evict a second stream.
-            self.emit(0xb40000da); // cbz x26, refill
-            self.rr(0xcb000000, PTR, VA, 22);
-            self.rr(0xeb000000, 31, PTR, 23);
-            self.emit(0x54000062); // b.hs to the normal refill
-            self.emit(load | (PTR << 16) | (24 << 5));
-            self.emit(0);
-        }
-        self.memory_guard::<false, false, false>(n, false, 1, false, Some(hint));
-        self.emit(0);
-        std::mem::swap(&mut self.words, &mut self.cold);
-        self.emit(load | (PTR << 16) | ((hint + 2) << 5));
-    }
-    fn append_misses(&mut self) {
-        let base = self.words.len();
-        self.words.append(&mut self.cold);
-        let mut end = self.words.len();
-        for (site, offset, alternate) in self.misses.drain(..).rev() {
-            let target = base + offset;
-            if alternate {
-                let back = (site + 2).wrapping_sub(target + 5) as u32;
-                self.words[target + 5] = 0x14000000 | (back & 0x3ffffff);
-            }
-            self.words[site] = 0x54000002 | (((target - site) as u32) << 5);
-            let back = (site + 1).wrapping_sub(end - 1) as u32;
-            self.words[end - 1] = 0x14000000 | (back & 0x3ffffff);
-            end = target;
-        }
     }
     fn load(&mut self, i: &Instruction, k: u32, d: u32) -> Result<()> {
         match i.op_kind(k) {
@@ -563,11 +439,32 @@ impl Emit {
         self.rr(0xaa200000, 9, 31, 9);
         self.emit(0xb363012a);
         self.emit(0xb364016a);
-        self.put(FLAGS, 10);
-        if let Some(pos) = skip {
-            self.words[pos] = 0x34000006 | (((self.words.len() - pos) as u32) << 5);
+        self.finish_rotate(i, skip, 10, OUT)
+    }
+
+    fn finish_rotate(
+        &mut self,
+        i: &Instruction,
+        skip: Option<usize>,
+        flags: u32,
+        result: u32,
+    ) -> Result<()> {
+        if i.op0_kind() == Op::Memory {
+            self.mem(result, width(i, 0)?, false);
+            self.put(FLAGS, flags);
+            if let Some(pos) = skip {
+                self.emit(0x14000002);
+                self.words[pos] = 0xb4000006 | (((self.words.len() - pos) as u32) << 5);
+                self.mem(result, width(i, 0)?, false);
+            }
+            Ok(())
+        } else {
+            self.put(FLAGS, flags);
+            if let Some(pos) = skip {
+                self.words[pos] = 0xb4000006 | (((self.words.len() - pos) as u32) << 5);
+            }
+            self.store(i, result)
         }
-        self.store(i, OUT)
     }
 
     fn push(&mut self, v: u32, width: usize) {
@@ -583,45 +480,6 @@ impl Emit {
             self.imm(10, bytes as u64);
             self.rr(0x8b000000, dest, VA, 10);
         }
-    }
-    fn pop_return(&mut self, first: &Instruction, d: &mut Decoder<'_>) -> Result<bool> {
-        use iced_x86::Code;
-        let pos = d.position();
-        let pops = [*first, d.decode(), d.decode()];
-        let ret = d.decode();
-        if pops
-            .iter()
-            .any(|i| i.code() != Code::Pop_r64 || i.op0_register() == R::RSP)
-            || ret.code() != Code::Retnq
-        {
-            d.set_position(pos).unwrap();
-            d.set_ip(first.next_ip());
-            return Ok(false);
-        }
-        self.get(VA, RSP);
-        let miss = self.memory_guard::<false, false, true>(32, false, 1, true, None);
-        for j in [0, 2] {
-            let rhs = if j == 0 { B } else { OUT };
-            self.emit(0xa9400000 | ((j as u32) << 15) | (rhs << 10) | (PTR << 5) | A);
-            self.put(slot(pops[j].op0_register())?, A);
-            if j == 0 {
-                self.put(slot(pops[1].op0_register())?, B);
-            }
-        }
-        self.emit(0x91000000 | (32 << 10) | (VA << 5) | VA);
-        self.put(RSP, VA);
-        let done = self.words.len();
-        self.emit(0);
-
-        // Partial or overlapping stacks must retain the exact fault PC and each preceding write.
-        self.words[miss] = 0x14000000 | ((self.words.len() - miss) as u32);
-        for i in pops.iter().chain([&ret]) {
-            self.ip = i.ip();
-            self.instruction(i, &[])?;
-            self.count += 1;
-        }
-        self.words[done] = 0x14000000 | ((self.words.len() - done) as u32);
-        Ok(true)
     }
     // Store !CF in C, like AArch64 SUBS, so unsigned conditions can use HI/LS directly.
     fn condition(&mut self, c: Cond, nzcv: Option<M>) -> Result<u32> {
@@ -671,16 +529,13 @@ impl Emit {
         })
     }
     fn load_rmw(&mut self, i: &Instruction, w: usize) -> Result<()> {
-        // Preserve PTR, VA and STORE_END through the ALU and check permission before changing flags.
         self.address(i, true)?;
-        self.memory_guard::<false, true, false>(w, true, 1, false, None);
-        self.emit(0x39400000 | (w.trailing_zeros() << 30) | (PTR << 5) | A);
+        self.mem(A, w, true);
         Ok(())
     }
     fn store_rmw(&mut self, i: &Instruction, w: usize) -> Result<()> {
         if i.op0_kind() == Op::Memory {
-            self.emit(0x39000000 | (w.trailing_zeros() << 30) | (PTR << 5) | OUT);
-            self.wrote = true;
+            self.mem(OUT, w, false);
             Ok(())
         } else if w == 4 {
             // The W-register ALU operation already cleared the upper half.
@@ -793,11 +648,11 @@ impl Emit {
             if w < 4 {
                 self.lsr(OUT, OUT, (8 - w) as u32 * 8);
             }
-            self.put(FLAGS, 9);
-            self.parity_pair(OUT, aux);
             if !STORED {
                 self.store_rmw(i, w)?;
             }
+            self.put(FLAGS, 9);
+            self.parity_pair(OUT, aux);
             return Ok(());
         }
         let shift = if w < 4 { (8 - w) as u32 * 8 } else { 0 };
@@ -824,8 +679,18 @@ impl Emit {
         } else {
             self.rr(op & size_mask, OUT, A, B);
         }
+        // A read can succeed on a read-only page. Commit flags only after the store.
+        let memory = i.op0_kind() == Op::Memory && !matches!(m, M::Cmp | M::Test);
+        if memory && !STORED {
+            if shift != 0 {
+                self.lsr(11, OUT, shift);
+                self.mem(11, w, false);
+            } else {
+                self.mem(OUT, w, false);
+            }
+        }
         self.alu_status(i, shift, aux, size_mask);
-        if !STORED && !matches!(m, M::Cmp | M::Test) {
+        if !STORED && !memory && !matches!(m, M::Cmp | M::Test) {
             self.store_rmw(i, w)?
         }
         Ok(())
@@ -857,22 +722,12 @@ impl Emit {
         }
     }
     fn account(&mut self) {
-        // Native::run keeps the block budget in x20 and the instruction count in x21 across links.
+        // A relaxed, aligned load pairs with the scheduler's atomic stop word.
+        // Leave NZCV and x9 intact until the guest branch has selected its IP.
+        const INTERRUPT: u32 = std::mem::offset_of!(crate::native::Cpu, interrupt) as u32;
+        self.emit(0xb9400010 | ((INTERRUPT / 4) << 10)); // ldr w16,[x0,#interrupt]
         self.emit(0x910002b5 | (self.count as u32) << 10);
         self.emit(0xd1000694);
-    }
-    fn continue_after_store(&mut self, next: u64) {
-        // A write below the last executable byte must leave the block before decoding continues.
-        self.rr(0xeb000000, 31, VA, STORE_END);
-        let skip = self.words.len();
-        self.emit(0);
-        self.account();
-        self.imm(9, 1);
-        self.put(DIRTY, 9);
-        self.imm(0, next);
-        self.emit(RET);
-        self.words[skip] = 0x54000002 | ((self.words.len() - skip) as u32) << 5;
-        self.wrote = false;
     }
     // Only the bucket address is constant. Its tag and RX pointer can change on every exit.
     fn primary(&mut self, target: Option<u64>) -> usize {
@@ -905,7 +760,7 @@ impl Emit {
         miss
     }
     fn loop_back(&mut self, start: usize) {
-        // The target is in this same block. x20 still bounds every iteration.
+        self.emit(0x35000050); // cbnz w16, exit (preserve the unused budget)
         let delta = (start.wrapping_sub(self.words.len()) as u32) & 0x7ffff;
         self.emit(0xb5000014 | (delta << 5));
         self.imm(0, self.entry);
@@ -913,6 +768,19 @@ impl Emit {
     }
     fn finish(&mut self, start: usize) {
         self.account();
+        if std::mem::take(&mut self.pause) {
+            // Native guest threads have already executed YIELD. Only the
+            // cooperative scheduler needs a host return for each PAUSE.
+            const CONCURRENT: u32 = std::mem::offset_of!(crate::native::Cpu, concurrent) as u32 / 8;
+            self.get(10, CONCURRENT);
+            let linked = self.words.len();
+            self.emit(0);
+            self.imm(10, 4);
+            self.put(TRAP, 10);
+            self.mov(0, OUT);
+            self.emit(RET);
+            self.words[linked] = 0xb500000a | (((self.words.len() - linked) as u32) << 5);
+        }
         if self.dispatch {
             self.mov(0, OUT);
             self.emit(RET);
@@ -935,19 +803,12 @@ impl Emit {
             self.imm(OUT, next);
             self.direct = Some(next);
         }
-        let dirty = self.wrote.then(|| {
-            self.rr(0xeb000000, 31, VA, STORE_END);
-            self.emit(0x9a9f27e9);
-            self.put(DIRTY, 9);
-            self.emit(0);
-            self.words.len() - 1
-        });
         let first = self.jcc.take().map(|(cc, target, next)| {
-            debug_assert!(dirty.is_none());
             let taken = self.words.len();
             self.emit(0);
             self.imm(OUT, next);
             let stop = self.words.len();
+            self.emit(0);
             self.emit(0);
             let miss = self.primary(Some(next));
             self.words[taken] = cc.word((self.words.len() - taken) as u32, false);
@@ -957,6 +818,11 @@ impl Emit {
         });
         let budget = self.words.len();
         self.emit(0);
+        self.emit(0);
+        let call = self.indirect_call.take();
+        if let Some(site) = call {
+            self.import_call(site);
+        }
         let target = self.direct.take();
         let miss = self.primary(target);
         let secondary = self.words.len();
@@ -968,138 +834,20 @@ impl Emit {
         self.emit(0xa9402d2a);
         self.rr(0xeb000000, 31, OUT, 10);
         self.emit(0x54ffff00);
+        if call.is_some() {
+            // Only a real link miss can request training. Guest calls that
+            // already chain to native code never escape just to fill a slot.
+            self.put(import::MISS, A);
+        }
         let end = self.words.len();
         for (stop, tag) in first.into_iter().chain([(budget, miss)]) {
-            self.words[stop] = 0xb4000014 | (((end - stop) as u32) << 5);
+            self.words[stop] = 0x35000010 | (((end - stop) as u32) << 5);
+            self.words[stop + 1] = 0xb4000014 | (((end - stop - 1) as u32) << 5);
             self.words[tag] = 0x54000001 | (((secondary - tag) as u32) << 5);
             self.words[tag + 1] = 0xb400000b | (((end - tag - 1) as u32) << 5);
         }
-        if let Some(p) = dirty {
-            self.words[p] = 0x54000003 | (((end - p) as u32) << 5);
-        }
         self.mov(0, OUT);
         self.emit(RET)
-    }
-    fn exchange(&mut self, i: &Instruction) -> Result<()> {
-        let m = i.mnemonic();
-        let width = if m == M::Cmpxchg16b { 16 } else { width(i, 0)? };
-        let wide = width == 8;
-        self.get(B, 0);
-        if i.op_count() == 2 {
-            self.load(i, 1, OUT)?;
-        }
-        self.address(i, true)?;
-        self.memory_guard::<false, true, false>(width, true, 1, false, None);
-        if m == M::Cmpxchg16b {
-            self.exchange_alignment(width);
-            self.get(7, 0);
-            self.get(8, 2);
-            self.get(9, 3);
-            self.get(10, 1);
-            // Store back even on mismatch so a successful exclusive pair validates both halves.
-            for op in [
-                0xc87f99a5, 0xeb0700bf, 0xfa4800c0, 0x9a85012e, 0x9a86014f, 0xc82bbdae, 0x35ffff4b,
-                0xd5033bbf, 0xd53b4209, 0x92620129,
-            ] {
-                self.emit(op);
-            }
-            self.get(10, FLAGS);
-            self.emit(0x9261f94a);
-            self.emit(0xaa09014a);
-            self.put(FLAGS, 10);
-            self.put(0, 5);
-            self.put(2, 6);
-            self.wrote = true;
-            return Ok(());
-        }
-        let logic = matches!(m, M::And | M::Or | M::Xor | M::Add | M::Sub);
-        if logic || m == M::Xadd {
-            self.mov(B, OUT);
-        }
-        self.atomic_update(
-            width,
-            |_| {},
-            |e| {
-                let sf = if wide { 1 << 31 } else { 0 };
-                match m {
-                    M::Xchg => {}
-                    M::Cmpxchg => {
-                        e.emit(sf | 0x6b0500c8);
-                        e.emit(0x9a8500ea);
-                        return 10;
-                    }
-                    M::Inc => e.emit(sf | 0x310004a7),
-                    M::Dec => e.emit(sf | 0x710004a7),
-                    _ => {
-                        let op = match m {
-                            M::And => 0x6a000000,
-                            M::Or => 0x2a000000,
-                            M::Xor => 0x4a000000,
-                            M::Add | M::Xadd => 0x2b000000,
-                            M::Sub => 0x6b000000,
-                            _ => unreachable!(),
-                        };
-                        e.rr(op | sf, OUT, A, B);
-                    }
-                }
-                OUT
-            },
-        );
-        if logic {
-            if matches!(m, M::Or | M::Xor) {
-                self.rr(if wide { 0xea000000 } else { 0x6a000000 }, 31, OUT, OUT);
-            }
-            self.emit(0xd53b4209);
-            if m != M::Sub {
-                self.emit(0xd2630129);
-            }
-            self.put(FLAGS, 9);
-            if matches!(m, M::Add | M::Sub) {
-                self.rr(0x4a000000, 14, A, B);
-                self.parity_pair(OUT, 14);
-            } else {
-                self.parity_pair(OUT, OUT);
-            }
-            self.wrote = true;
-            return Ok(());
-        }
-        if matches!(m, M::Inc | M::Dec) {
-            self.emit(0xd53b4209);
-            self.get(10, FLAGS);
-            self.emit(0xd35d754a);
-            self.emit(0xb3630149);
-            self.put(FLAGS, 9);
-            self.parity_pair(OUT, A);
-            self.wrote = true;
-            return Ok(());
-        }
-        if m == M::Xadd {
-            self.emit(0xd53b4209);
-            self.emit(0xd2630129);
-            self.put(FLAGS, 9);
-            self.rr(0x4a000000, 14, A, B);
-            self.parity_pair(OUT, 14);
-            self.put(slot(i.op1_register())?, A);
-            self.wrote = true;
-            return Ok(());
-        }
-        if m == M::Xchg {
-            if width < 4 {
-                self.store_register(i.op1_register(), width, A)?;
-            } else {
-                self.put(slot(i.op1_register())?, A);
-            }
-            self.wrote = true;
-            return Ok(());
-        }
-        self.emit(0xd53b4209);
-        self.rr(0x4a000000, 14, A, B);
-        self.emit(0x9a8500c5);
-        self.put(0, A);
-        self.put(FLAGS, 9);
-        self.parity_pair(8, 14);
-        self.wrote = true;
-        Ok(())
     }
     fn instruction(&mut self, i: &Instruction, bytes: &[u8]) -> Result<bool> {
         let previous_flags = self.flag_words.take();
@@ -1263,7 +1011,7 @@ impl Emit {
             M::Clflush | M::Clflushopt | M::Clwb => {
                 // Black maps coherent RAM only. Check the addressed byte even when no line is dirty.
                 self.address(i, true)?;
-                self.guard(1, false);
+                self.mem(31, 1, true);
                 self.emit(0xd5033b9f); // dsb ish
             }
             M::Serialize => {
@@ -1280,9 +1028,9 @@ impl Emit {
                     0x927ae400
                 };
                 self.emit(and | VA << 5 | VA);
-                self.guard(64, true);
+                self.pointer();
                 for pair in 0..4 {
-                    self.emit(0xa9007c1f | pair << 16 | PTR << 5);
+                    self.access(0xa9007c1f | pair << 16 | PTR << 5);
                 }
                 self.wrote = true;
             }
@@ -1292,9 +1040,8 @@ impl Emit {
             M::Pause => {
                 self.emit(0xd503203f);
                 self.imm(OUT, i.next_ip());
-                self.imm(10, 4);
-                self.put(TRAP, 10);
-                self.dispatch = true;
+                self.pause = true;
+                self.direct = Some(i.next_ip());
                 return Ok(true);
             }
             M::Stmxcsr | M::Vstmxcsr => {
@@ -1308,8 +1055,8 @@ impl Emit {
                 self.dispatch = true;
                 return Ok(true);
             }
-            M::Cmpxchg8b => self.exchange8(i)?,
-            M::Cmpxchg16b => self.exchange(i)?,
+            M::Cmpxchg8b => self.exchange8(i, exchange::lse())?,
+            M::Cmpxchg16b => self.exchange16(i)?,
             M::Prefetch
             | M::Prefetchw
             | M::Prefetchwt1
@@ -1395,12 +1142,7 @@ impl Emit {
                 if i.op0_kind() != Op::Memory {
                     return Err("lock destination".into());
                 }
-                let w = width(i, 0)?;
-                if w < 4 || matches!(m, M::Adc | M::Sbb | M::Neg | M::Not) {
-                    self.locked_alu(i, w)?;
-                } else {
-                    self.exchange(i)?;
-                }
+                self.locked_alu(i, width(i, 0)?, exchange::lse())?;
             }
             M::Adc
             | M::Sbb
@@ -1426,10 +1168,7 @@ impl Emit {
                 self.store_register(i.op0_register(), width(i, 0)?, B)?;
                 self.store_register(i.op1_register(), width(i, 1)?, A)?;
             }
-            M::Xchg if i.op0_kind() == Op::Memory => self.exchange(i)?,
-            M::Cmpxchg | M::Xadd if i.op0_kind() == Op::Memory && matches!(width(i, 0)?, 4 | 8) => {
-                self.exchange(i)?
-            }
+            M::Xchg => self.swap_memory(i)?,
             M::Cmpxchg | M::Xadd => self.exchange_partial(i)?,
             M::Cqo => {
                 self.get(OUT, 0);
@@ -1578,9 +1317,7 @@ impl Emit {
                 self.get(10, FLAGS);
                 self.emit(0xb363012a);
                 self.emit(0xb364016a);
-                self.put(FLAGS, 10);
-                self.words[skip] = 0xb4000006 | ((self.words.len() - skip) as u32) << 5;
-                self.store(i, A)?
+                self.finish_rotate(i, Some(skip), 10, A)?
             }
             M::Rol | M::Ror => {
                 let bits = width(i, 0)? as u32 * 8;
@@ -1622,11 +1359,7 @@ impl Emit {
                 self.lsr(8, OUT, bits - if left { 1 } else { 2 });
                 self.rr(0xca000000, 8, 8, 10);
                 self.emit(0xb3640109);
-                self.put(FLAGS, 9);
-                if let Some(pos) = skip {
-                    self.words[pos] = 0x34000006 | (((self.words.len() - pos) as u32) << 5);
-                }
-                self.store(i, OUT)?;
+                self.finish_rotate(i, skip, 9, OUT)?;
             }
             M::Sal | M::Shl | M::Shr | M::Sar => {
                 let w = width(i, 0)?;
@@ -1674,6 +1407,9 @@ impl Emit {
                         B,
                     );
                 }
+                if memory {
+                    self.mem(OUT, w, false);
+                }
                 let status = self.words.len();
                 if fixed.is_none() {
                     self.emit(0);
@@ -1713,13 +1449,9 @@ impl Emit {
                 if !memory {
                     self.flag_words = Some(status..self.words.len());
                 }
-                if memory {
+                if !memory {
                     self.store_rmw(i, w)?;
-                } else if w >= 4 {
-                    self.put(slot(i.op0_register())?, OUT);
                     result = Some(OUT);
-                } else {
-                    self.store_register(i.op0_register(), w, OUT)?;
                 }
             }
             M::Mul | M::Imul if i.op_count() == 1 && matches!(width(i, 0)?, 1 | 2 | 4) => {
@@ -1999,8 +1731,13 @@ impl Emit {
                     self.direct = Some(i.near_branch_target());
                 }
                 if m == M::Call {
+                    if i.op0_kind() != Op::NearBranch64 && i.next_ip() != 0 {
+                        self.indirect_call = Some(import::Call::Indirect(i.next_ip()));
+                    }
                     self.imm(A, i.next_ip());
                     self.push(A, 8)
+                } else if i.is_ip_rel_memory_operand() {
+                    self.indirect_call = Some(import::Call::Thunk);
                 }
                 return Ok(true);
             }
@@ -2057,8 +1794,7 @@ impl Emit {
         if let Some(previous) = previous_flags {
             self.fold_flags(i, previous, nzcv);
         }
-        // CMP and TEST saved Z in bit 30 of x9. These moves leave x9 intact
-        // on both read paths, even when the mapping checks overwrite NZCV.
+        // CMP and TEST saved Z in bit 30 of x9. These moves leave x9 intact.
         if (saved_zero || matches!(nzcv, Some(M::Cmp | M::Test)))
             && i.op0_kind() == Op::Register
             && matches!(
@@ -2089,58 +1825,86 @@ pub(super) fn string_store(i: &Instruction) -> bool {
         )
 }
 
-#[derive(Default)]
-struct PointerReads {
-    base: Option<R>,
-    indexed: Option<bool>,
-}
-
-impl PointerReads {
-    fn secondary(&mut self, i: &Instruction, d: &mut Decoder<'_>, count: u64) -> bool {
-        if self.indexed == Some(true) {
-            return false;
-        }
-        if i.memory_index() != R::None {
-            self.indexed = Some(true);
-            return false;
-        }
-        if i.code() == iced_x86::Code::Mov_r64_rm64 && i.op1_kind() == Op::Memory {
-            self.base = Some(i.op0_register());
-            return false;
-        }
-        if self.base != Some(i.memory_base())
-            || !i.op0_register().is_xmm()
-            || i.op1_kind() != Op::Memory
-        {
-            return false;
-        }
-        // Leave the second range to indexed streams. Scan once, only on a pointer use.
-        !*self.indexed.get_or_insert_with(|| {
-            let pos = d.position();
-            let ip = d.ip();
-            let indexed = d
-                .iter()
-                .take(63 - count as usize)
-                .take_while(|next| next.flow_control() == iced_x86::FlowControl::Next)
-                .any(|next| next.memory_index() != R::None);
-            d.set_position(pos).unwrap();
-            d.set_ip(ip);
-            indexed
-        })
-    }
-}
-
 pub(super) fn translate(
     ip: u64,
     bytes: &[u8],
     split_stores: bool,
     pages: &mut crate::native::Pages,
-    table: &mut crate::native::Dispatch,
-    cache: &std::collections::HashMap<u64, Block>,
+    _table: &mut crate::native::Dispatch,
+    cache: &crate::vm::blocks::Blocks,
 ) -> Result<impl DoubleEndedIterator<Item = (u64, Block)> + use<>> {
+    let batch = compile(ip, bytes, split_stores, Some((pages, cache)))?;
+    let code = pages.publish(&batch.words)?;
+    pages.scratch = batch.words;
+    pages.scratch.clear();
+    Ok(batch.blocks.into_iter().map(move |block| block.bind(&code)))
+}
+
+#[derive(Clone)]
+struct Emitted {
+    address: u64,
+    offset: usize,
+    bytes: Vec<u8>,
+    count: u64,
+    slots: usize,
+    faults: Vec<FaultSite>,
+    exit: usize,
+}
+
+impl Emitted {
+    fn bind(self, code: &crate::native::Publication) -> (u64, Block) {
+        (
+            self.address,
+            Block {
+                mixed: Default::default(),
+                code: code.entry_with_ip(self.address, self.offset, self.faults, self.exit),
+                bytes: self.bytes,
+                count: self.count,
+                slots: self.slots,
+            },
+        )
+    }
+}
+
+pub(crate) struct Batch {
+    words: Vec<u32>,
+    blocks: Vec<Emitted>,
+}
+
+impl Batch {
+    pub(crate) fn publish_one(&self, pages: &mut crate::native::Pages) -> Result<Block> {
+        let [block] = self.blocks.as_slice() else {
+            return Err("expected one detached block".into());
+        };
+        let code = pages.publish(&self.words)?;
+        Ok(block.clone().bind(&code).1)
+    }
+}
+
+type Local<'a> = (
+    &'a mut crate::native::Pages,
+    &'a crate::vm::blocks::Blocks,
+);
+
+pub(crate) fn diagnostic_fences() -> bool {
+    crate::tso::mode() == 2
+}
+
+// Detached compilation emits just the requested block. Speculative successors
+// need the dispatcher's current cache and remaining page capacity.
+pub(crate) fn compile(
+    ip: u64,
+    bytes: &[u8],
+    split_stores: bool,
+    mut local: Option<Local<'_>>,
+) -> Result<Batch> {
     let mut d = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
     let mut e = Emit {
-        words: std::mem::take(&mut pages.scratch),
+        tso: crate::tso::mode() != 0,
+        words: local
+            .as_mut()
+            .map(|(p, _)| std::mem::take(&mut p.scratch))
+            .unwrap_or_default(),
         ..Default::default()
     };
     let mut blocks = Vec::new();
@@ -2164,11 +1928,10 @@ pub(super) fn translate(
         e.saved_zero = None;
         e.forwarded = None;
         e.xmm_cache = Default::default();
-        let mut pointers = PointerReads::default();
+        e.xmm_address = None;
         while d.can_decode() && e.count < 64 {
             let i = d.decode();
             e.ip = i.ip();
-            e.secondary_read = pointers.secondary(&i, &mut d, e.count);
             if crate::vm::strings::compare(&i) {
                 follow = true;
                 break;
@@ -2178,45 +1941,37 @@ pub(super) fn translate(
                 e.nzcv = None;
                 e.forwarded = None;
                 e.xmm_cache = Default::default();
-                if split_stores || !e.short_repeat(&i, &bytes[previous..end], pages, table)? {
+                if split_stores || !e.short_repeat(&i, &bytes[previous..end]) {
                     follow = true;
                     break;
+                }
+                if e.tso && diagnostic_fences() {
+                    e.emit(order::ISH);
                 }
                 // A fused REP joins two former cache entries. Keep their combined weight.
                 slots += 1;
                 // Keep the dispatcher's convention of excluding REP from translated steps.
                 previous = end;
                 end = d.position();
-                if e.words.len() - offset + e.cold.len() >= 960 {
+                if e.words.len() - offset >= 960 {
                     follow = true;
                     break;
                 }
                 continue;
             }
             if !split_stores
-                && i.code() == iced_x86::Code::Pop_r64
-                && e.count <= 60
-                && e.words.len() - offset + e.cold.len() <= 700
-                && e.pop_return(&i, &mut d)?
-            {
-                end = d.position();
-                jump = true;
-                break;
-            }
-            if !split_stores
                 && i.code() == iced_x86::Code::Lea_r64_m
                 && e.count <= 61
-                && e.words.len() - offset + e.cold.len() <= 800
+                && e.words.len() - offset <= 800
                 && e.relative_lookup(&i, &mut d)?
             {
-                pointers.indexed = Some(true);
                 previous = end;
                 end = d.position();
                 continue;
             }
             if !split_stores
                 && e.count <= 61
-                && e.words.len() - offset + e.cold.len() <= 300
+                && e.words.len() - offset <= 300
                 && (e.shifted_logic(&i, &mut d)? || e.vector_stores(&i, &mut d)?)
             {
                 previous = end;
@@ -2225,8 +1980,8 @@ pub(super) fn translate(
             }
             if !split_stores
                 && e.count <= 62
-                && e.words.len() - offset + e.cold.len() <= 700
-                && (e.step_memory(&i, &mut d, &mut pointers)?
+                && e.words.len() - offset <= 700
+                && (e.step_memory(&i, &mut d)?
                     || e.scalar_load_pair(&i, &mut d)?
                     || e.store_pair(&i, &mut d)?)
             {
@@ -2236,7 +1991,7 @@ pub(super) fn translate(
             }
             if !split_stores
                 && e.count <= 60
-                && e.words.len() - offset + e.cold.len() <= 640
+                && e.words.len() - offset <= 640
                 && e.masked_update(&i, &mut d)?
             {
                 previous = end;
@@ -2246,26 +2001,25 @@ pub(super) fn translate(
             previous = end;
             let checkpoint = e.words.len();
             let prev_write = e.wrote;
-            let pending = (e.misses.len(), e.cold.len());
+            let pending = e.faults.len();
             match e.instruction(&i, &bytes[end..d.position()]) {
                 Ok(branch) => jump = branch,
                 Err(reason) if start == 0 && end == start => return Err(format!("{reason}: {i}")),
                 Err(_) => {
                     e.wrote = prev_write;
-                    e.misses.truncate(pending.0);
-                    e.cold.truncate(pending.1);
+                    e.faults.truncate(pending);
                     e.words.truncate(checkpoint);
                     break;
                 }
             }
             end = d.position();
             e.count += 1;
-            if jump || (e.wrote && split_stores) || e.words.len() - offset + e.cold.len() >= 960 {
+            if jump || (e.wrote && split_stores) || e.words.len() - offset >= 960 {
                 follow = !jump || i.mnemonic() == M::Call;
                 break;
             }
             if e.wrote {
-                e.continue_after_store(i.next_ip())
+                e.wrote = false;
             }
         }
         follow |= e.count == 64 && !jump;
@@ -2282,10 +2036,21 @@ pub(super) fn translate(
             e.scalar_loop(offset, &bytes[start..end]);
         }
         e.finish(offset);
-        e.append_misses();
-        blocks.push((address, offset, bytes[start..end].to_vec(), e.count, slots));
+        // All finish paths end in RET. The handler supplies x0 and skips the normal accounting.
+        let exit = e.words.len() - 1;
+        debug_assert_eq!(e.words[exit], RET);
+        blocks.push(Emitted {
+            address,
+            offset,
+            bytes: bytes[start..end].to_vec(),
+            count: e.count,
+            slots,
+            faults: std::mem::take(&mut e.faults),
+            exit,
+        });
+        let Some((pages, cache)) = &local else { break };
 
-        // Calls and interpreted string operations still exit through the normal dispatcher.
+        // Successors are speculative until their bytes are validated.
         if !follow
             || !pages.pack
             || split_stores
@@ -2299,25 +2064,38 @@ pub(super) fn translate(
         e.words
             .resize(e.words.len().next_multiple_of(4), 0xd503201f);
     }
-    let code = pages.publish(&e.words)?;
-    e.words.clear();
-    pages.scratch = e.words;
-    Ok(blocks
-        .into_iter()
-        .map(move |(ip, offset, bytes, count, slots)| {
-            (
-                ip,
-                Block {
-                    code: code.entry(offset),
-                    bytes,
-                    count,
-                    slots,
-                },
-            )
-        }))
+    Ok(Batch {
+        words: e.words,
+        blocks,
+    })
 }
 
 #[cfg(test)]
 mod coverage;
 #[cfg(test)]
 mod numeric_tests;
+
+// End isolated 4 KiB test regions at a host boundary, including 16 KiB Macs.
+#[cfg(test)]
+const TEST_PAGE: u64 = 0x6_0000_0000 - 4096;
+
+#[cfg(test)]
+fn test_region(
+    image: &mut crate::pe::Image,
+    start: u64,
+    size: u64,
+    protection: u64,
+    byte: u8,
+) -> usize {
+    let offset = image.mem.offset(start);
+    image.protect_pages(start, start + size, 4);
+    image.mem[offset..offset + size as usize].fill(byte);
+    image.protect_pages(start, start + size, protection);
+    image.windows.push(crate::pe::Window {
+        start,
+        size,
+        offset,
+        protection,
+    });
+    offset
+}

@@ -74,6 +74,34 @@ uint64_t entry(void) {
                                                     NULL, &IID_ID3D12Resource, (void **)&local)))
         return 18;
     const D3D12_QUERY_TYPE ts = D3D12_QUERY_TYPE_TIMESTAMP;
+#ifdef BLACK_QUERY_ASYNC
+    // Double-buffer the results. The first pair must already be readable
+    // while the second pair in the same resource is still in flight.
+    for (UINT pair = 0; pair < 2; ++pair) {
+        UINT slot = 2 * pair;
+        ID3D12GraphicsCommandList_EndQuery(list, ticks, ts, slot);
+        ID3D12GraphicsCommandList_EndQuery(list, ticks, ts, slot + 1);
+        ID3D12GraphicsCommandList_ResolveQueryData(list, ticks, ts, slot, 2, dst, slot * 8);
+        if (FAILED(ID3D12GraphicsCommandList_Close(list)))
+            return 27;
+        ID3D12CommandList *cmd = (ID3D12CommandList *)list;
+        ID3D12CommandQueue_ExecuteCommandLists(queue, 1, &cmd);
+        if (pair) {
+            D3D12_RANGE ready = {0, 16}, none = {0, 0};
+            UINT64 *ring;
+            if (FAILED(ID3D12Resource_Map(dst, 0, &ready, (void **)&ring)) || !ring)
+                return 28;
+            if (!ring[0] || ring[0] > ring[1])
+                return 29;
+            ID3D12Resource_Unmap(dst, 0, &none);
+        }
+        if (FAILED(ID3D12CommandQueue_Signal(queue, fence, pair + 1)) ||
+            FAILED(ID3D12Fence_SetEventOnCompletion(fence, pair + 1, NULL)) ||
+            FAILED(ID3D12CommandAllocator_Reset(allocator)) ||
+            FAILED(ID3D12GraphicsCommandList_Reset(list, allocator, NULL)))
+            return 30;
+    }
+#endif
     ID3D12GraphicsCommandList_EndQuery(list, ticks, ts, 61);
 #ifndef BLACK_QUERY_UNWRITTEN
     ID3D12GraphicsCommandList_EndQuery(list, ticks, ts, 62);
@@ -101,14 +129,39 @@ uint64_t entry(void) {
     UINT64 previous = 0;
     for (UINT pass = 1; pass <= 3; ++pass) {
         ID3D12CommandQueue_ExecuteCommandLists(queue, 1, commands);
+#ifdef BLACK_QUERY_ASYNC
+        // Mapping may race completion. Read only after the fence, through
+        // the same pointer as a nested Map made after completion.
+        UINT64 *early;
+        if (FAILED(ID3D12Resource_Map(dst, 0, &range, (void **)&early)) || !early)
+            return 24;
+#endif
         if (pass == 3 && ID3D12QueryHeap_Release(ticks))
             return 21;
         UINT64 *v;
-        if (FAILED(ID3D12CommandQueue_Signal(queue, fence, pass)) ||
-            FAILED(ID3D12Fence_SetEventOnCompletion(fence, pass, NULL)) ||
-            FAILED(ID3D12Resource_Map(dst, 0, &range, (void **)&v)))
+        if (FAILED(ID3D12CommandQueue_Signal(queue, fence, pass + 2)) ||
+            FAILED(ID3D12Fence_SetEventOnCompletion(fence, pass + 2, NULL)))
             return 22;
-        if (v[0] || v[4] || v[8] || v[14] || v[1] <= previous || v[1] > v[2] || v[2] > v[3] ||
+#ifdef BLACK_QUERY_ASYNC
+        // Check the first mapping before the next Map can refresh it.
+        if (early[1] <= previous || early[1] != early[5] || early[3] > early[15])
+            return 25;
+#endif
+        if (FAILED(ID3D12Resource_Map(dst, 0, &range, (void **)&v)))
+            return 22;
+#ifdef BLACK_QUERY_ASYNC
+        if (early != v)
+            return 26;
+        ID3D12Resource_Unmap(dst, 0, &none);
+#endif
+#ifdef BLACK_QUERY_ASYNC
+        if (!v[0])
+            return 31;
+#else
+        if (v[0])
+            return 23;
+#endif
+        if (v[4] || v[8] || v[14] || v[1] <= previous || v[1] > v[2] || v[2] > v[3] ||
             v[3] > v[15] || v[1] != v[5] || v[2] != v[6] || v[3] != v[7])
             return 23;
         previous = v[15];

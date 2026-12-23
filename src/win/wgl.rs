@@ -1,17 +1,39 @@
 use super::{Cpu, Image, System, set_error};
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "android"),
+    target_arch = "aarch64"
+))]
 mod bridge;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "android"),
+    target_arch = "aarch64"
+))]
+#[cfg_attr(target_os = "android", path = "wgl/egl.rs")]
 mod cgl;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "android"),
+    target_arch = "aarch64"
+))]
+#[cfg_attr(target_os = "android", path = "wgl/gles.rs")]
 mod gl;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "android"),
+    target_arch = "aarch64"
+))]
+mod pixels;
+#[cfg(all(
+    any(target_os = "macos", target_os = "android"),
+    target_arch = "aarch64"
+))]
 pub(super) use bridge::{State, exports};
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 mod tests;
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(not(all(
+    any(target_os = "macos", target_os = "android"),
+    target_arch = "aarch64"
+)))]
 mod unavailable {
     use super::*;
 
@@ -30,5 +52,8 @@ mod unavailable {
         }
     }
 }
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(not(all(
+    any(target_os = "macos", target_os = "android"),
+    target_arch = "aarch64"
+)))]
 pub(super) use unavailable::{State, exports};

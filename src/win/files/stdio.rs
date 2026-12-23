@@ -193,7 +193,7 @@ impl Mode {
 }
 
 impl Handle {
-    fn sync(file: Rc<OpenFile>) -> Self {
+    pub(super) fn sync(file: Rc<OpenFile>) -> Self {
         Self {
             file,
             stream: None,
@@ -204,7 +204,7 @@ impl Handle {
     }
 }
 
-impl Stream {
+impl<F: std::ops::Deref<Target = OpenFile>> Stream<F> {
     fn peek<'a>(&'a mut self, source: &'a [u8], files: &'a Temporary) -> io::Result<&'a [u8]> {
         let pos = self.file.pos.get();
         match &self.file.data {
@@ -227,7 +227,7 @@ impl Stream {
         }
     }
 
-    fn read_buffered(
+    pub(super) fn read_buffered(
         &mut self,
         source: &[u8],
         files: &Temporary,
@@ -357,7 +357,7 @@ impl Stream {
     }
 }
 
-impl Files {
+impl Local {
     fn bind(&mut self, fd: u32, id: u64) {
         if self.fds.is_empty() {
             self.fds.resize(FD_LIMIT, 0);
@@ -432,6 +432,28 @@ impl Files {
             );
         }
         Ok(())
+    }
+
+    pub(in crate::win) fn wide_write(
+        &mut self,
+        image: &mut Image,
+        id: u64,
+        data: &[u8],
+        trace: bool,
+    ) -> Result<u64> {
+        let text = std::str::from_utf8(data).map_err(|_| "invalid wide format")?;
+        let count = text.encode_utf16().count();
+        let bytes: Vec<u8> = if self.streams.get(&id).is_some_and(|s| s.binary) {
+            text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+        } else {
+            text.chars()
+                .map(|c| u8::try_from(c as u32).unwrap_or(b'?'))
+                .collect()
+        };
+        match self.write(id, &bytes, trace, false) {
+            Ok(()) => Ok(count as u64),
+            Err(code) => fail(image, code, EOF),
+        }
     }
 
     pub(in crate::win) fn formatted_write(
@@ -511,6 +533,7 @@ impl System {
 
     fn detach(&mut self, id: u64) {
         let s = self.files.streams.remove(&id).unwrap();
+        self.sections.remove(&(id + 24));
         self.files.bind(s.fd, if s.fd < 3 { u64::MAX } else { 0 });
     }
 
@@ -519,6 +542,7 @@ impl System {
             self.detach(id);
             self.free(id);
         }
+        self.files.io.cancel(handle, 0, None, image, &mut self.sync);
         self.files.close_file(image, handle, &mut self.sync)
     }
 
@@ -708,6 +732,9 @@ impl System {
             attributes |= FILE_FLAG_DELETE_ON_CLOSE;
             sharing |= DELETE;
         }
+        if disposition != handles::OPEN_EXISTING {
+            self.files.note(&name);
+        }
         let handle = self
             .open_file(
                 image,
@@ -746,7 +773,8 @@ impl System {
     }
 
     fn read_character(&mut self, image: &mut Image, id: u64, source: &[u8]) -> Result<u64> {
-        let Some(s) = self.files.streams.get_mut(&id) else {
+        let local = &mut *self.files;
+        let Some(s) = local.streams.get_mut(&id) else {
             return fail(image, 9, EOF);
         };
         if s.access & s.file.access & READ == 0 {
@@ -761,15 +789,12 @@ impl System {
         let pos = s.file.pos.get();
         if s.binary
             && let Some(&byte) = s.cache.bytes.get(pos.wrapping_sub(s.cache.start))
-            && !self
-                .files
-                .locks
-                .blocked(&s.file.path, s.handle, pos, 1, false)
+            && !local.locks.blocked(&s.file.path, s.handle, pos, 1, false)
         {
             s.file.pos.set(pos + 1);
             ch[0] = byte;
         } else {
-            match s.read(source, &self.files.files, &mut ch, false, &self.files.locks) {
+            match s.read(source, &local.files, &mut ch, false, &local.locks) {
                 Ok(0) => return Ok(EOF),
                 Ok(_) => (),
                 Err(e) => {
@@ -911,6 +936,60 @@ impl System {
                 self.close_disk_handle(image, s.handle)?;
                 Ok(0)
             }
+            "_lock_file" | "_unlock_file" => {
+                if !self.files.streams.contains_key(&a) {
+                    return fail(image, 22, 0);
+                }
+                let lock = a + 24;
+                let action = if op == "_lock_file" {
+                    self.sections.entry(lock).or_default();
+                    sync::LockOp::Enter
+                } else {
+                    sync::LockOp::Leave
+                };
+                self.lock_call(action, lock, image)
+            }
+            "setvbuf" => {
+                // Streams already commit writes synchronously. Buffer policy only
+                // affects caching, never the guest-visible file position.
+                if !self.files.streams.contains_key(&a)
+                    || !matches!(c as u32, 0 | 0x40 | 4)
+                    || c as u32 != 4 && !(2..=i32::MAX as u64).contains(&d)
+                {
+                    return fail(image, 22, EOF);
+                }
+                Ok(0)
+            }
+            "fgetwc" => {
+                let lo = self.read_character(image, a, source)?;
+                if lo == EOF {
+                    return Ok(0xffff);
+                }
+                if self.files.streams[&a].binary {
+                    let hi = self.read_character(image, a, source)?;
+                    if hi == EOF {
+                        return Ok(0xffff);
+                    }
+                    Ok(lo | hi << 8)
+                } else {
+                    Ok(lo)
+                }
+            }
+            "fputwc" => {
+                let bytes = (a as u16).to_le_bytes();
+                let binary = self.files.streams.get(&b).is_some_and(|s| s.binary);
+                if !binary && bytes[1] != 0 {
+                    return fail(image, 42, 0xffff);
+                }
+                match self
+                    .files
+                    .write(b, &bytes[..1 + binary as usize], trace, false)
+                {
+                    Ok(()) => Ok(a as u16 as u64),
+                    Err(code) => fail(image, code, 0xffff),
+                }
+            }
+            "ungetwc" => self.stream_position(op, cpu, image, source),
             "fflush" if a == 0 => Ok(0),
             "feof" | "ferror" | "clearerr" | "clearerr_s" | "_fileno" | "fflush" | "ftell"
             | "_ftelli64" | "rewind" | "ungetc" | "fgetpos" | "fsetpos" | "_lseeki64"
@@ -1005,7 +1084,8 @@ impl System {
                 if size == 0 && !line {
                     return Ok(0);
                 }
-                let Some(stream) = self.files.streams.get_mut(&id) else {
+                let local = &mut *self.files;
+                let Some(stream) = local.streams.get_mut(&id) else {
                     return fail(image, 9, bad);
                 };
                 let low = op == "_read";
@@ -1028,14 +1108,7 @@ impl System {
                     &mut image.mem[p..p + len]
                 };
                 let mut read = |buf: &mut [u8]| {
-                    stream.read_buffered(
-                        source,
-                        &self.files.files,
-                        buf,
-                        line,
-                        &self.files.locks,
-                        low,
-                    )
+                    stream.read_buffered(source, &local.files, buf, line, &local.locks, low)
                 };
                 let result = read(&mut dest[..capacity]);
                 let result = if capacity < size as usize && matches!(result, Ok(n) if n == capacity)

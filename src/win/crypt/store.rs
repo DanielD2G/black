@@ -9,11 +9,44 @@ const INVALID: u32 = 87;
 pub(super) struct Stores {
     next: u16,
     collections: BTreeMap<u64, Vec<Member>>,
+    memory: std::collections::BTreeSet<u64>,
 }
 
 struct Member {
     priority: u32,
     certs: Rc<[Vec<u8>]>,
+}
+
+impl Stores {
+    fn retained(&self) -> usize {
+        self.collections
+            .values()
+            .flatten()
+            .flat_map(|m| m.certs.iter())
+            .map(Vec::len)
+            .sum()
+    }
+
+    pub(super) fn insert_message_certs(&mut self, certs: &[Vec<u8>]) -> Option<u64> {
+        if self.next == u16::MAX
+            || self.collections.len() >= 64
+            || certs.len() > 64
+            || self.retained() + certs.iter().map(Vec::len).sum::<usize>() > 16 << 20
+        {
+            return None;
+        }
+        self.next += 1;
+        let id = BASE + u64::from(self.next);
+        let members = certs
+            .iter()
+            .map(|raw| Member {
+                priority: 0,
+                certs: vec![raw.clone()].into(),
+            })
+            .collect();
+        self.collections.insert(id, members);
+        Some(id)
+    }
 }
 
 impl System {
@@ -35,14 +68,17 @@ impl System {
                         b as u32
                     );
                 }
-                if a != COLLECTION
+                let memory = a == 2
+                    || a > 65535 && byte_string(img, a, 128, None)?.eq_ignore_ascii_case(b"Memory");
+                if !memory
+                    && a != COLLECTION
                     && !(a > 65535
                         && byte_string(img, a, 128, None)?.eq_ignore_ascii_case(b"Collection"))
                 {
                     return fail(img, UNSUPPORTED);
                 }
                 img.offset(sp, 48)?;
-                if c != 0 || flags & !0x8004 != 0 || img.read64(sp + 40)? != 0 {
+                if c != 0 || flags & !0xa004 != 0 || img.read64(sp + 40)? != 0 {
                     return fail(img, INVALID);
                 }
                 let stores = &mut self.certificates.stores;
@@ -52,12 +88,16 @@ impl System {
                 stores.next += 1;
                 let handle = BASE + u64::from(stores.next);
                 stores.collections.insert(handle, Vec::new());
+                if memory {
+                    stores.memory.insert(handle);
+                }
                 Ok(handle)
             }
             "CertCloseStore" => {
                 if b as u32 & !3 != 0 {
                     return fail(img, INVALID);
                 }
+                self.certificates.stores.memory.remove(&a);
                 if a != 0 && self.certificates.stores.collections.remove(&a).is_none() {
                     return fail(img, 6);
                 }
@@ -72,13 +112,7 @@ impl System {
                     return fail(img, 6);
                 };
                 let stores = &mut self.certificates.stores;
-                let retained = stores
-                    .collections
-                    .values()
-                    .flatten()
-                    .flat_map(|m| m.certs.iter())
-                    .map(Vec::len)
-                    .sum::<usize>();
+                let retained = stores.retained();
                 let Some(members) = stores.collections.get_mut(&a) else {
                     return fail(img, 6);
                 };
@@ -98,13 +132,17 @@ impl System {
                 );
                 Ok(1)
             }
-            _ => self.decode_object(img, cpu),
+            "CertAddEncodedCertificateToStore" => self.add_encoded(img, cpu),
+            "CertFindCertificateInStore" | "CertGetIssuerCertificateFromStore" => {
+                self.find_certificate(img, cpu, op == "CertGetIssuerCertificateFromStore")
+            }
+            _ => self.decode_object(img, cpu, op == "CryptDecodeObjectEx"),
         }
     }
 }
 
 impl System {
-    fn decode_object(&self, img: &mut Image, cpu: &Cpu) -> Result<u64> {
+    fn decode_object(&mut self, img: &mut Image, cpu: &Cpu, extended: bool) -> Result<u64> {
         let (encoding, mut kind, bytes, n) = (
             cpu.gpr[1] as u32,
             cpu.gpr[2],
@@ -114,8 +152,13 @@ impl System {
         let sp = cpu.gpr[4];
         img.offset(sp, 64)?;
         let flags = img.read64(sp + 40)? as u32;
-        let out = img.read64(sp + 48)?;
-        let size = img.read64(sp + 56)?;
+        let offset = if extended { 8 } else { 0 };
+        if extended && img.read64(sp + 48)? != 0 {
+            return fail(img, UNSUPPORTED);
+        }
+        let mut out = img.read64(sp + 48 + offset)?;
+        let size = img.read64(sp + 56 + offset)?;
+        let allocate = extended && flags == 0x8000;
         if kind > 65535 {
             kind = match byte_string(img, kind, 128, None)? {
                 b"1.2.840.113549.1.9.5" => 17,
@@ -130,7 +173,7 @@ impl System {
                 "compat CryptDecodeObject type={kind} encoding={encoding:#x} flags={flags:#x} bytes={n}"
             );
         }
-        if !matches!(kind, 14 | 17 | 25 | 26 | 30 | 36) || flags != 0 {
+        if !matches!(kind, 14 | 17 | 25 | 26 | 30 | 36) || (flags != 0 && !allocate) {
             return fail(img, UNSUPPORTED);
         }
         if size == 0 || !matches!(encoding, 1 | 0x10001 | 0x10000) || n > 65536 {
@@ -141,7 +184,17 @@ impl System {
             return fail(img, verify::INVALID);
         };
         let len = data.bytes.len();
-        if !capacity(img, out, size, len)? {
+        if allocate {
+            if img.writable(out, 8).is_err() || img.writable(size, 4).is_err() {
+                return fail(img, INVALID);
+            }
+            let Ok(addr) = self.alloc(img, len as u64) else {
+                return fail(img, 8);
+            };
+            img.put64(out, addr)?;
+            out = addr;
+            capacity(img, 0, size, len)?;
+        } else if !capacity(img, out, size, len)? {
             return fail(img, 234);
         }
         if out != 0 {
@@ -150,6 +203,138 @@ impl System {
             img.mem[index..index + len].copy_from_slice(&data.bytes);
         }
         Ok(1)
+    }
+}
+
+impl System {
+    fn add_encoded(&mut self, img: &mut Image, cpu: &Cpu) -> Result<u64> {
+        let [store, encoding, src, len] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
+        let n = len as u32 as usize;
+        let disposition = img.read64(cpu.gpr[4] + 40)? as u32;
+        let out = img.read64(cpu.gpr[4] + 48)?;
+        if out != 0 && img.put64(out, 0).is_err() {
+            return fail(img, INVALID);
+        }
+        if !self.certificates.stores.memory.contains(&store) {
+            return fail(img, 6);
+        }
+        if encoding & 0xffff != 1 || n == 0 || n > 65536 {
+            return fail(img, INVALID);
+        }
+        if !(1..=4).contains(&disposition) {
+            return fail(img, UNSUPPORTED);
+        }
+        let Ok(p) = img.offset(src, n) else {
+            return fail(img, INVALID);
+        };
+        let raw = &img.mem[p..p + n];
+        let Ok(cert) = Certificate::from_der(raw) else {
+            return fail(img, verify::INVALID);
+        };
+        let collections = &self.certificates.stores.collections;
+        let retained = self.certificates.stores.retained();
+        let members = &collections[&store];
+        let duplicate = members.iter().any(|m| m.certs[0] == raw);
+        if duplicate && disposition == 1 {
+            return fail(img, 0x80092005);
+        }
+        if members.len() >= 64 || retained + n > 16 << 20 {
+            return fail(img, 8);
+        }
+        let certs: Rc<[Vec<u8>]> = vec![raw.to_vec()].into();
+        if out != 0 {
+            let ctx = self.store_context(img, store, &cert, certs.clone(), 0)?;
+            if ctx == 0 {
+                return Ok(0);
+            }
+            img.put64(out, ctx)?;
+        }
+        if !duplicate || disposition == 4 {
+            self.certificates
+                .stores
+                .collections
+                .get_mut(&store)
+                .unwrap()
+                .push(Member { priority: 0, certs });
+        }
+        Ok(1)
+    }
+
+    fn store_context(
+        &mut self,
+        img: &mut Image,
+        store: u64,
+        cert: &Certificate,
+        certs: Rc<[Vec<u8>]>,
+        signer: usize,
+    ) -> Result<u64> {
+        let Ok(mut layout) = Layout::context(cert, &certs[signer], store) else {
+            return fail(img, verify::INVALID);
+        };
+        let len = layout.bytes.len();
+        if !self.certificates.fits(len, &certs, 1) {
+            return fail(img, 8);
+        }
+        let Ok(ptr) = self.alloc(img, len as u64) else {
+            return fail(img, 8);
+        };
+        let allocation = self
+            .allocations
+            .remove(&ptr)
+            .ok_or("certificate allocation")?;
+        layout.relocate(ptr);
+        let p = img.writable(ptr, len)?;
+        img.mem[p..p + len].copy_from_slice(&layout.bytes);
+        self.certificates.entries.insert(
+            ptr,
+            Context {
+                store,
+                allocation: Some(allocation),
+                certs,
+                signer,
+            },
+        );
+        Ok(ptr)
+    }
+
+    fn find_certificate(&mut self, img: &mut Image, cpu: &Cpu, issuer: bool) -> Result<u64> {
+        let [store, subject, previous, kind] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
+        let previous = if issuer {
+            previous
+        } else {
+            img.read64(cpu.gpr[4] + 48)?
+        };
+        if previous != 0 || !issuer && kind as u32 != 0 {
+            return fail(img, NOT_FOUND);
+        }
+        let issuer_name = if issuer {
+            if kind != 0 && count(img, kind)? != 0 {
+                return fail(img, UNSUPPORTED);
+            }
+            let Some(cert) = self.signer_cert(subject) else {
+                return fail(img, INVALID);
+            };
+            Some(cert.tbs_certificate.issuer)
+        } else {
+            None
+        };
+        let Some(members) = self.certificates.stores.collections.get(&store) else {
+            return fail(img, NOT_FOUND);
+        };
+        for member in members {
+            for (index, raw) in member.certs.iter().enumerate() {
+                let Ok(cert) = Certificate::from_der(raw) else {
+                    continue;
+                };
+                if issuer_name
+                    .as_ref()
+                    .is_none_or(|dn| *dn == cert.tbs_certificate.subject)
+                {
+                    return self.store_context(img, store, &cert, member.certs.clone(), index);
+                }
+            }
+        }
+        fail(img, NOT_FOUND)
     }
 }
 

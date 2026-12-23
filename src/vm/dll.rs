@@ -58,7 +58,7 @@ impl Vm<'_> {
             self.sys.retire_library(&mut self.image, index, false)?;
             self.sys.libraries.release_dependencies(index, &mut detach);
         }
-        self.clear_links(profile::Flush::Unload);
+        self.clear_unloaded_links();
         Ok(())
     }
 
@@ -139,7 +139,7 @@ mod tests {
     use crate::pe::dll::Module;
 
     fn with_dll(code: &[u8]) -> Vm<'static> {
-        let high = 0x6f40_0000_0000_u64;
+        let high = 0x6_4000_0000_u64;
         let mut image = Image::parse(&crate::tests::pe(code)).unwrap();
         let mut dll = crate::tests::pe(&[0xb8, 17, 0, 0, 0, 0xc3]);
         dll[0x97] |= 0x20;
@@ -184,20 +184,27 @@ mod tests {
 
     #[test]
     fn string_stores_invalidate_only_executable_destinations() {
-        for op in [0xa4, 0xaa] {
-            for code in [false, true] {
-                let mut vm = with_dll(&[
-                    0xff, 0xd3, 0xb0, 23, 0xb9, 1, 0, 0, 0, 0xf3, op, 0xff, 0xd3, 0xc3,
-                ]);
-                let data = vm.image.gs + 0x8000;
-                vm.cpu.gpr[6] = data;
-                vm.cpu.gpr[7] = if code { vm.cpu.gpr[3] + 1 } else { data + 8 };
-                vm.image.put64(data, 23).unwrap();
-                assert_eq!(vm.run(), Ok(if code { 23 } else { 17 }));
-                assert_eq!(vm.returns, if code { 7 } else { 4 });
-                assert_eq!(vm.cpu.gpr[1], 0);
-                if !code {
-                    assert_eq!(vm.image.read64(data + 8), Ok(23));
+        for baseline in [true, false] {
+            for op in [0xa4, 0xaa] {
+                for code in [false, true] {
+                    let mut vm = with_dll(&[
+                        0xff, 0xd3, 0xb0, 23, 0xb9, 1, 0, 0, 0, 0xf3, op, 0xff, 0xd3, 0xc3,
+                    ]);
+                    if baseline {
+                        vm.tier2 = None;
+                    }
+                    let data = vm.image.gs + 0x8000;
+                    vm.cpu.gpr[6] = data;
+                    vm.cpu.gpr[7] = if code { vm.cpu.gpr[3] + 1 } else { data + 8 };
+                    vm.image.put64(data, 23).unwrap();
+                    assert_eq!(vm.run(), Ok(if code { 23 } else { 17 }));
+                    if baseline {
+                        assert_eq!(vm.returns, if code { 7 } else { 4 });
+                    }
+                    assert_eq!(vm.cpu.gpr[1], 0);
+                    if !code {
+                        assert_eq!(vm.image.read64(data + 8), Ok(23));
+                    }
                 }
             }
         }

@@ -1,0 +1,35 @@
+#version 450
+// glslc -O -mfmt=c native/indirect12.comp -o native/indirect12_spv.h
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Commands {
+    uint count;
+    uint args[];
+};
+layout(push_constant) uniform Limits {
+    uint rows;
+    uint words;
+    uint bound;
+    uint useFirstInstance;
+};
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= rows)
+        return;
+    uint base = i * words;
+    bool skip = i >= count;
+    uint x = args[base], y = args[base + 1], z = args[base + 2];
+    if (words == 3) {
+        // guard workgroup dimensions and the per-dispatch invocation budget
+        skip = skip || x > 65535 || y > 65535 || z > 65535 ||
+               x > bound / max(y, 1u) / max(z, 1u);
+    } else {
+        if (useFirstInstance == 0)
+            args[base + words - 1] = 0;
+        skip = skip || x > (1u << 26) / max(y, 1u) || z > bound || x > bound - z;
+    }
+    if (skip) {
+        for (uint j = 0; j < words; ++j)
+            args[base + j] = 0;
+    }
+}

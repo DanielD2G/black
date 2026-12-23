@@ -66,6 +66,21 @@ uint64_t entry(void) {
                                              NULL, &IID_ID3D12Resource, (void **)&common_down) != S_OK ||
         !common_down)
         return 26;
+    // A buffer may refuse shader views, and an upload buffer may name only
+    // the reads it needs.
+    ID3D12Resource *staging;
+    D3D12_RESOURCE_DESC opaque = buffer;
+    opaque.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    if (FAILED(ID3D12Device_CreateCommittedResource(dev, &host, 0, &opaque, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                    NULL, &IID_ID3D12Resource, (void **)&staging)) ||
+        ID3D12Resource_GetDesc(staging).Flags != opaque.Flags || ID3D12Resource_Release(staging))
+        return 27;
+    host.Type = D3D12_HEAP_TYPE_UPLOAD;
+    if (FAILED(ID3D12Device_CreateCommittedResource(dev, &host, 0, &buffer,
+                                                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, NULL,
+                                                    &IID_ID3D12Resource, (void **)&staging)) ||
+        ID3D12Resource_Release(staging))
+        return 28;
     D3D12_HEAP_DESC d = local;
     if (ID3D12Device_CreateHeap(dev, &local, &IID_ID3D12Heap, NULL) != S_FALSE)
         return 2;
@@ -79,6 +94,12 @@ uint64_t entry(void) {
         return 4;
     d = local;
     d.Flags = D3D12_HEAP_FLAG_DENY_BUFFERS;
+    a = (ID3D12Resource *)(uintptr_t)1;
+    if (FAILED(ID3D12Device_CreateHeap(dev, &d, &IID_ID3D12Heap, (void **)&heap)) || !heap ||
+        SUCCEEDED(place(dev, heap, 0, D3D12_RESOURCE_STATE_COMMON, &a)) || a ||
+        ID3D12Heap_Release(heap))
+        return 5;
+    d.Flags |= D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES;
     if (SUCCEEDED(ID3D12Device_CreateHeap(dev, &d, &IID_ID3D12Heap, (void **)&heap)) || heap ||
         ID3D12Device_CreateHeap(dev, &local, &IID_ID3D12Fence, (void **)&heap) != E_NOINTERFACE || heap)
         return 5;

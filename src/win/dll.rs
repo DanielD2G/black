@@ -3,7 +3,10 @@ use crate::pe::Export;
 use crate::pe::dll::{Module, layout};
 use std::ops::Range;
 
+#[cfg(feature = "import-audit")]
+pub mod audit;
 mod forward;
+mod guest;
 
 const VULKAN: &str = "vulkan-1.dll";
 const MAX_DLLS: usize = 48;
@@ -24,15 +27,66 @@ pub(crate) enum AfterAttach {
     Jump(u64),
 }
 
+// One slot per import. A holder of a clone sees every later write as a new
+// allocation, so comparing two of them is normally one pointer test.
+#[derive(Default, Clone)]
+pub(crate) struct Redirects(std::sync::Arc<Vec<u64>>);
+
+impl Redirects {
+    fn bind(&mut self, imports: usize, index: usize, target: u64) {
+        let slots = std::sync::Arc::make_mut(&mut self.0);
+        if slots.len() <= index {
+            slots.resize(imports, 0);
+        }
+        slots[index] = target;
+    }
+
+    // Follow another table and report whether its contents had changed.
+    pub(crate) fn follow(&mut self, other: &Self) -> bool {
+        if std::sync::Arc::ptr_eq(&self.0, &other.0) {
+            return false;
+        }
+        let changed = self.0 != other.0;
+        self.0 = other.0.clone();
+        changed
+    }
+}
+
+impl std::ops::Deref for Redirects {
+    type Target = [u64];
+
+    fn deref(&self) -> &[u64] {
+        &self.0
+    }
+}
+
+impl From<Vec<u64>> for Redirects {
+    fn from(slots: Vec<u64>) -> Self {
+        Self(slots.into())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Libraries {
     pub(super) bytes: usize,
     projections: Vec<std::ops::Range<u64>>,
     pub(crate) entries: Vec<Library>,
     pub(crate) pending: Option<Request>,
-    pub(crate) redirects: Vec<u64>,
+    pub(crate) redirects: Redirects,
     deferred: Vec<(usize, usize)>,
     vulkan_imports_builtin: bool,
+    /// Where qsort is, once something needs it.
+    sort: u64,
+}
+
+enum Guest {
+    NoLibrary,
+    NoExport,
+    Target {
+        address: u64,
+        #[cfg_attr(not(feature = "import-audit"), allow(dead_code))]
+        forwarded: bool,
+    },
 }
 
 struct Load {
@@ -235,23 +289,31 @@ impl System {
         {
             return Err("DLL mapping budget".into());
         }
-        let mut base = preferred;
-        loop {
-            let end = base + size as u64;
-            if end > MODULES {
-                return Err("DLL address space".into());
-            }
-            let collision = std::iter::once((image.base, image.main_len as u64))
+        // Prefer the PE base. If it is occupied or above the reservation, search
+        // again from the first legal Windows allocation granule.
+        let find = |mut base: u64| {
+            let mut occupied = std::iter::once((image.base, image.main_len as u64))
                 .chain(self.reservations.iter().map(|(&p, &n)| (p, n)))
                 .chain(
                     loads
                         .iter()
                         .map(|l| (l.image.base, l.image.main_len as u64)),
                 )
-                .find(|&(p, n)| base < p + n && end > p);
-            let Some((start, len)) = collision else { break };
-            base = (start + len + 65535) & !65535;
-        }
+                .collect::<Vec<_>>();
+            occupied.sort_unstable();
+            for (start, len) in occupied {
+                if base.checked_add(size as u64)? <= start {
+                    break;
+                }
+                if base < start + len {
+                    base = (start + len).next_multiple_of(65536);
+                }
+            }
+            (base.checked_add(size as u64)? <= self.module_base).then_some(base)
+        };
+        let base = find(preferred)
+            .or_else(|| find(65536))
+            .ok_or("DLL address space")?;
         let first =
             image.imports.len() + loads.iter().map(|l| l.image.imports.len()).sum::<usize>();
         let part = Module::prepare(&data, base, first, index as u32 + 1)?;
@@ -308,7 +370,7 @@ impl System {
                 continue;
             };
             if !self.modules.contains_key(dll) {
-                let handle = MODULES + self.modules.len() as u64 * 65536;
+                let handle = self.module_base + self.modules.len() as u64 * 65536;
                 self.modules.insert(dll.to_string(), handle);
             }
         }
@@ -318,11 +380,12 @@ impl System {
             }
         }
         self.bind_deferred(image)?;
+        self.bind_guest_code(image, first)?;
         self.libraries.pending = Some(Request::Attach(start..self.libraries.entries.len(), after));
         Ok(())
     }
 
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(any(target_os = "android", test, feature = "import-audit"))]
     fn steam_api_for_load(&mut self, request: &str) -> Option<u64> {
         let leaf = request.rsplit(['\\', '/']).next()?;
         if !leaf.eq_ignore_ascii_case("steam_api64.dll")
@@ -331,7 +394,7 @@ impl System {
             return None;
         }
         // A delay import has no slot in the executable's normal import table.
-        let next = MODULES + self.modules.len() as u64 * 65536;
+        let next = self.module_base + self.modules.len() as u64 * 65536;
         Some(*self.modules.entry("steam_api64.dll".into()).or_insert(next))
     }
 
@@ -392,21 +455,25 @@ impl System {
     pub(crate) fn vulkan_import(
         &mut self,
         image: &mut Image,
+        cpu: &mut Cpu,
         symbol: &str,
         trace: bool,
     ) -> Result<bool> {
         if self.libraries.vulkan_imports_builtin {
             return Ok(false);
         }
-        if self.guest_import(image, VULKAN, symbol, trace)? {
-            return Ok(true);
+        match self.bind_guest(image, VULKAN, symbol, trace)? {
+            Guest::Target { .. } => Ok(true),
+            Guest::NoExport => {
+                self.missing_call(&format!("{VULKAN}!{symbol}"), cpu, image)?;
+                Ok(true)
+            }
+            Guest::NoLibrary => {
+                // Do not mix a local Vulkan loader with built-in exports.
+                self.libraries.vulkan_imports_builtin = true;
+                Ok(false)
+            }
         }
-        if self.libraries.named(VULKAN).is_some() {
-            return Err(format!("missing DLL export {VULKAN}!{symbol}"));
-        }
-        // A missing local loader binds the static imports to the built-in module once.
-        self.libraries.vulkan_imports_builtin = true;
-        Ok(false)
     }
 
     pub(super) fn guest_import(
@@ -416,29 +483,57 @@ impl System {
         symbol: &str,
         trace: bool,
     ) -> Result<bool> {
-        let Some((name, path)) = local_name(dll) else {
-            return Ok(false);
-        };
+        Ok(matches!(
+            self.bind_guest(image, dll, symbol, trace)?,
+            Guest::Target { .. }
+        ))
+    }
+
+    fn bind_guest(
+        &mut self,
+        image: &mut Image,
+        dll: &str,
+        symbol: &str,
+        trace: bool,
+    ) -> Result<Guest> {
         let mut loads = Vec::new();
+        let result = self.guest_target(image, dll, symbol, &mut loads)?;
+        if let Guest::Target { address, .. } = result {
+            if loads.is_empty() {
+                self.libraries.pending = Some(Request::Jump(address));
+            } else {
+                self.install_libraries(image, loads, trace, AfterAttach::Jump(address))?;
+            }
+        }
+        Ok(result)
+    }
+
+    // Staging is shared with inspection. Only bind_guest commits mappings and
+    // schedules guest callbacks after the whole forwarder chain resolves.
+    fn guest_target(
+        &mut self,
+        image: &Image,
+        dll: &str,
+        symbol: &str,
+        loads: &mut Vec<Load>,
+    ) -> Result<Guest> {
+        let Some((name, path)) = local_name(dll) else {
+            return Ok(Guest::NoLibrary);
+        };
         let export = if let Some((_, lib)) = self.libraries.by_name(&name) {
             lib.module.export(image, symbol)?
-        } else if self.prepare_library(image, &mut loads, name, path)? {
-            loads[0].image.export_target(symbol)?
+        } else if let Some(lib) = loads.iter().find(|l| l.name == name) {
+            lib.image.export_target(symbol)?
+        } else if self.prepare_library(image, loads, name, path)? {
+            loads.last().unwrap().image.export_target(symbol)?
         } else {
-            return Ok(false);
+            return Ok(Guest::NoLibrary);
         };
-        let Some((target, _)) = self.follow_export(image, export, Some(&mut loads))? else {
-            if loads.is_empty() {
-                return Ok(false);
-            }
-            return Err(format!("missing DLL export {dll}!{symbol}"));
-        };
-        if loads.is_empty() {
-            self.libraries.pending = Some(Request::Jump(target));
-        } else {
-            self.install_libraries(image, loads, trace, AfterAttach::Jump(target))?;
-        }
-        Ok(true)
+        let forwarded = matches!(export, Some(Export::Forward(_)));
+        Ok(match self.follow_export(image, export, Some(loads))? {
+            Some((address, _)) => Guest::Target { address, forwarded },
+            None => Guest::NoExport,
+        })
     }
 
     pub(crate) fn free_library(&mut self, image: &mut Image, handle: u64) -> Result<u64> {
@@ -474,6 +569,7 @@ impl System {
             .retain(|handle, _| !lib.module.contains(*handle));
         image.exec.retain(|r| !lib.module.contains(r.start));
         image.windows.retain(|w| !lib.module.contains(w.start));
+        image.unmap_pages(lib.module.base, lib.module.size as u64);
         if self.tls_atexit.is_some_and(|ip| lib.module.contains(ip)) {
             self.tls_atexit = None;
         }
@@ -523,7 +619,7 @@ fn fault_sites_are_module_relative_and_ignore_retired_libraries() {
         Some("exe+0x1000")
     );
     assert_eq!(sys.fault_site(&image, 8), None);
-    let base = 0x6f40_0000_0000_u64;
+    let base = 0x6_4000_0000_u64;
     let mut dll = crate::tests::pe(&[0x90, 0xc3]);
     dll[0x97] |= 0x20;
     dll[0xb0..0xb8].copy_from_slice(&base.to_le_bytes());
@@ -561,12 +657,11 @@ fn projected_modules_are_read_only_and_not_executable() {
     file.extend_from_slice(&image.mem[4096..4608]);
     file[0x97] |= 0x20;
     let mut sys = System::new(&image);
-    let handle = 0x6fff_0000_0000;
-    let len = image.mem.len();
+    let handle = sys.module_base - 65536;
     sys.project_dll(&mut image, &file, handle).unwrap();
     assert_eq!(image.read64(handle).unwrap() as u16, 0x5a4d);
     assert_eq!(image.read64(handle + 4096).unwrap() as u8, 0xc3);
-    assert_eq!(image.mem.len(), len + 8192);
+    assert_eq!(image.offset(handle, 8192), Ok(image.mem.offset(handle)));
     assert!(image.code(handle + 4096).is_err());
     assert!(image.put64(handle + 4096, 0).is_err());
     assert!(sys.project_dll(&mut image, &file, handle).is_err());
@@ -680,7 +775,7 @@ fn steam_delay_import_reuses_the_session_module_and_export() {
 fn resources_are_scoped_to_their_loaded_module() {
     let mut image = crate::tests::vm(&[0xc3]).image;
     let mut sys = System::new(&image);
-    let base = 0x6f40_0000_0000_u64;
+    let base = 0x6_4000_0000_u64;
     let mut dll = crate::tests::pe(&[0xc3]);
     dll[0x97] |= 0x20;
     dll[0xb0..0xb8].copy_from_slice(&base.to_le_bytes());

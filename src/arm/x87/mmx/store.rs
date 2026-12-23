@@ -23,62 +23,42 @@ impl Emit {
         let empty = self.words.len();
         self.emit(0);
         self.address(&address, true)?;
-        let boundary = self.span_guard::<false>(8, true, 1, true);
+        let boundary = self.crosses_page(8);
         self.emit(0xd201c0a7);
-        self.emit(0xb5000067);
-        self.emit(0xf90001a6);
-        let full_done = self.words.len();
+        let mixed = self.words.len();
         self.emit(0);
-        self.store_selected_bytes(false);
-        let mixed_done = self.words.len();
+        self.mem(B, 8, false);
+        let done = self.words.len();
         self.emit(0);
-        self.words[empty] = 0xb4000005 | (((self.words.len() - empty) as u32) << 5);
-        self.mov(VA, 31);
-        self.mov(STORE_END, 31);
-        let empty_done = self.words.len();
-        self.emit(0);
-
-        // Across mappings, validate all selected bytes before committing any.
-        // D0..D7 hold their host addresses. X9 accumulates executable writes.
-        let guard = self.words.len();
-        self.guard(1, true);
-        self.words
-            .extend_from_slice(&[0xeb11019f, 0x9a9f27eb, 0xaa0b0129, 0xd61f0140]);
-        self.words[boundary] = 0x14000000 | (self.words.len() - boundary) as u32;
-        self.mov(9, 31);
-        for j in 0..8 {
-            if j != 0 {
-                self.emit(0x9100058c);
-            }
-            self.emit(skip_byte(j, 4));
-            self.emit(0x1000004a); // adr x10, .+8
-            self.emit(0x14000000 | (guard.wrapping_sub(self.words.len()) as u32 & 0x3ffffff));
-            self.emit(0x9e6701a0 | j);
-        }
-        self.mov(VA, 31);
-        self.mov(STORE_END, 9);
+        self.words[boundary] = 0x54000008 | (((self.words.len() - boundary) as u32) << 5);
+        self.mov(11, VA);
         self.store_selected_bytes(true);
-        for at in [full_done, mixed_done, empty_done] {
-            self.words[at] = 0x14000000 | (self.words.len() - at) as u32;
-        }
+        self.mov(VA, 11);
+        self.words[mixed] = 0xb5000007 | (((self.words.len() - mixed) as u32) << 5);
+        self.store_selected_bytes(false);
+        self.words[empty] = 0xb4000005 | (((self.words.len() - empty) as u32) << 5);
+        self.words[done] = 0x14000000 | (self.words.len() - done) as u32;
         Ok(())
     }
 
-    fn store_selected_bytes(&mut self, staged: bool) {
+    fn store_selected_bytes(&mut self, probe: bool) {
         for j in 0..8 {
+            if j != 0 {
+                self.adjust_va(1);
+            }
             let skip = self.words.len();
             self.emit(0);
-            if staged {
-                self.emit(0x9e66000d | (j << 5));
-            }
-            let data = if j == 0 {
-                B
+            if probe {
+                self.probe(1, true);
             } else {
-                self.lsr(OUT, B, j * 8);
-                OUT
-            };
-            let offset = if staged { 0 } else { j << 10 };
-            self.emit(0x39000000 | offset | (PTR << 5) | data);
+                let data = if j == 0 {
+                    B
+                } else {
+                    self.lsr(OUT, B, j * 8);
+                    OUT
+                };
+                self.mem(data, 1, false);
+            }
             self.words[skip] = skip_byte(j, (self.words.len() - skip) as u32);
         }
     }

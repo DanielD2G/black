@@ -8,7 +8,7 @@ struct Input {
 }
 
 impl Input {
-    fn read<'a>(self, tables: &'a Tables, img: &Image) -> Result<Sample<'a>> {
+    fn read<'a>(self, tables: &'a Tables, img: &dyn Guest) -> Result<Sample<'a>> {
         tables.plan.sources[self.index].sample(img, &mut &tables.data[self.start..])
     }
 }
@@ -191,7 +191,7 @@ impl Access {
     pub(super) fn resolve(
         &self,
         tables: &Tables,
-        img: &Image,
+        img: &dyn Guest,
         uploads: &Uploads,
         heap: Option<ShaderHeap>,
     ) -> Result<Sample<'static>> {

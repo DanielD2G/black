@@ -104,12 +104,6 @@ impl Vm<'_> {
             let slots = &mut self.image.mem[pos..pos + frame];
             slots[..width].copy_from_slice(&i.next_ip().to_le_bytes()[..width]);
             slots[width..].copy_from_slice(&u64::from(cs).to_le_bytes()[..width]);
-            if self
-                .image
-                .touches_code(next, frame as u64, self.cpu.watch_end)
-            {
-                self.clear_links(profile::Flush::Store);
-            }
             self.cpu.gpr[4] = next;
         }
         self.ip = target;

@@ -1,18 +1,15 @@
+mod texture;
+use super::pixels::{MAX_READ, floats as read_floats, read_pixels, stack};
 use super::{Cpu, Image, cgl};
 
 pub(super) const INVALID_ENUM: u32 = 0x500;
-const INVALID_VALUE: u32 = 0x501;
+pub(super) const INVALID_VALUE: u32 = 0x501;
 pub(super) const INVALID_OPERATION: u32 = 0x502;
 pub(super) const OUT_OF_MEMORY: u32 = 0x505;
 const PACK_ALIGNMENT: u32 = 0x0d05;
 const UNPACK_ALIGNMENT: u32 = 0x0cf5;
-const MAX_READ: usize = 64 << 20;
-type Gl<T = ()> = Result<T, u32>;
 
-fn stack(cpu: &Cpu, img: &Image, slot: u64) -> Gl<u64> {
-    let addr = cpu.gpr[4].checked_add(8 * slot).ok_or(INVALID_OPERATION)?;
-    img.read64(addr).map_err(|_| INVALID_OPERATION)
-}
+pub(super) type Gl<T = ()> = Result<T, u32>;
 
 // Win64 picks the register by argument position, including mixed integer and XMM arguments.
 macro_rules! argument {
@@ -99,6 +96,9 @@ scalar_calls! {
     glScaled(x:f64@0,y:f64@1,z:f64@2);
     glRotatef(angle:f32@0,x:f32@1,y:f32@2,z:f32@3);
     glRotated(angle:f64@0,x:f64@1,y:f64@2,z:f64@3);
+    glBindTexture(target:u32@0,texture:u32@1);
+    glTexParameterf(target:u32@0,key:u32@1,value:f32@2);
+    glTexParameteri(target:u32@0,key:u32@1,value:i32@2);
     glFinish();
     glFlush();
 }
@@ -120,6 +120,7 @@ unsafe extern "C" {
 
 pub(super) fn exports(op: &str) -> bool {
     scalar_export(op)
+        || texture::exports(op)
         || matches!(
             op,
             "glBegin"
@@ -152,14 +153,6 @@ pub(super) struct Context {
     error: u32,
     pack: usize,
     unpack: usize,
-}
-
-fn floats<const N: usize>(img: &Image, ptr: u64) -> Gl<[f32; N]> {
-    let start = img.offset(ptr, N * 4).map_err(|_| INVALID_OPERATION)?;
-    let b = &img.mem[start..start + N * 4];
-    Ok(std::array::from_fn(|i| {
-        f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())
-    }))
 }
 
 impl Context {
@@ -212,6 +205,7 @@ impl Context {
             | 0x0b50
             | 0x8009
             | 0x80c8..=0x80cb
+            | 0x8069
             | PACK_ALIGNMENT
             | UNPACK_ALIGNMENT => 1,
             _ => return Err(INVALID_ENUM),
@@ -317,11 +311,11 @@ impl Context {
                 unsafe { glColor4ub(v[0], v[1], v[2], v.get(3).copied().unwrap_or(255)) };
             }
             "glVertex2fv" => {
-                let [x, y] = floats(img, a)?;
+                let [x, y] = read_floats(img, a)?;
                 unsafe { glVertex2f(x, y) };
             }
             "glVertex3fv" | "glColor3fv" => {
-                let [x, y, z] = floats(img, a)?;
+                let [x, y, z] = read_floats(img, a)?;
                 unsafe {
                     if vertex {
                         glVertex3f(x, y, z)
@@ -331,7 +325,7 @@ impl Context {
                 };
             }
             "glVertex4fv" | "glColor4fv" => {
-                let [x, y, z, w] = floats(img, a)?;
+                let [x, y, z, w] = read_floats(img, a)?;
                 unsafe {
                     if vertex {
                         glVertex4f(x, y, z, w)
@@ -341,7 +335,7 @@ impl Context {
                 };
             }
             "glLoadMatrixf" | "glMultMatrixf" => {
-                let data = floats::<16>(img, a)?;
+                let data = read_floats::<16>(img, a)?;
                 unsafe {
                     if op == "glLoadMatrixf" {
                         glLoadMatrixf(data.as_ptr())
@@ -370,63 +364,9 @@ impl Context {
             "glBlendFuncSeparateEXT" => unsafe {
                 glBlendFuncSeparate(key, b as u32, c as u32, d as u32)
             },
+            _ if texture::exports(op) => texture::call(op, cpu, img, self.unpack)?,
             _ => scalar(op, cpu)?,
         }
         Ok(0)
     }
-}
-
-fn read_pixels(
-    current: &cgl::Current<'_>,
-    size: [i32; 2],
-    cpu: &Cpu,
-    img: &mut Image,
-    alignment: usize,
-    scratch: &mut Vec<u8>,
-) -> Gl {
-    let rect = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]].map(|v| v as i32);
-    let [x, y, w, h] = rect;
-    if w < 0 || h < 0 || x.checked_add(w).is_none() || y.checked_add(h).is_none() {
-        return Err(INVALID_VALUE);
-    }
-    let format = stack(cpu, img, 5)? as u32;
-    let ty = stack(cpu, img, 6)? as u32;
-    let ptr = stack(cpu, img, 7)?;
-    let bytes = cgl::pixel_bytes(format, ty).ok_or(INVALID_ENUM)?;
-    if w == 0 || h == 0 {
-        return Ok(());
-    }
-    let row = w as usize * bytes;
-    let stride = row.next_multiple_of(alignment);
-    let len = stride
-        .checked_mul(h as usize - 1)
-        .and_then(|v| v.checked_add(row))
-        .filter(|&n| n <= MAX_READ)
-        .ok_or(OUT_OF_MEMORY)?;
-    let start = img.writable(ptr, len).map_err(|_| INVALID_OPERATION)?;
-    let left = x.max(0);
-    let bottom = y.max(0);
-    let right = (x + w).min(size[0]);
-    let top = (y + h).min(size[1]);
-    if right <= left || top <= bottom {
-        return Ok(());
-    }
-    let width = right - left;
-    let height = top - bottom;
-    let span = width as usize * bytes;
-    scratch.resize(span * height as usize, 0);
-    let error = current.read([left, bottom, width, height], format, ty, scratch);
-    if error != 0 {
-        return Err(error);
-    }
-    let skip = (bottom - y) as usize * stride + (left - x) as usize * bytes;
-    let out = &mut img.mem[start + skip..start + len];
-    if stride == span {
-        out[..scratch.len()].copy_from_slice(scratch);
-    } else {
-        for (dest, src) in out.chunks_mut(stride).zip(scratch.chunks_exact(span)) {
-            dest[..span].copy_from_slice(src);
-        }
-    }
-    Ok(())
 }

@@ -58,7 +58,7 @@ fn bounded(data: &[u8], depth: u8, budget: &mut usize) -> der::Result<bool> {
     Ok(true)
 }
 
-fn envelope(raw: &[u8]) -> der::Result<ContentInfo> {
+pub(super) fn envelope(raw: &[u8]) -> der::Result<ContentInfo> {
     let mut reader = SliceReader::new(raw)?;
     let item = AnyRef::decode(&mut reader)?;
     // WIN_CERTIFICATE can include zero padding up to the next eight-byte boundary.

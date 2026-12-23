@@ -41,7 +41,9 @@ int black_lab_texture12(Gpu *g, Surface12 *s, Heap12 *h, size_t base, size_t off
         !h || h->kind != UPLOAD12 || h->retired || base > h->storage.size || !data || !len)
         return VK_ERROR_INITIALIZATION_FAILED;
     int depth = s->format12 == 40;
-    TexelBlock block = depth ? (TexelBlock){4, 1} : sample_formats[surface_formats12[s->format12].primary].block;
+    TexelBlock block = depth ? (TexelBlock){4, 1} : surface_block12(s->format12);
+    if (!block.bytes)
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
     VkExtent3D extent = s->extent;
     if (rows) {
         if (depth || block.dim != 1 || s->type != VK_IMAGE_TYPE_2D || s->target.levels != 1 ||
@@ -65,6 +67,7 @@ int black_lab_texture12(Gpu *g, Surface12 *s, Heap12 *h, size_t base, size_t off
     if (base % (block.bytes < 4 ? 4 : block.bytes) || size > h->storage.size - base ||
         offset >= size || len > size - offset)
         return VK_ERROR_INITIALIZATION_FAILED;
+    g->stats.frame.upload_bytes += len;
     memcpy((uint8_t *)h->storage.mapped + base + offset, data, len);
     if (offset + len < size)
         return VK_SUCCESS;

@@ -1,6 +1,7 @@
 use super::*;
 
-const LUID: u64 = 1;
+pub(super) const LUID: u64 = 1;
+pub(super) const ADAPTER: &str = r"\\?\DISPLAY#BLACK#ADAPTER";
 const INTERNAL: u32 = 0x80000000;
 const INVALID: u64 = 87;
 const UNSUPPORTED: u64 = 50;
@@ -76,7 +77,7 @@ fn device(img: &mut Image, p: u64) -> Result<u64> {
             signal(img, p + 32)?;
         }
         4 => {
-            output(img, p + 20, 128, r"\\?\DISPLAY#BLACK#ADAPTER", true)?;
+            output(img, p + 20, 128, ADAPTER, true)?;
         }
         6 => write32(img, p + 20, INTERNAL)?,
         9 => write32(img, p + 28, 8)?,

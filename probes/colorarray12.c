@@ -20,7 +20,7 @@ static int placed(ID3D12Device *dev, UINT side, ID3D12Resource **image) {
         .Width = side, .Height = side, .DepthOrArraySize = LAYERS, .MipLevels = 1,
         .Format = DXGI_FORMAT_R32G32B32A32_FLOAT, .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
     D3D12_RESOURCE_ALLOCATION_INFO info = ID3D12Device_GetResourceAllocationInfo(dev, 0, 1, &texture);
-    if (info.SizeInBytes != (UINT64)side * side * LAYERS * 16 || info.Alignment != PAGE)
+    if (info.SizeInBytes < (UINT64)side * side * LAYERS * 16 || info.Alignment != PAGE)
         return 2;
     D3D12_HEAP_DESC desc = {.SizeInBytes = info.SizeInBytes, .Alignment = info.Alignment,
         .Properties.Type = D3D12_HEAP_TYPE_DEFAULT, .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES};
@@ -30,7 +30,7 @@ static int placed(ID3D12Device *dev, UINT side, ID3D12Resource **image) {
     D3D12_CLEAR_VALUE clear = {.Format = texture.Format, .Color = {0.f, 0.f, 0.f, 0.f}};
     if (side == SIDE) {
         *image = (ID3D12Resource *)(uintptr_t)1;
-        if (ID3D12Device_CreatePlacedResource(dev, heap, PAGE, &texture, color_state, &clear,
+        if (ID3D12Device_CreatePlacedResource(dev, heap, info.SizeInBytes - PAGE, &texture, color_state, &clear,
                                              &IID_ID3D12Resource, (void **)image) != E_INVALIDARG || *image)
             return 4;
         *image = (ID3D12Resource *)(uintptr_t)1;

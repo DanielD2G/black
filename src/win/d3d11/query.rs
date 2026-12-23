@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::HashMap;
+use crate::hash::Numbers;
 
 const ASYNC: u128 = 0x3bddf633131b989c42581e154b35d0cd;
 const QUERY: u128 = 0xfd0a5608d1444db8425e87b7d6c00747;
@@ -93,7 +93,7 @@ impl Query {
 #[derive(Default)]
 pub(super) struct Queries {
     pub table: u64,
-    objects: HashMap<u64, Query>,
+    objects: Numbers<u64, Query>,
 }
 
 impl Queries {

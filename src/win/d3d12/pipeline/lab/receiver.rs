@@ -282,12 +282,13 @@ impl Device {
         {
             return Err("invalid D3D12 display pipeline".into());
         }
-        let shaders = d3d11::Program::lab_compile12(
-            self.gpu.raw,
-            &b[start..start + vs],
-            &b[start + vs..],
-            &b[header..start],
-        )?;
+        let (vertex, pixel) = b[start..].split_at(vs);
+        let layout = &b[header..start];
+        let shaders = if crate::dxil::selected(vertex) {
+            dxil::Stages::receive(self.gpu.raw, vertex, pixel, layout)?
+        } else {
+            d3d11::Program::lab_compile12(self.gpu.raw, vertex, pixel, layout)?
+        };
         if !shaders.writes_color && color != 0 {
             return Err("D3D12 color writes without a shader output".into());
         }
@@ -319,6 +320,7 @@ impl Device {
                     ccw,
                     color,
                     depth,
+                    bias_clamp: 0.,
                 },
                 stencil,
                 x4,
@@ -771,7 +773,7 @@ impl Device {
                 "display capture copy",
             )?;
         }
-        self.gpu.swap.submit(self.gpu.raw)
+        self.gpu.swap.submit(self.gpu.raw, None).map(drop)
     }
     fn wait(&mut self) -> Result<()> {
         vk(

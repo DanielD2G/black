@@ -510,3 +510,32 @@ fn repeated_play_enables_looping_without_restarting_or_signaling_stop() {
     assert_eq!(g.slot(b, 4, &[p, 0]), 0);
     assert_eq!(g.value(p), 2);
 }
+
+#[test]
+fn detached_mixer_matches_looping_directsound() {
+    fn render(rate: u32, parallel: bool) -> Vec<f32> {
+        let mut g = Guest::new();
+        let dev = g.device();
+        let pcm = (0..317)
+            .map(|i| (i * 100 - 16384) as i16)
+            .collect::<Vec<_>>();
+        let buf = g.buffer(dev, 0, rate, &pcm);
+        assert_eq!(g.slot(buf, 12, &[0, 0, 1]), 0);
+        let mut data = Vec::new();
+        for _ in 0..3 {
+            if parallel {
+                let job = g.sys.prepare_mixer(&g.img).unwrap();
+                let done = std::thread::spawn(job).join().unwrap();
+                assert_eq!(done(&mut g.sys, &mut g.img), Ok(None));
+                assert!(g.sys.prepare_mixer(&g.img).is_none());
+            } else {
+                g.poll();
+            }
+            data.extend(g.sys.audio.take_pcm(DirectSound, 1440));
+        }
+        data
+    }
+    for rate in [48000, 44100, 96000] {
+        assert_eq!(render(rate, true), render(rate, false));
+    }
+}

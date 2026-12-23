@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH="" cd -- "$(dirname "$0")/.." && pwd)
+"$root/tools/build-tessellation" mac >&2
+rustc --edition 2024 -O --cfg black_tessellation -L "$root/target/tessellation/mac" \
+    -l static=black_tess -l c++ "$root/probes/bench_dxil.rs" -o "$root/target/bench-dxil"
+if [ "$#" = 0 ]; then
+    set -- "$root"/.local/diagnostics12/*.dxil "$root"/.local/shader-pairs/*.pair
+fi
+exec "$root/target/bench-dxil" "$@"

@@ -1,22 +1,44 @@
 use super::{Duration, SLOTS};
+use std::{
+    collections::HashMap,
+    thread::{self, ThreadId},
+};
 
 pub(super) struct Threads {
+    primary: ThreadId,
     last: Option<Duration>,
-    ns: [u64; SLOTS],
+    workers: HashMap<ThreadId, Option<Duration>>,
+    ns: Vec<u64>,
     valid: bool,
 }
 
 impl Threads {
     pub(super) fn new() -> Self {
         Self {
+            primary: thread::current().id(),
             last: None,
-            ns: [0; SLOTS],
+            workers: HashMap::new(),
+            ns: vec![0; SLOTS],
             valid: false,
         }
     }
 
     pub(super) fn charge(&mut self, tid: u32, now: Option<Duration>) {
-        let before = std::mem::replace(&mut self.last, now);
+        self.charge_host(thread::current().id(), tid, now);
+    }
+
+    fn charge_host(&mut self, host: ThreadId, tid: u32, now: Option<Duration>) {
+        // In cooperative mode a single host clock follows the outgoing
+        // guest. Parallel workers must never subtract another host's clock.
+        let before = if host == self.primary {
+            std::mem::replace(&mut self.last, now)
+        } else if let Some(previous) = self.workers.insert(host, now) {
+            previous
+        } else {
+            // No sample preceding this worker's first scheduling boundary.
+            self.valid &= now.is_some();
+            return;
+        };
         let Some(delta) = now
             .zip(before)
             .and_then(|(end, start)| end.checked_sub(start))
@@ -24,7 +46,10 @@ impl Threads {
             self.valid = false;
             return;
         };
-        let index = if tid < SLOTS as u32 { tid as usize } else { 0 };
+        let index = tid as usize;
+        if index >= self.ns.len() {
+            self.ns.resize(index + 1, 0);
+        }
         self.ns[index] += delta.as_nanos() as u64;
     }
 
@@ -36,16 +61,28 @@ impl Threads {
                 .ns
                 .iter()
                 .enumerate()
-                .skip(1)
                 .filter(|&(_, ns)| *ns != 0)
                 .collect();
             top.sort_unstable_by_key(|&(tid, n)| (std::cmp::Reverse(*n), tid));
             let mut line = format!("compat cpu{api} count={count} ns={total}");
-            for (id, ns) in top.into_iter().take(8) {
+            if !self.workers.is_empty() {
+                use std::fmt::Write;
+                write!(line, " hosts={}", self.workers.len() + 1).unwrap();
+            }
+            for (id, ns) in top.iter().take(8) {
                 use std::fmt::Write;
                 write!(line, " t{id}={ns}").unwrap();
             }
             eprintln!("{line}");
+            // Keep individual lines bounded for logcat on many-thread workloads.
+            for part in top.chunks(16) {
+                use std::fmt::Write;
+                let mut line = format!("compat cpu_ns{api} count={count}");
+                for (id, ns) in part {
+                    write!(line, " t{id}={ns}").unwrap();
+                }
+                eprintln!("{line}");
+            }
         }
         self.ns.fill(0);
         self.valid = now.is_some();
@@ -70,7 +107,23 @@ mod tests {
         let threads = load.threads.as_ref().unwrap();
         assert_eq!(threads.last, None);
         assert!(!threads.valid);
-        assert_eq!(threads.ns, [0; SLOTS]);
+        assert!(threads.ns.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn parallel_workers_charge_only_their_own_clock_deltas() {
+        let mut threads = Threads::new();
+        let worker = thread::spawn(|| thread::current().id()).join().unwrap();
+        let at = |n| Some(Duration::from_nanos(n));
+        threads.close(12, 1, 1, at(1000));
+        threads.charge_host(worker, 77, at(1));
+        threads.charge(1, at(1020));
+        threads.charge_host(worker, 77, at(61));
+        assert!(threads.valid);
+        assert_eq!((threads.ns[1], threads.ns[77]), (20, 60));
+        threads.close(12, 2, 1, at(1030));
+        threads.charge_host(worker, 77, at(78));
+        assert_eq!(threads.ns[77], 17);
     }
 
     #[test]
@@ -82,10 +135,10 @@ mod tests {
         threads.charge(5, at(130));
         threads.charge(64, at(175));
         threads.charge(65, at(180));
-        assert_eq!((threads.ns[0], threads.ns[5], threads.ns[64]), (5, 20, 45));
+        assert_eq!((threads.ns[65], threads.ns[5], threads.ns[64]), (5, 20, 45));
         threads.close(11, 2, 5, at(190));
         assert!(threads.valid);
-        assert_eq!(threads.ns, [0; SLOTS]);
+        assert!(threads.ns.iter().all(|&v| v == 0));
         threads.charge(5, at(195));
         assert_eq!(threads.ns[5], 5);
         threads.charge(5, None);

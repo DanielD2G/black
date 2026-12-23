@@ -2,16 +2,55 @@ use super::*;
 
 #[link(name = "m")]
 unsafe extern "C" {
+    pub(crate) fn lgamma_r(x: f64, sign: *mut i32) -> f64;
     fn ldexp(x: f64, exponent: i32) -> f64;
     fn ldexpf(x: f32, exponent: i32) -> f32;
-    fn frexp(x: f64, exponent: *mut i32) -> f64;
-    fn frexpf(x: f32, exponent: *mut i32) -> f32;
-    fn modf(x: f64, whole: *mut f64) -> f64;
-    fn modff(x: f32, whole: *mut f32) -> f32;
-    fn erf(x: f64) -> f64;
-    fn erff(x: f32) -> f32;
-    fn nextafter(x: f64, y: f64) -> f64;
-    fn nextafterf(x: f32, y: f32) -> f32;
+    pub(crate) fn frexp(x: f64, exponent: *mut i32) -> f64;
+    pub(crate) fn frexpf(x: f32, exponent: *mut i32) -> f32;
+    pub(crate) fn modf(x: f64, whole: *mut f64) -> f64;
+    pub(crate) fn modff(x: f32, whole: *mut f32) -> f32;
+    pub(crate) fn erf(x: f64) -> f64;
+    pub(crate) fn erff(x: f32) -> f32;
+    pub(crate) fn nextafter(x: f64, y: f64) -> f64;
+    pub(crate) fn nextafterf(x: f32, y: f32) -> f32;
+}
+
+// Windows long is 32 bits even on x64. Bound the rounded value before
+// converting, since Rust saturates out-of-range float-to-integer casts.
+#[inline]
+pub(crate) fn rounded(bits: u64, single: bool, wide: bool) -> Option<u64> {
+    let x = if single {
+        f64::from(f32::from_bits(bits as u32))
+    } else {
+        f64::from_bits(bits)
+    };
+    let z = x.round();
+    let min = if wide {
+        i64::MIN as f64
+    } else {
+        i32::MIN as f64
+    };
+    if !(min..-min).contains(&z) {
+        return None;
+    }
+    Some(if wide {
+        z as i64 as u64
+    } else {
+        z as i32 as u32 as u64
+    })
+}
+
+pub(super) fn round_integer(cpu: &Cpu, image: &mut Image, function: &str) -> Result<u64> {
+    let wide = function.starts_with("ll");
+    if let Some(value) = rounded(cpu.ymm[0][0], function.ends_with('f'), wide) {
+        return Ok(value);
+    }
+    convert::errno(image, 33)?;
+    Ok(if wide {
+        i64::MIN as u64
+    } else {
+        i32::MIN as u32 as u64
+    })
 }
 
 pub(super) fn split(cpu: &mut Cpu, image: &mut Image, function: &str) -> Result<()> {
@@ -123,6 +162,9 @@ pub(super) fn scalar(cpu: &mut Cpu, function: &str) {
                 "asin" => x.asin(),
                 "pow" => x.powf(y),
                 "exp" => x.exp(),
+                "expm1" => x.exp_m1(),
+                "log1p" => x.ln_1p(),
+                "lgamma" => unsafe { lgamma_r(f64::from(x), &mut 0) as $ty },
                 "log" => x.ln(),
                 "sqrt" => x.sqrt(),
                 "fmod" => x % y,
@@ -144,7 +186,18 @@ pub(super) fn scalar(cpu: &mut Cpu, function: &str) {
     cpu.ymm[0][0] = if let Some(op) = function.strip_suffix('f').filter(|_| function != "erf") {
         u64::from(evaluate!(op, f32, erff, nextafterf).to_bits())
     } else {
-        evaluate!(function, f64, erf, nextafter).to_bits()
+        evaluate!(
+            match function {
+                "log1pl" => "log1p",
+                "expm1l" => "expm1",
+                "lgammal" => "lgamma",
+                _ => function,
+            },
+            f64,
+            erf,
+            nextafter
+        )
+        .to_bits()
     };
 }
 
@@ -166,6 +219,7 @@ fn crt_math_keeps_double_precision_and_x64_float_registers() {
         ("tanh", f64::INFINITY, 0., 1.),
         ("asinh", -0., 0., -0.),
         ("erf", f64::NEG_INFINITY, 0., -1.),
+        ("ceil", 1.25, 0., 2.),
         ("pow", 5., 3., 125.),
         ("exp2", 12., 0., 4096.),
         ("fmod", -7., 3., -1.),

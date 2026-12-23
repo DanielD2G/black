@@ -1,26 +1,36 @@
+mod concurrent;
+pub(super) use concurrent::Files;
+pub(crate) use completion::Idle;
+pub(crate) use concurrent::{FAST_STDIO, NativeFiles};
+mod blob;
 mod certificates;
 pub(super) mod completion;
+mod extended;
 mod handles;
+mod host_io;
+use host_io::IoResult;
 mod ioctl;
 mod locks;
 pub(super) mod mapping;
+pub(crate) mod saves;
 mod stat;
 mod stdio;
 mod temporary;
 use super::content::{Entry, Mount};
 use super::*;
+use blob::Blob;
 use std::cell::Cell;
 use std::io;
 use std::rc::Rc;
 
-type Temporary = BTreeMap<String, Vec<u8>>;
+type Temporary = BTreeMap<String, Blob>;
 const READ: u8 = 1;
 const WRITE: u8 = 2;
 const DELETE: u8 = 4;
 const WRITE_ATTRIBUTES: u8 = 8;
 const MAX_TEMP_FILES: usize = 1024;
 const MAX_IO: usize = 64 << 20;
-const MAX_TEMP: usize = 16 << 20;
+const MAX_TEMP: usize = 128 << 20;
 const FILE_ATTRIBUTE_READONLY: u32 = 1;
 const FILE_ATTRIBUTE_HIDDEN: u32 = 2;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -153,12 +163,74 @@ fn seek(base: usize, delta: i64) -> Option<usize> {
         .filter(|&n| n <= i64::MAX as usize)
 }
 
+fn seek_position(
+    current: usize,
+    len: usize,
+    delta: i64,
+    origin: u32,
+    wide: bool,
+) -> std::result::Result<usize, u32> {
+    let base = match origin {
+        0 => 0,
+        1 => current,
+        2 => len,
+        _ => return Err(87),
+    };
+    let pos = seek(base, delta).ok_or(131u32)?;
+    if !wide && pos > u32::MAX as usize {
+        return Err(87);
+    }
+    Ok(pos)
+}
+
+impl Handle {
+    fn set_position(
+        &self,
+        image: &mut Image,
+        result: std::result::Result<usize, u32>,
+        ex: bool,
+        out: u64,
+    ) -> Result<u64> {
+        let pos = match result {
+            Ok(pos) => pos,
+            Err(e) => return failure(image, e, if ex { 0 } else { u32::MAX as u64 }),
+        };
+        if out != 0 {
+            if ex {
+                image.put64(out, pos as u64)?
+            } else {
+                put32(image, out, (pos >> 32) as u32)?
+            }
+        }
+        self.pos.set(pos);
+        if !ex && pos as u32 == u32::MAX {
+            set_error(image, 0)?
+        }
+        Ok(if ex { 1 } else { pos as u32 as u64 })
+    }
+}
+
+fn file_size(image: &mut Image, len: usize, ex: bool, out: u64) -> Result<u64> {
+    if ex {
+        image.put64(out, len as u64)?;
+        return Ok(1);
+    }
+    if out != 0 {
+        put32(image, out, (len >> 32) as u32)?
+    }
+    if len as u32 == u32::MAX {
+        set_error(image, 0)?
+    }
+    Ok(len as u32 as u64)
+}
+
 #[derive(Default)]
-pub(super) struct Files {
+pub(super) struct Local {
     pub(super) files: Temporary,
     pub(super) mount: Option<Mount>,
     cwd: Option<String>,
     pub(super) dll_dir: Option<String>,
+    dll_dirs: BTreeMap<u64, String>,
     version_cache: Option<(String, Option<Vec<u8>>)>,
     handles: BTreeMap<u64, Handle>,
     ports: BTreeMap<u64, Rc<completion::Port>>,
@@ -172,11 +244,14 @@ pub(super) struct Files {
     streams: BTreeMap<u64, Stream>,
     bytes: usize,
     fds: Vec<u64>,
+    saves: Option<saves::Saves>,
+    /// Folders found on disk, which do not count against the guest.
+    pub(super) imported_folders: usize,
 }
 
-struct Stream {
+struct Stream<F = Rc<OpenFile>> {
     fd: u32,
-    file: Rc<OpenFile>,
+    file: F,
     handle: u64,
     eof: bool,
     writing: bool,
@@ -189,7 +264,7 @@ struct Stream {
     binary: bool,
 }
 
-impl Files {
+impl Local {
     pub(super) fn attrs(&self, path: &str, directory: bool) -> u32 {
         let bits = self.attributes.get(path).copied().unwrap_or(0);
         if directory {
@@ -247,6 +322,11 @@ impl Files {
     }
 
     pub(super) fn library(&mut self, path: &str) -> Result<Option<(String, Vec<u8>)>> {
+        #[cfg(any(target_os = "android", black_mac_vulkan))]
+        if path.eq_ignore_ascii_case(super::frame12::LIBRARY) && super::frame12::folder().is_some()
+        {
+            return Self::runtime_library(path);
+        }
         if self.mount.is_none() {
             return Ok(None);
         }
@@ -263,7 +343,13 @@ impl Files {
             dirs[0] = Some(paths::full(self.directory(), path)?);
         }
         let mount = self.mount.as_mut().unwrap();
-        for location in dirs.into_iter().flatten() {
+        let extra = self
+            .dll_dirs
+            .values()
+            .rev()
+            .filter(|_| bare)
+            .filter_map(|d| paths::full(d, path).ok());
+        for location in dirs.into_iter().flatten().chain(extra) {
             match mount.open(&paths::key(location.clone())) {
                 Ok(entry) => return Self::read_library(location, entry),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => (),
@@ -304,26 +390,136 @@ impl System {
             self.launch
                 .set_tail(std::env::var("BLACK_GAME_ARGS").unwrap_or_default());
         }
+        let home = std::env::var_os("BLACK_USER_FILES").filter(|v| !v.is_empty());
+        let home = home.as_deref().map(std::path::Path::new);
+        let saved = self.open_saves(home)?;
+        if let Some(home) = home {
+            self.import_user(home, saved)?;
+        }
+        Ok(())
+    }
+
+    /// Brings in what a prefix holds for its user. Files already come from the
+    /// folder of saves if there is one, but that folder has no registry.
+    fn import_user(&mut self, home: &std::path::Path, saved: bool) -> Result<()> {
+        if !saved {
+            self.import_user_files(home)
+                .map_err(|e| format!("user files: {e}"))?;
+        }
+        // The folder is drive_c/users/NAME of a prefix, next to its hives.
+        if let Some(prefix) = home.ancestors().nth(3)
+            && let Ok(hive) = std::fs::read(prefix.join("user.reg"))
+        {
+            self.registry.import(&String::from_utf8_lossy(&hive));
+        }
+        Ok(())
+    }
+
+    /// Copies the documents and settings under a host user folder into the
+    /// files that live in memory. Nothing is written back without BLACK_SAVE_DIR.
+    fn import_user_files(&mut self, home: &std::path::Path) -> io::Result<()> {
+        const FOLDERS: [&str; 4] = [
+            "Saved Games",
+            "Documents",
+            "AppData/LocalLow",
+            "AppData/Roaming",
+        ];
+        let mut pending: Vec<(std::path::PathBuf, String, u8)> = FOLDERS
+            .iter()
+            .map(|f| {
+                let key = format!(r"c:\users\player\{}", f.replace('/', r"\"));
+                (home.join(f), key.to_ascii_lowercase(), 0)
+            })
+            .collect();
+        let mut count = 0;
+        while let Some((host, folder, depth)) = pending.pop() {
+            let items = match std::fs::read_dir(&host) {
+                Ok(items) => items,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            std::sync::Arc::make_mut(&mut self.directories).insert(folder.clone());
+            for item in items {
+                let item = item?;
+                // Links lead out of the user folder, or back into it.
+                let kind = item.file_type()?;
+                let Ok(name) = item.file_name().into_string() else {
+                    continue;
+                };
+                let key = format!(r"{folder}\{}", name.to_ascii_lowercase());
+                if kind.is_dir() && depth < 8 && self.directories.len() < 512 {
+                    pending.push((item.path(), key.clone(), depth + 1));
+                } else if kind.is_file() && !key.ends_with(".log") {
+                    let meta = item.metadata()?;
+                    let size = meta.len();
+                    if count == MAX_TEMP_FILES / 2
+                        || size > (MAX_TEMP / 2 - self.files.bytes.min(MAX_TEMP / 2)) as u64
+                    {
+                        eprintln!("compat user_files skipped {name} bytes={size}");
+                        continue;
+                    }
+                    let data = std::fs::read(item.path())?;
+                    self.files.bytes += data.len();
+                    // Games look for the newest save by its time.
+                    let file = Blob::saved(data, saves::filetime(&meta));
+                    self.files.files.insert(key.clone(), file);
+                    count += 1;
+                } else {
+                    continue;
+                }
+                self.spelling.insert(key, name);
+            }
+        }
+        eprintln!("compat user_files count={count} bytes={}", self.files.bytes);
         Ok(())
     }
 
     pub(super) fn has_directory(&mut self, path: &str) -> bool {
-        self.input(path).is_ok_and(|d| d.directory())
+        self.look(path).is_ok_and(|d| d.directory())
     }
 
     pub(super) fn has_path(&mut self, path: &str) -> bool {
-        self.input(path).is_ok()
+        self.look(path).is_ok()
+    }
+
+    fn local_input(&self, path: &str) -> Option<Data> {
+        if self.files.is_exe(path) {
+            return Some(Data::Exe);
+        }
+        if self.directories.contains(path) {
+            return Some(Data::Directory);
+        }
+        if self.files.files.contains_key(path) {
+            return Some(Data::Temp(path.to_string()));
+        }
+        None
     }
 
     fn input(&mut self, path: &str) -> io::Result<Data> {
-        if self.files.is_exe(path) {
-            return Ok(Data::Exe);
+        if let Some(local) = self.local_input(path) {
+            return Ok(local);
         }
-        if self.directories.contains(path) {
-            return Ok(Data::Directory);
+        if let Some(stored) = self.files.load(path) {
+            return stored;
         }
-        if self.files.files.contains_key(path) {
-            return Ok(Data::Temp(path.to_string()));
+        self.installed(path)
+    }
+
+    /// Like `input`, without bringing a file on disk into memory.
+    fn look(&mut self, path: &str) -> io::Result<Data> {
+        if let Some(local) = self
+            .local_input(path)
+            .map(Ok)
+            .or_else(|| self.files.peek(path))
+        {
+            return local;
+        }
+        self.installed(path)
+    }
+
+    fn installed(&mut self, path: &str) -> io::Result<Data> {
+        if self.files.gone(path) {
+            return Err(io::ErrorKind::NotFound.into());
         }
         #[cfg(target_os = "android")]
         if self.steam.is_some() && path == r"c:\program files (x86)\steam\steamclient64.dll" {
@@ -473,10 +669,11 @@ impl System {
                 {
                     return failure(image, 3, 0);
                 }
-                if self.directories.len() >= 1024 {
+                if self.directories.len() >= 1024 + self.files.imported_folders {
                     return failure(image, 112, 0);
                 }
-                self.directories.insert(path);
+                self.files.keep_folder(&path, true);
+                std::sync::Arc::make_mut(&mut self.directories).insert(path);
                 Ok(1)
             }
             "RemoveDirectoryA" | "RemoveDirectoryW" => self.remove_directory(image, a, wide),
@@ -502,7 +699,12 @@ impl System {
                     Ok(path) => path,
                     Err(e) => return failure(image, e, 0),
                 };
-                let data = match self.input(&from) {
+                let data = if copy {
+                    self.input(&from)
+                } else {
+                    self.claim(&from)
+                };
+                let data = match data {
                     Ok(data) => data,
                     Err(e) => return failure(image, io_error(&e), 0),
                 };
@@ -518,7 +720,7 @@ impl System {
                 {
                     return failure(image, 3, 0);
                 }
-                let old = match self.input(&to) {
+                let old = match self.claim(&to) {
                     Ok(_) if !replace => return failure(image, if copy { 80 } else { 183 }, 0),
                     Ok(Data::Temp(path)) => {
                         let protected =
@@ -530,7 +732,7 @@ impl System {
                     }
                     Ok(_) => return failure(image, 5, 0),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        if copy && self.files.files.len() >= MAX_TEMP_FILES {
+                        if copy && !self.files.room(0) {
                             return failure(image, 4, 0);
                         }
                         0
@@ -559,8 +761,14 @@ impl System {
                 } else {
                     self.files.times.insert(to.clone(), times);
                 }
-                self.files.set_attrs(&to, self.files.attrs(&from, false));
-                self.files.files.insert(to, bytes);
+                let attrs = self.files.attrs(&from, false);
+                self.files.set_attrs(&to, attrs);
+                let mut bytes = Blob::from(bytes);
+                if times[2] != 0 {
+                    bytes.modified = times[2];
+                }
+                self.files.files.insert(to.clone(), bytes);
+                self.files.keep(&to, false);
                 Ok(1)
             }
             "DeleteFileA" | "DeleteFileW" => {
@@ -568,7 +776,7 @@ impl System {
                     Ok(path) => path,
                     Err(e) => return failure(image, e, 0),
                 };
-                if !self.files.files.contains_key(&path) {
+                if !matches!(self.claim(&path), Ok(Data::Temp(_))) {
                     return failure(image, if self.has_path(&path) { 5 } else { 2 }, 0);
                 }
                 if self.files.read_only(&path) {
@@ -594,9 +802,13 @@ impl System {
                 if self.files.pending_delete.contains(&path) {
                     return failure(image, 5, 0);
                 }
-                match self.input(&path) {
+                match self.claim(&path) {
                     Ok(Data::Temp(_) | Data::Directory) => {
+                        let old = self.files.read_only(&path);
                         self.files.set_attrs(&path, flags);
+                        if self.files.read_only(&path) != old {
+                            self.files.keep_again(&path);
+                        }
                         Ok(1)
                     }
                     Ok(_) => failure(image, 5, 0),
@@ -658,9 +870,12 @@ impl System {
                     }
                     let disposition = arg5()? as u32;
                     let flags = image.read64(cpu.gpr[4] + 48)? as u32;
+                    if disposition != handles::OPEN_EXISTING {
+                        self.files.note(&name);
+                    }
                     return self.open_file(image, path, b as u32, c as u32, disposition, flags);
                 }
-                let data = match self.input(&path) {
+                let data = match self.look(&path) {
                     Ok(data) => data,
                     Err(err) => return failure(image, io_error(&err), bad),
                 };
@@ -682,7 +897,7 @@ impl System {
                 Ok(1)
             }
             "ReadFile" | "WriteFile" => {
-                self.transfer_file(op == "WriteFile", cpu, image, trace, source)
+                self.transfer_file(op == "WriteFile", cpu, image, trace, source, None)
             }
             "DeviceIoControl" => self.device_io_control(cpu, image),
             "FlushFileBuffers" | "SetEndOfFile" => {
@@ -711,7 +926,7 @@ impl System {
             "SetFilePointer" | "SetFilePointerEx" => {
                 let ex = op.ends_with("Ex");
                 let bad = if ex { 0 } else { u32::MAX as u64 };
-                let Some(h) = self.files.handles.get_mut(&a) else {
+                let Some(h) = self.files.handles.get(&a) else {
                     return failure(image, 6, bad);
                 };
                 let delta = if ex {
@@ -721,30 +936,14 @@ impl System {
                 } else {
                     (get32(image, c)? as i64) << 32 | (b as u32 as i64)
                 };
-                let base = match d as u32 {
-                    0 => 0,
-                    1 => h.pos.get(),
-                    2 => h.data.size(source, &self.files.files),
-                    _ => return failure(image, 87, bad),
-                };
-                let Some(pos) = seek(base, delta) else {
-                    return failure(image, 131, bad);
-                };
-                if !ex && c == 0 && pos > u32::MAX as usize {
-                    return failure(image, 87, bad);
-                }
-                if c != 0 {
-                    if ex {
-                        image.put64(c, pos as u64)?
-                    } else {
-                        put32(image, c, (pos >> 32) as u32)?
-                    }
-                }
-                h.pos.set(pos);
-                if !ex && pos as u32 == u32::MAX {
-                    set_error(image, 0)?
-                }
-                Ok(if ex { 1 } else { pos as u32 as u64 })
+                let result = seek_position(
+                    h.pos.get(),
+                    h.data.size(source, &self.files.files),
+                    delta,
+                    d as u32,
+                    ex || c != 0,
+                );
+                h.set_position(image, result, ex, c)
             }
             "GetFileInformationByHandle" => self.files.information(image, a, b, source),
             "GetFileSizeEx" | "GetFileSize" | "GetFileType" | "GetFileInformationByHandleEx" => {
@@ -803,19 +1002,7 @@ impl System {
                         }
                         Ok(1)
                     }
-                    "GetFileSize" => {
-                        if b != 0 {
-                            put32(image, b, (len >> 32) as u32)?
-                        }
-                        if len as u32 == u32::MAX {
-                            set_error(image, 0)?
-                        }
-                        Ok(len as u32 as u64)
-                    }
-                    _ => {
-                        image.put64(b, len as u64)?;
-                        Ok(1)
-                    }
+                    _ => file_size(image, len, op.ends_with("Ex"), b),
                 }
             }
             "CloseHandle" if self.files.ports.contains_key(&a) => {
@@ -832,7 +1019,7 @@ impl System {
 fn guest_writes_respect_offsets_and_text_mode() {
     let mut f = Files::default();
     let path = "test.log".to_owned();
-    f.files.insert(path.clone(), vec![]);
+    f.files.insert(path.clone(), vec![].into());
     f.streams.insert(
         10,
         Stream {
@@ -866,16 +1053,18 @@ fn guest_writes_respect_offsets_and_text_mode() {
     f.write(10, b"\n", false, false).unwrap();
     assert_eq!(f.files[&path], b"l\nne\r\n");
     assert_eq!(f.bytes, 6);
-    f.streams.get_mut(&10).unwrap().file.pos.set(16 << 20);
+    f.streams.get_mut(&10).unwrap().file.pos.set(MAX_TEMP);
     assert!(f.write(10, b"x", false, false).is_err());
     assert_eq!(f.bytes, 6);
 }
 
 #[cfg(test)]
 mod tests {
+    mod concurrent;
     mod crt;
     mod iocp;
     mod position;
+    mod saves;
     mod streams;
     mod temporary;
     use super::*;
@@ -957,6 +1146,8 @@ mod tests {
                 "version.dll"
             } else if name == "DeviceIoControl" {
                 "api-ms-win-core-io-l1-1-0.dll"
+            } else if name.starts_with("Reg") {
+                "advapi32.dll"
             } else if name.as_bytes()[0].is_ascii_uppercase() {
                 "kernel32.dll"
             } else {
@@ -1174,59 +1365,6 @@ mod tests {
     const GET: &str = "GetQueuedCompletionStatus";
     const GET_EX: &str = "GetQueuedCompletionStatusEx";
     const KEY: u64 = 0x1234_5678_9abc_def0;
-
-    #[test]
-    fn read_file_links_require_synchronous_disk_and_data_only_outputs() {
-        let mut g = Guest::new();
-        let path = g.text(0, "../content/data.bin", true);
-        let file = g.call("CreateFileW", &[path, READ, 1, 0, 3, 0]);
-        let async_file = g.call(
-            "CreateFileW",
-            &[path, READ, 1, 0, 3, FILE_FLAG_OVERLAPPED as u64],
-        );
-        assert_ne!(async_file, u64::MAX);
-        let sp = g.image.stack;
-        let buf = sp - 64;
-        let out = sp - 8;
-        let code = g.image.base + 4096;
-        let safe = |g: &Guest, id, sp, buf, size, out| {
-            let mut cpu = Cpu {
-                watch_end: code + 4096,
-                ..Cpu::default()
-            };
-            cpu.gpr[1] = id;
-            cpu.gpr[2] = buf;
-            cpu.gpr[4] = sp;
-            cpu.gpr[8] = size;
-            cpu.gpr[9] = out;
-            g.sys.read_file_preserves_code(&g.image, &cpu)
-        };
-        g.image.put64(sp + 40, 0).unwrap();
-        assert!(safe(&g, file, sp, buf, 4, out));
-        assert!(safe(&g, file, sp, code - 4, (1 << 32) + 4, out));
-        assert!(!safe(&g, file, sp, code - 4, 5, out));
-        assert!(!safe(&g, file, sp, buf, 4, code - 3));
-        assert!(!safe(&g, file, u64::MAX, buf, 4, out));
-        assert!(!safe(&g, file, 0, buf, 4, out));
-        for count in [0, sp + 37, sp + 40, sp + 47, u64::MAX] {
-            assert!(!safe(&g, file, sp, buf, 4, count));
-        }
-        for id in [async_file, 0x4000, 0xeb1000, u64::MAX] {
-            assert!(!safe(&g, id, sp, buf, 4, out));
-        }
-        let teb = g.image.teb;
-        g.image.teb = code - 0x68 - 3;
-        assert!(!safe(&g, file, sp, buf, 4, out));
-        g.image.teb = teb;
-        g.image.put64(sp + 40, code).unwrap();
-        assert!(!safe(&g, file, sp, buf, 4, out));
-        let port = g.call(CREATE_PORT, &[async_file, 0, KEY, 1]);
-        assert_ne!(port, 0);
-        g.image.put64(sp + 40, 0).unwrap();
-        assert!(!safe(&g, async_file, sp, buf, 4, out));
-        assert_eq!(g.call("CloseHandle", &[file]), 1);
-        assert!(!safe(&g, file, sp, buf, 4, out));
-    }
 
     #[test]
     fn device_io_control_rejects_bypass_without_disturbing_file_io() {
@@ -1988,6 +2126,24 @@ mod tests {
     }
 
     #[test]
+    fn legacy_vsprintf_uses_win64_va_list_and_terminates_once() {
+        assert!(System::builtin_import("msvcrt.dll!vsprintf"));
+        let mut g = Guest::new();
+        let fmt = g.text(48, "%s %d%%", false);
+        let text = g.text(80, "ready", false);
+        let args = g.image.base + 128;
+        let out = g.image.base + 192;
+        g.image.put64(args, text).unwrap();
+        g.image.put64(args + 8, 75).unwrap();
+        g.image.mem[192..208].fill(0xaa);
+        assert_eq!(g.call("vsprintf", &[out, fmt, args]), 9);
+        assert_eq!(&g.image.mem[192..203], b"ready 75%\0\xaa");
+        let empty = g.text(48, "", false);
+        assert_eq!(g.call("vsprintf", &[out, empty, 0]), 0);
+        assert_eq!(&g.image.mem[192..194], b"\0e");
+    }
+
+    #[test]
     fn printf_preserves_narrow_bytes_and_stops_at_precision() {
         let mut g = Guest::new();
         let b = g.image.base;
@@ -2192,7 +2348,7 @@ mod tests {
     }
 
     #[test]
-    fn mounted_maps_are_lazy_bounded_and_read_only() {
+    fn mounted_maps_are_contiguous_and_read_only() {
         let mut g = Guest::new();
         let mut data = vec![0u8; (4 << 20) + 1];
         for (i, block) in data.chunks_mut(65536).enumerate() {
@@ -2206,7 +2362,6 @@ mod tests {
         let section = g.call("CreateFileMappingW", &[file, 0, 2, 0, 0, 0]);
         assert_ne!(section, 0);
         assert_eq!(g.call("CloseHandle", &[file]), 1);
-        let before = g.image.mem.len();
         assert_eq!(g.call("MapViewOfFile", &[section, 4, 0, 32, 0]), 0);
         assert_eq!(g.call("MapViewOfFile", &[section, 4, 1, 0, 0]), 0);
         assert_eq!(
@@ -2215,7 +2370,7 @@ mod tests {
         );
         let base = g.call("MapViewOfFile", &[section, 4, 0, 0, 0]);
         assert_ne!(base, 0);
-        assert_eq!(g.image.mem.len(), before);
+        assert!(g.image.offset(base, data.len()).is_ok());
         assert_eq!(g.call("CloseHandle", &[section]), 1);
         let out = g.image.stack - 4096;
         assert_eq!(g.call("VirtualQuery", &[base, out, 48]), 48);
@@ -2228,23 +2383,18 @@ mod tests {
         assert_eq!(g.call("IsBadReadPtr", &[base, 4 << 20]), 0);
         for i in 0..=64 {
             let addr = base + i * 65536;
-            assert!(g.sys.page_in(&mut g.image, addr, b"MZ").unwrap());
             let p = g.image.offset(addr, 2).unwrap();
             assert_eq!(g.image.mem[p], i as u8 + 1);
             if i == 64 {
                 assert_eq!(g.image.mem[p + 1], 0);
             }
             assert!(g.image.writable(addr, 1).is_err());
-            assert!(!g.sys.page_in(&mut g.image, addr, b"MZ").unwrap());
-            assert!(g.image.mem.len() - before <= 1 << 20);
         }
-        assert!(g.image.offset(base, 1).is_err());
-        assert!(g.sys.page_in(&mut g.image, base, b"MZ").unwrap());
+        assert!(g.image.offset(base, 1).is_ok());
         assert_eq!(g.image.read64(base + 65532).unwrap(), 0x0202020201010101);
         assert_eq!(g.call("UnmapViewOfFile", &[base]), 1);
         assert_eq!(g.call("IsBadReadPtr", &[base, 1]), 1);
         assert!(g.image.offset(base, 1).is_err());
-        assert!(!g.sys.page_in(&mut g.image, base, b"MZ").unwrap());
         assert!(g.image.windows.is_empty());
         assert!(g.sys.reservations.is_empty());
         assert_eq!(fs::read(g.dir.join("Game/Content/Data.bin")).unwrap(), data);
@@ -2364,6 +2514,146 @@ mod tests {
             assert_eq!(get32(&g.image, count).unwrap(), 2);
             assert_eq!(&g.image.mem[256..258], b"MZ");
             assert_eq!(g.call("CloseHandle", &[h]), 1);
+        }
+    }
+
+    #[test]
+    fn detached_mapping_keeps_file_alive_and_checks_recycled_sections() {
+        let mut g = Guest::new();
+        let path = g.text(0, "../content/data.bin", false);
+        let h = g.call("CreateFileA", &[path, READ, 1, 0, 3, 0]);
+        let section = g.call("CreateFileMappingA", &[h, 0, 2, 0, 0, 0]);
+        let mut cpu = Cpu::default();
+        cpu.gpr[1] = section;
+        cpu.gpr[2] = 4;
+        cpu.gpr[4] = g.image.stack;
+        g.image.put64(cpu.gpr[4] + 40, 0).unwrap();
+        let valid = g
+            .sys
+            .file_job("MapViewOfFile", &g.image, &cpu)
+            .unwrap()
+            .unwrap();
+        let stale = g
+            .sys
+            .file_job("MapViewOfFile", &g.image, &cpu)
+            .unwrap()
+            .unwrap();
+        let done = std::thread::spawn(valid).join().unwrap();
+        let base = done(&mut g.sys, &mut g.image, &cpu).unwrap().unwrap();
+        assert_ne!(base, 0);
+        assert_eq!(g.call("CloseHandle", &[section]), 1);
+        assert_eq!(g.call("CreateFileMappingA", &[h, 0, 2, 0, 0, 0]), section);
+        assert_eq!(g.call("CloseHandle", &[h]), 1);
+        assert_eq!(stale()(&mut g.sys, &mut g.image, &cpu), Ok(Some(0)));
+        assert_eq!(g.call("GetLastError", &[]), 6);
+        assert_eq!(g.image.read64(base), Ok(u64::from_le_bytes(*b"01234567")));
+        assert_eq!(g.image.read64(base + 8), Ok(0x3938));
+        assert_eq!(g.call("UnmapViewOfFile", &[base]), 1);
+        cpu.gpr[1] = u64::MAX;
+        cpu.gpr[8] = 4;
+        g.image.put64(cpu.gpr[4] + 40, 65536).unwrap();
+        g.image.put64(cpu.gpr[4] + 48, 0).unwrap();
+        let job = g
+            .sys
+            .file_job("CreateFileMappingA", &g.image, &cpu)
+            .unwrap()
+            .unwrap();
+        let done = std::thread::spawn(job).join().unwrap();
+        let shared = done(&mut g.sys, &mut g.image, &cpu).unwrap().unwrap();
+        assert_ne!(shared, 0);
+        let view = g.call("MapViewOfFile", &[shared, 2, 0, 0, 0]);
+        assert_ne!(view, 0);
+        assert_eq!(g.call("CloseHandle", &[shared]), 1);
+        g.image.put64(view, 123).unwrap();
+        assert_eq!(g.image.read64(view), Ok(123));
+        assert_eq!(g.call("UnmapViewOfFile", &[view]), 1);
+    }
+
+    #[test]
+    fn detached_open_seek_size_and_close_reuse() {
+        let mut g = Guest::new();
+        let path = g.text(0, "../content/data.bin", false);
+        let mut cpu = Cpu::default();
+        cpu.gpr[1] = path;
+        cpu.gpr[2] = READ;
+        cpu.gpr[8] = 1;
+        cpu.gpr[4] = g.image.stack;
+        g.image.put64(cpu.gpr[4] + 40, 3).unwrap();
+        g.image.put64(cpu.gpr[4] + 48, 0).unwrap();
+        let open = g
+            .sys
+            .file_job("CreateFileA", &g.image, &cpu)
+            .unwrap()
+            .unwrap();
+        let install = std::thread::spawn(open).join().unwrap();
+        let h = install(&mut g.sys, &mut g.image, &cpu).unwrap().unwrap();
+        assert_ne!(h, u64::MAX);
+        let out = g.image.base + 272;
+        cpu.gpr[1] = h;
+        cpu.gpr[2] = out;
+        let job = g
+            .sys
+            .file_job("GetFileSizeEx", &g.image, &cpu)
+            .unwrap()
+            .unwrap();
+        assert_eq!(job()(&mut g.sys, &mut g.image, &cpu), Ok(Some(1)));
+        assert_eq!(g.image.read64(out), Ok(10));
+        cpu.gpr[2] = (-3i64) as u64;
+        cpu.gpr[8] = out;
+        cpu.gpr[9] = 2;
+        let job = g
+            .sys
+            .file_job("SetFilePointerEx", &g.image, &cpu)
+            .unwrap()
+            .unwrap();
+        assert_eq!(job()(&mut g.sys, &mut g.image, &cpu), Ok(Some(1)));
+        assert_eq!(g.image.read64(out), Ok(7));
+        cpu.gpr[2] = out + 16;
+        cpu.gpr[8] = 3;
+        cpu.gpr[9] = out;
+        g.image.put64(cpu.gpr[4] + 40, 0).unwrap();
+        let job = g.sys.file_job("ReadFile", &g.image, &cpu).unwrap().unwrap();
+        assert_eq!(g.call("CloseHandle", &[h]), 1);
+        assert_eq!(g.call("CreateFileA", &[path, READ, 1, 0, 3, 0]), h);
+        let done = std::thread::spawn(job).join().unwrap();
+        assert_eq!(done(&mut g.sys, &mut g.image, &cpu), Ok(Some(0)));
+        assert_eq!(g.call("GetLastError", &[]), 6);
+        assert_eq!(g.call("SetFilePointer", &[h, 0, 0, 1]), 0);
+        assert_eq!(g.image.read64(out + 16), Ok(0));
+    }
+
+    #[test]
+    fn mounted_read_revalidates_position_after_releasing_the_world_lock() {
+        let mut g = Guest::new();
+        let path = g.text(0, "../content/data.bin", false);
+        let handle = g.call("CreateFileA", &[path, READ, 1, 0, 3, 0]);
+        let mut cpu = Cpu::default();
+        cpu.gpr[1] = handle;
+        cpu.gpr[2] = g.image.base + 256;
+        cpu.gpr[4] = g.image.stack;
+        cpu.gpr[8] = 3;
+        cpu.gpr[9] = g.image.base + 272;
+        for (seek, expected) in [(false, b"012"), (true, b"567")] {
+            g.image.put64(cpu.gpr[4] + 40, 0).unwrap();
+            let request = g.sys.host_io(&g.image, &cpu).unwrap();
+            let read = std::thread::spawn(move || request.run());
+            if seek {
+                assert_eq!(g.call("SetFilePointer", &[handle, 5, 0, 0]), 5);
+            }
+            let done = read
+                .join()
+                .unwrap()
+                .finish(&mut g.sys, &mut g.image, &cpu)
+                .unwrap();
+            if seek {
+                assert_eq!(done, None);
+                let job = g.sys.file_job("ReadFile", &g.image, &cpu).unwrap().unwrap();
+                assert_eq!(job()(&mut g.sys, &mut g.image, &cpu), Ok(Some(1)));
+            } else {
+                assert_eq!(done, Some(1));
+            }
+            assert_eq!(&g.image.mem[256..259], expected);
+            assert_eq!(get32(&g.image, cpu.gpr[9]).unwrap(), 3);
         }
     }
 

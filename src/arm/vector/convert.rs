@@ -104,7 +104,7 @@ impl Emit {
         let broadcast = matches!(m, M::Vbcstnesh2ps | M::Vbcstnebf162ps);
         if broadcast {
             self.vector_mem(i, 2, false)?;
-            self.emit(0x4d40c5a0);
+            self.access(0x4d40c5a0);
         } else {
             self.packed_source(i)?;
         }

@@ -33,12 +33,30 @@ class Period:
     cpu_windows: int = 0
     cpu_end: int = 0
     cpu_us: int = 0
+    cpu_ns: Counter = field(default_factory=Counter)
+    cpu_seen: set = field(default_factory=set)
+    cpu_left: int = 0
+    call_end: int = 0
+    call_windows: int = 0
+    call_left: Counter = field(default_factory=Counter)
+    expected_imports: int = 0
+    import_calls: Counter = field(default_factory=Counter)
+    fast: Counter = field(default_factory=Counter)
+    dispatcher: Counter = field(default_factory=Counter)
+    native_exit: Counter = field(default_factory=Counter)
+    sleep_calls: Counter = field(default_factory=Counter)
+    flush_count: Counter = field(default_factory=Counter)
+    flush_full: Counter = field(default_factory=Counter)
     reported: set = field(default_factory=set)
     traffic: Counter = field(default_factory=Counter)
     transfer: Counter = field(default_factory=Counter)
     transfer_cpu: bool = True
     timings: list = field(default_factory=list)
     pacing_count: int = 0
+    display_times: list = field(default_factory=list)
+    display_totals: Counter = field(default_factory=Counter)
+    display_count: int = 0
+    display_windows: int = 0
     expected: tuple = ()
     start: int = 0
     end: int = 0
@@ -48,6 +66,9 @@ class Period:
     sampled: bool = False
 
     def window(self, data, geometry, transfer=None):
+        self.check_counts()
+        self.expected_imports = data.get("imports", -1)
+        self.cpu_seen.clear()
         if not self.windows:
             self.start = data["count"] - data["n"] + 1
         self.end = data["count"]
@@ -85,6 +106,45 @@ class Period:
             raise ValueError("frame intervals do not match window")
         self.timings.extend(values)
         self.pacing_count = self.end
+
+    def display(self, line):
+        if not self.windows or self.end != numbers(line).get("count"):
+            return
+        match = re.fullmatch(
+            rf"compat display{self.api} count=[0-9]+ n=([0-9]+) graphics_cpu_us=(-1|[0-9]+) "
+            r"gpu_wait_us=(-1|[0-9]+) dropped=(-1|[0-9]+) us=\[([1-9][0-9]*(?:, [1-9][0-9]*)*)?\]",
+            line.strip(),
+        )
+        if not match or self.display_count == self.end or int(match[1]) != self.expected[0]:
+            raise ValueError("inconsistent or duplicate display window")
+        self.display_count = self.end
+        self.display_windows += 1
+        # Feedback is asynchronous. A window may have no confirmations, or
+        # include several that were still pending at the previous boundary.
+        if match[5]:
+            self.display_times.extend(map(int, match[5].split(", ")))
+        for key, value in zip(("graphics_cpu", "gpu_wait", "dropped"), match.groups()[1:4]):
+            if value == "-1":
+                self.display_totals[key] = -1
+            elif self.display_totals[key] >= 0:
+                self.display_totals[key] += int(value)
+
+    def display_summary(self):
+        if self.display_windows != self.windows:
+            raise ValueError("missing display windows, use BLACK_LOAD_STATS=1 with display feedback")
+        times = sorted(self.display_times)
+        count = len(times)
+        fps = f"{1e6 * count / sum(times):.2f}" if count else "n/a"
+        result = f" display_intervals={count} display_fps={fps}"
+        for p in (50, 95, 99):
+            ms = f"{times[(count * p - 1) // 100] / 1000:.2f}" if count else "n/a"
+            result += f" display_p{p}_ms={ms}"
+        for key in ("graphics_cpu", "gpu_wait"):
+            total = self.display_totals[key]
+            ms = f"{total / self.totals['n'] / 1000:.3f}" if total >= 0 else "n/a"
+            result += f" {key}_ms/frame={ms}"
+        dropped = self.display_totals["dropped"]
+        return result + f" dropped_frames={dropped if dropped >= 0 else 'n/a'}"
 
     def exits(self, line, site=False):
         data = numbers(line)
@@ -140,15 +200,100 @@ class Period:
         if not self.windows or self.end != data.get("count"):
             return
         total = data.get("ns", -1)
-        if self.end == self.cpu_end or total < 0 or total // 1000 != self.cpu_us:
+        if (self.end == self.cpu_end or total < 0
+                or (data.get("hosts", 1) == 1 and total // 1000 != self.cpu_us)):
             raise ValueError("inconsistent thread CPU window")
         values = {int(k[1:]): v for k, v in data.items() if k.startswith("t") and k[1:].isdigit()}
         if any(tid < 1 or ns < 0 for tid, ns in values.items()) or sum(values.values()) > total:
             raise ValueError("invalid thread CPU distribution")
         self.slices.update(values)
         self.slices["other"] += total - sum(values.values())
+        self.cpu_left = total
         self.cpu_end = self.end
         self.cpu_windows += 1
+
+    def check_counts(self):
+        if self.cpu_seen and self.cpu_left:
+            raise ValueError("incomplete thread CPU distribution")
+        if self.call_end and self.call_end == self.end:
+            if any(self.call_left.values()):
+                raise ValueError("incomplete import or sleep counts")
+            if self.link_end == self.end and (self.flush_count.total(), self.flush_full.total()) != (
+                    self.totals["flush"], self.totals["full_flush"]):
+                raise ValueError("incomplete flush counts")
+
+    def counter(self, kind, line):
+        data = numbers(line)
+        if not self.windows or self.end != data.pop("count", None):
+            return
+        if kind == "cpu_ns":
+            if self.cpu_end != self.end or not data:
+                raise ValueError("missing thread CPU total")
+            for key, ns in data.items():
+                if not re.fullmatch(r"t[0-9]+", key) or ns < 0 or key in self.cpu_seen:
+                    raise ValueError("invalid thread CPU counts")
+                self.cpu_seen.add(key)
+                self.cpu_ns[int(key[1:])] += ns
+                self.cpu_left -= ns
+            return
+        if kind == "imports":
+            if (self.call_end == self.end or set(data) != {"fast", "dispatcher", "sleep"}
+                    or min(data.values()) < 0 or data["fast"] + data["dispatcher"] != self.expected_imports):
+                raise ValueError("inconsistent import total")
+            self.call_left = Counter(data)
+            self.call_end = self.end
+            self.call_windows += 1
+            return
+        if self.call_end != self.end:
+            raise ValueError("missing import total")
+        tid = data.pop("tid", 0)
+        if kind != "flush_count" and tid < 1:
+            raise ValueError("missing counter thread")
+        if kind == "native_exit":
+            total = data.pop("total", 0)
+            if (total <= 0 or total != sum(data.values())
+                    or any(not k[0].isupper() or v <= 0 for k, v in data.items())):
+                raise ValueError("inconsistent exact native exits")
+            for reason, hits in data.items():
+                self.native_exit[tid, reason] += hits
+        elif kind == "import_calls":
+            name = re.search(r"\bname=(\S+)\s*$", line)
+            if not name or set(data) != {"fast", "dispatcher"} or min(data.values()) < 0 or not sum(data.values()):
+                raise ValueError("invalid import counts")
+            key = tid, name[1]
+            self.fast[key] += data["fast"]
+            self.dispatcher[key] += data["dispatcher"]
+            self.import_calls[key] += sum(data.values())
+            self.call_left.subtract(data)
+        elif kind == "sleep_calls":
+            site = re.search(r"\bcaller=(\S+) op=(\w+) ", line)
+            if not site or not 0 <= data.get("ms", -1) <= 0xffffffff or data.get("n", 0) <= 0:
+                raise ValueError("invalid sleep counts")
+            self.sleep_calls[tid, site[1], site[2], data["ms"]] += data["n"]
+            self.call_left["sleep"] -= data["n"]
+        elif kind == "flush_count":
+            reason = re.search(r"\breason=(\w+) ", line)
+            if not reason or self.link_end != self.end or not 0 <= data.get("full", -1) <= data.get("n", -1):
+                raise ValueError("invalid flush counts")
+            self.flush_count[reason[1]] += data["n"]
+            self.flush_full[reason[1]] += data["full"]
+
+    def call_summary(self):
+        if self.call_windows != self.windows:
+            raise ValueError("missing exact call counts, use BLACK_LOAD_STATS=1 BLACK_LOAD_DETAIL=1 with a recent build")
+        rows = [f"  import_calls total={self.import_calls.total()} fast={self.fast.total()} "
+                f"dispatcher={self.dispatcher.total()}"]
+        for (tid, name), n in self.import_calls.most_common(40):
+            rows.append(f"    t{tid} {name} n={n} fast={self.fast[tid, name]} dispatcher={self.dispatcher[tid, name]}")
+        for (tid, reason), n in self.native_exit.most_common():
+            rows.append(f"  native_exit t{tid} {reason}={n}")
+        for (tid, caller, op, ms), n in self.sleep_calls.most_common():
+            rows.append(f"  sleep_calls t{tid} caller={caller} op={op} ms={ms} n={n}")
+        for cause, n in self.flush_count.most_common():
+            rows.append(f"  flush_count {cause}={n} full={self.flush_full[cause]}")
+        if self.cpu_windows == self.windows and self.cpu_ns.total() == self.slices.total():
+            rows.append("  cpu_ns " + " ".join(f"t{tid}={ns}" for tid, ns in self.cpu_ns.most_common()))
+        return "\n".join(rows)
 
     def profile(self, line):
         info = numbers(line)
@@ -170,7 +315,8 @@ class Period:
     def operation(self):
         return "publish" if self.api == 11 else "execute"
 
-    def summary(self, *, threads=False, pacing=False, jit=False):
+    def summary(self, *, threads=False, pacing=False, jit=False, calls=False, display=False):
+        self.check_counts()
         t = self.totals
         n = t["n"]
         cpu = f'{t["cpu_us"]/n/1000:.2f}' if self.cpu else "n/a"
@@ -187,8 +333,9 @@ class Period:
             )
         if threads and self.cpu_windows == self.windows and sum(self.slices.values()):
             total_ns = sum(self.slices.values())
+            slices = self.cpu_ns if self.cpu_ns.total() == total_ns else self.slices
             distribution += " cpu_share=" + ",".join(
-                f"{tid}={100 * ns / total_ns:.2f}%" for tid, ns in self.slices.most_common()
+                f"{tid}={100 * ns / total_ns:.2f}%" for tid, ns in slices.most_common()
             )
         if threads and self.link_windows == self.windows:
             distribution += (f' flush/frame={t["flush"]/n:.2f} full_flush/frame={t["full_flush"]/n:.2f}'
@@ -218,6 +365,8 @@ class Period:
             distribution += (f" max_ms={times[-1]/1000:.2f}"
                              f" over_30fps_budget={sum(us * 30 > 1000000 for us in times)}"
                              f" over_100ms={sum(us > 100000 for us in times)}")
+        if display or self.display_windows:
+            distribution += self.display_summary()
         traffic = ""
         g = self.traffic
         if g["n"]:
@@ -235,9 +384,10 @@ class Period:
             if self.transfer_cpu:
                 for label in ("batch", "geometry", "texture"):
                     traffic += f' {label}_cpu_ms/frame={tx[label + "_cpu_us"]/tx["n"]/1000:.3f}'
-        return (f"press={self.press} buttons={self.button} frames={self.start}-{self.end} n={n} "
+        result = (f"press={self.press} buttons={self.button} frames={self.start}-{self.end} n={n} "
                 f'fps={1e6*n/t["wall_us"]:.2f} cpu_ms/frame={cpu} {self.operation}_cpu_ms/frame={elapsed} '
                 f'blocks/frame={t["blocks"]/n:.0f} samples={t["samples"]} dropped={t["dropped"]}{distribution}{traffic} {top}').rstrip()
+        return result + ('\n' + self.call_summary() if calls else '')
 
 
 def frame_range(value):
@@ -297,6 +447,8 @@ def periods(lines, *, windows=False, frames=None):
             mixed = False
         elif api is not None and line.startswith(f"compat pacing{api} "):
             current.pacing(line)
+        elif api is not None and line.startswith(f"compat display{api} count="):
+            current.display(line)
         elif api is not None and line.startswith(f"compat exits{api} "):
             current.exits(line)
         elif api is not None and line.startswith(f"compat exitsite{api} "):
@@ -307,6 +459,9 @@ def periods(lines, *, windows=False, frames=None):
             current.links(line, site=True)
         elif api is not None and line.startswith(f"compat cpu{api} "):
             current.charge(line)
+        elif api is not None and (counter := re.match(
+                rf"compat (imports|import_calls|native_exit|sleep_calls|flush_count|cpu_ns){api} ", line)):
+            current.counter(counter[1], line)
         elif api is not None and line.startswith(f"compat pc{api} "):
             current.profile(line)
     if current.windows:
@@ -320,8 +475,14 @@ def main():
                         help="only complete windows within this inclusive frame range")
     parser.add_argument("--pacing", action="store_true",
                         help="guest Present intervals, percentiles and counts exceeding 1/30 second or 100 ms")
+    parser.add_argument("--display", action="store_true",
+                        help="require display feedback windows (reported automatically when present). "
+                             "display_fps and percentiles use confirmed presentation times. "
+                             "Graphics CPU and GPU wait are averaged per guest Present")
     parser.add_argument("--jit", action="store_true",
                         help="host dispatches, imports, compiled blocks and compilation time per frame")
+    parser.add_argument("--calls", action="store_true",
+                        help="top 40 thread/import pairs by exact calls, native exits, sleep sites, flushes and CPU ns")
     parser.add_argument("--threads", action="store_true",
                         help="guest block samples and measured CPU share per thread, with unreported costs as other")
     parser.add_argument("logs", type=Path, nargs="+")
@@ -330,7 +491,8 @@ def main():
         try:
             with log.open(errors="replace") as lines:
                 groups = list(periods(lines, windows=args.windows, frames=args.frames))
-                summaries = [group.summary(threads=args.threads, pacing=args.pacing, jit=args.jit) for group in groups]
+                summaries = [group.summary(threads=args.threads, pacing=args.pacing, jit=args.jit,
+                                           calls=args.calls, display=args.display) for group in groups]
             if not groups:
                 raise ValueError("no complete D3D11 or D3D12 windows")
         except (OSError, ValueError) as error:

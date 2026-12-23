@@ -53,7 +53,6 @@ impl Emit {
         self.emit(0xb940380c); // ldr w12, [x0, #56] (EDI)
         let skip = if repeat {
             // Even an empty REP STOS zero-extends EDI and ECX on Intel.
-            self.mov(STORE_END, 31);
             self.mov(10, VA);
             self.emit(0xb9400808); // ldr w8, [x0, #8] (ECX)
             self.emit(0x7100011f);
@@ -89,7 +88,7 @@ impl Emit {
         } else {
             0
         };
-        self.scalar_read_at(i, n, 0x38606800 | (n.trailing_zeros() << 30) | B);
+        self.indexed(0x38606800 | (n.trailing_zeros() << 30) | B);
         self.get(A, 0);
         self.narrow(A, n, false);
         self.string_step(n);
@@ -123,9 +122,6 @@ impl Emit {
         }
         let compare = i.op0_kind() == Op::MemorySegESI;
         let skip = if repeat {
-            if !compare {
-                self.mov(STORE_END, 31);
-            }
             self.get(8, 1);
             self.emit(0x7100011f); // cmp w8, #0
             self.emit(0);
@@ -139,11 +135,11 @@ impl Emit {
         self.get(VA, 6);
         self.narrow(VA, 4, false);
         self.add_segment(i);
-        self.scalar_read_at(i, n, 0x38606800 | (n.trailing_zeros() << 30) | A);
+        self.indexed(0x38606800 | (n.trailing_zeros() << 30) | A);
         self.get(VA, 7);
         self.narrow(VA, 4, false);
         if compare {
-            self.scalar_read_at(i, n, 0x38606800 | (n.trailing_zeros() << 30) | B);
+            self.indexed(0x38606800 | (n.trailing_zeros() << 30) | B);
         } else {
             self.mem(A, n, false);
         }
@@ -196,7 +192,7 @@ impl Emit {
             self.narrow(VA, 4, false);
         }
         self.add_segment(i);
-        self.scalar_read_at(i, n, 0x38606806 | (n.trailing_zeros() << 30));
+        self.indexed(0x38606806 | (n.trailing_zeros() << 30));
         self.store_register(R::RAX, n, B)?;
         if !xlat {
             self.string_step(n);

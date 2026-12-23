@@ -118,7 +118,7 @@ impl Builder {
                 .ok_or_else(|| "uninitialized DXBC indexed source".into());
         }
         let offset = if mode == 3 { take(args)? } else { 0 };
-        let (mut index, uniform) = self.relative_index(args)?;
+        let (mut index, uniform, highest) = self.relative_index(args)?;
         if offset != 0 {
             let add = self.uint(offset);
             index = self.op(128, UINT, &[index, add]);
@@ -152,18 +152,21 @@ impl Builder {
             table
         };
         // Redirect negative and oversized indices to a zero sentinel before the access.
-        let valid = self.op(176, BOOL, &[index, count]);
-        let safe = self.op(169, UINT, &[valid, index, count]);
-        let address = self.op(65, element_ptr, &[id, safe]);
+        if !within(highest, offset, self.indexed[at].values.len() as u32) {
+            let valid = self.op(176, BOOL, &[index, count]);
+            index = self.op(169, UINT, &[valid, index, count]);
+        }
+        let address = self.op(65, element_ptr, &[id, index]);
         Ok(Register {
             value: self.op(61, VECTOR, &[address]),
             written,
             uniform: if uniform { written } else { 0 },
             local_index: 0,
+            ceiling: Ceiling::default(),
         })
     }
 
-    fn relative_index(&mut self, args: &mut &[u32]) -> Result<(u32, bool)> {
+    fn relative_index(&mut self, args: &mut &[u32]) -> Result<(u32, bool, u32)> {
         let token = take(args)?;
         let lane = (token >> 4) & 3;
         let number = take(args)? as usize;
@@ -181,6 +184,7 @@ impl Builder {
         self.math.condition = true;
         let scalar = self.op(81, FLOAT, &[value, lane]);
         let index = self.op(124, UINT, &[scalar]);
-        Ok((index, reg.uniform & (1 << lane) != 0))
+        let uniform = reg.uniform & (1 << lane) != 0;
+        Ok((index, uniform, reg.ceiling.lane(lane)))
     }
 }

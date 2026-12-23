@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""tools/vulkan-shim/push SERIAL FOLDER DRIVER
+
+Copy the shim to a folder of a device and choose the driver that it opens.
+DRIVER is a file of this machine, such as target/turnip/libvulkan_freedreno.so,
+or device:/path for one that the device has, or system for the Vulkan of the
+device through the same shim, the fair side of a comparison.
+
+Prints the variables that a command on the device needs, with the ones of Mesa
+that are set here: TU_DEBUG, TU_AUTOTUNE_ALGO, MESA_LOG=file to see its errors,
+or any option of 00-turnip-defaults.conf.
+
+Turnip has options for vkd3d and DXVK that it chooses by the name of the engine,
+and Black gives none. These are the ones that leave the SPIR-V of Black as it is:
+
+  TU_AUTOTUNE_ALGO=prefer_sysmem
+  tu_use_tex_coord_round_nearest_even_mode=true
+  tu_emulate_alpha_to_coverage=true
+  tu_enable_fast_border_color_for_undefined_formats=true
+
+tu_enable_softfloat32=true does not: Black then asks for denormals."""
+import hashlib
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+
+
+def main():
+    if len(sys.argv) != 4 or not sys.argv[2].startswith("/data/local/tmp/"):
+        sys.exit(__doc__)
+    serial, folder, driver = sys.argv[1:]
+    folder += "/vulkan"
+    adb = lambda *a: subprocess.run(["adb", "-s", serial, *map(str, a)], check=True, stdout=subprocess.DEVNULL)
+    files = [subprocess.run([HERE / "build"], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()]
+    if driver == "system":
+        path = "/system/lib64/libvulkan.so"
+    elif driver.startswith("device:/"):
+        path = driver.removeprefix("device:")
+    else:
+        file = Path(driver).resolve()
+        if not file.is_file():
+            sys.exit(f"there is no driver {file}")
+        if file.name == "libvulkan.so" or not re.fullmatch(r"[A-Za-z0-9][\w.+-]*", file.name):
+            sys.exit(f"the driver needs another file name: {file.name}")
+        files.append(file)
+        path = f"{folder}/{file.name}"
+        sha = hashlib.sha256(file.read_bytes()).hexdigest()
+        print(f"{file} sha256={sha[:16]}", file=sys.stderr)
+    adb("shell", f"rm -rf {shlex.quote(folder)} && mkdir -p {shlex.quote(folder)}")
+    adb("push", *files, folder + "/")
+    keep = {k: v for k, v in os.environ.items() if re.fullmatch(r"(TU|tu|MESA|FD|IR3)_\w+", k)}
+    print("options of Mesa:", *(f"{k}={v}" for k, v in sorted(keep.items())) if keep else ["none"], file=sys.stderr)
+    keep.update(LD_LIBRARY_PATH=folder, BLACK_VULKAN_DRIVER=path)
+    print(" ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(keep.items())))
+
+
+main()

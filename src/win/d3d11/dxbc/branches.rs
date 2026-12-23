@@ -99,6 +99,7 @@ impl Builder {
                 written,
                 uniform: shared & a.uniform & b.uniform,
                 local_index: shared & a.local_index & b.local_index,
+                ceiling: a.ceiling.zip(b.ceiling, u32::max),
             };
         }
         for i in 0..self.written.len() {

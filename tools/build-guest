@@ -1,0 +1,20 @@
+#!/bin/sh
+# Makes the program code that Black brings along, src/win/guest/*.bin. The files
+# are in the repository, so only a change of their source needs this and mingw.
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p target/guest
+for source in src/win/guest/*.c; do
+    name=$(basename "$source" .c)
+    # One section that runs at any address: no data, no calls, no unwinding.
+    x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-ident -fno-tree-vectorize \
+        -fno-asynchronous-unwind-tables -fno-stack-protector -fno-toplevel-reorder -mno-stack-arg-probe \
+        -fno-jump-tables -c -o "target/guest/$name.o" "$source"
+    if x86_64-w64-mingw32-objdump -r "target/guest/$name.o" | grep -q IMAGE_REL; then
+        echo "$source needs relocations" >&2
+        exit 1
+    fi
+    x86_64-w64-mingw32-objcopy -O binary -j .text "target/guest/$name.o" "src/win/guest/$name.bin"
+    x86_64-w64-mingw32-objdump -t "target/guest/$name.o" | grep -w entry
+    wc -c "src/win/guest/$name.bin"
+done

@@ -129,7 +129,12 @@ impl State {
         if context.drawing {
             return Err(BUSY);
         }
+        #[cfg(target_os = "macos")]
         context.native.enter().ok_or(INVALID_HANDLE)?.flush();
+        #[cfg(target_os = "android")]
+        if let Some(Some(frame)) = self.drawables.get(&binding.window) {
+            context.native.bind(frame).ok_or(INVALID_HANDLE)?.flush();
+        }
         Ok(())
     }
 
@@ -232,6 +237,9 @@ impl State {
                 self.resize(window, size, windows)?;
                 let frame = self.drawables[&window].as_ref().unwrap();
                 let dest = windows.gl_pixels(dc).ok_or(NO_MEMORY)?;
+                #[cfg(target_os = "android")]
+                let active = rc.and_then(|rc| self.contexts.get_mut(&rc));
+                #[cfg(target_os = "macos")]
                 let active = rc
                     .and_then(|rc| self.contexts.get_mut(&rc))
                     .filter(|ctx| ctx.bound == frame.id);
@@ -285,6 +293,9 @@ impl System {
         }
         let data: &[u8] = match key {
             0x1f00 => b"Black\0",
+            #[cfg(target_os = "android")]
+            0x1f01 => b"Black EGL / GLES2\0",
+            #[cfg(target_os = "macos")]
             0x1f01 => b"Black CGL\0",
             0x1f02 => b"1.1 Black (fixed-function subset)\0",
             0x1f03 => b"GL_EXT_blend_color GL_EXT_blend_minmax GL_EXT_blend_subtract GL_EXT_blend_func_separate\0",

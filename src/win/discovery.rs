@@ -152,6 +152,11 @@ impl Discovery {
         Ok(h)
     }
 
+    #[cfg(target_os = "android")]
+    pub(super) fn virtual_root(root: u32, path: &str) -> bool {
+        Self::default().key(root.into(), path).is_some()
+    }
+
     fn key(&self, root: u64, path: &str) -> Option<Kind> {
         let active = r"software\valve\steam\activeprocess";
         let install = r"software\valve\steam";
@@ -444,6 +449,8 @@ impl super::System {
                     self.extra_steam_interface(image, user, &version)
                 } else if version == "SteamUtils010" {
                     self.utils_interface(image)
+                } else if super::steam::gaps() {
+                    self.extra_steam_interface(image, user, &version)
                 } else {
                     Err(format!("Steam client interface {version}"))
                 }
@@ -468,6 +475,7 @@ impl super::System {
                     | (18, "STEAMSCREENSHOTS_INTERFACE_VERSION003") => {
                         self.extra_steam_interface(image, user, &version)
                     }
+                    _ if super::steam::gaps() => self.extra_steam_interface(image, user, &version),
                     _ => Err(format!("Steam client slot {slot} interface {version}")),
                 }
             }
@@ -510,6 +518,7 @@ mod tests {
             main_len: 4096,
             permissions: vec![4],
             readonly_end: 0,
+            pe_hashes: vec![],
             mem: crate::pe::arena::Arena::new(4096, false).unwrap(),
             stack: 0x1c00,
             windows: vec![].into(),

@@ -1,4 +1,5 @@
 use super::*;
+mod gaming;
 
 const E_INVALIDARG: u64 = 0x80070057;
 const E_POINTER: u64 = 0x80004003;
@@ -12,7 +13,10 @@ const MAX_UNITS: u32 = (((256 << 20) - HEADER - 2) / 2) as u32;
 #[derive(Default)]
 pub(super) struct Strings {
     owned: BTreeMap<u64, Entry>,
+    gaming: gaming::State,
     empty: u64,
+    registrations: BTreeSet<u64>,
+    next_registration: u64,
 }
 
 struct Entry {
@@ -111,7 +115,7 @@ impl System {
             "AppPolicyGetThreadInitializationType"
             | "AppPolicyGetProcessTerminationMethod"
             | "AppPolicyGetLifecycleManagement" => 0,
-            "AppPolicyGetClrCompat" => 1,
+            "AppPolicyGetShowDeveloperDiagnostic" | "AppPolicyGetClrCompat" => 1,
             "AppPolicyGetWindowingModel" => 2,
             _ => return Err(format!("unsupported application policy {name}")),
         };
@@ -359,6 +363,55 @@ impl System {
                 e.refs = 1;
                 img.put64(b, a)?;
             }
+            // As in Wine combase/roapi.c, no restricted error object or
+            // language exception is manufactured for an unsupported runtime.
+            "RoSetErrorReportingFlags" => self.ro_flags = a as u32,
+            "RoGetErrorReportingFlags" => {
+                if a == 0 {
+                    return Ok(E_POINTER);
+                }
+                put32(img, a, self.ro_flags)?;
+            }
+            "GetRestrictedErrorInfo" | "SetRestrictedErrorInfo" => {
+                if op == "GetRestrictedErrorInfo" && a != 0 {
+                    img.put64(a, 0)?;
+                }
+                return Ok(0x80004001);
+            }
+            "RoOriginateError"
+            | "RoOriginateErrorW"
+            | "RoTransformError"
+            | "RoOriginateLanguageException" => return Ok(0),
+            "RoRegisterForApartmentShutdown" | "RoRegisterActivationFactories" => {
+                let out = if op == "RoRegisterForApartmentShutdown" {
+                    let hr =
+                        self.winrt_call(img, "RoGetApartmentIdentifier", [b, 0, 0, 0], trace)?;
+                    if hr != 0 {
+                        return Ok(hr);
+                    }
+                    c
+                } else {
+                    if a == 0 || b == 0 || c as u32 == 0 || d == 0 {
+                        return Ok(E_INVALIDARG);
+                    }
+                    d
+                };
+                if out != 0 {
+                    if self.winrt.registrations.len() >= 65536 {
+                        return Ok(E_OUTOFMEMORY);
+                    }
+                    self.winrt.next_registration += 1;
+                    let cookie = self.winrt.next_registration;
+                    img.put64(out, cookie)?;
+                    self.winrt.registrations.insert(cookie);
+                }
+            }
+            "RoUnregisterForApartmentShutdown" | "RoRevokeActivationFactories" => {
+                if !self.winrt.registrations.remove(&a) && op == "RoUnregisterForApartmentShutdown"
+                {
+                    return Ok(E_INVALIDARG);
+                }
+            }
             "RoGetApartmentIdentifier" => {
                 if a == 0 {
                     return Ok(E_POINTER);
@@ -389,6 +442,13 @@ impl System {
                     return Ok(E_INVALIDARG);
                 }
                 class.offset(img)?;
+                if let Some(index) = self.gaming_class(img, a) {
+                    return Ok(if factory {
+                        self.gaming_activate(img, index, b, out)
+                    } else {
+                        0x80004001
+                    });
+                }
                 if trace {
                     let name = class.units(img)?.take(256).collect::<Vec<_>>();
                     eprintln!(

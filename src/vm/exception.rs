@@ -36,15 +36,8 @@ impl Vm<'_> {
         Ok(())
     }
 
-    fn unwind_write(&mut self, address: u64, size: u64) {
-        if self.image.touches_code(address, size, self.cpu.watch_end) {
-            self.clear_links(profile::Flush::Store);
-        }
-    }
-
     fn call_funclet(&mut self, stack: u64, addr: u64, object: u64, parent: u64) -> Result<u64> {
         self.image.code(addr)?;
-        self.unwind_write(stack, 8);
         self.image.put64(stack, RETURN)?;
         self.cpu.gpr[4] = stack;
         self.cpu.gpr[1] = object;
@@ -79,15 +72,12 @@ impl Vm<'_> {
                 }
                 crate::win::UnwindAction::Handler(mut handler) => {
                     let sp = handler.prepare(&mut self.image, &mut self.cpu, stack)?;
-                    self.unwind_write(sp, stack - sp);
                     let original = self.image.read64(record)?;
                     let flags = if handler.target_frame { 0x22u64 } else { 2 };
-                    self.unwind_write(record, 8);
                     self.image.put64(record, original | (flags << 32))?;
                     let result =
                         self.call_funclet(sp, handler.dispatch[6], record, handler.dispatch[3]);
                     // A guest handler can change page protection and publish fresh links.
-                    self.unwind_write(record, 8);
                     self.image.put64(record, original)?;
                     if result? as u32 != 1 {
                         return Err("unsupported termination handler disposition".into());

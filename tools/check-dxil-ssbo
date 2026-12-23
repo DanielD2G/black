@@ -11,14 +11,24 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def windows_probe(tmp, black, output, group, views=False):
+def windows_probe(tmp, black, output, group, views=False, fragment=False):
     shader = "cs_views" if views else "cs_group" if group else "cs_ssbo"
-    data = (tmp / f"{shader}.dxil").read_bytes()
     header, symbol = ("cs_views.h", "cs_views66") if views else ("ssbo12_dxil.h", "cs_ssbo")
     source = ROOT / ("probes/ssbo_views12.c" if views else "probes/ssbo12.c")
-    (tmp / header).write_text(
-        f"static const unsigned char {symbol}[] = {{" + ",".join(map(str, data)) + "};\n"
-    )
+    modules = [(symbol, tmp / f"{shader}.dxil")]
+    if fragment:
+        hlsl = tmp / "fragment.hlsl"
+        hlsl.write_text("\n".join((ROOT / "probes/dxil" / f).read_text()
+                                  for f in ("ssbo.hlsl", "uav_only.hlsl")))
+        modules = []
+        for entry, profile in (("vertex", "vs_6_6"), ("pixel", "ps_6_6")):
+            path = tmp / f"{entry}.dxil"
+            sp.run([os.environ.get("DXC", "dxc"), hlsl, "-Fo", path, "-E", entry, "-T", profile,
+                    "-Qstrip_debug", "-Qstrip_reflect", "-Vd"], check=True)
+            modules.append((entry, path))
+    with (tmp / header).open("w") as src:
+        for name, path in modules:
+            src.write(f"static const unsigned char {name}[] = {{" + ",".join(map(str, path.read_bytes())) + "};\n")
     exe = tmp / "ssbo12.exe"
     cases = {
         "DEFAULT": "returned 0xcb120100",
@@ -28,6 +38,8 @@ def windows_probe(tmp, black, output, group, views=False):
         "BAD_STRIDE": "stopped: D3D12 UAV stride or element mismatch",
         "BAD_STATE": "stopped: stale D3D12 buffer UAV or incompatible state",
     }
+    if fragment:
+        cases = {"FRAGMENT": "returned 0xcb120100"}
     if group:
         cases = {"GROUP": "returned 0xcb130100"}
     if views:
@@ -185,7 +197,10 @@ if __name__ == "__main__":
     parser.add_argument("--maximal", action="store_true", help="require maximal subgroup reconvergence")
     parser.add_argument("--group", action="store_true", help="check group shared memory on the SSBO path")
     parser.add_argument("--views", action="store_true", help="check static SRV and UAV tables in multiple spaces")
+    parser.add_argument("--fragment", action="store_true", help="test UAV-only drawing with no color or depth views")
     args = parser.parse_args()
+    if args.fragment and (args.group or args.views or not (args.black or args.pe_out)):
+        parser.error("--fragment requires --black or --pe-out and no compute options")
     if args.views and (args.maximal or args.group or args.android_out):
         parser.error("--views uses the native Direct3D 12 probe")
     if args.group and (args.maximal or args.android_out):
@@ -193,4 +208,7 @@ if __name__ == "__main__":
     if args.maximal and (args.black or args.pe_out):
         parser.error("--maximal requires the standalone Vulkan probe")
     with tempfile.TemporaryDirectory() as directory:
-        probe(Path(directory).resolve(), args.android_out, args.maximal, args.black, args.pe_out, args.group, args.views)
+        if args.fragment:
+            windows_probe(Path(directory).resolve(), args.black, args.pe_out, False, fragment=True)
+        else:
+            probe(Path(directory).resolve(), args.android_out, args.maximal, args.black, args.pe_out, args.group, args.views)

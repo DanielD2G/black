@@ -50,10 +50,10 @@ pub struct Fixed {
 }
 
 fn encode_blend([src, dst, op, src_alpha, dst_alpha, alpha_op]: [u32; 6]) -> Option<u32> {
-    if ![src, dst].iter().all(|x| (1..=11).contains(x))
+    if ![src, dst].iter().all(|x| matches!(x, 1..=11 | 14 | 15))
         || ![src_alpha, dst_alpha]
             .iter()
-            .all(|x| matches!(x, 1 | 2 | 5..=8 | 11))
+            .all(|x| matches!(x, 1 | 2 | 5..=8 | 11 | 14 | 15))
         || ![op, alpha_op].iter().all(|x| (1..=5).contains(x))
     {
         return None;
@@ -204,7 +204,7 @@ impl State {
         let patches = topology == 4 && hs == 1 && ds == 1;
         check!(hs, hs == 0 || patches);
         check!(ds, ds == 0 || patches);
-        check!(gs, gs == 0);
+        check!(gs, gs <= 1);
         check!(so, so == 0);
         check!(strides, strides == 0);
         check!(cached, cached == 0);
@@ -250,7 +250,7 @@ impl State {
         check!(aa, aa == 0);
         check!(forced, forced == 0);
         check!(conservative, conservative == 0);
-        let has_depth = matches!(depth_format, 20 | 40);
+        let has_depth = matches!(depth_format, 20 | 40 | 45 | 55);
         check!(depth, depth == 0 || (depth == 1 && has_depth));
         if depth == 1 && has_depth {
             check!(depth_write, depth_write <= 1);
@@ -260,14 +260,17 @@ impl State {
         check!(
             stencil,
             (stencil == 0 && ds == Stencil::default())
-                || (stencil == 1 && depth_format == 20 && count == 1 && ds.valid())
+                || (stencil == 1 && matches!(depth_format, 20 | 45) && count == 1 && ds.valid())
         );
         check!(strip, strip == 0);
         check!(topology, lines || topology == 3 || patches);
-        check!(targets, targets == 1 || depth_only);
+        // A pixel shader may write exclusively to UAVs. RTV0's write mask
+        // is inactive in that case, including its default value of 0xf.
+        let no_attachments = self.no_color() && depth_format == 0 && depth == 0 && stencil == 0;
+        check!(targets, targets == 1 || depth_only || no_attachments);
         check!(
             format,
-            if depth_only {
+            if depth_only || no_attachments {
                 format == 0
             } else {
                 color_format(format)
@@ -288,7 +291,11 @@ impl State {
                 format,
                 cull,
                 ccw,
-                color: write_mask | factors.unwrap(),
+                color: if self.no_color() {
+                    0
+                } else {
+                    write_mask | factors.unwrap()
+                },
                 stencil: ds,
                 depth: if depth != 0 {
                     1 + depth_func + 16 * depth_write
@@ -620,7 +627,7 @@ fn validates_shared_and_independent_blend_operations() {
     for (k, v) in [
         (168, 2),
         (172, 1),
-        (176, 14),
+        (176, 16),
         (180, 0),
         (184, 6),
         (188, 3),
@@ -741,7 +748,7 @@ fn lines_accept_only_single_sample_aliased_rasterization() {
 }
 
 #[test]
-fn static_factors_fit_the_color_word_and_reject_malformed_packets() {
+fn blend_factors_fit_the_color_word_and_reject_malformed_packets() {
     let blend = encode_blend([5, 6, 1, 1, 2, 1]).unwrap();
     assert_eq!(blend, 0x1211650);
     for mask in 0..=15 {
@@ -750,7 +757,10 @@ fn static_factors_fit_the_color_word_and_reject_malformed_packets() {
     }
     assert!(!valid_color(1 << 8));
     assert!(!valid_color(blend | 1 << 29));
-    assert!(encode_blend([14, 15, 1, 1, 2, 1]).is_none());
+    let dynamic = encode_blend([14, 15, 1, 1, 2, 1]).unwrap();
+    assert_eq!(dynamic, 0x1211fe0);
+    assert!(valid_color(dynamic | 15));
+    assert!(encode_blend([12, 13, 1, 1, 2, 1]).is_none());
     assert!(encode_blend([1, 2, 1, 3, 4, 1]).is_none());
 }
 
@@ -785,9 +795,14 @@ fn depth_format_mask_and_comparison_are_part_of_the_pipeline_key() {
             assert_eq!(state.record(&desc).split_whitespace().count(), 46);
         }
     }
-    desc[612] = 20;
-    let ds = State::read(&desc);
-    assert_eq!((ds.depth_format(), ds.validate().unwrap().depth), (20, 25));
+    for format in [20u8, 45, 55] {
+        desc[612] = format;
+        let ds = State::read(&desc);
+        assert_eq!(
+            (ds.depth_format(), ds.validate().unwrap().depth),
+            (u32::from(format), 25)
+        );
+    }
     for (field, value) in [(41, 2), (42, 0), (42, 9), (36, 19), (31, 1)] {
         let mut state = State::read(&desc);
         state.0[field] = value;
@@ -838,4 +853,24 @@ fn stencil_uses_both_faces_but_ignores_padding_and_disabled_fields() {
         state.0[index] = value;
         assert!(state.validate().is_err());
     }
+}
+
+#[test]
+fn attachmentless_pixel_pass_ignores_rtv_mask_without_enabling_depth() {
+    let mut desc = [0; 656];
+    for (offset, v) in [
+        (164, 15),
+        (448, 1),
+        (452, 3),
+        (456, 3),
+        (476, 1),
+        (572, 3),
+        (616, 1),
+    ] {
+        desc[offset] = v;
+    }
+    let state = State::read(&desc).validate().unwrap();
+    assert_eq!((state.color, state.format, state.depth), (0, 0, 0));
+    desc[496] = 1;
+    assert!(State::read(&desc).validate().is_err());
 }

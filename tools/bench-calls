@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Time common Windows calls in Black on this Mac, in nanoseconds per iteration.
+
+A second guest thread is alive: once sleeping, once busy with the same calls.
+Takes one or more Black binaries, interleaved. The spread columns show how far
+apart the rounds of each binary were: treat differences below them as noise.
+"""
+import argparse
+import os
+from pathlib import Path
+import re
+from statistics import median
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+ROW = re.compile(r"case (\w+) ([0-9a-f]{16}) ([0-9a-f]{16}) ([0-9a-f]{16})")
+
+
+def build(out):
+    out.mkdir(parents=True, exist_ok=True)
+    for name, flags in {"idle": [], "busy": ["-DBUSY"]}.items():
+        subprocess.run(["x86_64-w64-mingw32-gcc", "-O2", "-fno-tree-vectorize", "-nostdlib", "-Wall", "-Wextra",
+                        "-Werror", "-fasynchronous-unwind-tables", "-fno-optimize-sibling-calls",
+                        "-Wl,--entry,entry,--no-insert-timestamp", *flags, ROOT / "tools/bench/calls.c",
+                        "-o", out / f"{name}.exe", "-lkernel32", "-lntdll", "-lsynchronization"], check=True)
+
+
+def parse(output):
+    rows = {}
+    for name, ns, count, bad in ROW.findall(output):
+        if int(bad, 16):
+            raise ValueError(f"{name}: a call failed")
+        rows[name] = int(ns, 16) / int(count, 16)
+    if not rows:
+        raise ValueError(f"no results: {output[-800:]}")
+    return rows
+
+
+def run(black, guest):
+    env = {**os.environ, "BLACK_OFFSCREEN": "1", "BLACK_GUEST_DEBUG": "1"}
+    done = subprocess.run([black, guest], env=env, capture_output=True, text=True, timeout=180, cwd=guest.parent)
+    return parse(done.stdout + done.stderr)
+
+
+def summary(rounds):
+    """Median and spread of each case over the rounds of one binary."""
+    return {name: (median(r[name] for r in rounds), max(r[name] for r in rounds) / min(r[name] for r in rounds) - 1)
+            for name in rounds[0]}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("black", nargs="*", default=[str(ROOT / "target/mac/release/black")])
+    args = parser.parse_args()
+    out = ROOT / "target/bench-calls"
+    build(out)
+    blacks = [str(Path(b).resolve()) for b in args.black]
+    for peer in ("idle", "busy"):
+        rounds = [[] for _ in blacks]
+        for i in range(args.rounds):
+            order = list(zip(rounds, blacks))
+            for rows, black in order if i % 2 == 0 else reversed(order):
+                rows.append(run(black, out / f"{peer}.exe"))
+        results = [summary(r) for r in rounds]
+        for name in results[0]:
+            print(f"{peer} {name:12}" + "".join(f"{r[name][0]:10.1f} ns ±{r[name][1]:4.0%}" for r in results))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, subprocess.SubprocessError, FileNotFoundError) as exc:
+        sys.exit(f"bench-calls: {exc}")

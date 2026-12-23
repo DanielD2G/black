@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Compare warm Black and ARM64 user CPU time per iteration.
+
+Run tools/bench-core [--json] [SERIAL]. Requires Clang and MinGW-w64, plus
+the NDK and adb for Android. The import row compares Win32 with equivalent
+pthread, clock and allocator calls. Ratios are medians of paired ratios.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import runpy
+from statistics import median
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "tools/bench/core.c"
+TARGET = ROOT / "target"
+FLAGS = ["-O3", "-fno-slp-vectorize", "-ffreestanding", "-ffp-contract=off",
+         "-fno-math-errno", "-Wall", "-Wextra", "-Werror"]
+
+
+def output(*cmd, cwd=ROOT):
+    return subprocess.check_output(cmd, cwd=cwd, text=True).strip()
+
+
+def launch(*cmd, cwd=ROOT):
+    start = time.monotonic()
+    with subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, text=True) as proc:
+        header = proc.stdout.readline()
+        ready = time.monotonic()
+        raw = header + proc.stdout.read()
+        if proc.wait():
+            raise subprocess.CalledProcessError(proc.returncode, cmd, output=raw)
+    return raw, ready - start
+
+
+def build(directory, android):
+    def compile_file(*args):
+        subprocess.run(args, cwd=ROOT, check=True, stdout=sys.stderr)
+
+    # Use the same Clang front end for both ISAs on Mac. MinGW provides the
+    # Windows headers, PE linker and kernel32 import library. No startup code.
+    mingw = "x86_64-w64-mingw32-gcc"
+    include = Path(output(mingw, "-print-sysroot")) / "x86_64-w64-mingw32/include"
+    obj = directory / "core.o"
+    compile_file("clang", *FLAGS, "-target", "x86_64-w64-windows-gnu", "-msse2",
+                 "-isystem", include, "-c", SOURCE, "-o", obj)
+    compile_file(mingw, "-nostdlib", "-Wl,-e,integers", obj, "-lkernel32", "-lmsvcrt",
+                 "-o", directory / "core.exe")
+    native = directory / "native.so"
+    if android:
+        sdk = Path(os.getenv("ANDROID_HOME", Path.home() / "Library/Android/sdk"))
+        ndk = Path(os.environ.setdefault("ANDROID_NDK_HOME", str(sdk / "ndk/27.3.13750724")))
+        host = {"Darwin": "darwin-x86_64", "Linux": "linux-x86_64"}[platform.system()]
+        cc = ndk / "toolchains/llvm/prebuilt" / host / "bin/aarch64-linux-android28-clang"
+        compile_file(cc, *FLAGS, "-fPIC", "-shared", "-nostdlib", SOURCE, "-lc", "-lm",
+                     "-Wl,-z,defs", "-Wl,-z,max-page-size=16384", "-o", native)
+        compile_file("tools/android-build", "--example", "bench_core")
+        target = TARGET / "aarch64-linux-android"
+    else:
+        cc = "clang"
+        compile_file(cc, *FLAGS, "-arch", "arm64", "-dynamiclib", "-nostdlib",
+                     SOURCE, "-lSystem", "-o", native)
+        compile_file("cargo", "build", "--locked", "--release", "--example", "bench_core")
+        target = TARGET
+    versions = {key: output(tool, "--version").splitlines()[0] for key, tool in
+                [("pe", "clang"), ("mingw", mingw), ("native", cc), ("rust", "rustc")]}
+    return target / "release/examples/bench_core", versions
+
+
+def android_tier():
+    mode = os.environ.get("BLACK_TIER2")
+    if mode is not None and not re.fullmatch(r"eager|[0-9]+", mode):
+        raise ValueError("invalid BLACK_TIER2")
+    tso = os.environ.get("BLACK_TSO")
+    if tso not in (None, "0", "1", "full"):
+        raise ValueError("invalid BLACK_TSO")
+    return ((f"BLACK_TIER2={mode} " if mode is not None else "")
+            + (f"BLACK_TSO={tso} " if tso is not None else ""))
+
+
+def on_device(serial, directory, runner):
+    tier = android_tier()
+    tablet_lock = runpy.run_path(str(ROOT / "tools/legion-cycle"))["tablet_lock"]
+    with tablet_lock(serial) as check:
+        def adb(*args):
+            check()
+            return output("adb", "-s", serial, *args)
+
+        model = adb("shell", "getprop ro.product.model")
+        remote = adb("shell", "umask 077 && mktemp -d /data/local/tmp/black.XXXXXXXX")
+        if not re.fullmatch(r"/data/local/tmp/black\.[a-zA-Z0-9]{8}", remote):
+            raise RuntimeError("invalid temporary device path")
+        try:
+            adb("push", runner, directory / "core.exe", directory / "native.so", remote + "/")
+            check()
+            return model, launch("adb", "-s", serial, "shell",
+                                 f"cd {remote} && chmod 700 bench_core && {tier}./bench_core")
+        finally:
+            adb("shell", f"rm -rf {remote}")
+
+
+CALLS = {"imports": 7, "heap": 2, "critical": 2, "math_calls": 6,
+         **{f"{op}_{size}": 1 for op in ("copy", "fill") for size in (16, 256, 4096)}}
+
+
+def parse(raw):
+    lines = iter(raw.splitlines())
+    ready, init, cases, pairs = next(lines).split()
+    if ready != "ready" or int(cases) < 1 or int(pairs) < 1:
+        raise ValueError("invalid sampler header")
+    rows = {}
+    for _ in range(int(cases)):
+        tag, name, count, digest, setup, cold = next(lines).split()
+        if tag != "warm" or name in rows or int(count) < 1:
+            raise ValueError("invalid workload")
+        samples = []
+        for _ in range(int(pairs)):
+            tag, case, *data = next(lines).split()
+            b, bn, n, nn = map(int, data)
+            if tag != "pair" or case != name or min(b, bn, n, nn) < 1:
+                raise ValueError(f"invalid pair for {name}")
+            samples.append(dict(black_user_us=b, black_runs=bn, native_user_us=n, native_runs=nn))
+
+        def times(side):
+            return [s[side + "_user_us"] * 1000 / (s[side + "_runs"] * int(count)) for s in samples]
+
+        black, native = times("black"), times("native")
+        rows[name] = dict(iterations=int(count), hash=digest, vm_setup_us=int(setup),
+                          black_cold_wall_us=int(cold), black_ns=median(black),
+                          native_ns=median(native), ratio=median(b / n for b, n in zip(black, native)),
+                          samples=samples)
+        if name in CALLS:
+            rows[name].update(calls_per_iteration=CALLS[name],
+                              black_ns_per_call=median(black) / CALLS[name],
+                              native_ns_per_call=median(native) / CALLS[name])
+    tag, run = next(lines).split()
+    if tag != "done" or list(lines):
+        raise ValueError("invalid sampler footer")
+    return dict(clock="getrusage(RUSAGE_SELF).ru_utime", pairs=int(pairs),
+                first="black", order="alternating", load_us=int(init), run_wall_us=int(run),
+                workloads=rows)
+
+
+def draw_transitions(log):
+    frames = [dict((k, int(v)) for k, v in re.findall(r"(\w+)=(\d+)", line.split(" edges=")[0]))
+              for line in log.splitlines() if line.startswith("tier-frame ")]
+    required = {"n1", "n2", "to1", "to2", "loads", "spills"}
+    if ([row.get("frame") for row in frames] != list(range(14))
+            or any(not required.issubset(row) for row in frames)):
+        raise ValueError("incomplete draw12 transition counters")
+    return frames
+
+
+def draw12(directory, black, section_alignment, stats=False, dxil=False):
+    # Use the same shaders as the textured readback test. Verify the last draw
+    # and the clear outside the scissor in a separate run without timing it.
+    if black is None:
+        subprocess.run(["tools/mac-build"], cwd=ROOT, check=True, stdout=sys.stderr)
+        black = TARGET / "mac/release/black"
+    # With 4 KiB alignment the code and data share a host page on this Mac.
+    # Both layouts must sustain linked calls after initializing writable data.
+    binary = directory / "draw12.exe"
+    subprocess.run([sys.executable, "-I", "probes/shaders.py", "--d3d12", directory / "shaders12.h"],
+                   cwd=ROOT, check=True, stdout=sys.stderr)
+    if dxil:
+        with (directory / "shaders12.h").open("a") as header:
+            for stage, entry, symbol in (("vs", "vertex", "blit_vs"), ("ps", "pixel", "sample12_ps")):
+                blob = directory / f"{entry}.dxil"
+                subprocess.run([os.environ.get("DXC", "dxc"), "tools/bench/draw12.hlsl", "-Fo", blob,
+                                "-E", entry, "-T", stage + "_6_6", "-O3", "-Qstrip_debug", "-Qstrip_reflect"],
+                               cwd=ROOT, check=True)
+                data = ",".join(map(str, blob.read_bytes()))
+                print(f"static const unsigned char {symbol}_dxil[] = {{{data}}};", file=header)
+                print(f"#define {symbol} {symbol}_dxil", file=header)
+    subprocess.run(["x86_64-w64-mingw32-gcc", "-O2", "-fno-tree-vectorize", "-nostdlib",
+                    "-o", binary, "-I", directory, "-DBLACK_BENCH_DRAW", "-DBLACK_FRAMES=14",
+                    f"-Wl,--section-alignment,{section_alignment}",
+                    "-Wall", "-Wextra", "-Werror", "-Wl,--entry,entry,--no-insert-timestamp",
+                    "probes/textured12.c", "-ld3d12", "-ldxgi", "-luser32", "-lxinput1_4", "-lkernel32"],
+                   cwd=ROOT, check=True)
+
+    def run(**extra):
+        env = dict(os.environ, BLACK_OFFSCREEN="1", BLACK_GUEST_DEBUG="1", **extra)
+        log = subprocess.check_output([black, binary], cwd=ROOT, env=env, stderr=subprocess.STDOUT,
+                                      timeout=180, text=True)
+        if "returned 0xd130000e" not in log.splitlines():
+            raise ValueError(log[-900:])
+        return log
+
+    log = run(BLACK_FRAME_DIR=str(directory), **({"BLACK_TIER2_TRANSITIONS": "1"} if stats else {}))
+    for frame, red in [(1, 64), (2, 0), (4, 0), (8, 16)]:
+        expected = (bytes([red, 0, 0]) * 10 + bytes([255, 0, 255]) * 310) * 6
+        expected += bytes([255, 0, 255]) * (320 * 174)
+        if (f"capture frame={frame} draws=10000 clears=1 " not in log or
+                (directory / f"frame-{frame}.rgb").read_bytes() != expected):
+            raise ValueError(f"draw12 frame {frame} failed readback")
+    rows = [list(map(int, row.split())) for row in re.findall(r'guest debug "draw12 ([0-9 ]+)"', run())]
+    if len(rows) != 14 or any(len(row) != 7 or min(row) <= 0 for row in rows):
+        raise ValueError("incomplete draw12 timings")
+    draw, table, barrier, recording, cpu, wall, hz = zip(*rows[5:])
+    return dict(draws=10000, frames=len(cpu), warmup=5, verified_frames=4,
+                **({"transitions": draw_transitions(log)} if stats else {}),
+                DrawIndexedInstanced_ns=median(draw)/10000,
+                SetGraphicsRootDescriptorTable_ns=median(table)/10000,
+                ResourceBarrier_ns=median(barrier)/10000,
+                recording_cpu_ms=median(recording)/1e6, frame_cpu_ms=median(cpu)/1e6,
+                fps=1/median(t/f for t, f in zip(wall, hz)))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("serial", nargs="?", metavar="SERIAL", help="Android device (default Mac)")
+    parser.add_argument("--json", action="store_true")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--locks", action="store_true", help="eight workers sharing locks and a private heap")
+    group.add_argument("--contention", action="store_true", help="four concurrent workloads on Mac")
+    group.add_argument("--frame11", action="store_true",
+                       help="gate world contention in an 11-thread D3D12 frame on Mac "
+                            "(BLACK_FRAME_MIX=1 selects the tablet mix, BLACK_TIER2=0 for N1, "
+                            "shared blocks require zero global JIT locks unless BLACK_SHARED_BLOCKS=0)")
+    group.add_argument("--draw12", action="store_true", help="time 10,000 indexed draws per offscreen frame on Mac")
+    parser.add_argument("--dxil", action="store_true", help="compile the --draw12 shaders with DXC for SM 6.6")
+    parser.add_argument("--mixed-pages", action="store_true", help="use a 4 KiB PE section alignment for --draw12")
+    group.add_argument("--gpu", nargs="?", const="all", choices=("all", "2d", "3d", "msaa"),
+                       help="verify and time Mac D3D frames (default 2d and 3d)")
+    parser.add_argument("--upscale", choices=("native", "bilinear", "fsr1", "fsr1-fused"),
+                        help="3d output (default bilinear)")
+    parser.add_argument("--black", type=Path, help="Mac Vulkan binary for GPU or contention tests")
+    parser.add_argument("--pairs", type=int, help="contention pairs or GPU samples (default 3)")
+    parser.add_argument("--stats", action="store_true", help="print mixed lock stats or require GPU counters")
+    args = parser.parse_args()
+    if args.upscale and args.gpu not in ("3d", "all"):
+        parser.error("--upscale requires a 3d GPU workload")
+    if args.dxil and not args.draw12:
+        parser.error("--dxil requires --draw12")
+    if args.mixed_pages and not args.draw12:
+        parser.error("--mixed-pages requires --draw12")
+    if args.frame11:
+        if args.serial or args.pairs is not None:
+            parser.error("--frame11 [--black FILE] runs on Mac with a fixed measurement window")
+        args.black = args.black or TARGET / "mac/release/black"
+    elif args.draw12:
+        if args.serial or args.pairs is not None:
+            parser.error("--draw12 [--black FILE] runs on Mac")
+    elif args.contention or args.locks or args.gpu:
+        if args.serial or (args.pairs is not None and args.pairs < 1):
+            parser.error("this benchmark requires Mac and a positive pair count")
+        args.black = args.black or TARGET / "mac/release/black"
+        args.pairs = args.pairs or 3
+    elif args.black or args.pairs is not None or args.stats:
+        parser.error("--black, --pairs and --stats require --contention, --locks or --gpu")
+    if args.serial is not None and not re.fullmatch(r"[-a-zA-Z0-9_.:\[\]%]+", args.serial):
+        parser.error("invalid serial")
+    if not args.serial and (platform.system(), platform.machine()) != ("Darwin", "arm64"):
+        parser.error("run on an ARM64 Mac or specify an Android serial")
+
+    keep = {"BLACK_TIER2", "BLACK_TIER2_STATS", "BLACK_TSO", "BLACK_N2_PARALLEL"}
+    if args.frame11 or args.draw12:
+        keep.add("BLACK_DIRECT_PRESENT12")
+    if args.frame11:
+        keep.update(("BLACK_FAST_CV", "BLACK_FAST_ALIGNED", "BLACK_AUDIO_DIRECT",
+                     "BLACK_FAST_MATH", "BLACK_FAST_SITES", "BLACK_FAST_SITE_PAIRS", "BLACK_WORLD_FIFO",
+                     "BLACK_FRAME_MIX", "BLACK_FRAME_COUNT", "BLACK_SHARED_BLOCKS", "BLACK_FAST_REGISTRY",
+                     "BLACK_FAST_CURSOR", "BLACK_FAST_LARGE_BLOCKS", "BLACK_FAST_COPY_DESCRIPTORS", "BLACK_FAST_CLEAR_DEPTH",
+                     "BLACK_FAST_SETJMP", "BLACK_FAST_STRSTR", "BLACK_TIGHT_UPLOADS", "BLACK_DEFER_GPU"))
+    for key in list(os.environ):
+        if key.startswith("BLACK_") and key not in keep:
+            del os.environ[key]
+    os.environ.update(CARGO_BUILD_JOBS="4", CARGO_TARGET_DIR=str(TARGET))
+    TARGET.mkdir(exist_ok=True)
+    if args.frame11:
+        return runpy.run_path(str(SOURCE.with_name("frame11.py")))["measure"](args)
+    if args.gpu:
+        return runpy.run_path(str(SOURCE.with_name("gpu.py")))["measure"](args)
+    if args.locks:
+        return runpy.run_path(str(SOURCE.with_name("locks.py")))["measure"](args)
+    if args.contention:
+        return runpy.run_path(str(SOURCE.with_name("contention.py")))["measure"](args, FLAGS)
+    with tempfile.TemporaryDirectory(dir=TARGET) as tmp:
+        directory = Path(tmp)
+        revision = output("git", "rev-parse", "HEAD")
+        start = time.monotonic()
+        if args.draw12:
+            alignment = 4096 if args.mixed_pages else 16384
+            report = draw12(directory, args.black.resolve() if args.black else None, alignment, args.stats, dxil=args.dxil)
+            if args.dxil:
+                report["shader_model"] = "6.6"
+            report["pe_section_alignment"] = alignment
+            report["revision"] = revision if not args.black else None
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                print(f"10,000 indexed draws, alternating descriptor tables, 8x8 scissor, offscreen, PE alignment {alignment}")
+                for row in report.get("transitions", []):
+                    print(" ".join(f"{k}={v}" for k, v in row.items()))
+                for key, value in report.items():
+                    if key.endswith("_ns"):
+                        print(f"{key[:-3]} {value:.2f} ns/call")
+                print(f"recording {report['recording_cpu_ms']:.3f} ms CPU   "
+                      f"frame {report['frame_cpu_ms']:.3f} ms CPU   {report['fps']:.2f} FPS")
+            return
+        runner, versions = build(directory, bool(args.serial))
+        built = time.monotonic()
+        if args.serial:
+            model, (raw, launch_s) = on_device(args.serial, directory, runner)
+        else:
+            model = output("sysctl", "-n", "machdep.cpu.brand_string")
+            raw, launch_s = launch(runner, cwd=directory)
+        elapsed = time.monotonic() - built
+    report = parse(raw)
+    report.update(tso=os.environ.get("BLACK_TSO", "auto"), revision=revision, tier2=os.environ.get("BLACK_TIER2", "default"), platform="android" if args.serial else "macos", model=model,
+                  compilers=versions, source_sha256=hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
+                  build_s=built - start, launch_to_ready_s=launch_s, total_s=built - start + elapsed)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"{model}   {revision[:7]}   {report['pairs']} pairs   user CPU ns/iteration")
+        print(f"{'workload':18} {'Black':>11} {'native':>11} {'Black/native':>13} {'hash':>18}")
+        for name, row in report["workloads"].items():
+            print(f"{name:18} {row['black_ns']:11.3f} {row['native_ns']:11.3f} "
+                  f"{row['ratio']:12.2f}x {row['hash']:>18}")
+        print(f"build {built-start:.2f}s   launch {launch_s*1000:.2f}ms   "
+              f"run incl. warmup {report['run_wall_us']/1e6:.2f}s")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, StopIteration, subprocess.CalledProcessError) as err:
+        sys.exit(f"bench-core: {err or 'incomplete sampler output'}")

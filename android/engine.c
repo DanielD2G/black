@@ -6,6 +6,48 @@
 #include <stdio.h>
 #include <unistd.h>
 
+void black_crash_fd(int fd);
+void black_apk_cache(const char *directory, const char *apk);
+int black_apk_progress(void);
+
+JNIEXPORT void JNICALL Java_com_danielg_droiddeck_black_PatternService_configureCache(
+    JNIEnv *env, jclass cls, jstring directory, jstring apk) {
+    (void)cls;
+    const char *root = (*env)->GetStringUTFChars(env, directory, NULL);
+    if (!root) return;
+    const char *package = (*env)->GetStringUTFChars(env, apk, NULL);
+    if (package) {
+        black_apk_cache(root, package);
+        (*env)->ReleaseStringUTFChars(env, apk, package);
+    }
+    (*env)->ReleaseStringUTFChars(env, directory, root);
+}
+
+JNIEXPORT jint JNICALL Java_com_danielg_droiddeck_black_PatternService_cacheProgress(
+    JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+    return black_apk_progress();
+}
+int black_native_probe(char *out, size_t capacity, int fatal);
+
+JNIEXPORT void JNICALL Java_com_danielg_droiddeck_black_PatternService_crashLog(
+    JNIEnv *env, jclass cls, jint fd) {
+    (void)env;
+    (void)cls;
+    black_crash_fd(fd);
+}
+
+JNIEXPORT jstring JNICALL Java_com_danielg_droiddeck_black_PatternService_nativeCheck(
+    JNIEnv *env, jclass cls, jboolean fatal) {
+    (void)cls;
+    char result[512] = {0};
+    int rc = black_native_probe(result, sizeof(result), fatal);
+    __android_log_print(rc ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO, "BlackJIT",
+                        "native_check=%d %s", rc, result);
+    return (*env)->NewStringUTF(env, result);
+}
+
 typedef struct Gpu Gpu;
 void black_gpu_buffered(int enabled);
 int black_gpu_export(Gpu *gpu, AHardwareBuffer **buffer, int *fence);
@@ -43,10 +85,10 @@ static int present(void *gpu) {
 }
 
 JNIEXPORT jstring JNICALL Java_com_danielg_droiddeck_black_PatternService_runProbe(
-    JNIEnv *env, jclass cls, jobject assets, jboolean interactive, jboolean queued) {
+    JNIEnv *env, jclass cls, jobject assets, jboolean interactive, jboolean queued, jboolean cpu) {
     (void)cls;
     AAssetManager *manager = AAssetManager_fromJava(env, assets);
-    const char *name = interactive ? "triangle.exe" : "clear12.exe";
+    const char *name = cpu ? "thread-code.exe" : interactive ? "triangle.exe" : "clear12.exe";
     AAsset *exe = AAssetManager_open(manager, name, AASSET_MODE_BUFFER);
     char message[512] = "Error al leer el programa x64";
     int rc = -1;
@@ -54,7 +96,8 @@ JNIEXPORT jstring JNICALL Java_com_danielg_droiddeck_black_PatternService_runPro
         const void *file = AAsset_getBuffer(exe);
         if (file) {
             black_gpu_buffered(interactive && queued);
-            rc = black_run_apk(file, (size_t)AAsset_getLength64(exe), present, message, sizeof(message));
+            rc = black_run_apk(file, (size_t)AAsset_getLength64(exe), cpu ? NULL : present,
+                               message, sizeof(message));
             black_gpu_buffered(0);
         }
         AAsset_close(exe);

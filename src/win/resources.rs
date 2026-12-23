@@ -213,3 +213,49 @@ impl System {
         Ok(0)
     }
 }
+
+pub(super) fn dialog(img: &Image, base: u64, name: u64) -> bool {
+    let base = if base == 0 { img.base } else { base };
+    Key::read(img, name, true).is_ok_and(|key| locate(img, base, &Key::Id(5), &key, 0).is_ok())
+}
+
+pub(super) fn load_string(img: &mut Image, cpu: &Cpu) -> Result<u64> {
+    let (module, id, out, cap) = (cpu.gpr[1], cpu.gpr[2] as u16, cpu.gpr[8], cpu.gpr[9] as i32);
+    let base = if module == 0 { img.base } else { module };
+    let find = || -> Lookup<(u64, usize)> {
+        let (_, data) = locate(img, base, &Key::Id(6), &Key::Id(1 + (id >> 4)), 0)?;
+        let i = img.offset(data.address, data.size).map_err(|_| BAD_DATA)?;
+        let buf = &img.mem[i..i + data.size];
+        let mut p = 0;
+        for _ in 0..id % 16 {
+            p += 2 + 2 * word(buf, p)?
+        }
+        let n = word(buf, p)?;
+        if p + 2 + n * 2 > buf.len() {
+            return Err(BAD_DATA);
+        }
+        Ok((data.address + p as u64 + 2, n))
+    };
+    if out == 0 || cap < 0 {
+        return Ok(0);
+    }
+    let (src, n) = match find() {
+        Ok(v) => v,
+        Err(code) => {
+            set_error(img, code)?;
+            return Ok(0);
+        }
+    };
+    if cap == 0 {
+        img.put64(out, src)?;
+        return Ok(n as u64);
+    }
+    let n = n.min(cap as usize - 1);
+    let dst = img.writable(out, (n + 1) * 2)?;
+    if n != 0 {
+        let i = img.offset(src, n * 2)?;
+        img.mem.copy_within(i..i + n * 2, dst)
+    }
+    img.mem[dst + n * 2..dst + n * 2 + 2].fill(0);
+    Ok(n as u64)
+}

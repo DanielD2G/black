@@ -1,6 +1,10 @@
 use super::*;
 
+mod crt;
+pub(crate) use crt::Op;
+pub(crate) mod native;
 mod process;
+mod walk;
 
 const ZERO: u32 = 8;
 const IN_PLACE: u32 = 16;
@@ -9,6 +13,7 @@ const CHUNK: u64 = 65536;
 
 #[derive(Default)]
 pub(super) struct Heap {
+    native: native::Native,
     can_cache: bool,
     cache: Option<Bins>,
     maximum: u64,
@@ -31,6 +36,7 @@ fn failure(img: &mut Image, error: u32, result: u64) -> Result<u64> {
     Ok(result)
 }
 
+#[inline(always)]
 fn capacity(size: u64) -> u64 {
     size.max(1).next_multiple_of(16)
 }
@@ -170,6 +176,7 @@ impl System {
         heap.regions.insert(base);
         heap.insert(base + 16, committed - 16);
         self.private_heaps.insert(base, heap);
+        self.fast_heap.epoch += 1;
         Ok(base)
     }
 
@@ -228,6 +235,10 @@ impl System {
         let mut ptr = heap.best_fit(len);
         if ptr.is_none() && heap.cache.as_ref().is_some_and(|cache| cache.bytes > 0) {
             heap.drain_cache();
+            ptr = heap.best_fit(len);
+        }
+        if ptr.is_none() {
+            heap.drain_private();
             ptr = heap.best_fit(len);
         }
         if ptr.is_none() && self.grow_heap(img, handle, len)? {
@@ -314,6 +325,9 @@ impl System {
     pub(super) fn private_heap(&mut self, op: &str, cpu: &Cpu, img: &mut Image) -> Result<u64> {
         let [handle, b, ptr, size] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         let flags = b as u32;
+        if op == "HeapWalk" {
+            return self.heap_walk(img, handle, b);
+        }
         if op == "HeapCreate" {
             return self.create_heap(img, handle as u32, b, ptr);
         }
@@ -344,8 +358,21 @@ impl System {
                 _ => failure(img, 6, 0),
             };
         };
+        if op == "HeapFree" && heap.native.put_local(img.tid, ptr) {
+            return Ok(1);
+        }
+        if op == "HeapAlloc"
+            && heap.valid(ptr)
+            && let Some(addr) = heap.native.take_local(img, ptr)
+        {
+            return Ok(addr);
+        }
+        if matches!(op, "HeapReAlloc" | "HeapFree") {
+            heap.adopt_private(ptr);
+        }
         match op {
             "HeapDestroy" => {
+                self.fast_heap.epoch += 1;
                 let heap = self.private_heaps.remove(&handle).unwrap();
                 for base in heap.regions.into_iter().chain(heap.large.into_keys()) {
                     if self.virtual_free(img, base, 0, 0x8000)? == 0 {
@@ -354,9 +381,9 @@ impl System {
                 }
                 Ok(1)
             }
-            "HeapValidate" => Ok(u64::from(ptr == 0 || heap.live.contains_key(&ptr))),
-            "HeapSize" => match heap.live.get(&ptr) {
-                Some(&size) => Ok(size),
+            "HeapValidate" => Ok(u64::from(ptr == 0 || heap.private_size(ptr).is_some())),
+            "HeapSize" => match heap.private_size(ptr) {
+                Some(size) => Ok(size),
                 None => failure(img, 87, u64::MAX),
             },
             "HeapFree" => self.private_free(img, handle, ptr),
@@ -369,7 +396,7 @@ impl System {
                     let p = img.writable(dst, ptr as usize)?;
                     img.mem[p..p + ptr as usize].fill(0);
                 }
-                Ok(dst)
+                Ok(self.publish_private(handle, dst, img.tid))
             }
             "HeapReAlloc" => {
                 let Some(&old) = heap.live.get(&ptr) else {
@@ -377,6 +404,9 @@ impl System {
                 };
                 if !heap.valid(size) {
                     return failure(img, 8, 0);
+                }
+                if flags & IN_PLACE != 0 && capacity(size) > capacity(old) {
+                    heap.drain_private();
                 }
                 let end = ptr + capacity(old);
                 let available_end = end + heap.free.get(&end).copied().unwrap_or_default();
@@ -415,7 +445,7 @@ impl System {
                     let p = img.writable(dst + old, n)?;
                     img.mem[p..p + n].fill(0);
                 }
-                Ok(dst)
+                Ok(self.publish_private(handle, dst, img.tid))
             }
             _ => Err(format!("unknown heap operation {op}")),
         }

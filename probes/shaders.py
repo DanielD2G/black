@@ -561,11 +561,11 @@ def depth_samples(samples):
     return program(0, [("SV_Position", 1, 15, 3)], [("SV_Target", 0)], code)
 
 
-def cube_shadow(directions, gather=False):
+def cube_shadow(directions, gather=False, shape=6):
     return program(
         0, [], [("SV_Target", 0)],
         instruction(90 | (1 << 11), 0x106000, 0)
-        + instruction(88 | (6 << 11), 0x107000, 0, 0x5555)
+        + instruction(88 | (shape << 11), 0x107000, 0, 0x5555)
         + instruction(101, *dst(OUTPUT, 0))
         + b"".join(instruction(126 if gather else 71, *dst(OUTPUT, 0, 1 << i),
                                *literal(*direction, 0), 0x107006, 0,
@@ -602,6 +602,7 @@ programs = {
     ),
     "cube_shadow_xy": cube_shadow([(1,0,0), (-1,0,0), (0,1,0), (0,-1,0)]),
     "cube_shadow_zx": cube_shadow([(0,0,1), (0,0,-1), (1,0,0), (-1,0,0)]),
+    "shadow_ps": cube_shadow([(.5, .5, 0)] * 4, shape=3),
     "tile_cs": compute(False),
     "filter_cs": program(
         5, [], [],
@@ -620,6 +621,51 @@ programs = {
         model=0x50,
     ),
     "volume_cs": compute(True),
+    # Moves 24-byte vertices: position * bone.zw + bone.xy, and the UV unchanged.
+    "skin_cs": program(
+        5, [], [],
+        instruction(89, 0x208E46, 0, 1)
+        + instruction(161, 0x107000, 0)
+        + instruction(162, 0x107000, 1, 16)
+        + instruction(157, 0x11E000, 0)
+        + instruction(95, 0x20012)
+        + instruction(104, 4)
+        + instruction(155, 64, 1, 1)
+        + instruction(80, *dst(TEMP, 0, 1), 0x2000A, 0x20800A, 0, 0)
+        + instruction(31 | (128 << 11), 0x10000A, 0)
+        + instruction(RET)
+        + instruction(21)
+        + instruction(38, 0xD000, *dst(TEMP, 0, 1), 0x2000A, 0x4001, 24)
+        + instruction(0x800000A5, 0x800002C2, 0x199983, *dst(TEMP, 1), 0x10000A, 0, *src(7, 0))
+        + instruction(30, *dst(TEMP, 0, 2), 0x10000A, 0, 0x4001, 16)
+        + instruction(165, *dst(TEMP, 2, 3), 0x10001A, 0, *src(7, 0))
+        + instruction(1, *dst(TEMP, 0, 4), 0x2000A, 0x4001, 3)
+        + instruction(0x800000A7, 0x80008302, 0x199983, *dst(TEMP, 3, 3), 0x10002A, 0, 0x4001, 0, *src(7, 1))
+        + instruction(MOV, *dst(TEMP, 0, 8), 0x4001, 8)
+        + instruction(167, *dst(TEMP, 3, 12), 0x10002A, 0, 0x10003A, 0, *src(7, 1, 0x44))
+        + instruction(50, *dst(TEMP, 1, 3), *src(TEMP, 1), *src(TEMP, 3, 0x0E), *src(TEMP, 3))
+        + instruction(166, *dst(30, 0), 0x10000A, 0, *src(TEMP, 1))
+        + instruction(166, *dst(30, 0, 3), 0x10001A, 0, *src(TEMP, 2))
+        + instruction(RET),
+        model=0x50,
+    ),
+    # Writes the bone cb0[1] to every element and mirrors X of the vertices in place.
+    "bone_cs": program(
+        5, [], [],
+        instruction(89, 0x208E46, 0, 2)
+        + instruction(157, 0x11E000, 0)
+        + instruction(158, 0x11E000, 1, 16)
+        + instruction(95, 0x20012)
+        + instruction(104, 2)
+        + instruction(155, 4, 1, 1)
+        + instruction(168, *dst(30, 1), 0x2000A, 0x4001, 0, 0x208E46, 0, 1)
+        + instruction(38, 0xD000, *dst(TEMP, 0, 1), 0x2000A, 0x4001, 24)
+        + instruction(165, *dst(TEMP, 1, 1), 0x10000A, 0, *src(30, 0))
+        + instruction(MUL, *dst(TEMP, 1, 1), 0x10000A, 1, 0x4001, 0xBF800000)
+        + instruction(166, *dst(30, 0, 1), 0x10000A, 0, 0x10000A, 1)
+        + instruction(RET),
+        model=0x50,
+    ),
     "structured_vs": program(
         1, [("SV_VertexID", 6, 1)], [("SV_Position", 1), color],
         instruction(106 | (1 << 11))
@@ -1129,6 +1175,250 @@ if len(sys.argv) > 2:
     )
     programs["array_gradient"] = sample_mode(True, 8)
     programs["cube_lod"] = textured(True, True)
+
+
+def deferred_shaders():
+    # Each G-buffer channel contributes to the final image. COLOR.xyz points
+    # towards a shadow cube face, COLOR.w is the material's green intensity.
+    gbuffer = program(
+        0, [color], [("SV_Target", 0)] * 4,
+        instruction(90 | (1 << 11), 0x106000, 0)
+        + instruction(88 | (6 << 11), 0x107000, 0, 0x5555)
+        + instruction(98 | (2 << 11), *dst(INPUT, 0))
+        + b"".join(instruction(101, *dst(OUTPUT, i)) for i in range(4))
+        + instruction(104, 1)
+        + instruction(71, *dst(TEMP, 0), *src(INPUT, 0), *src(7, 0, 0), 0x106000, 0, 0x4001, 0x3f000000)
+        + instruction(MUL, *dst(OUTPUT, 0), *src(TEMP, 0, 0), *literal(160/255, 0, 0, 0))
+        + instruction(MUL, *dst(OUTPUT, 1), *src(INPUT, 0, 0xff), *literal(0, 1, 0, 0))
+        + instruction(MOV, *dst(OUTPUT, 2), *literal(0, 0, 64/255, 0))
+        + instruction(MOV, *dst(OUTPUT, 3), *literal(0, 0, 32/255, 1))
+        + instruction(RET),
+    )
+    # Combine at full resolution, then box-filter each preceding mip. Swap
+    # red and blue on downsampling so a stale or skipped mip changes pixels.
+    def post(level):
+        w, h = 1920 >> level, 1080 >> level
+        count = 1 if level else 4
+        code = (
+            instruction(90, 0x106000, 0)
+            + b"".join(instruction(88 | (3 << 11), 0x107000, i, 0x5555) for i in range(count))
+            + instruction(156 | (3 << 11), 0x11e000, 0, 0x5555)
+            + instruction(95, 0x20072)
+            + instruction(104, 3)
+            + instruction(155, 16, 5, 1)
+            + instruction(86, *dst(TEMP, 0, 3), 0x20046)
+            + instruction(50, *dst(TEMP, 0, 3), *src(TEMP, 0), *literal(1/w, 1/h, 0, 0),
+                          *literal(.5/w, .5/h, 0, 0))
+        )
+        for i in range(count):
+            code += instruction(72, *dst(TEMP, 2 if i else 1), *src(TEMP, 0), *src(7, i),
+                                0x106000, 0, 0x4001, 0)
+            if i:
+                code += instruction(ADD, *dst(TEMP, 1), *src(TEMP, 1), *src(TEMP, 2))
+        code += instruction(164, *dst(30, 0), 0x20a46, *src(TEMP, 1, 0xc6 if level else 0xe4))
+        return program(5, [], [], code + instruction(RET), model=0x50)
+
+    composite = program(
+        0, [color], [("SV_Target", 0)],
+        instruction(90, 0x106000, 0)
+        + instruction(88 | (3 << 11), 0x107000, 0, 0x5555)
+        + instruction(98 | (2 << 11), *dst(INPUT, 0))
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(104, 2)
+        + b"".join(instruction(72, *dst(TEMP, i), *src(INPUT, 0), *src(7, 0),
+                               0x106000, 0, 0x4001, 0x40400000 if i else 0) for i in range(2))
+        + instruction(MUL, *dst(TEMP, 0), *src(TEMP, 0), *literal(*([.75]*4)))
+        + instruction(50, *dst(OUTPUT, 0), *src(TEMP, 1), *literal(*([.25]*4)), *src(TEMP, 0))
+        + instruction(RET),
+    )
+    return {"gbuffer_ps": gbuffer, "composite_ps": composite,
+            **{f"post{i}_cs": post(i) for i in range(4)}}
+
+
+def primed_shaders():
+    # cb1: color, (alpha scale, loop scale, depth, cutoff), tint. t3 holds the texture.
+    cutoff = src(TEMP, 4, 0x00)
+
+    def pixel(code, outputs=1, extra=()):
+        return program(
+            0, [texcoord], [("SV_Target", 0)] * outputs + list(extra),
+            instruction(89, *cb1, 3)
+            + instruction(90, 0x106000, 2)
+            + instruction(88 | (3 << 11), 0x107000, 3, 0x5555)
+            + instruction(98 | (2 << 11), *dst(INPUT, 0, 3))
+            + b"".join(instruction(101, *dst(OUTPUT, i)) for i in range(outputs))
+            + (instruction(101, 0xc001) if extra else b"")
+            + instruction(104, 6)
+            + code
+            + instruction(RET),
+            model=0x50,
+        )
+
+    def level0(target, coordinate):
+        return instruction(72, *dst(TEMP, target), *coordinate, *src(7, 3), 0x106000, 2, 0x4001, 0)
+
+    def loop(body, target):
+        return (
+            instruction(MOV, *dst(TEMP, 0, 4), 0x4001, 0)
+            + instruction(MOV, *dst(TEMP, target), 0x4001, 0)
+            + instruction(48)
+            + instruction(33, *dst(TEMP, 0, 8), *src(TEMP, 0, 0xaa), 0x4001, 4)
+            + instruction(3 | (1 << 18), 0x10003a, 0)
+            + body
+            + instruction(30, *dst(TEMP, 0, 4), *src(TEMP, 0, 0xaa), 0x4001, 1)
+            + instruction(22)
+        )
+
+    # Sixteen dependent samples. Each output is long next to any discard.
+    start = instruction(MOV, *dst(TEMP, 0, 3), *src(INPUT, 0))
+    shade = loop(
+        b"".join(
+            level0(2, src(TEMP, 0))
+            + instruction(50, *dst(TEMP, 1), *src(TEMP, 1), *literal(*[.625] * 4), *src(TEMP, 2))
+            + instruction(50, *dst(TEMP, 0, 3), *src(TEMP, 2), *literal(.375, .75, 0, 0), *src(TEMP, 0))
+            for _ in range(4)
+        ), 1)
+    color0 = instruction(50, *dst(OUTPUT, 0), *src(TEMP, 1), *cb1, 2, *cb1, 0)
+    color1 = instruction(50, *dst(OUTPUT, 1), *src(TEMP, 1, 0x1b), *cb1, 2, *cb1, 0)
+
+    def cut(value):
+        return (
+            instruction(50, *dst(TEMP, 4, 1), *value, 0x20800a, 1, 1, *modified(1, (0x20803a, 1, 1)))
+            + instruction(49, *dst(TEMP, 4, 2), *cutoff, 0x4001, 0)
+            + instruction(13 | (128 << 11), 0x10001a, 4)
+        )
+
+    sample = instruction(69, *dst(TEMP, 3), *src(INPUT, 0), *src(7, 3), 0x106000, 2)
+    walk = loop(
+        level0(5, src(TEMP, 0))
+        + instruction(50, *dst(TEMP, 3), *src(TEMP, 3), 0x208556, 1, 1, *src(TEMP, 5))
+        + instruction(ADD, *dst(TEMP, 0, 3), *src(TEMP, 0), *literal(.21875, .40625, 0, 0)), 3)
+    return {
+        "prime_vs": program(
+            1, [position, texcoord], [("SV_Position", 1), texcoord],
+            instruction(89, *cb1, 2)
+            + instruction(95, *dst(INPUT, 0))
+            + instruction(95, *dst(INPUT, 1, 3))
+            + instruction(103, *dst(OUTPUT, 0), 1)
+            + instruction(101, *dst(OUTPUT, 1, 3))
+            + instruction(50, *dst(OUTPUT, 0), *src(INPUT, 0), *cb1, 0, *cb1, 1)
+            + instruction(50, *dst(OUTPUT, 1, 3), *src(INPUT, 1), *literal(1.7, .9, 0, 0),
+                          *src(INPUT, 0))
+            + instruction(RET),
+        ),
+        # Moves its mesh by a texel, the same one for all of its vertices.
+        "prime_sway_vs": program(
+            1, [position, texcoord], [("SV_Position", 1), texcoord],
+            instruction(89, *cb1, 2)
+            + instruction(90, 0x106000, 2)
+            + instruction(88 | (3 << 11), 0x107000, 3, 0x5555)
+            + instruction(95, *dst(INPUT, 0))
+            + instruction(95, *dst(INPUT, 1, 3))
+            + instruction(103, *dst(OUTPUT, 0), 1)
+            + instruction(101, *dst(OUTPUT, 1, 3))
+            + instruction(104, 2)
+            + level0(0, literal(.109375, .171875, 0, 0))
+            + instruction(50, *dst(TEMP, 1), *src(INPUT, 0), *cb1, 0, *cb1, 1)
+            + instruction(50, *dst(OUTPUT, 0), *src(TEMP, 0), *literal(1, .5, 0, 0), *src(TEMP, 1))
+            + instruction(50, *dst(OUTPUT, 1, 3), *src(INPUT, 1), *literal(1.7, .9, 0, 0),
+                          *src(INPUT, 0))
+            + instruction(RET),
+        ),
+        "prime_flat_ps": pixel(instruction(MOV, *dst(OUTPUT, 0), *cb1, 0)),
+        "prime_long_ps": pixel(start + shade + color0),
+        "prime_cut_ps": pixel(sample + cut(src(TEMP, 3, 0xff)) + start + shade + color0),
+        "prime_walk_ps": pixel(start + walk + cut(src(TEMP, 3, 0x55)) + start + shade + color0),
+        # The light and the alpha share a register until the end, where the discard is.
+        # Its gradients come before the discard and must stay whole.
+        "prime_late_ps": pixel(
+            sample + instruction(MOV, *dst(TEMP, 5), *src(TEMP, 3)) + start + shade
+            + instruction(50, *dst(TEMP, 3, 7), *src(TEMP, 1), *src(TEMP, 5), *src(TEMP, 5, 0x1b))
+            + instruction(ADD, *dst(TEMP, 0, 3), *src(TEMP, 0), *src(INPUT, 0))
+            + instruction(69, *dst(TEMP, 1), *src(TEMP, 0), *src(7, 3), 0x106000, 2)
+            + instruction(ADD, *dst(TEMP, 1), *src(TEMP, 1), *src(TEMP, 3, 0x24))
+            + cut(src(TEMP, 3, 0xff)) + color0),
+        # Its second discard looks at a value that the first one does not know.
+        "prime_twice_ps": pixel(
+            sample + cut(src(TEMP, 3, 0xff)) + level0(5, src(INPUT, 0)) + start + shade
+            + cut(src(TEMP, 5, 0x55)) + color0),
+        "prime_dot_ps": pixel(
+            sample + instruction(17, *dst(TEMP, 3, 8), *src(TEMP, 3), *literal(.5, .25, .125, .125))
+            + cut(src(TEMP, 3, 0xff)) + start + shade + color0),
+        "prime_depth_ps": pixel(
+            start + shade + color0 + instruction(MOV, 0xc001, 0x20802a, 1, 1), extra=(depth,)),
+        "prime_pair_ps": pixel(start + shade + color0 + color1, outputs=2),
+        "prime_cut_pair_ps": pixel(
+            sample + cut(src(TEMP, 3, 0xff)) + start + shade + color0 + color1, outputs=2),
+        # Discards as prime_cut_ps when the alpha of the color is zero, and by another
+        # channel otherwise. It says so twice: in a selection and in a branch.
+        "prime_choice_ps": pixel(
+            sample + instruction(57, *dst(TEMP, 5, 1), 0x20803a, 1, 0, 0x4001, 0)
+            + instruction(55, *dst(TEMP, 3, 8), 0x10000a, 5, *src(TEMP, 3, 0x55), *src(TEMP, 3, 0xff))
+            + instruction(31 | (1 << 18), 0x10000a, 5)
+            + instruction(MOV, *dst(TEMP, 3, 8), *src(TEMP, 3, 0x55))
+            + instruction(21)
+            + cut(src(TEMP, 3, 0xff)) + start + shade + color0),
+    }
+
+
+def crowd_shaders():
+    # As many bindings as the materials of an engine: cb0 to cb3 in each stage, t0 to t6.
+    # Only cb1 has more than zeros in the vertex shader.
+    def cb(slot, row):
+        return (0x208E46, slot, row)
+
+    buffers = b"".join(instruction(89, 0x208E46, i, 4) for i in range(4))
+    images = b"".join(
+        instruction(90, 0x106000, i) + instruction(88 | (3 << 11), 0x107000, i, 0x5555) for i in range(7))
+
+    def pixel(discard):
+        code = b"".join(
+            instruction(69, *dst(TEMP, 1), *src(INPUT, 0), *src(7, i), 0x106000, i)
+            + instruction(50, *dst(TEMP, 0), *src(TEMP, 0), *literal(*[.625] * 4), *src(TEMP, 1))
+            for i in range(7))
+        if discard:
+            code += instruction(49, *dst(TEMP, 1, 1), *src(TEMP, 1), *literal(*[.25] * 4))
+            code += instruction(13 | (1 << 18), 0x10000a, 1)
+        return program(
+            0, [texcoord], [("SV_Target", 0)],
+            buffers + images
+            + instruction(98 | (2 << 11), *dst(INPUT, 0, 3))
+            + instruction(101, *dst(OUTPUT, 0))
+            + instruction(104, 2)
+            + instruction(MOV, *dst(TEMP, 0), *cb(0, 0))
+            + code
+            + instruction(ADD, *dst(TEMP, 0), *src(TEMP, 0), *cb(2, 1))
+            + instruction(ADD, *dst(TEMP, 0), *src(TEMP, 0), *cb(3, 2))
+            + instruction(50, *dst(OUTPUT, 0), *src(TEMP, 0), *cb(1, 2), *cb(1, 0))
+            + instruction(RET),
+            model=0x50,
+        )
+
+    return {
+        "crowd_vs": program(
+            1, [position, texcoord], [("SV_Position", 1), texcoord],
+            buffers
+            + instruction(95, *dst(INPUT, 0))
+            + instruction(95, *dst(INPUT, 1, 3))
+            + instruction(103, *dst(OUTPUT, 0), 1)
+            + instruction(101, *dst(OUTPUT, 1, 3))
+            + instruction(104, 1)
+            + instruction(50, *dst(TEMP, 0), *src(INPUT, 0), *cb(1, 0), *cb(1, 1))
+            + b"".join(instruction(ADD, *dst(TEMP, 0), *src(TEMP, 0), *cb(i, 3)) for i in (0, 2, 3))
+            + instruction(MOV, *dst(OUTPUT, 0), *src(TEMP, 0))
+            + instruction(MOV, *dst(OUTPUT, 1, 3), *src(INPUT, 1))
+            + instruction(RET),
+        ),
+        "crowd_ps": pixel(False),
+        "crowd_cut_ps": pixel(True),
+    }
+
+
+if not only12:
+    programs.update(deferred_shaders())
+    programs.update(primed_shaders())
+    programs.update(crowd_shaders())
+
 if only12:
     shared = {
         "blit_ps", "blit_vs", "constant12_ps", "instance_ps", "instance_vs", "line_ps",

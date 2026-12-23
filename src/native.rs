@@ -1,4 +1,15 @@
-pub(crate) mod parallel;
+#[cfg(any(test, target_os = "android"))]
+pub(crate) mod affinity;
+mod destinations;
+pub(crate) mod faults;
+mod mapping;
+pub mod perf;
+#[cfg(any(target_os = "android", black_mac_vulkan, test))]
+mod sampling;
+mod watch;
+pub(crate) use destinations::{Destinations, shared_blocks};
+pub(crate) use faults::FaultSite;
+pub(crate) use watch::CodeWatch;
 #[cfg(test)]
 mod publication_tests;
 use crate::pe::Result;
@@ -6,6 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,8 +37,10 @@ impl Selectors {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Default, Debug, PartialEq)]
+// Keep one worker's interrupt poll off its neighbour's hot register line
+// even when the allocator places guest CPU boxes consecutively.
+#[repr(C, align(128))]
+#[derive(Default, Debug)]
 pub struct Cpu {
     pub gpr: [u64; 16],
     pub nzcv: u64,
@@ -37,20 +51,77 @@ pub struct Cpu {
     pub trap: u64,
     pub remaining: u64,
     pub steps: u64,
-    pub readonly_end: u64,
-    pub watch_end: u64,
+    // fault is the start of the operand. A cross-page access can trap later.
+    pub(crate) fault_address: u64,
+    pub(crate) fault_write: bool,
+    pub(crate) avx: bool,
+    pub(crate) pause_switch: bool,
     pub ymm: [[u64; 4]; 16],
     pub dirty: u64,
-    pub(crate) permissions: usize,
+    pub(crate) processor: u64,
     pub mxcsr: u64,
     pub x87_control: u64,
     pub(crate) x87: crate::arm::x87::State,
     pub(crate) user_flags: u64,
     pub(crate) teb: u64,
     pub(crate) fs: u64,
-    pub(crate) processor: u64,
     pub(crate) selectors: Selectors,
+    pub(crate) concurrent: u64,
+    pub(crate) interrupt: AtomicU32,
+    pub(crate) fast: crate::vm::fast::Context,
+    pub(crate) jit: crate::vm::fast::jit::Flight,
+    pub(crate) sampled: Vec<u64>,
 }
+
+// A saved context owns its interrupt word. Copy it atomically, never with a
+// bytewise read of the entire CPU while a stop request could be in flight.
+macro_rules! cpu_snapshot {
+    ($($field:ident),+ $(,)?) => {
+        impl Clone for Cpu {
+            fn clone(&self) -> Self {
+                Self {
+                    $($field: self.$field.clone(),)+
+                    interrupt: AtomicU32::new(self.interrupt.load(Ordering::Relaxed)),
+                }
+            }
+        }
+        impl PartialEq for Cpu {
+            fn eq(&self, other: &Self) -> bool {
+                $(self.$field == other.$field &&)+
+                self.interrupt.load(Ordering::Relaxed) == other.interrupt.load(Ordering::Relaxed)
+            }
+        }
+    };
+}
+cpu_snapshot!(
+    gpr,
+    nzcv,
+    parity,
+    gs,
+    fault,
+    completed,
+    trap,
+    remaining,
+    steps,
+    fault_address,
+    fault_write,
+    ymm,
+    dirty,
+    mxcsr,
+    x87_control,
+    x87,
+    user_flags,
+    teb,
+    fs,
+    processor,
+    avx,
+    pause_switch,
+    selectors,
+    concurrent,
+    fast,
+    jit,
+    sampled,
+);
 
 impl Cpu {
     pub(crate) const DF: u64 = 1 << 10;
@@ -87,10 +158,10 @@ const _: () = assert!(
         && std::mem::offset_of!(Cpu, parity) == 17 * 8
         && std::mem::offset_of!(Cpu, fault) == 19 * 8
         && std::mem::offset_of!(Cpu, completed) == 20 * 8
-        && std::mem::offset_of!(Cpu, watch_end) == 25 * 8
+        && std::mem::offset_of!(Cpu, fault_write) == 25 * 8
         && std::mem::offset_of!(Cpu, ymm) == 13 * 16
         && std::mem::offset_of!(Cpu, dirty) == 90 * 8
-        && std::mem::offset_of!(Cpu, permissions) == 91 * 8
+        && std::mem::offset_of!(Cpu, processor) == 91 * 8
         && std::mem::offset_of!(Cpu, mxcsr) == 92 * 8
         && std::mem::offset_of!(Cpu, x87_control) == 93 * 8
         && std::mem::offset_of!(Cpu, x87) == 94 * 8
@@ -111,36 +182,13 @@ impl Link {
 
 const CONFLICT_LIMIT: usize = 2048;
 const VICTIM_SLOTS: usize = 65536;
-const BUCKETS: usize = 2048;
 const SPARSE_LINKS: usize = 1024;
-
-#[repr(C, align(16))]
-#[derive(Default)]
-struct GuardWindow {
-    data: [u64; 4],
-    next_read: *const GuardWindow,
-    next_write: *const GuardWindow,
-    hint: [u64; 2], // valid starts for the widest cached read, backing offset
-}
-
-fn chunks(w: &crate::pe::Window) -> std::ops::Range<usize> {
-    (w.start >> 16) as usize..(w.start + w.size).div_ceil(65536) as usize
-}
 
 #[repr(C)]
 pub struct Dispatch {
     pub links: [Link; 8192],
-    reads: [*const GuardWindow; BUCKETS],
-    writes: [*const GuardWindow; BUCKETS],
-    repeats: [usize; 5 * 64],
-    restricted: [*const GuardWindow; BUCKETS],
-    repeat_code: Vec<Native>,
-    windows: Vec<GuardWindow>,
-    code_views: Vec<crate::pe::Window>,
-    guarded_pages: Vec<u8>,
-    revisions: Option<[Rc<()>; 2]>,
-    backing_len: usize,
-    main: (u64, usize),
+    base: *mut u8,
+    pub(crate) generation: u64,
     touched: [[u16; SPARSE_LINKS]; 2],
     used: [usize; 2],
     victim_count: usize,
@@ -148,20 +196,39 @@ pub struct Dispatch {
     displaced: usize,
     conflicts: usize,
     victims: Option<Box<[Link]>>,
+    pub(crate) imports: crate::vm::fast::jit::Cache,
+    // Eligibility only. The actual entry must still be a live watched link.
+    bridge: std::collections::HashSet<u64>,
 }
 impl Dispatch {
-    pub(super) fn repeat(
-        &mut self,
-        index: usize,
-        build: impl FnOnce() -> Result<Native>,
-    ) -> Result<()> {
-        if self.repeats[index] == 0 {
-            let code = build()?;
-            let ptr = code.ptr.as_ptr() as usize;
-            self.repeat_code.push(code);
-            self.repeats[index] = ptr;
+    pub(crate) fn allow_bridge(&mut self, ip: u64) {
+        debug_assert_eq!(self.links[Self::index(ip)].target(), Some(ip));
+        self.bridge.insert(ip);
+    }
+
+    pub(crate) fn has_bridge(&self) -> bool {
+        !self.bridge.is_empty()
+    }
+
+    pub(crate) fn clear_bridge(&mut self) {
+        self.bridge.clear();
+    }
+
+    pub(crate) fn bridge_entry(&self, ip: u64) -> Option<usize> {
+        if !self.bridge.contains(&ip) {
+            return None;
         }
-        Ok(())
+        self.watched_entry(ip)
+    }
+
+    pub(crate) fn watched_entry(&self, ip: u64) -> Option<usize> {
+        for slot in [Self::index(ip), Self::secondary(ip)] {
+            let link = self.links[slot];
+            if link.target() == Some(ip) {
+                return Some(link.ptr);
+            }
+        }
+        self.victim_entry(ip)
     }
 
     pub(super) fn index(ip: u64) -> usize {
@@ -175,16 +242,28 @@ impl Dispatch {
     pub(super) fn can_resume(&self, ip: u64, image: &crate::pe::Image) -> bool {
         let offset = ip.wrapping_sub(image.base) as usize;
         // Image::code supplies at most 1024 bytes to the decoder. Keep the whole range on a read-only executable main page.
-        offset < image.main_len.saturating_sub(1023)
+        self.current(image)
+            && offset < image.main_len.saturating_sub(1023)
             && offset & 4095 <= 4096 - 1024
             && image.permissions[offset >> 12] == 0x20
             && self.links[Self::index(ip)].target() == Some(ip)
     }
 
+    #[cfg(test)]
     pub(super) fn resume(&self, ip: u64, cpu: &mut Cpu, image: &mut crate::pe::Image) -> u64 {
+        unsafe { self.prepare(ip, cpu, image).run() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn prepare(
+        &self,
+        ip: u64,
+        cpu: &mut Cpu,
+        image: &mut crate::pe::Image,
+    ) -> Invocation {
         let link = self.links[Self::index(ip)];
         assert_eq!(link.target(), Some(ip));
-        Native::execute(link.ptr, cpu, image, self)
+        Invocation::new(link.ptr, cpu, image, self)
     }
 
     fn victim(ip: u64) -> usize {
@@ -201,6 +280,8 @@ impl Dispatch {
     }
 
     pub(super) fn unlink(&mut self, ip: u64) {
+        self.bridge.remove(&ip);
+        self.imports.unlink(ip);
         let primary = Self::index(ip);
         if self.links[primary].target() == Some(ip) {
             self.links[primary] = Link::default();
@@ -234,6 +315,9 @@ impl Dispatch {
 
     #[inline(always)]
     pub(super) fn publish(&mut self, link: Link) {
+        // A page retirement may have cleared the link in place. A new
+        // publication at the same guest IP needs its own promotion decision.
+        self.bridge.remove(&link.ip);
         let index = Self::index(link.ip);
         let displaced = self.links[index];
         // The second bank contains displaced links only, so primary collisions cannot evict them.
@@ -268,6 +352,8 @@ impl Dispatch {
     }
 
     pub(super) fn clear_links(&mut self) -> bool {
+        self.clear_bridge();
+        self.imports.invalidate();
         // A busy primary bank need not clear an almost empty secondary bank.
         let mut full = false;
         for (bank, n) in std::mem::take(&mut self.used).into_iter().enumerate() {
@@ -305,17 +391,8 @@ impl Dispatch {
     pub fn new() -> Box<Self> {
         Box::new(Self {
             links: [Link::default(); 8192],
-            reads: [std::ptr::null(); BUCKETS],
-            writes: [std::ptr::null(); BUCKETS],
-            repeats: [0; 5 * 64],
-            restricted: [std::ptr::null(); BUCKETS],
-            repeat_code: Vec::new(),
-            windows: Vec::new(),
-            code_views: Vec::new(),
-            guarded_pages: Vec::new(),
-            revisions: None,
-            backing_len: 0,
-            main: (0, 0),
+            base: std::ptr::null_mut(),
+            generation: 0,
             touched: [[0; SPARSE_LINKS]; 2],
             used: [0; 2],
             victim_count: 0,
@@ -323,203 +400,111 @@ impl Dispatch {
             displaced: 0,
             conflicts: 0,
             victims: None,
+            imports: Default::default(),
+            bridge: Default::default(),
         })
-    }
-    fn sync_code_views(&mut self, image: &crate::pe::Image) {
-        let executable = image.windows.iter().filter(|w| {
-            w.protection != 1
-                && (w.protection & 0x60 != 0
-                    || image
-                        .exec
-                        .iter()
-                        .any(|r| r.start < w.start + w.size && w.start < r.end))
-        });
-        let changed = !self.code_views.iter().eq(executable.clone());
-        if self.revisions.as_ref().is_some_and(|[_, code]| {
-            changed
-                || !Rc::ptr_eq(code, image.exec.revision())
-                || self.main != (image.base, image.main_len)
-        }) {
-            self.clear_links();
-        }
-        if changed {
-            self.code_views.clear();
-            self.code_views.extend(executable.copied());
-        }
-
-        // A writable main page may share its bytes with a different executable VA.
-        // Mark only the JIT's store guards, keeping the guest's permissions intact.
-        self.guarded_pages.clear();
-        for w in &self.code_views {
-            if w.offset >= image.main_len {
-                continue;
-            }
-            if self.guarded_pages.is_empty() {
-                self.guarded_pages.extend_from_slice(&image.permissions);
-            }
-            let end = (w.offset + w.size as usize).min(image.main_len);
-            for page in &mut self.guarded_pages[w.offset / 4096..end.div_ceil(4096)] {
-                if *page == 4 {
-                    *page = 0x40;
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn set_permissions(&self, cpu: &mut Cpu, image: &crate::pe::Image) {
-        if self.guarded_pages.is_empty() {
-            cpu.permissions = image.permissions.as_ptr() as usize;
-            cpu.readonly_end = image.readonly_end;
-        } else {
-            cpu.permissions = self.guarded_pages.as_ptr() as usize;
-            cpu.readonly_end = image.base + image.main_len as u64;
-        }
     }
 
     pub fn sync(&mut self, image: &crate::pe::Image) {
-        let mappings = image.windows.revision();
-        let code = image.exec.revision();
-        if let Some([prev, exec]) = &self.revisions
-            && Rc::ptr_eq(prev, mappings)
-            && Rc::ptr_eq(exec, code)
-            && (image.base, image.main_len) == self.main
-            && image.mem.len() >= self.backing_len
-        {
-            return;
-        }
-        self.reads.fill(std::ptr::null());
-        self.writes.fill(std::ptr::null());
-        self.restricted.fill(std::ptr::null());
-        let count = image
-            .windows
-            .iter()
-            .map(|w| {
-                assert!(
-                    w.size >= 4096
-                        && w.start.checked_add(w.size).is_some()
-                        && (w.protection == 1
-                            || w.offset <= image.mem.len()
-                                && w.size as usize <= image.mem.len() - w.offset)
-                );
-                chunks(w).len()
-            })
-            .sum();
-        self.sync_code_views(image);
-        self.revisions = None;
-        let distinct = &image.windows.order().distinct;
-        let main_end = image.base.checked_add(image.main_len as u64);
-        // Allocate every row before publishing pointers. The next sync clears the heads first.
-        self.windows.resize_with(count, GuardWindow::default);
-        let mut rows = self.windows.iter_mut();
-        // File views may overlap by one page. Keep the same first match as Image::offset.
-        for (w, &unique) in image.windows.iter().zip(distinct).rev() {
-            let writable = matches!(w.protection, 4 | 0x40);
-            let end = w.start + w.size;
-            let span =
-                if unique && main_end.is_some_and(|limit| end <= image.base || w.start >= limit) {
-                    w.size - 15
-                } else {
-                    0
-                };
-            // A DLL can share a writable mapping between its code and data sections.
-            let watch_end = match w.protection {
-                0x40 => end,
-                4 if image.can_alias_code() => {
-                    let span = image.backing_code_end(w.offset, w.size as usize);
-                    if span == 0 { 0 } else { w.start + span as u64 }
-                }
-                4 => image
-                    .exec
-                    .iter()
-                    .filter(|r| r.start < end && w.start < r.end)
-                    .map(|r| r.end.min(end))
-                    .max()
-                    .unwrap_or(0),
-                _ => 0,
-            };
-            // Within one group the page hash is a permutation. Otherwise a row
-            // can also serve a distant address in the same mapping.
-            let group = (BUCKETS as u64) << 16;
-            let local = w.protection == 4
-                && span != 0
-                && watch_end > (w.start | 0xffff)
-                && w.start / group == (end - 1) / group
-                && w.offset >= image.main_len
-                && image
-                    .exec
-                    .iter()
-                    .any(|r| r.start > (w.start | 0xffff) && r.start < end)
-                && image.windows.iter().all(|other| {
-                    std::ptr::eq(w, other)
-                        || other.offset >= w.offset + w.size as usize
-                        || other.offset.saturating_add(other.size as usize) <= w.offset
-                });
-            for page in chunks(w) {
-                // Include crossing stores and the rest of any 4 KiB page that x28
-                // may reuse, even if the view is not page aligned.
-                let reach = ((page as u64) << 16).saturating_add(65536 + 4096);
-                let watch_end = if local && watch_end > reach {
-                    image
-                        .exec
-                        .iter()
-                        .filter(|r| r.start < reach && w.start < r.end)
-                        .map(|r| r.end.min(end))
-                        .max()
-                        .unwrap_or(0)
-                } else {
-                    watch_end
-                };
-                let index = (page ^ (page >> 11)) & (BUCKETS - 1);
-                let row = rows.next().unwrap();
-                row.hint = [span, w.offset as u64];
-                row.data = [w.start, w.size, w.offset as u64, watch_end];
-                if w.protection != 1 {
-                    row.next_read = self.reads[index];
-                    self.reads[index] = row;
-                }
-                // Image::writable rejects overlapping restricted views, including PAGE_NOACCESS.
-                let head = if writable {
-                    &mut self.writes[index]
-                } else {
-                    &mut self.restricted[index]
-                };
-                row.next_write = *head;
-                *head = row;
-            }
-        }
-        self.backing_len = image.mem.len();
-        self.main = (image.base, image.main_len);
-        self.revisions = Some([mappings.clone(), code.clone()]);
+        image.sync_memory();
+        self.retire(image);
     }
 }
-const _: () = assert!(
-    std::mem::offset_of!(Dispatch, reads) == 131072
-        && std::mem::offset_of!(Dispatch, writes) == 147456
-        && std::mem::offset_of!(Dispatch, repeats) == 40 * 4096
-        && std::mem::offset_of!(Dispatch, restricted) == 40 * 4096 + 2560
-        && std::mem::offset_of!(GuardWindow, next_read) == 32
-        && std::mem::offset_of!(GuardWindow, next_write) == 40
-        && std::mem::offset_of!(GuardWindow, hint) == 48
-);
+const _: () = assert!(std::mem::offset_of!(Dispatch, links) == 0 && size_of::<Link>() == 16);
 
 pub struct Native {
     ptr: NonNull<c_void>,
+    faults: Option<faults::Registration>,
     _page: Rc<Page>,
 }
 
 pub(super) struct Publication {
     ptr: NonNull<c_void>,
     words: usize,
+    offset: usize,
+    // Words from this one on lie that many bytes further.
+    split: usize,
+    gap: usize,
     page: Rc<Page>,
 }
 impl Publication {
+    pub(crate) fn address(&self, word: usize) -> usize {
+        assert!(word < self.words);
+        self.ptr.as_ptr() as usize + self.distance(word)
+    }
+
+    fn distance(&self, word: usize) -> usize {
+        word * 4 + if word < self.split { 0 } else { self.gap }
+    }
+
+    /// The addresses of both parts. The second may be empty.
+    pub(crate) fn spans(&self) -> [std::ops::Range<usize>; 2] {
+        let start = self.ptr.as_ptr() as usize;
+        let middle = start + self.split * 4;
+        [
+            start..middle,
+            middle + self.gap..start + self.words * 4 + self.gap,
+        ]
+    }
+
+    // Like publish(), only while the VM owns the pages exclusively between runs.
+    pub(crate) fn patch(&mut self, word: usize, instruction: u32) -> Result<()> {
+        self.patch_words(word, &[instruction])
+    }
+
+    pub(crate) fn patch_words(&mut self, word: usize, instructions: &[u32]) -> Result<()> {
+        let mapping = self.page.mapping.as_ref().unwrap();
+        let end = if word < self.split {
+            self.split
+        } else {
+            self.words
+        };
+        assert!(word <= end && instructions.len() <= end - word);
+        let off = self.offset + self.distance(word);
+        mapping.publish(off, instructions);
+        Ok(())
+    }
+
     pub(super) fn entry(&self, offset: usize) -> Native {
         assert!(offset < self.words);
         Native {
             ptr: unsafe { self.ptr.byte_add(offset * size_of::<u32>()) },
+            faults: None,
             _page: Rc::clone(&self.page),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn entry_with_faults(
+        &self,
+        offset: usize,
+        sites: Vec<FaultSite>,
+        exit: usize,
+    ) -> Native {
+        self.entry_with_ip(0, offset, sites, exit)
+    }
+
+    pub(super) fn entry_with_ip(
+        &self,
+        ip: u64,
+        offset: usize,
+        sites: Vec<FaultSite>,
+        exit: usize,
+    ) -> Native {
+        let mut entry = self.entry(offset);
+        if cfg!(any(test, target_os = "android")) || !sites.is_empty() || perf::enabled() {
+            assert!(
+                exit < self.words && sites.iter().all(|s| (offset..self.words).contains(&s.word))
+            );
+            entry.faults = Some(faults::Registration::new(
+                self.ptr.as_ptr() as usize,
+                offset,
+                exit,
+                ip,
+                sites,
+            ));
+        }
+        entry
     }
 }
 
@@ -528,47 +513,39 @@ const SPARE_LIMIT: usize = 16;
 
 pub struct Pages {
     current: Option<Rc<Page>>,
+    // The page is free between both.
     used: usize,
+    top: usize,
     page_size: usize,
     pub pack: bool,
     pub(super) scratch: Vec<u32>,
     pub mappings: u64,
-    active: Rc<Cell<usize>>,
+    active: Rc<LivePages>,
     spares: [SparePages; 2],
 }
-type SparePages = Rc<RefCell<Vec<Page>>>;
+type SparePages = Rc<RefCell<Vec<mapping::Mapping>>>;
+
+#[derive(Default)]
+struct LivePages {
+    bytes: Cell<usize>,
+    shared: Cell<bool>,
+    retired: RefCell<Vec<mapping::Mapping>>,
+}
+
 struct Page {
-    active: Option<Rc<Cell<usize>>>,
+    active: Rc<LivePages>,
     recycle: Option<SparePages>,
-    ptr: NonNull<c_void>,
+    mapping: Option<mapping::Mapping>,
     len: usize,
 }
 
-#[cfg(target_vendor = "apple")]
-unsafe extern "C" {
-    fn sys_icache_invalidate(p: *mut c_void, len: usize);
-}
-#[cfg(not(target_vendor = "apple"))]
-unsafe extern "C" {
-    fn __clear_cache(start: *mut c_void, end: *mut c_void);
-}
-
-impl Page {
-    fn protect(&self, mode: i32) -> Result<()> {
-        if unsafe { libc::mprotect(self.ptr.as_ptr(), self.len, mode) } != 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        Ok(())
-    }
-}
 impl Pages {
     pub fn new() -> Self {
-        let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        assert!(n > 0 && (n as usize).is_power_of_two());
         Self {
             current: None,
             used: 0,
-            page_size: n as usize,
+            top: 0,
+            page_size: crate::pe::arena::page_size(),
             pack: true,
             scratch: Vec::new(),
             mappings: 0,
@@ -577,7 +554,23 @@ impl Pages {
         }
     }
     pub(super) fn active_bytes(&self) -> usize {
-        self.active.get()
+        self.active.bytes.get()
+    }
+    /// Leave the current page and the spare ones behind. What comes next
+    /// starts on fresh memory instead of the holes of older code.
+    pub(crate) fn restart(&mut self) {
+        self.current = None;
+        self.used = 0;
+        self.top = 0;
+        for bin in &self.spares {
+            bin.borrow_mut().clear();
+        }
+    }
+    pub(crate) fn share(&mut self) {
+        self.active.shared.set(true);
+    }
+    pub(crate) fn is_shared(&self) -> bool {
+        self.active.shared.get()
     }
     fn unit(&self) -> usize {
         if self.pack {
@@ -589,7 +582,7 @@ impl Pages {
     // Estimate the next block from this batch before giving up the remainder of a page.
     pub(super) fn room_for_next(&self, code: &[u32], count: usize) -> bool {
         let used = std::mem::size_of_val(code);
-        let free = self.current.as_ref().map_or(0, |p| p.len - self.used);
+        let free = self.current.as_ref().map_or(0, |_| self.top - self.used);
         let capacity = if used <= free {
             free
         } else {
@@ -602,134 +595,209 @@ impl Pages {
         if len == 0 {
             return Err("empty JIT publication".into());
         }
-        let rw = libc::PROT_READ | libc::PROT_WRITE;
-        let rx = libc::PROT_READ | libc::PROT_EXEC;
-        // The VM is single-threaded and only appends while no translated block is executing.
-        let page = if let Some(page) = self
-            .current
-            .as_ref()
-            .filter(|page| self.pack && self.used + len <= page.len)
-        {
-            page.protect(rw)?;
-            Rc::clone(page)
-        } else {
-            let unit = self.unit();
-            let capacity = len.next_multiple_of(unit);
-            let recycle = if self.pack && capacity <= 32 << 10 {
-                self.spares.get(capacity / unit - 1)
-            } else {
-                None
-            };
-            let mut page = if let Some(free) = recycle.and_then(|bin| bin.borrow_mut().pop()) {
-                debug_assert_eq!(free.len, capacity);
-                free.protect(rw)?;
-                free
-            } else {
-                let p = unsafe {
-                    libc::mmap(
-                        std::ptr::null_mut(),
-                        capacity,
-                        rw,
-                        libc::MAP_PRIVATE | libc::MAP_ANON,
-                        -1,
-                        0,
-                    )
-                };
-                if p == libc::MAP_FAILED {
-                    return Err(std::io::Error::last_os_error().to_string());
-                }
-                self.mappings += 1;
-                Page {
-                    ptr: NonNull::new(p).ok_or("null JIT page")?,
-                    len: capacity,
-                    active: None,
-                    recycle: None,
-                }
-            };
-            self.active.set(self.active.get() + capacity);
-            page.active = Some(Rc::clone(&self.active));
-            page.recycle = recycle.cloned();
-            let page = Rc::new(page);
-            self.used = 0;
-            self.current = Some(Rc::clone(&page));
-            page
-        };
-        let ptr = unsafe { page.ptr.byte_add(self.used) };
-        let p = ptr.as_ptr();
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), p.cast(), code.len()) };
-        page.protect(rx)?;
-        unsafe {
-            #[cfg(target_vendor = "apple")]
-            sys_icache_invalidate(p, len);
-            #[cfg(not(target_vendor = "apple"))]
-            __clear_cache(p, p.add(len));
-        }
-        self.used += len.next_multiple_of(16);
+        let page = self.page(len, usize::MAX)?;
+        let offset = self.used;
+        let ptr = page.mapping.as_ref().unwrap().publish(offset, code);
+        self.used = (offset + len).next_multiple_of(16);
         Ok(Publication {
             ptr,
             words: code.len(),
+            offset,
+            split: code.len(),
+            gap: 0,
             page,
         })
     }
+
+    /// Publish `split` words with the others and `cold` more at the far end
+    /// of the page, less than `reach` bytes away. `link` gets the distance
+    /// between both in words, and returns them all.
+    pub(crate) fn publish_split(
+        &mut self,
+        split: usize,
+        cold: usize,
+        reach: usize,
+        link: impl FnOnce(usize) -> Vec<u32>,
+    ) -> Result<Publication> {
+        let (near, far) = ((split * 4).next_multiple_of(16), cold * 4);
+        let far = far.next_multiple_of(16);
+        let page = self.page(near + far, reach)?;
+        let offset = self.used;
+        let base = if page.len <= reach {
+            self.top - far
+        } else {
+            offset + near // Too large a page for its ends to reach each other.
+        };
+        let gap = base - (offset + split * 4);
+        let code = link(gap / 4);
+        assert!(split != 0 && code.len() == split + cold);
+        let mapping = page.mapping.as_ref().unwrap();
+        mapping.publish(base, &code[split..]);
+        let ptr = mapping.publish(offset, &code[..split]);
+        if page.len <= reach {
+            self.used += near;
+            self.top = base;
+        } else {
+            self.used = base + far;
+        }
+        Ok(Publication {
+            ptr,
+            words: code.len(),
+            offset,
+            split,
+            gap,
+            page,
+        })
+    }
+
+    /// The current page if it has room for this and is not larger than `limit`.
+    fn page(&mut self, len: usize, limit: usize) -> Result<Rc<Page>> {
+        if let Some(page) = self.current.as_ref().filter(|page| {
+            self.pack && self.used + len <= self.top && (page.len <= limit || len > limit)
+        }) {
+            return Ok(Rc::clone(page));
+        }
+        let unit = self.unit();
+        let capacity = len.next_multiple_of(unit);
+        let recycle = if self.pack && capacity <= 32 << 10 {
+            self.spares.get(capacity / unit - 1)
+        } else {
+            None
+        };
+        let mapping = if let Some(free) = recycle.and_then(|bin| bin.borrow_mut().pop()) {
+            free
+        } else {
+            let mapping = mapping::Mapping::new(capacity)?;
+            self.mappings += 1;
+            mapping
+        };
+        self.active.bytes.set(self.active.bytes.get() + capacity);
+        let page = Rc::new(Page {
+            active: Rc::clone(&self.active),
+            mapping: Some(mapping),
+            len: capacity,
+            recycle: recycle.cloned(),
+        });
+        self.used = 0;
+        self.top = capacity;
+        self.current = Some(Rc::clone(&page));
+        Ok(page)
+    }
 }
 impl Native {
+    pub(crate) fn address(&self) -> usize {
+        self.ptr.as_ptr() as usize
+    }
     pub(super) fn link(&self, ip: u64) -> Link {
         Link {
             ip,
             ptr: self.ptr.as_ptr() as usize,
         }
     }
+    #[cfg(test)]
     pub(super) fn run(&self, cpu: &mut Cpu, image: &mut crate::pe::Image, table: &Dispatch) -> u64 {
-        Self::execute(self.ptr.as_ptr() as usize, cpu, image, table)
+        unsafe { self.prepare(cpu, image, table).run() }
     }
-    #[inline(always)]
-    fn execute(entry: usize, cpu: &mut Cpu, image: &mut crate::pe::Image, table: &Dispatch) -> u64 {
-        if table.victim_count == 0 {
-            return Self::invoke(entry, cpu, image, table);
-        }
-        Self::retry(entry, cpu, image, table)
-    }
-    #[inline(never)]
-    fn retry(
-        mut entry: usize,
+
+    pub(crate) fn prepare(
+        &self,
         cpu: &mut Cpu,
         image: &mut crate::pe::Image,
         table: &Dispatch,
-    ) -> u64 {
-        loop {
-            let next = Self::invoke(entry, cpu, image, table);
-            // Leave scheduler, fault handling and invalidation to the dispatcher.
-            if cpu.remaining == 0 || cpu.trap != 0 || cpu.dirty != 0 {
-                return next;
+    ) -> Invocation {
+        Invocation::new(self.ptr.as_ptr() as usize, cpu, image, table)
+    }
+
+    #[cfg(test)]
+    fn enter(entry: usize, cpu: &mut Cpu, memory: *mut u8, table: *const Dispatch) -> u64 {
+        unsafe {
+            Invocation {
+                entry,
+                cpu,
+                memory,
+                table,
+                victims: std::ptr::null(),
+                #[cfg(target_os = "macos")]
+                stores: std::ptr::null(),
+                tid: 0,
             }
-            let Some(ptr) = table.victim_entry(next) else {
-                return next;
-            };
-            entry = ptr;
+            .run()
         }
     }
-    fn invoke(entry: usize, cpu: &mut Cpu, image: &mut crate::pe::Image, table: &Dispatch) -> u64 {
-        assert!((512..=image.mem.len()).contains(&image.main_len));
-        table.set_permissions(cpu, image);
-        Self::enter(
+}
+
+pub(crate) struct Invocation {
+    #[cfg(target_os = "macos")]
+    stores: *const faults::StoreMap,
+    entry: usize,
+    cpu: *mut Cpu,
+    memory: *mut u8,
+    table: *const Dispatch,
+    victims: *const Link,
+    tid: u32,
+}
+
+impl Invocation {
+    pub(crate) fn interrupt(&self) -> *mut AtomicU32 {
+        unsafe { &raw mut (*self.cpu).interrupt }
+    }
+
+    #[inline(always)]
+    fn new(entry: usize, cpu: &mut Cpu, image: &mut crate::pe::Image, table: &Dispatch) -> Self {
+        image.sync_memory();
+        Self::pinned(
             entry,
             cpu,
-            image.mem.as_mut_ptr(),
-            image.main_len,
-            image.base,
+            image.jit_base(),
             table,
+            #[cfg(target_os = "macos")]
+            image.store_map(),
+            image.tid,
         )
     }
-    #[inline(always)]
-    fn enter(
+
+    // A cross-tier flight has already synchronized and pinned the mapping.
+    pub(crate) fn pinned(
         entry: usize,
-        cpu: &mut Cpu,
-        memory: *const u8,
-        len: usize,
-        base: u64,
-        table: *const Dispatch,
-    ) -> u64 {
-        let control = cpu.mxcsr & 0xe040;
+        cpu: *mut Cpu,
+        memory: *mut u8,
+        table: &Dispatch,
+        #[cfg(target_os = "macos")] stores: *const faults::StoreMap,
+        tid: u32,
+    ) -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            stores,
+            entry,
+            cpu,
+            memory,
+            tid,
+            table,
+            victims: if table.victim_count == 0 {
+                std::ptr::null()
+            } else {
+                table.victims.as_ref().unwrap().as_ptr()
+            },
+        }
+    }
+
+    /// # Safety
+    /// Keep CPU, dispatch, permissions, memory and linked code pinned until
+    /// return. Only this thread may change the CPU (except interrupt) or use
+    /// the dispatch table. No mapping or permission changes may race the JIT.
+    #[inline(always)]
+    pub(crate) unsafe fn run(self) -> u64 {
+        let Self {
+            #[cfg(target_os = "macos")]
+            stores,
+            mut entry,
+            cpu,
+            memory,
+            table,
+            victims,
+            tid,
+        } = self;
+        let control = unsafe { (*cpu).mxcsr } & 0xe040;
         let mut saved = 0u64;
         if control != 0 {
             let mode = ((control & 0x2000) << 10)
@@ -741,61 +809,75 @@ impl Native {
                 std::arch::asm!("msr fpcr, {v}",v=in(reg)fpcr,options(nostack));
             }
         }
-        let next: u64;
-        // Every JIT exit, including a fault, publishes both counters before returning to the VM.
-        unsafe {
-            std::arch::asm!(
-                "blr x8",
-                inout("x0") std::ptr::from_mut(cpu) => next,
-                in("x1") memory,
-                in("x2") len,
-                in("x3") base,
-                in("x4") table,
-                in("x8") entry,
-                inout("x20") cpu.remaining,
-                inout("x21") cpu.steps,
-                // Scalar-read (base, valid starts, backing pointer) hints for indexed and non-indexed streams.
-                // Mappings are stable across linked blocks only. Reset both limits on each entry.
-                out("x22") _,
-                inout("x23") 0u64 => _,
-                out("x24") _,
-                out("x25") _,
-                inout("x26") 0u64 => _,
-                out("x27") _,
-                // No valid backing offset has its high bit set.
-                inout("x28") 1u64 << 63 => _,
-                clobber_abi("C"),
-            );
-        }
+        let invoke = || {
+            loop {
+                let next: u64;
+                // Every JIT exit, including a fault, publishes both counters before returning to the VM.
+                unsafe {
+                    std::arch::asm!(
+                        // Spill only the invariant CPU and table pointers
+                        // and the return PC. x27 is preserved by the C ABI.
+                        "stp x0, x4, [sp, #-48]!",
+                        "adr x9, 2f",
+                        "str x9, [sp, #16]",
+                        "blr x8",
+                        "2: add sp, sp, #48",
+                        inout("x0") cpu => next,
+                        in("x27") memory,
+                        in("x4") table,
+                        in("x8") entry,
+                        inout("x20") (*cpu).remaining,
+                        inout("x21") (*cpu).steps,
+                        clobber_abi("C"),
+                    );
+                    if victims.is_null()
+                        || (*cpu).remaining == 0
+                        || (*cpu).trap != 0
+                        || (*cpu).dirty != 0
+                        || (*cpu).interrupt.load(Ordering::Relaxed) != 0
+                    {
+                        break next;
+                    }
+                    let link = *victims.add(Dispatch::victim(next));
+                    if link.target() != Some(next) {
+                        break next;
+                    }
+                    entry = link.ptr;
+                }
+            }
+        };
+        let result = faults::run(
+            cpu,
+            table,
+            memory,
+            #[cfg(target_os = "macos")]
+            stores,
+            tid,
+            invoke,
+        );
         if control != 0 {
             unsafe {
                 std::arch::asm!("msr fpcr, {v}",v=in(reg)saved,options(nostack));
             }
         }
-        cpu.permissions = 0;
-        next
+        result
     }
 }
 impl Drop for Page {
     fn drop(&mut self) {
-        if let Some(active) = self.active.take() {
-            active.set(active.get() - self.len);
+        let mapping = self.mapping.take().unwrap();
+        if self.active.shared.get() {
+            // Another lane may still be executing a raw link, even if the
+            // publication predates share() or the cache entry was invalidated.
+            self.active.retired.borrow_mut().push(mapping);
+            return;
         }
-        // The last publication and entry have released this page. Idle pages own no bin.
-        if let Some(bin) = self.recycle.take() {
+        self.active.bytes.set(self.active.bytes.get() - self.len);
+        if let Some(bin) = &self.recycle {
             let mut free = bin.borrow_mut();
             if free.len() < SPARE_LIMIT {
-                free.push(Page {
-                    ptr: self.ptr,
-                    len: self.len,
-                    active: None,
-                    recycle: None,
-                });
-                return;
+                free.push(mapping);
             }
-        }
-        unsafe {
-            libc::munmap(self.ptr.as_ptr(), self.len);
         }
     }
 }
@@ -846,183 +928,9 @@ fn spare_pages_are_bounded_and_released_with_the_vm() {
     assert!(weak.upgrade().is_none());
 }
 
-#[test]
-fn dispatch_tracks_replaced_and_reordered_regions_across_images() {
-    let mut table = Dispatch::new();
-    let start = 0x6f50_0000_0000;
-    let make_image = |offset, protection| {
-        let mut image = crate::tests::vm(&[0xc3]).image;
-        image.windows.push(crate::pe::Window {
-            start,
-            size: 4096,
-            offset,
-            protection,
-        });
-        image
-    };
-    let mut first = make_image(0, 4);
-    let second = make_image(4096, 2);
-    first.exec.push(start..start + 32);
-    for _ in 0..2 {
-        table.sync(&first);
-        assert_eq!(table.windows[0].data, [start, 4096, 0, start + 32]);
-        assert!(table.writes.iter().any(|p| !p.is_null()));
-        table.sync(&second);
-        assert_eq!(table.windows[0].data, [start, 4096, 4096, 0]);
-        assert!(table.writes.iter().all(|p| p.is_null()));
-    }
-    table.sync(&first);
-    let published = first.windows.revision().clone();
-    assert_eq!(first.windows[0].offset, 0);
-    table.sync(&first);
-    assert!(Rc::ptr_eq(first.windows.revision(), &published));
-    first.windows = vec![second.windows[0]].into();
-    table.sync(&first);
-    assert_eq!(table.windows[0].data, [start, 4096, 4096, 0]);
-    let alias = crate::pe::Window {
-        offset: 0,
-        ..first.windows[0]
-    };
-    first.windows.push(alias);
-    table.sync(&first);
-    assert_eq!(table.windows[0].data[2], 0);
-    first.windows.reverse();
-    table.sync(&first);
-    assert_eq!(table.windows[0].data[2], 4096);
-    first.windows.swap_remove(0);
-    table.sync(&first);
-    assert_eq!(table.windows.len(), 1);
-    assert_eq!(table.windows[0].data[2], 4096);
-}
-
-#[test]
-fn scalar_spans_exclude_nested_views_and_follow_main_changes() {
-    use crate::pe::Window;
-    let mut image = crate::tests::vm(&[0xc3]).image;
-    let mut table = Dispatch::new();
-    let start = image.base + image.main_len as u64;
-    let window = |delta, size| Window {
-        start: start + delta,
-        size,
-        offset: 0,
-        protection: 4,
-    };
-    image.windows.extend([
-        window(8192, 4096),
-        window(0, 65536),
-        window(4096, 4096),
-        window(65536, 131072),
-    ]);
-    table.sync(&image);
-    for row in &table.windows {
-        let span = if row.data[0] == start + 65536 {
-            131072 - 15
-        } else {
-            0
-        };
-        assert_eq!(row.hint, [span, 0]);
-    }
-    image.base += 65537;
-    table.sync(&image);
-    assert!(table.windows.iter().all(|row| row.hint[0] == 0));
-}
-
-#[test]
-fn dispatch_rebuilds_code_bounds_when_protections_change() {
-    let mut image = crate::tests::vm(&[0xc3]).image;
-    let mut table = Dispatch::new();
-    let start = 0x6f40_0000_0000;
-    let offset = image.mem.len();
-    image.mem.resize(offset + 4096, 0);
-    image.windows.push(crate::pe::Window {
-        start,
-        size: 4096,
-        offset,
-        protection: 4,
-    });
-    table.sync(&image);
-    assert_eq!(table.windows[0].data, [start, 4096, offset as u64, 0]);
-    image.exec.push(start + 512..start + 768);
-    table.sync(&image);
-    assert_eq!(table.windows[0].data[3], start + 768);
-    image.windows[0].protection = 0x40;
-    table.sync(&image);
-    assert_eq!(table.windows[0].data[3], start + 4096);
-    image.windows[0].protection = 0x20;
-    table.sync(&image);
-    assert!(table.writes.iter().all(|p| p.is_null()));
-    image.windows[0].protection = 4;
-    image.exec.pop();
-    table.sync(&image);
-    assert_eq!(table.windows[0].data, [start, 4096, offset as u64, 0]);
-    image.windows.clear();
-    table.sync(&image);
-    assert!(table.windows.is_empty());
-}
-
 #[cfg(test)]
 mod link_tests {
     use super::*;
-
-    #[test]
-    fn writable_views_watch_executable_intervals_reachable_from_each_chunk() {
-        use crate::pe::Window;
-        let mut image = crate::tests::vm(&[0xc3]).image;
-        let mut table = Dispatch::new();
-        let offset = image.mem.len();
-        image.mem.resize(offset + 0x50000, 0);
-        let base = 0x6600_0000_0000;
-        let window = Window {
-            start: base + 31,
-            size: 0x40000,
-            offset,
-            protection: 4,
-        };
-        image.windows.push(window);
-        image.exec.push(base + 0x1000..base + 0x2100);
-        image.exec.push(base + 0x31000..base + 0x31a00);
-        table.sync(&image);
-        let watch = |t: &Dispatch, i: usize| t.windows[i].data[3];
-        assert_eq!(watch(&table, 0), base + 0x2100);
-        assert_eq!(watch(&table, 2), base + 0x2100);
-        assert_eq!(watch(&table, 3), base + 0x31a00);
-        // x28 can reuse the view-relative page beyond the 64 KiB boundary.
-        image.exec.push(base + 0x30010..base + 0x30020);
-        table.sync(&image);
-        assert_eq!(watch(&table, 2), base + 0x30020);
-        image.exec.pop();
-        image.windows[0].protection = 0x40;
-        table.sync(&image);
-        assert_eq!(watch(&table, 2), window.start + window.size);
-        image.windows[0] = window;
-        for (start, backing) in [
-            (base + 0x70000, offset + 0x21000),
-            (base + 0x21000, offset + 0x42000),
-        ] {
-            image.windows.push(Window {
-                start,
-                size: 4096,
-                offset: backing,
-                protection: 2,
-            });
-            table.sync(&image);
-            let row = table
-                .windows
-                .iter()
-                .filter(|r| r.data[0] == window.start)
-                .nth(2)
-                .unwrap();
-            assert_eq!(row.data[3], base + 0x31a00);
-            image.windows.pop();
-        }
-
-        // Keep the window-wide limit if the hash can wrap inside one view.
-        let edge = base + ((BUCKETS as u64) << 16);
-        image.windows[0].start = edge - 0x20000;
-        image.exec.push(edge + 0x11000..edge + 0x12000);
-        table.sync(&image);
-        assert_eq!(watch(&table, 0), edge + 0x12000);
-    }
 
     #[test]
     fn crossing_store_replaces_an_already_linked_instruction() {
@@ -1034,19 +942,17 @@ mod link_tests {
                     0xff, 0xd6, // call rsi
                     0xc3,
                 ]);
-                let base = 0x6700_0000_0000;
-                let target = base + 0x20000 + delta;
-                let offset = v.image.mem.len();
-                v.image.mem.resize(offset + 0x40000, 0);
+                let base = 0x2_0000_0000;
+                let target = base + 0x10000 + delta;
+                v.image.protect_pages(base, base + 0x20000, 0x40);
                 v.image.windows.push(crate::pe::Window {
                     start: base,
-                    size: 0x40000,
-                    offset,
-                    protection: 4,
+                    size: 0x20000,
+                    offset: v.image.mem.offset(base),
+                    protection: 0x40,
                 });
                 v.image.exec.push(target..target + 6);
-                v.image.exec.push(base + 0x32000..base + 0x32100);
-                let pos = offset + (target - base) as usize;
+                let pos = v.image.mem.offset(target);
                 v.image.mem[pos..pos + 6].copy_from_slice(&[0xb8, 1, 0, 0, 0, 0xc3]);
                 v.cpu.gpr[6] = target;
                 v.cpu.gpr[7] = target - 2;
@@ -1135,6 +1041,9 @@ mod link_tests {
             };
             let jump = translate(ip, &[0xeb, 0]);
             let body = translate(ip + 2, tail);
+            if write_code {
+                assert!(table.track(&vm.image, ip..ip + 2));
+            }
             table.publish(body.link(ip + 2));
             let cpu = &mut vm.cpu;
             cpu.gpr[7] = if write_code { ip } else { vm.image.gs + 1024 };
@@ -1157,7 +1066,7 @@ mod link_tests {
         // Offsets are relative to the second block. Faults report partial progress separately.
         assert_eq!(run(&[0x90, 0xf3, 0x90], false), (3, 2, 3, 4, 0, 0));
         assert_eq!(run(&[0x90, 0x48, 0x8b, 0], false), (1, 1, 1, 1, 1, 0));
-        assert_eq!(run(&[0xc6, 7, 0x90, 0xf3, 0x90], true), (3, 2, 2, 0, 0, 1));
+        assert_eq!(run(&[0xc6, 7, 0x90, 0xf3, 0x90], true), (0, 1, 1, 1, 0, 0));
         let rep = [0xb9, 1, 0, 0, 0, 0xf3, 0xaa, 0xf3, 0x90];
         assert_eq!(run(&rep, false), (9, 2, 3, 4, 0, 0));
         assert_eq!(run(&rep, true), (5, 2, 2, 0, 0, 0));

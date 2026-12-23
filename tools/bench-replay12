@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""CPU time to replay the command lists of one frame, from probes/replay12.c.
+
+    tools/bench-replay12 VARIANT [VARIANT ...]
+
+A variant is NAME[=BINARY][,VARIABLE=VALUE ...]. Without a binary it uses
+target/mac/release/black. Variants run in turns, so that other work on the
+machine falls on all of them. Every run has to return the same digest.
+
+    tools/bench-replay12 new old,BLACK_REPLAY12=0
+    tools/bench-replay12 new=target/bins/new old=target/bins/base
+"""
+import argparse
+import os
+import re
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LISTS = 32
+LINE = re.compile(rb"compat list12 frame=\d+ commands=\d+ draws=32 .*encode_cpu_us=(\d+)")
+
+
+def variant(text):
+    head, *pairs = text.split(",")
+    name, _, binary = head.partition("=")
+    if not name or any("=" not in p for p in pairs):
+        raise argparse.ArgumentTypeError(f"expected NAME[=BINARY][,VARIABLE=VALUE], got {text}")
+    return name, binary or "target/mac/release/black", dict(p.split("=", 1) for p in pairs)
+
+
+def run(binary, extra, program):
+    env = {**os.environ, "BLACK_D3D12_STATS": "1", "BLACK_LOCAL_GPU": "0", "BLACK_NET": "0", **extra}
+    out = subprocess.run([binary, program], cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, timeout=120).stdout
+    lists = [int(m[1]) for m in LINE.finditer(out)]
+    frames = [sum(lists[i:i + LISTS]) / 1000 for i in range(0, len(lists), LISTS)]
+    digest = re.search(rb"returned (0x[0-9a-f]+)", out)
+    if not digest or not digest[1].startswith(b"0x52") or len(frames) < 50:
+        sys.exit(f"{binary} failed:\n" + out.decode(errors="replace")[-2000:])
+    # The first frames compile pipelines and fill caches.
+    return digest[1].decode(), frames[len(frames) // 10:]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("variants", nargs="+", type=variant)
+    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--program", default="target/replay12-long.exe")
+    args = parser.parse_args()
+    frames = {name: [] for name, *_ in args.variants}
+    lows = {name: [] for name in frames}
+    digests = {}
+    for turn in range(args.rounds):
+        for name, binary, extra in args.variants[::-1 if turn % 2 else 1]:
+            digest, times = run(binary, extra, args.program)
+            digests[digest] = name
+            frames[name] += times
+            lows[name].append(statistics.quantiles(times, n=4)[0])
+    base = None
+    print(f"{'variant':16} {'median':>8} {'p25':>8} {'p25 of each round'}")
+    for name, times in frames.items():
+        p25, mid, _ = statistics.quantiles(times, n=4)
+        base = base or p25
+        rounds = " ".join(f"{x:.2f}" for x in lows[name])
+        print(f"{name:16} {mid:6.3f}ms {p25:6.3f}ms {100 * (p25 / base - 1):+6.1f}%  {rounds}")
+    if len(digests) != 1:
+        sys.exit(f"the outputs differ: {digests}")
+    print("digest", *digests)
+
+
+if __name__ == "__main__":
+    main()

@@ -10,7 +10,7 @@
 #endif
 
 static const GUID iid = {0x00000035,0,0,{0xc0,0,0,0,0,0,0,0x46}};
-static const WCHAR class_name[] = L"Windows.Gaming.Input.Gamepad";
+static const WCHAR class_name[] = L"Windows.Gaming.Input.Missing";
 
 uint64_t entry(void) {
     HMODULE runtime = LoadLibraryW(L"api-ms-win-appmodel-runtime-l1-1-2.dll");

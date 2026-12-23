@@ -89,6 +89,7 @@ fn compute_direct_heap_keeps_order_scope_and_runtime_uav_validation() -> Result<
     uploads.add(
         17,
         Buffer {
+            handle: 0,
             address: raw,
             size: 64,
             srv_serial: Some(3),
@@ -174,7 +175,7 @@ fn compute_direct_heap_keeps_order_scope_and_runtime_uav_validation() -> Result<
 }
 
 fn signature(words: Vec<u32>) -> InputSignature {
-    InputSignature(Rc::new(Layout::from_words(words).unwrap()))
+    InputSignature(Arc::new(Layout::from_words(words).unwrap()))
 }
 
 #[test]
@@ -299,7 +300,7 @@ fn write(img: &mut Image, addr: u64, data: [u32; 16]) {
 }
 
 #[test]
-fn float_volume_clears_do_not_authorize_compute_or_partial_views() {
+fn float_volume_clears_preserve_slice_ranges_and_reject_unsupported_mips() {
     let mut img = crate::tests::vm(&[0xc3]).image;
     let ptr = img.gs + 0x800;
     for format in [2, 10, 16, 26, 34, 41, 54] {
@@ -311,12 +312,15 @@ fn float_volume_clears_do_not_authorize_compute_or_partial_views() {
             [format, 8, 0, 64]
         );
         assert!(read_sample(&img, ptr, 1).is_err());
-        for index in [6, 7] {
-            let mut partial = volume;
-            partial[index] = 1;
-            write(&mut img, ptr, partial);
-            assert!(check_uav(&img, ptr, 0x300000007, 0x20000000b, 1).is_err());
-        }
+        volume[7..9].copy_from_slice(&[1, 63]);
+        write(&mut img, ptr, volume);
+        assert_eq!(
+            check_uav(&img, ptr, 0x300000007, 0x20000000b, 1).unwrap(),
+            [format, 8, 1, 63]
+        );
+        volume[6] = 1;
+        write(&mut img, ptr, volume);
+        assert!(check_uav(&img, ptr, 0x300000007, 0x20000000b, 1).is_err());
     }
 }
 
@@ -338,7 +342,10 @@ fn typed_uav_clears_require_a_valid_mip_and_plane() {
                 } else {
                     assert!(desc.is_err());
                 }
-                assert!(check_uav(&img, ptr, 0x300000007, 0x20000000b, 1).is_err());
+                assert_eq!(
+                    check_uav(&img, ptr, 0x300000007, 0x20000000b, 1).is_ok(),
+                    mip == 0 && plane == 0
+                );
             }
         }
     }
@@ -384,7 +391,7 @@ fn sampled_views_reject_missing_and_incompatible_descriptors() {
             ..
         })
     ));
-    assert!(check_uav(&img, ptr, 0x300000007, 0x20000000b, 1).is_err());
+    assert!(check_uav(&img, ptr, 0x300000007, 0x20000000b, 1).is_ok());
     for (index, bad) in [(4, 39), (4, 40), (4, 42), (5, 5), (6, 1), (7, 1)] {
         let mut invalid = scalar;
         invalid[index] = bad;
@@ -422,7 +429,8 @@ fn sampled_views_reject_missing_and_incompatible_descriptors() {
         (0, 2),
         (4, 27),
         (5, 5),
-        (6, 0x1000),
+        (6, 0),
+        (6, 0x1007),
         (8, 1),
         (9, 2),
         (10, 1),
@@ -433,6 +441,13 @@ fn sampled_views_reject_missing_and_incompatible_descriptors() {
         write(&mut img, ptr, srv);
         assert!(read_sample(&img, ptr, 0).is_err());
     }
+    let mut red = SRV;
+    red[6] = 0x1000;
+    write(&mut img, ptr, red);
+    assert!(matches!(
+        read_sample(&img, ptr, 0),
+        Ok(Sample::Image { mapping: 0x1000, .. })
+    ));
     let mut volume_uav = UAV;
     volume_uav[4..9].copy_from_slice(&[61, 8, 0, 0, 64]);
     write(&mut img, ptr, volume_uav);
@@ -473,11 +488,7 @@ fn sampled_views_reject_missing_and_incompatible_descriptors() {
 }
 
 fn object(contents: Contents) -> Item {
-    Item {
-        refs: 1,
-        contents,
-        name: None,
-    }
+    Item { refs: 1, contents }
 }
 
 fn shared_layout(roots: &mut Roots, img: &mut Image, base: u64) -> Result<InputSignature> {
@@ -499,7 +510,7 @@ fn shared_layout(roots: &mut Roots, img: &mut Image, base: u64) -> Result<InputS
     let sig = signature(words);
     roots
         .objects
-        .insert(1, object(Signature(Rc::clone(&sig.0))));
+        .insert(1, object(Signature(Arc::clone(&sig.0))));
     Ok(sig)
 }
 
@@ -610,10 +621,10 @@ fn dispatch_and_draw_keep_distinct_tables_for_the_same_binding_numbers() -> Resu
                 "SetComputeRoot32BitConstant",
             )
         };
-        g.bind_root(&img, &cpu, table)?;
+        g.bind_from_image(&img, &cpu, Method::parse(table).unwrap())?;
         cpu.gpr[2] = 1;
         cpu.gpr[8] = constant;
-        g.bind_root(&img, &cpu, value)
+        g.bind_from_image(&img, &cpu, Method::parse(value).unwrap())
     };
     bind(&mut g, 0, 0, 12)?;
     let graphics = g.roots.tables(&draw)?.unwrap();
@@ -622,10 +633,10 @@ fn dispatch_and_draw_keep_distinct_tables_for_the_same_binding_numbers() -> Resu
     let compute = g.roots.tables(&dispatch)?.unwrap();
     bind(&mut g, 1, STRIDE, 35)?;
     let changed = g.roots.tables(&dispatch)?.unwrap();
-    assert!(!Rc::ptr_eq(&compute, &changed));
-    assert!(Rc::ptr_eq(&graphics, &g.roots.tables(&draw)?.unwrap()));
+    assert!(!Arc::ptr_eq(&compute, &changed));
+    assert!(Arc::ptr_eq(&graphics, &g.roots.tables(&draw)?.unwrap()));
     bind(&mut g, 0, STRIDE, 56)?;
-    assert!(Rc::ptr_eq(&changed, &g.roots.tables(&dispatch)?.unwrap()));
+    assert!(Arc::ptr_eq(&changed, &g.roots.tables(&dispatch)?.unwrap()));
     g.roots.set_heaps(&img, 0, 0)?;
     assert!(g.roots.tables(&dispatch).is_err() && g.roots.tables(&draw).is_err());
     write(&mut img, base, SRV);
@@ -692,7 +703,7 @@ fn capture_cost() -> Result<()> {
     let mut roots = Roots::default();
     roots
         .objects
-        .insert(1, object(Signature(Rc::clone(&sig.0))));
+        .insert(1, object(Signature(Arc::clone(&sig.0))));
     roots.set_signature(0, 1)?;
     roots.bound[0].as_mut().unwrap().values[0] = 0x1000;
     for slots in [&[304][..], &[144], &[304, 144]] {
@@ -755,7 +766,7 @@ fn root_cbv_and_inline_constants_use_per_draw_values() -> Result<()> {
     let plan = sig.sampling([(304, 0), (144, 0)].into_iter())?;
     g.roots
         .objects
-        .insert(1, object(Signature(Rc::clone(&sig.0))));
+        .insert(1, object(Signature(Arc::clone(&sig.0))));
     g.roots.set_signature(0, 1)?;
     assert!(g.roots.tables(&plan).is_err());
     g.roots.bound[0].as_mut().unwrap().values[0] = 0x1000;
@@ -766,17 +777,33 @@ fn root_cbv_and_inline_constants_use_per_draw_values() -> Result<()> {
     cpu.gpr[9] = img.gs + 0x900;
     img.put64(cpu.gpr[4] + 40, 1)?;
     img.put64(cpu.gpr[9], 0x700000005)?;
-    g.bind_root(&img, &cpu, "SetGraphicsRoot32BitConstants")?;
+    g.bind_from_image(
+        &img,
+        &cpu,
+        Method::parse("SetGraphicsRoot32BitConstants").unwrap(),
+    )?;
     let captured = g.roots.tables(&plan)?.unwrap();
-    g.bind_root(&img, &cpu, "SetGraphicsRoot32BitConstants")?;
+    g.bind_from_image(
+        &img,
+        &cpu,
+        Method::parse("SetGraphicsRoot32BitConstants").unwrap(),
+    )?;
     cpu.gpr[2] = 2;
     cpu.gpr[9] = 0;
-    g.bind_root(&img, &cpu, "SetGraphicsRoot32BitConstant")?;
-    assert!(Rc::ptr_eq(&captured, &g.roots.tables(&plan)?.unwrap()));
+    g.bind_from_image(
+        &img,
+        &cpu,
+        Method::parse("SetGraphicsRoot32BitConstant").unwrap(),
+    )?;
+    assert!(Arc::ptr_eq(&captured, &g.roots.tables(&plan)?.unwrap()));
     cpu.gpr[2] = 1;
-    g.bind_root(&img, &cpu, "SetGraphicsRoot32BitConstant")?;
+    g.bind_from_image(
+        &img,
+        &cpu,
+        Method::parse("SetGraphicsRoot32BitConstant").unwrap(),
+    )?;
     let changed = g.roots.tables(&plan)?.unwrap();
-    assert!(!Rc::ptr_eq(&captured, &changed));
+    assert!(!Arc::ptr_eq(&captured, &changed));
     let both = sig.sampling([(144, 0), (145, 0), (304, 0)].into_iter())?;
     g.roots
         .tables(&both)?
@@ -843,7 +870,7 @@ fn draw_captures_heap_identity_and_addresses_but_reads_contents_at_execute() -> 
     let sig = signature(data);
     g.roots
         .objects
-        .insert(1, object(Signature(Rc::clone(&sig.0))));
+        .insert(1, object(Signature(Arc::clone(&sig.0))));
     g.roots.set_signature(0, 1)?;
     g.roots.set_heaps(&img, 2, ptr)?;
     for slot in [160, 144, 306, 308] {
@@ -855,18 +882,22 @@ fn draw_captures_heap_identity_and_addresses_but_reads_contents_at_execute() -> 
         let mut cpu = Cpu::default();
         cpu.gpr[2] = slot;
         cpu.gpr[8] = base | GPU;
-        g.bind_root(img, &cpu, "SetGraphicsRootDescriptorTable")
+        g.bind_from_image(
+            img,
+            &cpu,
+            Method::parse("SetGraphicsRootDescriptorTable").unwrap(),
+        )
     };
     bind(&mut g, &img, 0, texture)?;
     bind(&mut g, &img, 1, sampler)?;
     let captured = g.roots.tables(&plan)?.unwrap();
     bind(&mut g, &img, 0, texture)?;
-    assert!(Rc::ptr_eq(&captured, &g.roots.tables(&plan)?.unwrap()));
+    assert!(Arc::ptr_eq(&captured, &g.roots.tables(&plan)?.unwrap()));
     bind(&mut g, &img, 0, texture + 2 * STRIDE)?;
     assert!(g.roots.tables(&plan).is_err());
     bind(&mut g, &img, 0, texture + STRIDE)?;
     let changed = g.roots.tables(&plan)?.unwrap();
-    assert!(!Rc::ptr_eq(&captured, &changed));
+    assert!(!Arc::ptr_eq(&captured, &changed));
     g.roots.set_heaps(&img, 0, 0)?;
     assert!(g.roots.tables(&plan).is_err());
     write(&mut img, texture + 6 * STRIDE, SRV);
@@ -884,6 +915,7 @@ fn draw_captures_heap_identity_and_addresses_but_reads_contents_at_execute() -> 
                     serial: 0x100000009,
                     format: 28,
                     dimension: 4,
+                    mapping: IDENTITY,
                 },
             ) => {}
             (1, Sample::Sampler(desc)) => assert_eq!(&desc, &LINEAR[1..14]),
@@ -1123,6 +1155,7 @@ fn direct_texture_indices_are_checked_against_live_uploads_and_captured_heaps() 
     uploads.add(
         17,
         Buffer {
+            handle: 0,
             address: raw,
             size: 64,
             srv_serial: Some(3),
@@ -1132,7 +1165,7 @@ fn direct_texture_indices_are_checked_against_live_uploads_and_captured_heaps() 
     let mut roots = Roots::default();
     roots
         .objects
-        .insert(1, object(Signature(Rc::clone(&sig.0))));
+        .insert(1, object(Signature(Arc::clone(&sig.0))));
     roots.objects.insert(
         10,
         object(Descriptors(ShaderHeap {

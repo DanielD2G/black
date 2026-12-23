@@ -1,5 +1,13 @@
 use super::*;
 
+mod config;
+mod property;
+const ROOT_ID: &str = r"HTREE\ROOT\0";
+const DISPLAY_BASE: u32 = 0x100;
+fn pad_id(id: xinput::Identity) -> String {
+    format!(r"HID\{}\{}", id.hardware(), id.instance())
+}
+
 const START: u64 = 0x00fd_0000;
 const DISPLAY: [u8; 16] = [
     0x68, 0xe9, 0x36, 0x4d, 0x25, 0xe3, 0xce, 0x11, 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18,
@@ -12,6 +20,7 @@ pub(super) struct Devices {
     displays: u64,
     pads: [u64; 4],
     adapters: Vec<Adapter>,
+    notifications: config::Notifications,
 }
 
 struct Adapter {
@@ -191,6 +200,10 @@ impl System {
         let [a, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         let wide = op.ends_with('W');
         let sp = cpu.gpr[4];
+        if op == "SetupGetInfDriverStoreLocationW" {
+            // No INF store is mounted for the process.
+            return error(img, 120);
+        }
         let connected = self.hid_mask();
         let sets = &mut self.device_sets;
         if matches!(op, "SetupDiGetClassDevsW" | "SetupDiGetClassDevsA") {
@@ -238,6 +251,30 @@ impl System {
         if idx >= 64 || sets.live & (1 << idx) == 0 {
             return error(img, 6);
         }
+        if matches!(
+            op,
+            "SetupDiOpenDeviceInterfaceW" | "SetupDiOpenDeviceInterfaceA"
+        ) {
+            if b == 0 {
+                return error(img, 87);
+            }
+            let Ok(path) = string(img, b, wide) else {
+                return error(img, 87);
+            };
+            let Some(i) = (0..4).find(|&i| {
+                connected & (1 << i) != 0 && self.hid_name(i).eq_ignore_ascii_case(&path)
+            }) else {
+                return error(img, 0xe0000225);
+            };
+            if d != 0 {
+                let Some(at) = structure(img, d) else {
+                    return error(img, 1784);
+                };
+                record(img, at, a, i, true);
+            }
+            self.device_sets.pads[i] |= 1 << idx;
+            return Ok(1);
+        }
         if op == "SetupDiDestroyDeviceInfoList" {
             sets.live &= !(1 << idx);
             sets.displays &= !(1 << idx);
@@ -250,6 +287,12 @@ impl System {
         let pads = sets.pads.iter().enumerate().fold(0u8, |v, (i, set)| {
             v | (u8::from(set & (1 << idx) != 0) << i)
         }) & connected;
+        if op == "SetupDiGetDeviceInterfacePropertyW" {
+            let Some(i) = slot(img, b, a, pads, true) else {
+                return error(img, 87);
+            };
+            return property::query(img, cpu, property::Device::Pad(self.pad_identity(i)), true);
+        }
         if op.starts_with("SetupDiGetDeviceInterfaceDetail") {
             return detail(self, img, cpu, pads, wide);
         }
@@ -285,7 +328,7 @@ impl System {
         }
         if op == "SetupDiEnumDeviceInfo" {
             let index = b as u32;
-            if pads != 0 {
+            if index < pads.count_ones() {
                 let Some(i) = (0..4).filter(|i| pads & (1 << i) != 0).nth(index as usize) else {
                     return error(img, 259);
                 };
@@ -295,6 +338,7 @@ impl System {
                 record(img, at, a, i, false);
                 return Ok(1);
             }
+            let index = index - pads.count_ones();
             if !displays || index as usize >= sets.adapters.len() {
                 return error(img, 259);
             }
@@ -307,14 +351,21 @@ impl System {
                 return error(img, 1784);
             }
             data[4..20].copy_from_slice(&DISPLAY);
-            data[20..24].copy_from_slice(&(index + 1).to_le_bytes());
+            data[20..24].copy_from_slice(&(index + DISPLAY_BASE).to_le_bytes());
             data[24..].copy_from_slice(&a.to_le_bytes());
             return Ok(1);
         }
-        if pads != 0 {
-            let Some(i) = slot(img, b, a, pads, false) else {
-                return error(img, 87);
-            };
+        if pads != 0
+            && let Some(i) = slot(img, b, a, pads, false)
+        {
+            if op == "SetupDiGetDevicePropertyW" {
+                return property::query(
+                    img,
+                    cpu,
+                    property::Device::Pad(self.pad_identity(i)),
+                    false,
+                );
+            }
             return pad_property(img, cpu, op, self.pad_identity(i));
         }
         if b == 0 || !displays {
@@ -329,9 +380,12 @@ impl System {
             return error(img, 87);
         }
         let n = u32::from_le_bytes(data[20..24].try_into().unwrap());
-        let Some(dev) = sets.adapters.get(n.wrapping_sub(1) as usize) else {
+        let Some(dev) = sets.adapters.get(n.wrapping_sub(DISPLAY_BASE) as usize) else {
             return error(img, 87);
         };
+        if op == "SetupDiGetDevicePropertyW" {
+            return property::query(img, cpu, property::Device::Display(dev), false);
+        }
         let instance = op.starts_with("SetupDiGetDeviceInstanceId");
         let (text, kind, out, capacity, required) = if instance {
             (&*dev.instance, 1, c, d as u32, img.read64(sp + 40)?)

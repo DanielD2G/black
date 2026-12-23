@@ -5,6 +5,7 @@ El ejecutable de macOS usa el mismo cargador PE, generador de código ARM64, fun
 Se necesitan Rust estable, MinGW-w64, Python 3.9 o posterior y los archivos de desarrollo de Vulkan. Por defecto se buscan `libMoltenVK.dylib` en el emulador del SDK de Android y `vulkan/vulkan.h` en el NDK 27.3.13750724. Para otras instalaciones, indicar los directorios que contienen esos archivos en `BLACK_MOLTENVK_DIR` y `BLACK_VULKAN_HEADERS`.
 
 ```sh
+tools/check-all
 tools/mac-probes
 tools/mac-probes --list
 tools/mac-probes cube11 samplecube stage11
@@ -13,7 +14,9 @@ tools/mac-build --test
 tools/mac-build --lint
 ```
 
-El primer comando compila Black y los PE de prueba. Después de cambiar Rust o el código nativo se pueden reutilizar los PE con `--reuse-pe`. Omitir esa opción cuando cambien los programas Windows o sus shaders. Para ejecutar una prueba directamente se puede usar `BLACK_OFFSCREEN=1 target/mac/release/black target/present11.exe`. El JIT ejecuta código en el propio proceso. Usar solo programas de confianza.
+`tools/check-all` pasa todas las comprobaciones que no necesitan la tablet: lints de Mac y Android, compilación para ambos, pruebas de las herramientas, unitarias en release, sondas y partidas guardadas. Reparte el trabajo y tarda unos ocho minutos si hay que recompilar. Cada una deja su registro en `target/check/`. Con nombres (`tools/check-all unit probes`) pasa solo esas. Antes de unir un cambio a la base común tienen que pasar las ocho.
+
+`tools/mac-probes` compila Black y los PE de prueba. Después de cambiar Rust o el código nativo se pueden reutilizar los PE con `--reuse-pe`, que solo compila los nuevos y aquellos cuyas fuentes cambiaron. Para ejecutar una prueba directamente se puede usar `BLACK_OFFSCREEN=1 target/mac/release/black target/present11.exe`. El JIT ejecuta código en el propio proceso. Usar solo programas de confianza.
 
 ## Resultados del 12 de diciembre de 2026
 
@@ -856,6 +859,10 @@ El descriptor de `volume_r8_12` reprodujo el error de Ghost con e4b410c. Comprue
 
 En la Mac, `gpr-tables` pasó de 28.554 a 25.970 µs de mediana en 25 pares al omitir recortes redundantes en operaciones de 32 bits. El resultado verificado es 0x95cf8f0f. En la misma tanda bajó el tiempo de la prueba de bits un 4,33 % y el de saltos un 11,28 %. Un control de constantes tardó un 1,36 % más. Las cargas parciales desde posiciones con escrituras de 64 bits se descartaron por su efecto en el control de direcciones.
 
+En Apple M3 Pro ARM64, la memoria directa de A1 frente a `feebac9` dio 402,92→301,10, 26,76→26,53, 35,88→33,27, 23,67→23,79 ms de CPU de usuario en `tools/check-heavy`, `gpr-tables`, `bits` y `rmw-stack`, respectivamente (medianas de nueve pares alternados, mismos resultados y pasos). Las instrucciones ARM emitidas por instrucción x86 traducida pasaron de 29,56 a 8,40, de 10,83 a 9,19, de 8,90 a 8,59 y de 26,81 a 10,21. En `tools/bench-core`, `imports` dio 18,61× el costo nativo. Al cambiar las búsquedas en árboles por índices de permisos y páginas con código, el costo por llamada con el mismo PE bajó de 88,91 a 77,40 ns (15 pares de 210.042 llamadas, incluido el bucle invitado).
+
+El direccionamiento directo no aísla al anfitrión de direcciones invitadas fuera de la reserva.
+
 ### Salidas de Unity y tráfico de geometría
 
 En el shader de vértices que se encontró al confirmar el botón, la firma OSGN conserva tres TEXCOORD pero solo declara los registros 1 y 3. El segundo tiene todos los bits de [ReadWriteMask](https://learn.microsoft.com/en-us/windows/win32/api/d3d11shader/ns-d3d11shader-d3d11_signature_parameter_desc) activos. Se omite esa salida de usuario sin renumerar la siguiente. Se mantiene la comprobación de salidas de sistema y componentes que el código debe escribir. La captura generó un módulo de 1049 palabras que pasó la validación SPIR-V.
@@ -995,6 +1002,8 @@ En 21 pares tras dos rondas de calentamiento, con c7cae3f como referencia, la me
 Consultamos el [índice de sincronización de Wine](https://github.com/wine-mirror/wine/blob/master/dlls/ntdll/unix/sync.c#L519-L615) y la [lectura de modos de escritorio](https://github.com/wine-mirror/wine/blob/master/dlls/win32u/sysparams.c#L2445-L2468). Black usa implementaciones propias en Rust. El índice aprovecha las 4.096 posiciones espaciadas de cuatro en cuatro que ya asignaba Black. Los identificadores originales de hilo tienen otra numeración y se mantienen aparte. Cada espera conserva su referencia al objeto incluso al reutilizar la posición. Las pruebas cubren agotamiento, identificadores que solo difieren en bits altos o bajos, reutilización y vida del objeto. En 25 pares en M3 Pro frente a 4f95405, la mediana de `semaphores` pasó de 12.421 a 10.327 µs y la de `semaphores-sparse` de 13.467 a 11.240 µs.
 
 `BLACK_DISPLAY_MODE=3040x1904@165` anuncia un único modo al invitado en Win32, GDI y DXGI. Sin esta variable se mantienen 1920 × 1080 a 60 Hz. El modo es local al proceso de Black y no configura el panel. Para comprobar el tamaño real que pidió el juego, revisar el registro de la cadena de presentación DXGI. La prueba `adapter` contrasta las dimensiones y la frecuencia devueltas por las distintas interfaces. El lanzador exige un ancho de 320 a 4096, una altura de 200 a 4096 y de 24 a 360 Hz.
+
+`BLACK_RENDER_SCALE` multiplica ambos ejes del modo virtual y redondea al píxel más cercano, sin cambiar los Hz. Por ejemplo, `BLACK_DISPLAY_MODE=2560x1440@165 BLACK_RENDER_SCALE=0.75` anuncia 1920 × 1080 a 165 Hz. El tamaño resultante debe respetar los mismos límites. Los juegos que eligen una resolución explícita conservan esa resolución.
 
 ### Integración de parches en lote
 
@@ -1761,3 +1770,5 @@ El cargador diferencia la importación de Vulkan local del identificador explíc
 La prueba nativa de pantalla usa el código de producción de `android/frame_session.h` con sockets locales, 64 reconexiones y objetos gráficos simulados. Incluye terminaciones fuera de orden y la desvinculación de sesiones con avisos pendientes. Pasó con los dos grupos de sanitizadores. La ejecución física se documenta por separado en [Legion](legion.md).
 
 Pasaron 1.270 pruebas del motor, 1.388 de laboratorio, 296 de herramientas y 600 sondas PE con 91 negativos esperados. También pasaron por separado 11 y 13 pruebas opcionales, 235 casos de rutas y entorno, las siete pruebas de DXIL y las dos rutas de presentación. Dos generaciones del inventario produjeron el mismo ZIP. Se añadieron once equivalencias de Proton verificadas y 51 resoluciones por programa sin pérdidas. La prueba de escalado midió una relación CPU/tiempo real de 1,926 con dos trabajadores y 3,387 con cuatro.
+
+En Apple M3 Pro ARM64, `tools/measure-threads --runs 15 target/release/black` dio medianas de pared de VM de 288,63 / 156,43 / 83,07 / 56,19 ms con 1 / 2 / 4 / 8 trabajadores y CPU total del proceso de 291,67 / 306,61 / 316,21 / 358,61 ms. Las cuatro configuraciones devolvieron `0xbd3fcc14`. Con cuatro hilos se alcanzó 3,47× frente al objetivo de 3,5×. El mezclador simulado llevó la pared a 290,93 ms (+0,80 %). En 151 pares frente a `feebac9`, la salida por PAUSE pasó de 19,43 a 10,69 ns y GetCurrentThreadId de 26,62 a 21,59 ns por llamada. Con otras compilaciones activas, 51 vueltas dieron 894,32 y 114,76 ms con uno y cuatro trabajadores. La competencia por CPU distorsiona ese cociente. `BLACK_PARALLEL=0` conserva la ejecución en serie. Son sondas sintéticas sin medición de cuadros.

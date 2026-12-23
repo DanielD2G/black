@@ -154,3 +154,53 @@ fn cached_single_byte_reads_still_observe_locks_acquired_after_refill() {
     assert_eq!(g.call("clearerr_s", &[f]), 0);
     assert_eq!(g.call("getc", &[f]), b'1' as u64);
 }
+
+#[test]
+fn native_stdio_serializes_the_stream_and_restores_the_legacy_descriptor() {
+    let mut g = Guest::new();
+    let f = mounted(&mut g);
+    let fd = g.call("_fileno", &[f]);
+    let mut files = NativeFiles::default();
+    g.sys.prepare_files(&mut files);
+    if !*FAST_STDIO {
+        assert!(files.stream_position(f, None, false).is_none());
+        return;
+    }
+    let mut out = [0; 10];
+    std::thread::scope(|scope| {
+        for part in out.chunks_mut(2) {
+            let files = &files;
+            scope.spawn(move || {
+                let mut errno = [0; 4];
+                let got = unsafe {
+                    files.read_stream(f, part.as_mut_ptr(), 2, false, errno.as_mut_ptr())
+                };
+                assert_eq!(got, Some(Ok(2)));
+                assert_eq!(errno, [0; 4]);
+            });
+        }
+    });
+    out.sort_unstable();
+    assert_eq!(&out, b"0123456789");
+    assert_eq!(files.stream_position(f, Some((-2, 1)), false), Some(0));
+    let mut line = [99; 5];
+    let mut errno = [0; 4];
+    let got = unsafe { files.read_stream(f, line.as_mut_ptr(), 4, true, errno.as_mut_ptr()) };
+    assert_eq!(got, Some(Ok(2)));
+    assert_eq!(line, [b'8', b'9', 0, 99, 99]);
+    assert_eq!(files.stream_status(f, false), Some(1));
+    assert_eq!(files.stream_status(f, true), Some(0));
+    assert_eq!(g.call("feof", &[f]), 1);
+    assert_eq!(g.call("_tell", &[fd]), 10);
+    assert!(files.stream_position(f, None, false).is_none());
+    assert_eq!(g.call("ungetc", &[b'X' as u64, f]), b'X' as u64);
+    g.sys.prepare_files(&mut files);
+    assert_eq!(files.stream_position(f, None, true), Some(9));
+    assert_eq!(
+        unsafe { files.read_stream(f, line.as_mut_ptr(), 1, false, errno.as_mut_ptr()) },
+        Some(Ok(1))
+    );
+    assert_eq!(line[0], b'X');
+    assert_eq!(g.call("fclose", &[f]), 0);
+    assert!(files.stream_position(f, None, true).is_none());
+}

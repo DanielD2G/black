@@ -1,4 +1,4 @@
-use super::{Image, System};
+use super::{Cpu, Image, System};
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Default)]
@@ -20,12 +20,24 @@ struct Event {
 pub(super) struct Callbacks {
     queue: VecDeque<Event>,
     current: Option<Event>,
+    /// The guest thread that runs the callbacks was called and has work left.
+    called: bool,
+    tid: u32,
 }
 
 impl Callbacks {
     pub fn full(&self) -> bool {
         self.queue.len() >= 16384
     }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn ask(&mut self, at: usize, bytes: u64) {
+        self.queue[at].arg = bytes;
+    }
+
     pub fn engine(&mut self, owner: u64, receivers: &[u64], slot: u64, arg: u64) {
         for &receiver in receivers {
             self.queue.push_back(Event {
@@ -50,8 +62,19 @@ impl Callbacks {
         }
     }
 
-    pub fn snapshot(&self, owner: u64) -> Option<Snapshot> {
-        self.current.as_ref().filter(|e| e.owner == owner)?.state
+    /// What a voice looked like at the event that this thread is handling.
+    pub fn snapshot(&self, owner: u64, tid: u32) -> Option<Snapshot> {
+        self.current
+            .as_ref()
+            .filter(|e| e.owner == owner && self.tid == tid)?
+            .state
+    }
+
+    /// New data makes the state of the event stale.
+    pub fn submitted(&mut self, owner: u64) {
+        if let Some(e) = self.current.as_mut().filter(|e| e.owner == owner) {
+            e.state = None;
+        }
     }
 
     pub fn cancel(&mut self, owner: u64, receiver: Option<u64>) {
@@ -65,15 +88,48 @@ impl Callbacks {
     }
 }
 
+/// Whether a receiver does anything at the start or the end of a pass. The
+/// default handlers of most games return at once and never miss a dry pass.
+pub(super) fn hears(img: &Image, receiver: u64) -> bool {
+    receiver != 0
+        && (0..2).any(|slot| {
+            img.read64(receiver)
+                .and_then(|table| img.read64(table.wrapping_add(slot * 8)))
+                .and_then(|proc| img.offset(proc, 1))
+                .is_ok_and(|at| !matches!(img.mem[at], 0xc2 | 0xc3))
+        })
+}
+
 impl System {
     pub(in crate::win) fn xaudio_pending(&self) -> bool {
         let cb = &self.xaudio.callbacks;
-        cb.current.is_none() && !cb.queue.is_empty()
+        !cb.called && !cb.queue.is_empty()
     }
 
-    pub(in crate::win) fn xaudio_next(&mut self, img: &Image) -> Option<[u64; 5]> {
+    /// Whether the thread that was called has events to take.
+    pub(in crate::win) fn xaudio_waits(&self) -> bool {
+        self.xaudio.callbacks.called
+    }
+
+    /// Takes the pending events for one guest thread, which then asks for each
+    /// of them until there is none.
+    pub(crate) fn xaudio_called(&mut self) -> bool {
+        let pending = self.xaudio_pending();
+        self.xaudio.callbacks.called |= pending;
+        pending
+    }
+
+    /// The thread left in the middle of a callback.
+    pub(crate) fn xaudio_abandoned(&mut self) {
         let cb = &mut self.xaudio.callbacks;
         cb.current = None;
+        cb.called = false;
+    }
+
+    pub(crate) fn xaudio_next(&mut self, img: &Image) -> Option<[u64; 5]> {
+        let cb = &mut self.xaudio.callbacks;
+        cb.current = None;
+        cb.tid = img.tid;
         while let Some(e) = cb.queue.pop_front() {
             let proc = img
                 .read64(e.receiver)
@@ -92,6 +148,27 @@ impl System {
                 return Some(args);
             }
         }
+        cb.called = false;
         None
+    }
+
+    /// Whether another thread is inside a callback that must end before this
+    /// import takes its receiver away.
+    pub(crate) fn xaudio_drains(&self, name: &str, cpu: &Cpu, tid: u32) -> bool {
+        let state = &self.xaudio;
+        let cb = &state.callbacks;
+        let (Some((_, op)), Some(e)) = (name.split_once("!XA::"), &cb.current) else {
+            return false;
+        };
+        let id = cpu.gpr[1];
+        let engine = state.voices.get(&e.owner).map_or(e.owner, |v| v.owner);
+        cb.tid != tid
+            && match op {
+                "DestroyVoice" => e.owner == id,
+                "UnregisterForCallbacks" => e.owner == id && e.receiver == cpu.gpr[2],
+                "StopEngine" => engine == id,
+                "Release" => engine == id && state.engines.get(&id).is_some_and(|e| e.refs == 1),
+                _ => false,
+            }
     }
 }

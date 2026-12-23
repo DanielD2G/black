@@ -176,6 +176,8 @@ impl System {
             let share = if local { 0 } else { flags & DDE_SHARE };
             return self.new_movable(ptr, attributes(flags) | share);
         }
+        // Fixed Global/Local operations also accept process heap pointers.
+        self.adopt(a);
         if name == "Handle" {
             return if a == 0 {
                 fail(image, 87, 0)

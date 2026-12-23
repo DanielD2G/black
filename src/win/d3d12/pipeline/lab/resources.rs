@@ -1,5 +1,5 @@
 use super::*;
-use std::{cell::Cell, collections::HashMap};
+use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 pub(in crate::win::d3d12) struct Resources<'a> {
     pub image: &'a Image,
@@ -7,7 +7,7 @@ pub(in crate::win::d3d12) struct Resources<'a> {
     pub memory: &'a mut memory::Memory,
     pub uploads: &'a Uploads,
     pub roots: &'a roots::Roots,
-    pub surfaces: &'a mut BTreeMap<u64, surfaces::Surface>,
+    pub surfaces: &'a mut surfaces::Surfaces,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -951,7 +951,11 @@ impl Client {
                     handle,
                     serial,
                     format,
+                    mapping,
                 } if slot < d3d11::SAMPLER_BASE => {
+                    if mapping != roots::IDENTITY {
+                        return Err("unsupported D3D12 display component mapping".into());
+                    }
                     let surface = ctx
                         .surfaces
                         .get(&handle)

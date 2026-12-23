@@ -307,20 +307,22 @@ impl Builder {
             let (op, flags, dim, mut args) = instruction(stream)?;
             match op {
                 3 => {
-                    let done = self.condition(&mut args, false)?;
-                    label = self.id();
-                    emit(&mut self.body, 250, &[done, merge, label]);
-                    emit(&mut self.body, 248, &[label]);
-                    exit = Some(self.temps.clone());
+                    let mut done = self.condition(&mut args, false)?;
                     if let Some((count, patch)) = guard {
                         // One initial partial word, then a full circuit of 2048 aligned words.
+                        // The mask is still empty by then, which ends the outer loop as well.
+                        // Cutting it with a discard would cost every pixel its early depth test.
                         let max = self.uint(1 + (1 << 16) / 32);
                         let looped = self.op(170, BOOL, &[count, max]);
-                        label = self.kill_if(looped);
+                        done = self.op(166, BOOL, &[done, looped]);
                         let one = self.uint(1);
                         let inc = self.op(128, UINT, &[count, one]);
                         self.body[patch] = inc;
                     }
+                    label = self.id();
+                    emit(&mut self.body, 250, &[done, merge, label]);
+                    emit(&mut self.body, 248, &[label]);
+                    exit = Some(self.temps.clone());
                 }
                 48 if !inner => label = self.scan_loop(stream, true, enclosing, budget)?,
                 18 | 21 | 31 if op != 31 || enclosing + branches.len() < 32 => {

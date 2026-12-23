@@ -201,15 +201,15 @@ impl System {
             return Ok(INVALID_PARAMETER);
         }
         let to = image.writable(addr, len + width)?;
-        let Ok([src, dst]) = image
-            .mem
-            .get_disjoint_mut([from..from + bytes, to..to + len + width])
-        else {
+        if bytes != 0 && from < to + len + width && to < from + bytes {
             if allocate {
                 self.free(addr);
             }
             return Ok(INVALID_PARAMETER);
-        };
+        }
+        // Two views can alias the same backing file despite disjoint virtual addresses.
+        let src = image.mem[from..from + bytes].to_vec();
+        let dst = &mut image.mem[to..to + len + width];
         if wide {
             for (out, &c) in dst[..len].as_chunks_mut::<2>().0.iter_mut().zip(src.iter()) {
                 *out = cp1252_decode(c).to_le_bytes();

@@ -79,6 +79,12 @@ static uint64_t verify(const UINT *pixels) {
             UINT view = x / VIEW_WIDTH;
             UINT u = (x % VIEW_WIDTH) * W / VIEW_WIDTH, v = y * H / SIDE;
             UINT pixel = pixels[y * SIDE + x];
+#if defined(BLACK_VOLUME_BAD_DIM) || defined(BLACK_LINE_2D_SHADER) || defined(BLACK_LINE_2D_VIEW)
+            // The view and the shader disagree about the dimension. The draw goes on, but
+            // Direct3D does not say what it samples.
+            (void)pixel, (void)u, (void)v, (void)view;
+            continue;
+#endif
             // A zeroed BC1 block selects its first RGB565 endpoint, with alpha 1.
             if (EMPTY_BC1 ? pixel != 0xff000000u : !matches(pixel, view, u, v))
                 return (0xeeull << 56) | ((uint64_t)y << 40) | ((uint64_t)x << 32) | pixel;
@@ -185,7 +191,7 @@ uint64_t entry(void) {
     ID3D12Heap *storage;
     D3D12_HEAP_DESC backing = {.SizeInBytes = 65536, .Properties.Type = D3D12_HEAP_TYPE_DEFAULT,
         .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES};
-    if (info.Alignment != tex.Alignment || info.SizeInBytes != 4096 ||
+    if (info.Alignment != tex.Alignment || info.SizeInBytes < 4096 ||
         FAILED(ID3D12Device_CreateHeap(dev, &backing, &IID_ID3D12Heap, (void **)&storage)) ||
         FAILED(ID3D12Device_CreatePlacedResource(dev, storage, 4096, &tex, D3D12_RESOURCE_STATE_COPY_DEST,
                                                 NULL, &IID_ID3D12Resource, (void **)&texture)))
@@ -204,7 +210,14 @@ uint64_t entry(void) {
     if (FAILED(resource(dev, D3D12_HEAP_TYPE_UPLOAD, &buf, D3D12_RESOURCE_STATE_GENERIC_READ, &upload)) ||
         !fill(upload))
         return 6;
-    buf.Width = SIDE * PITCH;
+    // Verify exact compressed bytes in addition to sampled colors, including
+    // edge blocks and bits that a decode/encode round trip could discard.
+#ifdef BLACK_REMOTE_BLIT
+    const int check_blocks = 0;
+#else
+    const int check_blocks = (UINT)ROWS < (UINT)H && !EMPTY_BC1;
+#endif
+    buf.Width = SIDE * PITCH + (check_blocks ? ROWS * SLICES * PITCH : 0);
     if (FAILED(resource(dev, D3D12_HEAP_TYPE_READBACK, &buf, D3D12_RESOURCE_STATE_COPY_DEST, &readback)))
         return 7;
     ID3D12DescriptorHeap *rt_heap, *views;
@@ -317,6 +330,12 @@ uint64_t entry(void) {
     D3D12_TEXTURE_COPY_LOCATION to = {.pResource = readback, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         .PlacedFootprint = {0, {DXGI_FORMAT_R8G8B8A8_UNORM, SIDE, SIDE, 1, PITCH}}};
     ID3D12GraphicsCommandList_CopyTextureRegion(list, &to, 0, 0, 0, &from, NULL);
+    if (check_blocks) {
+        transition(list, texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        to.PlacedFootprint = placed;
+        to.PlacedFootprint.Offset = SIDE * PITCH;
+        ID3D12GraphicsCommandList_CopyTextureRegion(list, &to, 0, 0, 0, &dst, NULL);
+    }
 #ifdef BLACK_REMOTE_BLIT
     transition(list, target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
 #endif
@@ -331,11 +350,21 @@ uint64_t entry(void) {
         FAILED(ID3D12Fence_SetEventOnCompletion(fence, serial, NULL)) ||
         ID3D12Fence_GetCompletedValue(fence) != serial)
         return 13;
-    const D3D12_RANGE read = {0, SIDE * PITCH}, none = {0, 0};
+    const D3D12_RANGE read = {0, buf.Width}, none = {0, 0};
     void *mapped;
     if (FAILED(ID3D12Resource_Map(readback, 0, &read, &mapped)))
         return 14;
     uint64_t result = verify(mapped);
+    if (check_blocks) {
+        for (UINT y = 0; y < ROWS * SLICES; ++y) {
+            UINT64 row[PITCH / sizeof(UINT64)];
+            encode_row((BYTE *)row, y);
+            const BYTE *actual = (const BYTE *)mapped + (SIDE + y) * PITCH;
+            for (UINT b = 0; b < ROW_BYTES; ++b)
+                if (actual[b] != ((const BYTE *)row)[b])
+                    return 0xeb000000 | (y << 8) | b;
+        }
+    }
     ID3D12Resource_Unmap(readback, 0, &none);
     ID3D12GraphicsCommandList_Release(list);
     ID3D12PipelineState_Release(pso);

@@ -35,6 +35,39 @@ def verify(serial):
     digest = hashlib.sha256(APK.read_bytes()).hexdigest()
     if not shell(serial, "sha256sum", match[1]).startswith(digest + " "):
         raise RuntimeError("Installed DroidDeck Black differs from the local lab APK")
+    return match[1]
+
+
+def art_environment(serial):
+    # Steam starts with an empty environment. Restore only the Android
+    # runtime roots and boot jars that app_process needs before Java main.
+    names = ("ANDROID_ROOT", "ANDROID_DATA", "ANDROID_ART_ROOT", "ANDROID_I18N_ROOT",
+             "ANDROID_TZDATA_ROOT", "BOOTCLASSPATH", "DEX2OATBOOTCLASSPATH")
+    output = shell(serial, "for k in " + " ".join(names) +
+                   '; do echo "$k=$(printenv "$k")"; done')
+    entries = {}
+    for line in output.splitlines():
+        name, sep, value = line.partition("=")
+        if not sep or name not in names or name in entries:
+            raise RuntimeError("invalid Android runtime environment")
+        if not value and name == "DEX2OATBOOTCLASSPATH":
+            continue
+        if any(not re.fullmatch(r"/[-a-zA-Z0-9_./+@]+", path) or ".." in path.split("/")
+               for path in value.split(":")):
+            raise RuntimeError(f"invalid Android runtime path for {name}")
+        entries[name] = value
+    if not set(names[:-1]).issubset(entries):
+        raise RuntimeError("missing Android runtime environment")
+    return [f"{key}={value}" for key, value in entries.items()]
+
+
+def local_launcher(serial):
+    # Load the Binder client from the same verified APK that owns the surface.
+    path = verify(serial)
+    if os.environ.get("BLACK_TEST_FOREGROUND") == "1":
+        shell(serial, "am", "start", "-W", "-n", f"{PACKAGE}/.BlackActivity")
+    return path, ["/system/bin/env", *art_environment(serial),
+                  "/system/bin/app_process", "/system/bin", f"{PACKAGE}.LocalGpu"]
 
 
 def provider(serial, method, arg=None):
@@ -108,8 +141,8 @@ os.replace("peer.tmp","peer")""")
     pair(serial, bytes.fromhex(offer), send, 14 if round_no is not None else 28)
 
 
-def bootstrap(folder, probe):
-    return f'''    probe=stream.read({len(probe)})
+def bootstrap(folder, probe, local=None):
+    script = f'''    probe=stream.read({len(probe)})
     if hashlib.sha256(probe).hexdigest()!="{hashlib.sha256(probe).hexdigest()}": raise ValueError("probe checksum")
     with open("triangle.exe","xb") as f: f.write(probe)
     import subprocess,time
@@ -118,7 +151,15 @@ def bootstrap(folder, probe):
     env.pop("LD_PRELOAD",None)
     env.pop("LD_LIBRARY_PATH",None)
     path=root+{folder!r}
-    env["BLACK_LAB_DIR"]=path
+'''
+    if local:
+        apk, prefix = local
+        return script + f'''    env.update(BLACK_LOCAL_GPU="1", CLASSPATH={apk!r}, BLACK_LOAD_STATS="1")
+    with open("run.log","xb") as log:
+        code=subprocess.run(["/system/bin/toybox","timeout","-k","1","82",*{prefix!r},"/system/bin/linker64",path+"/black",path+"/triangle.exe"],env=env,stdout=log,stderr=log,timeout=86).returncode
+    with open("done","x") as f: print("exit="+str(code),file=f)
+'''
+    return script + '''    env.update(BLACK_LOCAL_GPU="0", BLACK_LAB_DIR=path)
     with open("run.log","xb") as log:
         proc=subprocess.Popen(["/system/bin/toybox","timeout","-k","1","82","/system/bin/linker64",path+"/black",path+"/triangle.exe"],env=env,stdout=log,stderr=log)
         try:
@@ -157,12 +198,12 @@ def attach_probe(serial, conn, stream):
     pair(serial, offer, send, 27)
 
 
-def validate(output):
+def validate(output, local=False):
     result = re.search(r"^returned (0x[0-9a-f]+)$", output, re.MULTILINE)
     if (
         not result
         or not output.endswith("exit=0")
-        or "display frames=1800 " not in output
+        or ("display local frames=1800 " if local else "display frames=1800 ") not in output
     ):
         raise RuntimeError("Black display probe did not complete")
     value = int(result[1], 16)
@@ -170,7 +211,7 @@ def validate(output):
     if FILTERED or TEXTURED:
         prefix, uploads, size = (0xD1400000, 2, 32) if FILTERED else (0xD1300000, 3, 199680)
         pattern = rf"^display frames=1800 .* texture_uploads={uploads} texture_bytes={size}$"
-        if not re.search(pattern, output, re.MULTILINE):
+        if not local and not re.search(pattern, output, re.MULTILINE):
             raise RuntimeError("Unexpected texture traffic in display probe")
     if (value & ~0x70000) != (prefix | 1800):
         raise RuntimeError("Invalid frame count or control flags")

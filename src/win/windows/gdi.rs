@@ -4,6 +4,7 @@ mod bitmap;
 mod dib;
 mod font;
 mod region;
+mod section;
 mod stretch;
 mod text;
 use bitmap::{Bitmap, Surfaces};
@@ -87,6 +88,8 @@ impl Dc {
 #[derive(Default)]
 pub(super) struct Gdi {
     dc: BTreeMap<u64, Dc>,
+    sections: BTreeMap<u64, section::Section>,
+    gamma: Option<Box<[u8; 1536]>>,
     next_dc: u16,
     next_gdi: u16,
     brushes: BTreeMap<u64, u32>,
@@ -288,6 +291,11 @@ impl Gdi {
             }
             bytes[16] = 1;
             bytes[18] = if map.mono { 1 } else { 32 };
+            if let Some(section) = self.sections.get(&id) {
+                bytes[12..16].copy_from_slice(&(section.pitch as u32).to_le_bytes());
+                bytes[18] = section.bits as u8;
+                bytes[24..32].copy_from_slice(&section.addr.to_le_bytes());
+            }
             32
         } else {
             return bad(img, 6);
@@ -320,7 +328,10 @@ impl Gdi {
 }
 
 impl Windows {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(
+        any(target_os = "macos", target_os = "android"),
+        target_arch = "aarch64"
+    ))]
     pub(in crate::win) fn gl_window(&self, id: u64) -> Option<(u64, [i32; 2])> {
         let dc = self.gdi.dc.get(&id)?;
         if !matches!(dc.target, Target::Window(_)) {
@@ -330,7 +341,10 @@ impl Windows {
         Some((dc.key(), [w as i32, h as i32]))
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(
+        any(target_os = "macos", target_os = "android"),
+        target_arch = "aarch64"
+    ))]
     pub(in crate::win) fn gl_pixels(&mut self, id: u64) -> Option<&mut [u32]> {
         let dc = self.surface_dc(id)?;
         Some(&mut self.gdi.bitmaps.get_mut(dc.key())?.pixels)
@@ -349,6 +363,23 @@ impl Windows {
             }
         }
         Some(dc)
+    }
+
+    pub(super) fn gdi_dispatch(&mut self, op: &str, cpu: &Cpu, img: &mut Image) -> Result<u64> {
+        if self.gdi.sections.is_empty() {
+            return self.gdi_call(op, cpu, img);
+        }
+        if matches!(op, "GetPixel" | "SetPixel" | "SetPixelV")
+            && let Some(value) = self.gdi.section_pixel(op, cpu, img)?
+        {
+            return Ok(value);
+        }
+        let target = self.gdi.prepare(op, cpu, img)?;
+        let result = self.gdi_call(op, cpu, img)?;
+        if let Some(id) = target {
+            self.gdi.flush(img, id)?;
+        }
+        Ok(result)
     }
 
     pub(super) fn gdi_call(&mut self, op: &str, cpu: &Cpu, img: &mut Image) -> Result<u64> {
@@ -411,6 +442,150 @@ impl Windows {
                 g.dc.remove(&a);
                 g.bitmaps.remove(default_bitmap(a));
                 Ok(1)
+            }
+            "SelectPalette" => {
+                if !g.has_dc(a) || b != STOCK + 15 {
+                    return bad(img, 6);
+                }
+                Ok(b)
+            }
+            "RealizePalette" => {
+                if !g.has_dc(a) {
+                    set_error(img, 6)?;
+                    return Ok(INVALID);
+                }
+                Ok(0)
+            }
+            "GetDeviceGammaRamp" | "SetDeviceGammaRamp" => {
+                if !g
+                    .dc
+                    .get(&a)
+                    .is_some_and(|dc| !matches!(dc.target, Target::Memory(_)))
+                {
+                    return bad(img, 6);
+                }
+                if op.starts_with("Set") {
+                    let Ok(i) = img.offset(b, 1536) else {
+                        return bad(img, 998);
+                    };
+                    g.gamma = Some(Box::new(img.mem[i..i + 1536].try_into().unwrap()));
+                } else {
+                    let Ok(i) = img.writable(b, 1536) else {
+                        return bad(img, 998);
+                    };
+                    let dst = &mut img.mem[i..i + 1536];
+                    if let Some(ramp) = &g.gamma {
+                        dst.copy_from_slice(&ramp[..]);
+                    } else {
+                        for (n, v) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                            *v = [n as u8; 2]
+                        }
+                    }
+                }
+                Ok(1)
+            }
+            "GetICMProfileW" => {
+                if !g.has_dc(a) {
+                    return bad(img, 6);
+                }
+                let Ok(cap) = read32(img, b) else {
+                    return bad(img, 87);
+                };
+                let path = r"C:\Windows\System32\spool\drivers\color\sRGB Color Space Profile.icm";
+                let size = path.len() as u32 + 1;
+                write32(img, b, size)?;
+                if cap < size {
+                    return bad(img, 122);
+                }
+                if c != 0 {
+                    paths::write(img, c, path, true, path.len())?;
+                }
+                Ok(1)
+            }
+            "DrawFrameControl" => {
+                let Ok([l, t, r, y]) = display::read_rect(img, b) else {
+                    return bad(img, 87);
+                };
+                if !matches!(c as u32, 1..=5) || r <= l || y <= t {
+                    return bad(img, 87);
+                }
+                let Some(dc) = self.surface_dc(a) else {
+                    return bad(img, 6);
+                };
+                let map = self.gdi.bitmaps.get_mut(dc.key()).unwrap();
+                let (bright, dark) = if d & 0x200 == 0 {
+                    (WHITE, 0x404040)
+                } else {
+                    (0x404040, WHITE)
+                };
+                if d & 0x800 == 0 {
+                    map.fill([l, t, r, y], 0xc8d0d4)
+                }
+                map.fill([l, t, r, t + 1], bright);
+                map.fill([l, t, l + 1, y], bright);
+                map.fill([r - 1, t, r, y], dark);
+                map.fill([l, y - 1, r, y], dark);
+                if d & 0x2000 != 0 {
+                    display::write_rect(img, b, [l + 1, t + 1, r - 1, y - 1])?
+                }
+                Ok(1)
+            }
+            "CreateIconIndirect" => {
+                if img.offset(a, 32).is_err() {
+                    return bad(img, 87);
+                }
+                let mask = img.read64(a + 16)?;
+                let color = img.read64(a + 24)?;
+                if g.bitmaps.get(mask).is_none() || color != 0 && g.bitmaps.get(color).is_none() {
+                    return bad(img, 6);
+                }
+                self.icons.insert(img, read32(img, a)? != 0)
+            }
+            "CopyImage" => {
+                let flags = stack(img, cpu, 5)? as u32;
+                let Some(key) = g.allocate() else {
+                    return bad(img, 8);
+                };
+                let Some(src) = g.bitmaps.get(a) else {
+                    return bad(img, 6);
+                };
+                let w = if c as u32 == 0 {
+                    src.w
+                } else {
+                    c as u32 as usize
+                };
+                let h = if d as u32 == 0 {
+                    src.h
+                } else {
+                    d as u32 as usize
+                };
+                if !bitmap::valid(w, h, g.bitmaps.available()) {
+                    return bad(img, 87);
+                }
+                if flags & 4 != 0 && w == src.w && h == src.h {
+                    return Ok(a);
+                }
+                let mut pixels = Vec::with_capacity(w * h);
+                for y in 0..h {
+                    let base = y * src.h / h * src.w;
+                    for x in 0..w {
+                        pixels.push(src.pixels[base + x * src.w / w])
+                    }
+                }
+                g.bitmaps.insert(
+                    key,
+                    Bitmap {
+                        w,
+                        h,
+                        mono: src.mono,
+                        pixels,
+                    },
+                );
+                g.objects += 1;
+                if flags & 8 != 0 && !g.sections.contains_key(&a) {
+                    g.delete(a);
+                }
+                Ok(key)
             }
             "GetStockObject" => Ok(if a <= 19 && a != 9 { STOCK + a } else { 0 }),
             "CreateFontW" | "CreateFontIndirectW" => {
@@ -579,6 +754,8 @@ impl Windows {
                 } else {
                     3
                 }
+            } else if a == STOCK + 15 {
+                5
             } else if g.regions.contains_key(&a) {
                 8
             } else if g.brush(a).is_some() {
@@ -596,6 +773,7 @@ impl Windows {
                 };
                 Ok(match (b as u32, dc.target) {
                     (2, _) => dc.brush,
+                    (5, _) => STOCK + 15,
                     (6, _) => dc.font,
                     (7, Target::Memory(id)) => id,
                     _ => 0,
@@ -696,9 +874,12 @@ impl Windows {
                 let (sx, sy) = (stack(img, cpu, 7)? as i32, stack(img, cpu, 8)? as i32);
                 Ok(self.gdi.bitmaps.blit(dest, src, [x, y, sx, sy, w, h]) as u64)
             }
-            "DrawTextA" | "DrawTextW" | "GetTextExtentPointW" | "GetTextExtentPoint32W" => {
-                self.text(op, cpu, img)
-            }
+            "DrawTextA"
+            | "DrawTextW"
+            | "GetTextMetricsW"
+            | "GetTextExtentPoint32A"
+            | "GetTextExtentPointW"
+            | "GetTextExtentPoint32W" => self.text(op, cpu, img),
             _ => Err(format!("import user32.dll!{op}")),
         }
     }

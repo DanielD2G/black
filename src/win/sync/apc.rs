@@ -16,6 +16,7 @@ struct Call {
     callback: u64,
     data: u64,
     timer: Option<Expiry>,
+    args: Option<[u64; 2]>,
 }
 
 impl Call {
@@ -72,6 +73,7 @@ impl Queue {
                 at,
                 callback,
                 data,
+                args: None,
                 timer: Some(Expiry {
                     owner,
                     period,
@@ -106,7 +108,12 @@ impl Queue {
         }
     }
 
-    fn pop(&mut self, tid: u32, clock: Instant, now: Instant) -> Option<(u64, u64, Option<u64>)> {
+    fn pop(
+        &mut self,
+        tid: u32,
+        clock: Instant,
+        now: Instant,
+    ) -> Option<(u64, u64, Option<[u64; 2]>)> {
         let queue = self.by_thread.get_mut(&tid)?;
         loop {
             if queue.front()?.at > now {
@@ -140,7 +147,8 @@ impl Queue {
             if queue.is_empty() {
                 self.by_thread.remove(&tid);
             }
-            return Some((call.callback, call.data, ticks));
+            let args = ticks.map(|t| [t as u32 as u64, t >> 32]).or(call.args);
+            return Some((call.callback, call.data, args));
         }
     }
 }
@@ -150,9 +158,17 @@ impl Sync {
         Some(self.apcs.by_thread.get(&tid)?.front()?.at)
     }
 
-    pub(super) fn has_apc(&self, tid: u32, now: &mut Option<Instant>) -> bool {
-        self.apc_deadline(tid)
-            .is_some_and(|at| at <= *now.get_or_insert_with(Instant::now))
+    pub(super) fn has_apc(
+        &self,
+        tid: u32,
+        now: &mut Option<Instant>,
+        until: Option<Instant>,
+    ) -> bool {
+        // A late return to the scheduler must not let a later APC interrupt
+        // an already expired wait. Leave it queued for the next alertable call.
+        self.apc_deadline(tid).is_some_and(|at| {
+            until.is_none_or(|end| at <= end) && at <= *now.get_or_insert_with(Instant::now)
+        })
     }
 
     pub(super) fn discard_apcs(&mut self, tid: u32) {
@@ -170,7 +186,27 @@ impl Sync {
             Ok((_, Some(_))) => return failure(image, 31, 0),
             Err(error) => return failure(image, error, 0),
         };
-        image.code(callback)?;
+        self.enqueue_callback(tid, callback, data, None, image)
+    }
+
+    pub(in crate::win) fn can_queue(&self, tid: u32) -> bool {
+        self.apcs
+            .by_thread
+            .get(&tid)
+            .is_none_or(|q| q.len() < APC_LIMIT)
+    }
+
+    pub(in crate::win) fn enqueue_callback(
+        &mut self,
+        tid: u32,
+        callback: u64,
+        data: u64,
+        args: Option<[u64; 2]>,
+        image: &mut Image,
+    ) -> Result<u64> {
+        if image.code(callback).is_err() {
+            return failure(image, 87, 0);
+        }
         let queue = self.apcs.by_thread.entry(tid).or_default();
         if queue.len() >= APC_LIMIT {
             return failure(image, 8, 0);
@@ -182,15 +218,17 @@ impl Sync {
                 callback,
                 data,
                 timer: None,
+                args,
             },
         );
+        self.index.notify(Key::Apc(tid));
         self.wake |= tid != image.tid;
         Ok(1)
     }
 }
 
 impl System {
-    pub(crate) fn pop_apc(&mut self, tid: u32) -> Option<(u64, u64, Option<u64>)> {
+    pub(crate) fn pop_apc(&mut self, tid: u32) -> Option<(u64, u64, Option<[u64; 2]>)> {
         if self.sync.apcs.by_thread.is_empty() {
             return None;
         }
@@ -213,7 +251,11 @@ impl System {
         let result = self.synchronize(op, cpu, image)?;
         if alertable
             && (self.sync.pending.is_some() || result == WAIT_TIMEOUT || op == "SleepEx")
-            && self.sync.has_apc(image.tid, &mut None)
+            && self.sync.has_apc(
+                image.tid,
+                &mut None,
+                self.sync.pending.as_ref().and_then(|wait| wait.until),
+            )
         {
             self.sync.pending = None;
             self.sync.yielding = false;
@@ -239,16 +281,16 @@ fn timer_apc_coalesces_to_the_latest_tick_in_queue_order() {
     assert_eq!(queue.pop(1, start, at(9)), None);
     assert_eq!(
         queue.pop(1, start, at(37)),
-        Some((42, 22, Some(0x12345678_9abcdef0)))
+        Some((42, 22, Some([0x9abcdef0, 0x12345678])))
     );
     assert_eq!(
         queue.pop(1, start, at(37)),
-        Some((42, 11, Some((-300_000i64) as u64)))
+        Some((42, 11, Some([(-300_000i32) as u32 as u64, u32::MAX as u64])))
     );
     assert_eq!(queue.pop(1, start, at(39)), None);
     assert_eq!(
         queue.pop(1, start, at(40)),
-        Some((42, 11, Some((-400_000i64) as u64)))
+        Some((42, 11, Some([(-400_000i32) as u32 as u64, u32::MAX as u64])))
     );
     queue.cancel(&timer, false);
     assert!(queue.by_thread.is_empty() && queue.owners.is_empty());

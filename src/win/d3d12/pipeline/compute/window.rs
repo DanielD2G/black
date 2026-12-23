@@ -4,7 +4,7 @@ impl Dispatch {
     pub(in crate::win::d3d12::pipeline) fn check_window(
         &self,
         roots: &roots::Roots,
-        image: &Image,
+        image: &dyn Guest,
         uploads: &Uploads,
     ) -> Result<()> {
         let shader = &self.kernel.shader;

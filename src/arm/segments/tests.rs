@@ -433,7 +433,8 @@ fn switching_threads_preserves_private_bases_selectors_and_teb() {
     v.cpu.gpr[3] = data;
     assert_eq!(v.run(), Ok(data));
     assert_eq!(v.thread_counts().0, 2);
-    assert!(v.thread_counts().1 >= 4);
+    // A yield may immediately resume the worker if the caller is already parked.
+    assert!(v.thread_counts().1 >= 2);
     assert_eq!(
         (v.cpu.fs, v.cpu.gs, v.cpu.teb, v.image.teb),
         (data, data, teb, teb)
@@ -455,15 +456,7 @@ fn switching_threads_preserves_private_bases_selectors_and_teb() {
 }
 
 fn map_page(v: &mut crate::vm::Vm<'_>, start: u64, byte: u8) -> usize {
-    let offset = v.image.mem.len();
-    v.image.mem.resize(offset + 4096, byte);
-    v.image.windows.push(crate::pe::Window {
-        start,
-        size: 4096,
-        offset,
-        protection: 4,
-    });
-    offset
+    crate::arm::test_region(&mut v.image, start, 4096, 4, byte)
 }
 
 #[test]
@@ -539,7 +532,7 @@ fn short_address_rep_fault_keeps_completed_elements_and_zero_count_skips_memory(
     for op in [0xa4, 0xa6] {
         for count in [0, 2] {
             let mut v = vm(&[0x4c, 0x89, 0xc1, 0x64, 0x67, 0xf3, op, 0xc3]);
-            v.cpu.fs = 0x5_0000_0000;
+            v.cpu.fs = crate::arm::TEST_PAGE;
             let dest = 0x2000_0000;
             let out = map_page(&mut v, dest, 0xa5);
             let base = v.cpu.fs;

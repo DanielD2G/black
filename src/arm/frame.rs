@@ -51,20 +51,15 @@ impl Emit {
         if level == 0 {
             self.get(VA, RSP);
             self.frame_sub(VA, width);
-            self.memory_guard::<false, true, false>(width, true, 1, false, None);
             self.mov(B, VA);
             if locals != 0 {
-                self.mov(8, PTR);
-                self.mov(9, STORE_END);
+                self.probe(width, true);
                 self.frame_locals(locals, true);
-                self.mov(PTR, 8);
-                self.mov(STORE_END, 9);
                 self.get(VA, RSP);
                 self.frame_sub(VA, width);
             }
             self.get(A, RBP);
-            self.emit(0x39000000 | (width.trailing_zeros() << 30) | (PTR << 5) | A);
-            self.wrote = true;
+            self.mem(A, width, false);
             self.put(RSP, B);
             return self.store_register(R::BP, width, VA);
         }
@@ -77,9 +72,6 @@ impl Emit {
         self.frame_locals(locals, false);
         self.put(RSP, B);
         self.store_register(R::BP, width, 8)?;
-        // The regular store exit tests VA < STORE_END. OUT aggregates all pushes.
-        self.mov(VA, 31);
-        self.mov(STORE_END, OUT);
         Ok(())
     }
 
@@ -94,7 +86,7 @@ impl Emit {
             if probe {
                 // ENTER probes the final stack address for write access without storing there.
                 self.mov(VA, B);
-                self.memory_guard::<false, true, false>(1, true, 1, false, None);
+                self.probe(1, true);
             }
         }
     }
@@ -103,31 +95,22 @@ impl Emit {
         self.frame_sub(B, width);
         self.mov(VA, B);
         if CHECK {
-            self.memory_guard::<false, true, false>(width, true, 1, false, None);
+            self.probe(width, true);
         } else {
             self.mem(src, width, false);
-            self.rr(0xeb000000, 31, VA, STORE_END);
-            self.emit(0x9a9f2400 | (OUT << 5) | OUT); // csinc x7, x7, xzr, hs
         }
     }
 
     fn frame_display<const CHECK: bool>(&mut self, width: usize, level: u8) {
         self.get(B, RSP);
         self.get(A, RBP);
-        if !CHECK {
-            self.imm(OUT, 0);
-        }
         self.frame_push::<CHECK>(width, A);
         if level > 1 {
             self.imm(9, u64::from(level - 1));
             let start = self.words.len();
             self.frame_sub(A, width);
             self.mov(VA, A);
-            if CHECK {
-                self.guard(width, false);
-            } else {
-                self.mem(8, width, true);
-            }
+            self.mem(8, width, true);
             self.frame_push::<CHECK>(width, 8);
             self.emit(0xd1000529); // sub x9, x9, #1
             let back = (start.wrapping_sub(self.words.len()) as u32) & 0x7ffff;

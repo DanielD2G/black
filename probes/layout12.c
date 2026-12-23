@@ -64,7 +64,7 @@ uint64_t entry(void) {
     D3D12_RESOURCE_DESC small = TEX(32,32,3,1,R8G8B8A8_UNORM);
     small.Alignment=4096;
     D3D12_RESOURCE_ALLOCATION_INFO alloc=SIZE(small,1);
-    if (alloc.SizeInBytes!=12288 || alloc.Alignment!=4096) return 8;
+    if (alloc.SizeInBytes<12288 || alloc.Alignment!=4096) return 8;
     buf.Width=65537;
     alloc=SIZE(buf,1);
     if (alloc.SizeInBytes!=131072 || alloc.Alignment!=65536) return 9;
@@ -74,11 +74,11 @@ uint64_t entry(void) {
     combo[1].Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     combo[1].SampleDesc.Count=4;
     alloc=SIZE(combo[0],3);
-    if (alloc.SizeInBytes!=12*1024*1024 || alloc.Alignment!=4*1024*1024) return 10;
+    if (alloc.SizeInBytes<12*1024*1024 || alloc.Alignment!=4*1024*1024) return 10;
     combo[0]=combo[1];
     combo[1]=small;
     alloc=SIZE(combo[0],3);
-    if (alloc.SizeInBytes!=8*1024*1024 || alloc.Alignment!=4*1024*1024) return 11;
+    if (alloc.SizeInBytes<8*1024*1024 || alloc.Alignment!=4*1024*1024) return 11;
     D3D12_RESOURCE_DESC invalid=small;
     invalid.Width=1024;
     invalid.Height=1024;

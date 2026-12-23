@@ -3,29 +3,25 @@
 uint32_t black_gpu_color_supported11(Gpu *g, uint32_t format) {
     if (!g || !g->adapter)
         return 0;
-    if (format == 9 || format == 10)
-        return g->adapter->rgba16_extent11.width != 0;
-    if (format == 27)
-        return g->adapter->color11[0] && g->adapter->color11[1] &&
-               black_gpu_sample_layout(g, 28).bytes && black_gpu_sample_layout(g, 29).bytes;
-    return format == 29 && g->adapter->color11[1];
+    uint32_t members[2], count = color_members11(format, members), caps = color_caps11(g, members[0]);
+    // The linear and sRGB views of one image are interchangeable to a program.
+    if (count == 2 && (format == 27 || format == 90))
+        caps &= color_caps11(g, members[1]);
+    return caps;
 }
 
 int black_gpu_attachment11(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uint32_t format) {
     if (!g || !g->device || (g->material && id < g->material->count && g->material->objects[id].serial))
         return VK_ERROR_INITIALIZATION_FAILED;
-    uint32_t typed = format == 27 ? 28 : format;
-    if (format == 9 || format == 10) {
-        VkExtent2D max = g->adapter->rgba16_extent11;
-        if (width > max.width || height > max.height ||
-            width > g->adapter->limits.maxFramebufferWidth || height > g->adapter->limits.maxFramebufferHeight)
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        typed = 10;
-    } else if (format < 27 || format > 29 || !g->adapter->color11[format == 29] ||
-               (format == 27 && (!g->adapter->color11[1] || !black_gpu_sample_layout(g, 29).bytes))) {
+    if (!black_gpu_color_supported11(g, format) || width > g->adapter->limits.maxFramebufferWidth ||
+        height > g->adapter->limits.maxFramebufferHeight)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
-    int rc = create_texture11(g, id, width, height, 0, typed, 1, 1, 0, 0, format);
+    uint32_t members[2];
+    color_members11(format, members);
+    VkExtent2D max = g->adapter->rgba16_extent11;
+    if (members[0] == 10 && (width > max.width || height > max.height))
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    int rc = create_texture11(g, id, width, height, 0, members[0], 1, 1, 0, 0, format);
     if (!g->material || id >= g->material->count)
         return rc;
     Resource *r = &g->material->objects[id];
@@ -45,7 +41,7 @@ int black_gpu_attachment11(Gpu *g, uint32_t id, uint32_t width, uint32_t height,
     return rc;
 }
 
-static int color_view(Gpu *g, VkImage image, VkFormat format, VkImageView *out) {
+static int slice_view(Gpu *g, VkImage image, uint32_t slice, VkFormat format, VkImageView *out) {
     if (*out)
         return VK_SUCCESS;
     VkImageViewCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -53,16 +49,22 @@ static int color_view(Gpu *g, VkImage image, VkFormat format, VkImageView *out) 
                                   .viewType = VK_IMAGE_VIEW_TYPE_2D,
                                   .format = format,
                                   .subresourceRange = rgba};
+    info.subresourceRange.baseArrayLayer = slice;
     return vkCreateImageView(g->device, &info, NULL, out);
+}
+
+static int color_view(Gpu *g, VkImage image, VkFormat format, VkImageView *out) {
+    return slice_view(g, image, 0, format, out);
 }
 
 static int attachment_format11(Gpu *g, uint32_t id, uint32_t format, VkFormat *out) {
     if (!g->material || id >= g->material->count)
         return VK_ERROR_INITIALIZATION_FAILED;
     const Resource *r = &g->material->objects[id];
-    uint32_t base = r->key.attachment;
-    if (!r->attachment || !((format == 10 && (base == 9 || base == 10)) ||
-        ((format == 28 || format == 29) && (base == 27 || base == format))))
+    if (!r->attachment)
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    uint32_t members[2], count = color_members11(r->key.attachment, members);
+    if ((format != members[0] && (count == 1 || format != members[1])) || !color_caps11(g, format))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     *out = sample_formats[format].vk;
     return VK_SUCCESS;
@@ -76,8 +78,8 @@ int black_gpu_attachment_srv11(Gpu *g, uint32_t id, uint32_t source, uint32_t fo
     const Resource *texture = &g->material->objects[source];
     VkImageView view = texture->view;
     if (texture->format != vk) {
-        CHECK(color_view(g, texture->image, vk, &texture->attachment->srgb_view));
-        view = texture->attachment->srgb_view;
+        CHECK(color_view(g, texture->image, vk, &texture->attachment->alternate_view));
+        view = texture->attachment->alternate_view;
     }
     Resource *r;
     CHECK(resource(g, id, (ResourceKey){.kind = MIP_ALIAS}, 0, &r));
@@ -115,29 +117,51 @@ int black_gpu_set_target11(Gpu *g, uint32_t id, uint32_t format) {
     return VK_SUCCESS;
 }
 
+static uint32_t color_set11(Gpu *g, const Colors11 *colors) {
+    uint32_t i = 0;
+    while (i < g->color_set_count11 &&
+           memcmp(g->color_sets11[i], colors->formats, sizeof(colors->formats)))
+        ++i;
+    if (i == g->color_set_count11 && i < MRT_SETS11)
+        memcpy(g->color_sets11[g->color_set_count11++], colors->formats, sizeof(colors->formats));
+    return i;
+}
+
 int black_gpu_set_colors11(Gpu *g, const uint32_t *pairs, uint32_t count) {
     if (!g || !g->device || !pairs || count < 2 || count > MAX_COLORS11 ||
         count > g->adapter->limits.maxColorAttachments ||
         count > g->adapter->limits.maxFragmentOutputAttachments)
         return VK_ERROR_INITIALIZATION_FAILED;
     Colors11 next = {.count = count};
+    unsigned first = count;
     for (unsigned i = 0; i < count; ++i) {
         uint32_t id = next.ids[i] = pairs[2 * i];
+        // An empty slot keeps its position, so the shader output numbers still match.
+        if (id == UINT32_MAX)
+            continue;
         CHECK(attachment_format11(g, id, pairs[2 * i + 1], &next.formats[i]));
-        Resource *r = &g->material->objects[id];
-        Resource *first = &g->material->objects[next.ids[0]];
-        if (r->width != first->width || r->height != first->height)
+        if (first == count)
+            first = i;
+        const Resource *r = &g->material->objects[id], *size = &g->material->objects[next.ids[first]];
+        if (r->width != size->width || r->height != size->height)
             return VK_ERROR_INITIALIZATION_FAILED;
         for (unsigned j = 0; j < i; ++j)
             if (id == next.ids[j])
                 return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (first == count)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    next.set = color_set11(g, &next);
+    if (next.set == MRT_SETS11)
+        return VK_ERROR_TOO_MANY_OBJECTS;
+    if (g->colors11.count == count && !memcmp(&g->colors11, &next, sizeof(next)))
+        return VK_SUCCESS;
     end_draw(g);
     g->colors12.count = 0;
     g->draw_surface = NULL;
     g->draw_depth12 = NULL;
-    g->target_id11 = next.ids[0];
-    g->format11 = next.formats[0];
+    g->target_id11 = next.ids[first];
+    g->format11 = next.formats[first];
     g->colors11 = next;
     return VK_SUCCESS;
 }

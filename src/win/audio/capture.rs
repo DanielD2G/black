@@ -1,4 +1,5 @@
 use super::{ring::Ring, stream::Output, *};
+use crate::vm::fast::jit::elapsed;
 use std::{
     collections::VecDeque,
     sync::{Arc, atomic::Ordering::Acquire},
@@ -29,7 +30,7 @@ pub(super) struct Loopback {
     pub(super) scratch: u64,
     pub(super) event: Option<u64>,
     pub(super) running: bool,
-    clock: Instant,
+    clock: u64,
     sources: Vec<Source>,
     capacity: usize,
     queue: VecDeque<[f32; 2]>,
@@ -48,7 +49,7 @@ impl Loopback {
         capacity: usize,
         scratch: u64,
         event: bool,
-        clock: Instant,
+        clock: u64,
     ) -> Self {
         let period = (ep.rate as usize).div_ceil(100);
         Self {
@@ -140,7 +141,7 @@ impl Loopback {
             }
         }
         if previous != self.tail {
-            self.observed = self.clock.elapsed().as_nanos() as u64 / 100;
+            self.observed = elapsed(&self.clock) / 100;
         }
         let first = self.tail - self.queue.len() as u64;
         let ready = through.min(self.tail).max(first).max(self.ready);
@@ -351,7 +352,7 @@ impl System {
                     return Ok(stream::LOST);
                 }
                 if cap.padding() == 0 {
-                    cap.packet.qpc = self.clock.elapsed().as_nanos() as u64 / 100;
+                    cap.packet.qpc = elapsed(&cap.clock) / 100;
                 }
                 cap.running = true;
                 cap.notify = cap.padding() != 0;

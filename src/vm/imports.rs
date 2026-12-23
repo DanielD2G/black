@@ -6,17 +6,22 @@ use crate::{
 use std::rc::Rc;
 
 const SLOTS: usize = 64;
-#[cfg(any(target_os = "android", black_mac_vulkan))]
-pub(super) const D3D12_PREFIX: &str = "d3d12.dll!";
 
 #[derive(Clone, Copy)]
 pub(super) enum Route {
+    Unbound,
     VulkanImport,
     XInput(crate::win::xinput::Operation),
     #[cfg(any(target_os = "android", black_mac_vulkan))]
-    D3d12,
+    D3d12(crate::win::d3d12::Method),
+    #[cfg(any(target_os = "android", black_mac_vulkan))]
+    D3d11(crate::win::d3d11::Method),
     Strlen,
     ThreadId,
+    ReadFile,
+    Sleep,
+    SleepEx,
+    SwitchToThread,
     KeyState(bool),
     CreateSync,
     PostCompletion,
@@ -30,10 +35,56 @@ pub(super) enum Route {
 }
 
 impl Route {
+    pub(super) fn recording(self) -> bool {
+        #[cfg(any(target_os = "android", black_mac_vulkan))]
+        if matches!(self, Self::D3d12(_) | Self::D3d11(_)) {
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    pub(super) fn count(
+        self,
+        ip: u64,
+        image: &Image,
+        cpu: &crate::native::Cpu,
+        load: &mut crate::win::load::Load,
+    ) {
+        let calls = &mut load.calls;
+        calls.entered += 1;
+        calls.imports.entry((image.tid, ip)).or_default()[1] += 1;
+        let (op, ms) = match self {
+            Self::SwitchToThread => ("SwitchToThread", 0),
+            Self::Sleep => ("Sleep", cpu.gpr[1] as u32),
+            Self::SleepEx => ("SleepEx", cpu.gpr[1] as u32),
+            Self::Condition(ConditionOp::SleepCs) => {
+                ("SleepConditionVariableCS", cpu.gpr[8] as u32)
+            }
+            Self::Condition(ConditionOp::SleepSrw) => {
+                ("SleepConditionVariableSRW", cpu.gpr[8] as u32)
+            }
+            Self::Condition(ConditionOp::WaitAddress) => ("WaitOnAddress", cpu.gpr[9] as u32),
+            _ => return,
+        };
+        let pc = image.read64(cpu.gpr[4]).unwrap_or(0);
+        *calls.sleeps.entry((image.tid, pc, op, ms)).or_default() += 1;
+    }
+
     fn parse(name: &str) -> Self {
         #[cfg(any(target_os = "android", black_mac_vulkan))]
-        if name.starts_with(D3D12_PREFIX) {
-            return Self::D3d12;
+        if let Some(method) = name
+            .strip_prefix("d3d12.dll!")
+            .and_then(crate::win::d3d12::Method::parse)
+        {
+            return Self::D3d12(method);
+        }
+        #[cfg(any(target_os = "android", black_mac_vulkan))]
+        if let Some(method) = name
+            .strip_prefix("d3d11.dll!")
+            .and_then(crate::win::d3d11::Method::parse)
+        {
+            return Self::D3d11(method);
         }
         if let Some(op) = crate::win::xinput::Operation::parse(name) {
             return Self::XInput(op);
@@ -61,7 +112,11 @@ impl Route {
                 (crate::win::api_set_host(dll) == "kernelbase.dll").then_some(op)
             });
         match kernel {
+            Some("ReadFile") => Self::ReadFile,
             Some("GetCurrentThreadId") => Self::ThreadId,
+            Some("Sleep") => Self::Sleep,
+            Some("SleepEx") => Self::SleepEx,
+            Some("SwitchToThread") => Self::SwitchToThread,
             Some(
                 "CreateSemaphoreA" | "CreateSemaphoreW" | "CreateSemaphoreExA"
                 | "CreateSemaphoreExW" | "CreateEventA" | "CreateEventW" | "CreateEventExA"
@@ -87,18 +142,41 @@ struct Entry {
     route: Route,
 }
 
-pub(super) struct Cache(Box<[[Option<Entry>; 2]; SLOTS]>);
+pub(super) struct Cache {
+    hot: Box<[[Option<Entry>; 2]; SLOTS]>,
+    // A busy context can cycle through more than two COM slots with
+    // identical cache indices. Never decode evicted names a second time.
+    evicted: crate::hash::Numbers<u64, Entry>,
+}
 
 impl Default for Cache {
     fn default() -> Self {
-        Self(Box::new(std::array::from_fn(|_| [None, None])))
+        Self {
+            hot: Box::new(std::array::from_fn(|_| [None, None])),
+            evicted: Default::default(),
+        }
     }
 }
 
 impl Cache {
+    fn slot(ip: u64) -> usize {
+        ((ip >> 4) ^ (ip >> 11) ^ (ip >> 44)) as usize & (SLOTS - 1)
+    }
+
     // Names are append-only within an invocation. The caller can edit the image between runs.
     pub(super) fn clear(&mut self) {
-        self.0.fill_with(|| [None, None]);
+        self.hot.fill_with(|| [None, None]);
+        self.evicted.clear();
+    }
+
+    #[cfg(any(target_os = "android", black_mac_vulkan))]
+    pub(super) fn cached(&self, ip: u64) -> Option<(&str, Route)> {
+        let index = Self::slot(ip);
+        self.hot[index]
+            .iter()
+            .flatten()
+            .find(|entry| entry.ip == ip)
+            .map(|entry| (entry.name.as_ref(), entry.route))
     }
 
     #[inline]
@@ -108,8 +186,8 @@ impl Cache {
         image: &Image,
         sys: &System,
     ) -> Result<(&Rc<str>, Route)> {
-        let index = ((ip >> 4) ^ (ip >> 11) ^ (ip >> 44)) as usize & (SLOTS - 1);
-        let slots = &mut self.0[index];
+        let index = Self::slot(ip);
+        let slots = &mut self.hot[index];
         if let Some(hit) = slots
             .iter()
             .position(|slot| slot.as_ref().is_some_and(|entry| entry.ip == ip))
@@ -117,20 +195,30 @@ impl Cache {
             let entry = slots[hit].as_ref().unwrap();
             return Ok((&entry.name, entry.route));
         }
-        let import = image.imports.get(&ip);
-        let name = import
-            .or_else(|| sys.functions.get(&ip))
-            .ok_or("invalid import address")?;
+        let next = if let Some(entry) = self.evicted.remove(&ip) {
+            entry
+        } else {
+            let import = image.imports.get(&ip);
+            let name = import
+                .or_else(|| sys.functions.get(&ip))
+                .ok_or("invalid import address")?;
+            Entry {
+                ip,
+                name: name.clone(),
+                route: if import.is_some() && !System::builtin_import(name) {
+                    Route::Unbound
+                } else if import.is_some() && name.starts_with("vulkan-1.dll!") {
+                    Route::VulkanImport
+                } else {
+                    Route::parse(name)
+                },
+            }
+        };
+        if let Some(old) = slots[1].take() {
+            self.evicted.insert(old.ip, old);
+        }
         slots[1] = slots[0].take();
-        let entry = slots[0].insert(Entry {
-            ip,
-            name: name.clone(),
-            route: if import.is_some() && name.starts_with("vulkan-1.dll!") {
-                Route::VulkanImport
-            } else {
-                Route::parse(name)
-            },
-        });
+        let entry = slots[0].insert(next);
         Ok((&entry.name, entry.route))
     }
 }
@@ -184,7 +272,7 @@ mod tests {
         #[cfg(any(target_os = "android", black_mac_vulkan))]
         assert!(matches!(
             Route::parse("d3d12.dll!OMSetStencilRef"),
-            Route::D3d12
+            Route::D3d12(crate::win::d3d12::Method::OMSetStencilRef)
         ));
         for symbol in [
             "d3d12.dllx!OMSetStencilRef",
@@ -300,6 +388,43 @@ mod tests {
     }
 
     #[test]
+    fn sleep_counters_keep_timeout_and_caller_on_cache_hits() {
+        let mut vm = crate::tests::vm(&[0xc3]);
+        let mut cache = Cache::default();
+        let mut load = crate::win::load::Load::new();
+        vm.cpu.gpr[4] = vm.image.stack;
+        vm.image.put64(vm.image.stack, 0x1234).unwrap();
+        vm.cpu.gpr[1] = 0x1_0000_0001;
+        vm.cpu.gpr[8] = 99;
+        vm.cpu.gpr[9] = 0xffff_ffff;
+        for (i, (op, ms)) in [
+            ("Sleep", 1),
+            ("SleepEx", 1),
+            ("SwitchToThread", 0),
+            ("SleepConditionVariableCS", 99),
+            ("SleepConditionVariableSRW", 99),
+            ("WaitOnAddress", u32::MAX),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ip = IMPORTS + 16 * i as u64;
+            vm.image
+                .imports
+                .insert(ip, format!("kernel32.dll!{op}").into());
+            for _ in 0..2 {
+                let (_, route) = cache.resolve(ip, &vm.image, &vm.sys).unwrap();
+                route.count(ip, &vm.image, &vm.cpu, &mut load);
+            }
+            let calls = &mut load.calls;
+            calls.fast(vm.image.tid, ip, 3);
+            assert_eq!(calls.entered, (i as u64 + 1) * 5);
+            assert_eq!(calls.imports[&(vm.image.tid, ip)], [3, 2]);
+            assert_eq!(calls.sleeps[&(vm.image.tid, 0x1234, op, ms)], 2);
+        }
+    }
+
+    #[test]
     fn cached_routes_track_their_names_across_eviction_and_clear() {
         let mut vm = crate::tests::vm(&[0xc3]);
         let mut cache = Cache::default();
@@ -328,13 +453,15 @@ mod tests {
                 ) | ("kernelbase.dll!TlsGetValue", Route::GetTls)
             ));
         }
+        assert_eq!(cache.evicted.len(), 1);
         cache.clear();
+        assert!(cache.evicted.is_empty());
         vm.image
             .imports
             .insert(a, "plugin.dll!EnterCriticalSection".into());
         assert!(matches!(
             cache.resolve(a, &vm.image, &vm.sys).unwrap().1,
-            Route::Other
+            Route::Unbound
         ));
     }
 
@@ -390,10 +517,10 @@ mod tests {
         vm.image.tid = 17;
         assert_eq!(run(&mut vm), Ok(17));
         let calls = vm.calls;
-        vm.sys.libraries.redirects = vec![vm.image.entry];
+        vm.sys.libraries.redirects = vec![vm.image.entry].into();
         assert_eq!(run(&mut vm), Ok(77));
         assert_eq!(vm.calls, calls);
-        vm.sys.libraries.redirects.clear();
+        vm.sys.libraries.redirects = Default::default();
         assert_eq!(run(&mut vm), Ok(17));
         vm.image
             .imports
@@ -401,5 +528,47 @@ mod tests {
         assert_eq!(vm.invoke(IMPORTS), Ok(u64::MAX - 1));
         vm.image.imports.remove(&IMPORTS);
         assert_eq!(vm.invoke(IMPORTS).unwrap_err(), "invalid import address");
+    }
+}
+
+#[test]
+fn repeated_read_only_queries_preserve_dispatch_limits_and_counters() {
+    use crate::pe::IMPORTS;
+    let mut code = vec![0x48, 0xbb]; // mov rbx, import
+    code.extend(IMPORTS.to_le_bytes());
+    code.extend([0xbf, 8, 0, 0, 0, 0xff, 0xd3, 0xff, 0xcf, 0x75, 0xfa, 0xc3]);
+    for name in ["kernel32.dll!GetCurrentThreadId", "user32.dll!GetKeyState"] {
+        for limit in 1..=32 {
+            let run = |profile, baseline| {
+                let mut v = crate::tests::vm(&code);
+                if baseline {
+                    v.tier2 = None;
+                }
+                v.image.permissions[1] = 0x20;
+                v.image.imports.insert(IMPORTS, name.into());
+                v.limit = limit;
+                if profile {
+                    v.enable_profile();
+                }
+                let result = v.run();
+                if limit == 32 {
+                    assert!(result.is_ok());
+                    assert_eq!(v.calls, 8);
+                }
+                ((result, v.blocks, v.steps, v.calls, v.ip), v.returns)
+            };
+            let (native, exits) = run(false, true);
+            let (traced, reference) = run(true, true);
+            assert_eq!(native, traced, "{name} at {limit}");
+            assert_eq!(run(false, false).0, traced, "{name} at {limit}");
+            if name == "kernel32.dll!GetCurrentThreadId" {
+                assert!(exits <= reference);
+                if limit == 32 {
+                    assert!(exits < reference);
+                }
+            } else {
+                assert_eq!(exits, reference);
+            }
+        }
     }
 }

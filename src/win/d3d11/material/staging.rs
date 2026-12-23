@@ -43,6 +43,14 @@ struct TextureCopy {
 
 unsafe extern "C" {
     fn black_gpu_copy_texture11(gpu: *mut c_void, region: *const TextureCopy) -> i32;
+    fn black_gpu_copy_depth11(
+        gpu: *mut c_void,
+        src: u32,
+        dst: u32,
+        src_layer: u32,
+        dst_layer: u32,
+        layers: u32,
+    ) -> i32;
     fn black_gpu_stage_buffer(gpu: *mut c_void, id: u32, size: u32) -> i32;
     fn black_gpu_stage_copy(
         gpu: *mut c_void,
@@ -166,6 +174,41 @@ impl Material {
     }
 }
 
+impl Graphics {
+    pub(super) fn release_stage11(&mut self, ptr: u64, layout: Layout) -> Result<()> {
+        let material = &mut self.material;
+        if material.readback.is_empty() {
+            return Ok(());
+        }
+        for i in 0..layout.levels {
+            if let Some(r) = material.readback.remove(&(ptr, i)) {
+                #[cfg(feature = "lab")]
+                if let Some(client) = self.draw.remote.as_mut() {
+                    client.record(display::RELEASE, &[r.id], &[])?;
+                    material.free_ids.push(r.id);
+                    continue;
+                }
+                check(
+                    unsafe { black_gpu_material_release(self.raw, r.id) },
+                    "staging release",
+                )?;
+                material.free_ids.push(r.id);
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::win::d3d11) fn bind_target11(&mut self) -> Result<()> {
+        let m = &mut self.material;
+        if let Some(&ptr) = m.target_reads.keys().next() {
+            let output = m.objects[&ptr].kind;
+            m.invalidate_target_reads();
+            self.unbind_sampled11(output)?;
+        }
+        Ok(())
+    }
+}
+
 impl System {
     pub(in crate::win::d3d11) fn create_stage11(
         &mut self,
@@ -274,29 +317,6 @@ impl System {
         object.mapping = mapping;
         self.add_material11(img, object, out)
     }
-    pub(super) fn release_stage11(&mut self, ptr: u64, layout: Layout) -> Result<()> {
-        let material = &mut self.gpu.material;
-        if material.readback.is_empty() {
-            return Ok(());
-        }
-        for i in 0..layout.levels {
-            if let Some(r) = material.readback.remove(&(ptr, i)) {
-                #[cfg(feature = "lab")]
-                if let Some(client) = self.gpu.draw.remote.as_mut() {
-                    client.record(display::RELEASE, &[r.id], &[])?;
-                    material.free_ids.push(r.id);
-                    continue;
-                }
-                check(
-                    unsafe { black_gpu_material_release(self.gpu.raw, r.id) },
-                    "staging release",
-                )?;
-                material.free_ids.push(r.id);
-            }
-        }
-        Ok(())
-    }
-
     fn sync_stage11(
         &mut self,
         img: &mut Image,
@@ -321,7 +341,7 @@ impl System {
             black_gpu_stage_read(
                 gpu.raw,
                 r.id,
-                img.mem[start..].as_mut_ptr(),
+                img.mem[start..start + size as usize].as_mut_ptr(),
                 size as usize,
                 i32::from(wait),
                 &mut pending,
@@ -498,15 +518,24 @@ impl Graphics {
     }
 }
 
+/// The mip boxes that a depth copy accepts: none, or the whole surface.
+fn whole(img: &Image, region: u64, width: u32, height: u32) -> Result<bool> {
+    Ok(region == 0 || words(img, region)? == [0, 0, 0, width, height, 1])
+}
+
 fn family(format: u32) -> u32 {
     match format {
+        1 => 2,
         9 | 11 | 13 => 10,
+        15 => 16,
+        23 => 24,
         27 | 29 | 31 => 28,
-        35 | 37 => 34,
-        51 => 49,
-        56 | 58 => 54,
-        63 => 61,
-        91 => 87,
+        33 | 35 | 37 => 34,
+        39 => 41,
+        48 | 51 => 49,
+        53 | 56 | 58 => 54,
+        60 | 63 => 61,
+        90 | 91 => 87,
         72 | 75 | 78 | 81 | 84 | 96 | 99 => format - 1,
         _ => format,
     }
@@ -580,6 +609,34 @@ impl System {
                 img.read64(sp + 72)?,
             )
         };
+        if let Some((s, sk)) = self.gpu.material.depth_texture(src)
+            && let Some((d, dk)) = self.gpu.material.depth_texture(dst)
+        {
+            let ([width, height, layers, samples], other) = (sk, dk);
+            if src == dst
+                || [width, height, samples] != [other[0], other[1], other[3]]
+                || (dx, dy) != (0, 0)
+                || from >= layers
+                || to >= other[2]
+                || all && layers != other[2]
+                || !whole(img, region, width, height)?
+            {
+                return Err("D3D11 incompatible depth copy".into());
+            }
+            #[cfg(feature = "lab")]
+            if self.gpu.draw.remote.is_some() {
+                return Err("D3D11 depth copy on the display lab".into());
+            }
+            if self.gpu.submitted {
+                self.gpu.resume(false)?;
+            }
+            let count = if all { layers } else { 1 };
+            check(
+                unsafe { black_gpu_copy_depth11(self.gpu.raw, s, d, from, to, count) },
+                "depth copy",
+            )?;
+            return Ok(0);
+        }
         let a = self.gpu.copy_resource11(src)?;
         let b = self.gpu.copy_resource11(dst)?;
         let (s, t) = (a.layout, b.layout);
@@ -788,16 +845,6 @@ impl System {
             .target_reads
             .insert(img.read64(out)?, false);
         Ok(0)
-    }
-
-    pub(in crate::win::d3d11) fn bind_target11(&mut self) -> Result<()> {
-        let m = &mut self.gpu.material;
-        if let Some(&ptr) = m.target_reads.keys().next() {
-            let output = m.objects[&ptr].kind;
-            m.invalidate_target_reads();
-            self.unbind_sampled11(output)?;
-        }
-        Ok(())
     }
 }
 

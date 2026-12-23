@@ -42,6 +42,26 @@ pub(crate) fn byte_import(name: &str) -> Option<(&str, &str)> {
     const PRIVATE: &str = "api-ms-win-crt-private-l1-1-0.dll";
     const UCRT: &str = "ucrtbase.dll";
     Some(match (dll, op) {
+        // Wine's kernel32 imports these registry entry points. KernelBase
+        // also hosts the public version and process information exports.
+        (
+            "kernel32.dll",
+            "RegCloseKey" | "RegOpenKeyExA" | "RegOpenKeyExW" | "RegEnumValueA" | "RegEnumValueW"
+            | "RegQueryValueExA" | "RegQueryValueExW",
+        ) => ("advapi32.dll", op),
+        (
+            "kernelbase.dll",
+            "GetFileVersionInfoSizeW"
+            | "GetFileVersionInfoSizeA"
+            | "GetFileVersionInfoW"
+            | "GetFileVersionInfoA"
+            | "VerQueryValueW"
+            | "VerQueryValueA",
+        ) => ("version.dll", op),
+        ("kernelbase.dll", "GetProcessMemoryInfo") => ("psapi.dll", op),
+        // CRT contracts are hosted by the UCRT, including descriptor imports
+        // emitted against the math contract by some x64 toolchains.
+        ("api-ms-win-crt-math-l1-1-0.dll", "_fdopen" | "_wfdopen") => (UCRT, op),
         (PRIVATE, "strchr" | "strrchr" | "strstr") => (UCRT, op),
         (
             PRIVATE | UCRT,

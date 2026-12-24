@@ -202,11 +202,11 @@ static int indirect_geometry12(Gpu *g, const Variant *v, const Stream *streams, 
         GeometryBuffer *b = input_buffer(g, s->id, i, s->offset);
         const uint32_t stride = v->loose ? s->stride : v->strides[i];
         if (!b || !b->initialized || !(b->bind & 1) || s->stride != stride ||
-            limits[i] > b->size || s->offset >= limits[i])
+            limits[i] > held_bytes(b) || s->offset >= limits[i])
             return refused_view12(g, b, i, s, stride, v->widths[i], 0, limits[i]);
         // Only the GPU knows which elements it reads. This view has none.
         if (v->widths[i] > limits[i] - s->offset && exact_views12(g)) {
-            short_view12(g, s, i, v->widths[i], limits[i], b->size);
+            short_view12(g, s, i, v->widths[i], limits[i], held_bytes(b));
             g->geometry->short12 |= 1u << i;
         } else if (v->widths[i] > limits[i] - s->offset && !g->robust_access) {
             return refused_view12(g, b, i, s, stride, v->widths[i], 0, limits[i]);
@@ -218,7 +218,7 @@ static int indirect_geometry12(Gpu *g, const Variant *v, const Stream *streams, 
         GeometryBuffer *b = input_buffer(g, index->id, STREAMS, index->offset);
         uint32_t width = index->format == 57 ? 2 : index->format == 42 ? 4 : 0;
         if (!b || !b->initialized || !(b->bind & 2) || !width || index->offset % width ||
-            index->offset >= b->size)
+            index->offset >= held_bytes(b))
             return INDEX_RANGE_ERROR;
         if (index->id != UINT32_MAX)
             b->page->read_end = b->size;

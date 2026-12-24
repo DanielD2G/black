@@ -109,6 +109,13 @@ unsafe extern "C" {
     fn black_target_extent12(raw: *const c_void, size: *mut u32);
     fn black_final_copy12(raw: *mut c_void, surface: *mut c_void) -> i32;
     fn black_final_copied12(raw: *mut c_void, surface: *mut c_void);
+    fn black_gpu_hold_upload12(
+        raw: *mut c_void,
+        id: u32,
+        capacity: u32,
+        end: u32,
+        fresh: *mut i32,
+    ) -> i32;
     fn black_gpu_upload_geometry(
         raw: *mut c_void,
         id: u32,
@@ -719,6 +726,25 @@ impl Pipeline {
         } else {
             &mut self.ranges
         };
+        Self::merge_ranges(spans);
+        // The pages only have to reach as far as the list reads.
+        let mut fresh = false;
+        for of in spans.chunk_by(|a, b| a.start >> 32 == b.start >> 32) {
+            let id = (of[0].start >> 32) as u32;
+            let size = buffers.get(id)?.size;
+            let end = of[of.len() - 1].end - (u64::from(id) << 32);
+            if end > size as u64 {
+                return Err("D3D12 buffer range outside allocation".into());
+            }
+            let mut moved = 0;
+            let rc =
+                unsafe { black_gpu_hold_upload12(raw, id, size as u32, end as u32, &mut moved) };
+            vk(rc, "geometry page")?;
+            fresh |= moved != 0;
+        }
+        if fresh {
+            self.uploaded.clear();
+        }
         Self::upload_with(
             spans,
             &mut self.uploaded,

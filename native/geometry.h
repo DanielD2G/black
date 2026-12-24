@@ -32,6 +32,8 @@ typedef struct GeometryChunk {
 typedef struct {
     Page *page;
     uint32_t size, bind, initialized, shader_written;
+    uint32_t held;           // How much of a D3D12 upload buffer the page has, from its start.
+    uint64_t wanted;         // The last batch that uploaded it.
     uint64_t version;
     uint64_t content;        // Like the version, but filling a part that nothing read keeps it.
     struct Mirror11 *mirror; // Where a D3D11 program writes it, once it did.
@@ -191,7 +193,35 @@ static void release_geometry_page(Gpu *g, Page *page) {
     }
 }
 
-static int geometry_page(Gpu *g, size_t size, Page **out) {
+static uint32_t held_bytes(const GeometryBuffer *b) { return b->held ? b->held : b->size; }
+
+// The batch that commands recorded now go in.
+static uint64_t open_batch(const Gpu *g) { return g->batch + !g->recording; }
+
+static void drop_upload12(Gpu *g, GeometryBuffer *b) {
+    ++g->draw_epoch;
+    release_geometry_page(g, b->page);
+    b->page = NULL;
+    b->held = 0;
+}
+
+static void trim_geometry(Gpu *g, size_t stride, size_t limit) {
+    struct Geometry *geo = g->geometry;
+    for (unsigned i = 0; i <= DEDICATED_GEOMETRY; ++i) {
+        GeometryChunk **link = &geo->chunks[i];
+        while (*link && (geo->bytes + stride > limit || geo->allocations == GEOMETRY_CHUNKS)) {
+            if (!held_pages(g, *link))
+                free_chunk(g, link);
+            else
+                link = &(*link)->next;
+        }
+    }
+}
+
+enum { GEOMETRY_BUDGET = 256 << 20, GEOMETRY_LIMIT12 = 1 << 30 };
+
+// Past the budget the pool gives back what nobody holds, and then grows up to `limit`.
+static int geometry_page(Gpu *g, size_t size, size_t limit, Page **out) {
     struct Geometry *geo = g->geometry;
     // Power-of-two slices from 64 bytes through 256 KiB share a backing buffer.
     unsigned bin = size <= 64 ? 0 : 32u - __builtin_clz((unsigned)size - 1) - 6;
@@ -210,17 +240,7 @@ static int geometry_page(Gpu *g, size_t size, Page **out) {
         }
     }
     if (!best) {
-        const size_t limit = 256u << 20;
-        for (unsigned i = 0; i <= DEDICATED_GEOMETRY &&
-                (geo->bytes + stride > limit || geo->allocations == GEOMETRY_CHUNKS); ++i) {
-            GeometryChunk **link = &geo->chunks[i];
-            while (*link && (geo->bytes + stride > limit || geo->allocations == GEOMETRY_CHUNKS)) {
-                if (!held_pages(g, *link))
-                    free_chunk(g, link);
-                else
-                    link = &(*link)->next;
-            }
-        }
+        trim_geometry(g, stride, GEOMETRY_BUDGET);
         if (geo->bytes + stride > limit || geo->allocations == GEOMETRY_CHUNKS)
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         size_t count = bin == DEDICATED_GEOMETRY ? 1 : (1u << 20) / stride;
@@ -289,7 +309,7 @@ int black_gpu_buffer_create(Gpu *g, uint32_t bind, uint32_t size, const void *in
     if (slot == GEOMETRY_BUFFERS)
         return VK_ERROR_TOO_MANY_OBJECTS;
     GeometryBuffer *b = &geo->buffers[slot];
-    CHECK(geometry_page(g, size, &b->page));
+    CHECK(geometry_page(g, size, GEOMETRY_BUDGET, &b->page));
     b->size = size;
     b->bind = bind;
     b->shader_written = 0;
@@ -371,7 +391,7 @@ int black_gpu_buffer_update(Gpu *g, uint32_t id, uint32_t offset, const void *sr
     } else if (offset < b->page->read_end) {
         // Preserve recorded draws, including their validated indices. Appends can stay in place.
         Page *old = b->page;
-        CHECK(geometry_page(g, b->size, &b->page));
+        CHECK(geometry_page(g, b->size, GEOMETRY_BUDGET, &b->page));
         if (size != b->size)
             memcpy(b->page->storage.mapped, old->storage.mapped, b->size);
         release_geometry_page(g, old);
@@ -395,6 +415,7 @@ void black_gpu_buffer_release(Gpu *g, uint32_t id) {
         if (g->geometry->next_free >= id)
             g->geometry->next_free = id - 1;
         b->page = NULL;
+        b->held = 0;
     }
 }
 
@@ -404,7 +425,7 @@ static int upload_buffer(Gpu *g, uint32_t id, uint32_t capacity, GeometryBuffer 
     CHECK(ensure_geometry(g));
     GeometryBuffer *b = &g->geometry->buffers[id - 1];
     if (!b->page) {
-        CHECK(geometry_page(g, capacity, &b->page));
+        CHECK(geometry_page(g, capacity, GEOMETRY_BUDGET, &b->page));
         b->size = capacity;
         b->bind = 3;
         b->initialized = 1;
@@ -416,12 +437,62 @@ static int upload_buffer(Gpu *g, uint32_t id, uint32_t capacity, GeometryBuffer 
     return VK_SUCCESS;
 }
 
+// Direct3D 12 programs write their geometry into upload heaps far larger than
+// what a list reads. `end` is where the reads of this list end. `*fresh` is one
+// if the page lacks what earlier lists uploaded.
+int black_gpu_hold_upload12(Gpu *g, uint32_t id, uint32_t capacity, uint32_t end, int *fresh) {
+    if (!id || id > GEOMETRY_BUFFERS || !end || end > capacity || capacity > (64u << 20) || g->pending)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    CHECK(ensure_geometry(g));
+    GeometryBuffer *b = &g->geometry->buffers[id - 1];
+    if (b->page && b->size != capacity)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    *fresh = !b->page || held_bytes(b) < end;
+    const int recent = b->page && b->wanted == open_batch(g);
+    b->wanted = open_batch(g);
+    if (!*fresh)
+        return VK_SUCCESS;
+    // The element at the end of a view can go on for a stride of 2048 bytes. Some
+    // more room keeps a list that reads a little further each time from moving.
+    uint32_t held = end + 2048, step = 1u << (31 - __builtin_clz(held));
+    if (held > 256 << 10)
+        step /= 4;
+    held = (held + step - 1) / step * step;
+    if (held > capacity)
+        held = capacity;
+    if (b->page && !recent)
+        drop_upload12(g, b);
+    if (g->geometry->bytes + held > GEOMETRY_BUDGET || g->geometry->allocations == GEOMETRY_CHUNKS)
+        // Every list uploads what it reads, so nobody misses the older copies.
+        for (unsigned i = 0; i < GEOMETRY_BUFFERS; ++i) {
+            GeometryBuffer *old = &g->geometry->buffers[i];
+            if (old->page && old->held && old->wanted != open_batch(g))
+                drop_upload12(g, old);
+        }
+    Page *page;
+    CHECK(geometry_page(g, held, GEOMETRY_LIMIT12, &page));
+    if (b->page) {
+        // A list of this batch may still have to draw what it uploaded.
+        memcpy(page->storage.mapped, b->page->storage.mapped, held_bytes(b));
+        drop_upload12(g, b);
+    }
+    b->page = page;
+    b->size = capacity;
+    b->held = held;
+    b->bind = 3;
+    b->initialized = 1;
+    b->content = b->version = ++g->geometry->version;
+    return VK_SUCCESS;
+}
+
 int black_gpu_upload_geometry(Gpu *g, uint32_t id, uint32_t capacity, const uint8_t *src,
                               uint32_t offset, uint32_t size) {
     if (!src || !size || offset > capacity || size > capacity - offset)
         return VK_ERROR_INITIALIZATION_FAILED;
     GeometryBuffer *b;
     CHECK(upload_buffer(g, id, capacity, &b));
+    if (offset + size > held_bytes(b))
+        return VK_ERROR_INITIALIZATION_FAILED;
     g->stats.frame.upload_bytes += size;
     memcpy((uint8_t *)b->page->storage.mapped + offset, src, size);
     return VK_SUCCESS;
@@ -478,7 +549,7 @@ static int index_bounds(Gpu *g, const Index *index, uint32_t first, uint32_t cou
     uint32_t width = index->format == 57 ? 2 : index->format == 42 ? 4 : 0;
     // The CPU cannot check index values that a shader produced.
     if (!b || !b->initialized || b->shader_written || !(b->bind & 2) || !width || index->offset % width ||
-        index->offset >= b->size || (uint64_t)first + count > (b->size - index->offset) / width)
+        index->offset >= held_bytes(b) || (uint64_t)first + count > (held_bytes(b) - index->offset) / width)
         return INDEX_RANGE_ERROR;
     uint32_t start = index->offset + first * width;
     CHECK(read_mirror11(g, b, start, (uint64_t)start + count * width, moved));
@@ -580,14 +651,14 @@ static int check_geometry(Gpu *g, const Stream streams[STREAMS], const uint32_t 
         const uint32_t stride = strides ? strides[i] : s->stride;
         if (!b || !b->initialized || !(b->bind & 1) || s->stride != stride)
             return limits ? refused_view12(g, b, i, s, stride, widths[i], end, limits[i]) : VERTEX_RANGE_ERROR;
-        if (end > b->size || (limits && end > limits[i])) {
+        if (end > held_bytes(b) || (limits && end > limits[i])) {
             // Direct3D 11 gives no limits, and its buffers still have to hold every read.
             if (!limits)
                 return VERTEX_RANGE_ERROR;
             past |= 1u << i;
             g->geometry->reads12[i] = end;
             vertex_note12(g, "reads past the view", i, s, stride, widths[i], end, limits[i]);
-            end = short_view12(g, s, i, widths[i], limits[i], b->size);
+            end = short_view12(g, s, i, widths[i], limits[i], held_bytes(b));
         }
         CHECK(read_mirror11(g, b, (uint64_t)s->offset + (uint64_t)start * s->stride, end, moved));
         if (s->id != UINT32_MAX && end > b->page->read_end)
@@ -672,7 +743,7 @@ static int pad_views12(Gpu *g, Stream *streams) {
             vertex_note12(g, vertex_reason12, i, s, s->stride, 0, geo->reads12[i], geo->ends12[i]);
             return VERTEX_RANGE_ERROR;
         }
-        CHECK(geometry_page(g, size, &to));
+        CHECK(geometry_page(g, size, GEOMETRY_LIMIT12, &to));
         memset((uint8_t *)to->storage.mapped + bytes, 0, size - bytes);
         if (bytes) {
             VkBufferCopy copy = {from->offset + s->offset, to->offset, bytes};

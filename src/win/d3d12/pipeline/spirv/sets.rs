@@ -352,6 +352,62 @@ fn sets_survive_frames_but_not_their_images() {
     });
 }
 
+// Hades II keeps three copies of eight upload buffers, up to 64 MiB each, and reads
+// a few KiB of them. All of them together do not fit in the geometry pool.
+#[test]
+fn upload_buffers_take_room_only_for_what_lists_read() {
+    const CAPACITY: u32 = 26 << 20;
+    with_sprites(28, |mut game| {
+        let corners: Vec<u8> = [[-1.0f32, 1.0], [3.0, 1.0], [-1.0, -3.0]]
+            .iter()
+            .flat_map(|&[x, y]| [x, y, 1.0, 1.0, 0.5, 0.5, 0.0, 1.0])
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let hold = |id, end| {
+            let mut fresh = 0;
+            let rc = unsafe { black_gpu_hold_upload12(game.gpu, id, CAPACITY, end, &mut fresh) };
+            assert_eq!(rc, 0, "buffer {id} up to {end}");
+            fresh != 0
+        };
+        let upload = |id| {
+            let (data, size) = (corners.as_ptr(), corners.len() as u32);
+            unsafe { black_gpu_upload_geometry(game.gpu, id, CAPACITY, data, 0, size) }
+        };
+        let used = 2..26;
+        for id in used.clone() {
+            assert!(hold(id, 96) && !hold(id, 96));
+            assert_eq!(upload(id), 0);
+        }
+        // More of a buffer keeps what this batch uploaded before.
+        assert!(hold(2, 1 << 20) && !hold(2, 96));
+        // Nothing goes past what the lists said that they read.
+        let data = corners.as_ptr();
+        let rc = unsafe { black_gpu_upload_geometry(game.gpu, 3, CAPACITY, data, 8192, 96) };
+        assert_ne!(rc, 0);
+        game.streams[0].id = 2;
+        game.frame(0);
+        game.check(|i| i + 1);
+        game.present();
+
+        // Whole buffers push out those that this batch did not ask for, and go
+        // past the budget rather than fail when it needs them all.
+        for seed in 1..4 {
+            for id in used.clone().take(12) {
+                let mut fresh = 0;
+                let (gpu, end, size) = (game.gpu, CAPACITY, corners.len() as u32);
+                let rc = unsafe { black_gpu_hold_upload12(gpu, id, CAPACITY, end, &mut fresh) };
+                assert_eq!(rc, 0, "whole buffer {id}");
+                let rc = unsafe { black_gpu_upload_geometry(gpu, id, CAPACITY, data, 0, size) };
+                assert_eq!(rc, 0);
+            }
+            game.streams[0].id = 1 + seed as u32;
+            game.frame(seed);
+            game.check(|i| i + 1);
+            game.present();
+        }
+    });
+}
+
 // Vulkan can give the handle of a destroyed view or buffer to a new one. The
 // sets that name it have to end with it, and only those.
 #[test]

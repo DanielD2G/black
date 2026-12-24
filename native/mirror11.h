@@ -37,7 +37,7 @@ static int mirror11(GeometryBuffer *b, const uint8_t *guest) {
 // Recorded draws keep the old page, and nobody has asked for the new one yet.
 static int renew_page11(Gpu *g, GeometryBuffer *b) {
     Page *old = b->page;
-    CHECK(geometry_page(g, b->size, &b->page));
+    CHECK(geometry_page(g, b->size, GEOMETRY_BUDGET, &b->page));
     release_geometry_page(g, old);
     memset(b->mirror->held, 0, b->mirror->words * 8);
     b->content = ++g->geometry->version;

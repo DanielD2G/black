@@ -1,4 +1,4 @@
-"""Inventario del árbol fijado de Proton. La presencia de un archivo no acredita su uso."""
+"""Inventory of the pinned Proton tree. The presence of a file does not prove it is used."""
 
 import configparser
 import os
@@ -62,124 +62,124 @@ def attach_reviews(patches, reviews, root):
 
 
 COMPONENTS = [
-    ("FEX", "CPU", "revisar", "Comparar decodificación x86, memoria y excepciones con el traductor propio."),
-    ("FEX_Config.json", "CPU", "datos", "Contrastar precisión x87, orden de memoria y límites de bloque."),
-    ("wine", "Win32", "revisar", "Contrastar DLL, ABI y contratos de error con los servicios de Black."),
-    ("wine-staging", "Win32", "referencia", "Separar las propuestas de staging del árbol fijado de Wine."),
-    ("d7vk", "DirectDraw", "revisar", "Revisar superficies heredadas y presentación de Direct3D antiguo."),
-    ("dxvk", "Direct3D 8–11", "revisar", "Contrastar estados, recursos, sincronización y DXGI."),
-    ("vkd3d vkd3d-proton", "Direct3D 12", "revisar", "Distinguir variantes al contrastar colas, descriptores y barreras."),
-    ("dxvk-igdext", "Intel", "escritorio", "Identificar consultas de extensiones antes de anunciar capacidades de Intel."),
+    ("FEX", "CPU", "review", "Compare x86 decoding, memory and exceptions with our own translator."),
+    ("FEX_Config.json", "CPU", "data", "Check x87 precision, memory ordering and block boundaries."),
+    ("wine", "Win32", "review", "Check DLLs, ABI and error contracts against Black's services."),
+    ("wine-staging", "Win32", "reference", "Separate the staging proposals from the pinned Wine tree."),
+    ("d7vk", "DirectDraw", "review", "Review legacy surfaces and presentation of old Direct3D."),
+    ("dxvk", "Direct3D 8–11", "review", "Check state, resources, synchronization and DXGI."),
+    ("vkd3d vkd3d-proton", "Direct3D 12", "review", "Tell the variants apart when checking queues, descriptors and barriers."),
+    ("dxvk-igdext", "Intel", "desktop", "Identify extension queries before advertising Intel capabilities."),
     ("dxvk-nvapi nvidia-libs nvidia-libs/nvcuda nvidia-libs/nvcuda32 nvidia-libs/nvenc "
-     "nvidia-libs/nvenc32 nvidia-libs/wine-nvml nvidia-libs/wine-nvoptix", "NVIDIA", "escritorio",
-     "Separar consultas NVAPI de las interfaces que dependen del controlador NVIDIA y de su arquitectura."),
-    ("SPIRV-Headers Vulkan-Headers vklayers/Vulkan-Utility-Libraries", "Vulkan", "compilación",
-     "Comprobar versiones de las interfaces y extensiones usadas al compilar."),
-    ("glslang", "Shaders", "revisar", "Contrastar validación y generación de SPIR-V con los shaders de prueba."),
-    ("vklayers vklayers/low_latency_layer vklayers/pyroveil vklayers/vkBasalt", "Capas Vulkan", "escritorio",
-     "Distinguir las capas externas de presentación y posprocesado de las funciones del dispositivo."),
-    ("vulkan.py", "Vulkan", "linux", "Revisar la selección de adaptador sin depender del cargador Linux."),
-    ("OpenXR-SDK openvr vrclient_x64 wineopenxr", "Realidad virtual", "escritorio",
-     "Separar las interfaces XR del cliente y del entorno de ejecución disponible."),
-    ("ffmpeg dav1d", "Vídeo", "revisar", "Contrastar códecs, formatos de salida, marcas de tiempo y drenaje."),
-    ("media", "Vídeo", "datos", "Identificar muestras de medios y su generador para pruebas de reproducción."),
-    ("pipewire", "Audio", "linux", "Separar el servicio de audio de Linux de las interfaces de Windows."),
-    ("sbc", "Audio", "revisar", "Determinar si el códec Bluetooth SBC corresponde al sistema anfitrión o al invitado."),
-    ("soundfonts", "MIDI", "datos", "Revisar el banco de instrumentos y sus condiciones de distribución."),
-    ("kaldi openfst vosk-api", "Reconocimiento de voz", "revisar", "Verificar qué interfaces de reconocimiento se necesitan antes de evaluar modelos."),
-    ("piper piper-phonemize", "Síntesis de voz", "revisar", "Separar las llamadas de síntesis de la fonetización y de los modelos de voz."),
-    ("libpcap libsoup", "Red", "revisar", "Distinguir captura de paquetes y HTTP al evaluar las API solicitadas."),
-    ("libxml2", "XML", "revisar", "Comparar lectura, codificación y errores de documentos XML."),
-    ("graphene", "Geometría", "revisar", "Identificar las operaciones vectoriales y de matrices que exige el consumidor."),
-    ("wayland-protocols libxkbcommon", "Ventanas y teclado", "escritorio", "Traducir requisitos de foco, teclado y ventanas al entorno de destino."),
-    ("fonts fonts/liberation-fonts", "Texto", "datos", "Revisar cobertura de glifos, sustitución de fuentes y licencias."),
-    ("locale", "Texto", "datos", "Comparar composición de teclas y configuraciones regionales."),
-    ("icu", "Texto", "datos", "Examinar los paquetes ICU para x86 y x86-64 antes de elegir un equivalente."),
-    ("lsteamclient steam_helper umu_helper discord-rpc-bridge", "Clientes externos", "escritorio",
-     "Separar los contratos del cliente de los servicios, procesos y sesiones de escritorio."),
-    ("protonfixes", "Compatibilidad", "referencia", "Extraer casos generales de API sin introducir reglas por título."),
-    ("proton utilities.py filelock.py default_pfx.py", "Arranque", "linux",
-     "Contrastar ciclo de vida, bloqueo y creación del prefijo de Wine con el entorno de Black."),
+     "nvidia-libs/nvenc32 nvidia-libs/wine-nvml nvidia-libs/wine-nvoptix", "NVIDIA", "desktop",
+     "Separate NVAPI queries from the interfaces that depend on the NVIDIA driver and its architecture."),
+    ("SPIRV-Headers Vulkan-Headers vklayers/Vulkan-Utility-Libraries", "Vulkan", "build",
+     "Check the versions of the interfaces and extensions used at build time."),
+    ("glslang", "Shaders", "review", "Check SPIR-V validation and generation with the test shaders."),
+    ("vklayers vklayers/low_latency_layer vklayers/pyroveil vklayers/vkBasalt", "Vulkan layers", "desktop",
+     "Tell external presentation and post-processing layers apart from device features."),
+    ("vulkan.py", "Vulkan", "linux", "Review adapter selection without depending on the Linux loader."),
+    ("OpenXR-SDK openvr vrclient_x64 wineopenxr", "Virtual reality", "desktop",
+     "Separate the client's XR interfaces from those of the available runtime."),
+    ("ffmpeg dav1d", "Video", "review", "Check codecs, output formats, timestamps and draining."),
+    ("media", "Video", "data", "Identify media samples and their generator for playback tests."),
+    ("pipewire", "Audio", "linux", "Separate the Linux audio service from the Windows interfaces."),
+    ("sbc", "Audio", "review", "Determine whether the Bluetooth SBC codec belongs to the host or the guest system."),
+    ("soundfonts", "MIDI", "data", "Review the instrument bank and its distribution terms."),
+    ("kaldi openfst vosk-api", "Speech recognition", "review", "Verify which recognition interfaces are needed before evaluating models."),
+    ("piper piper-phonemize", "Speech synthesis", "review", "Separate synthesis calls from phonemization and voice models."),
+    ("libpcap libsoup", "Network", "review", "Tell packet capture and HTTP apart when evaluating the requested APIs."),
+    ("libxml2", "XML", "review", "Compare reading, encoding and errors of XML documents."),
+    ("graphene", "Geometry", "review", "Identify the vector and matrix operations the consumer requires."),
+    ("wayland-protocols libxkbcommon", "Windows and keyboard", "desktop", "Translate focus, keyboard and window requirements to the target environment."),
+    ("fonts fonts/liberation-fonts", "Text", "data", "Review glyph coverage, font substitution and licenses."),
+    ("locale", "Text", "data", "Compare key composition and locales."),
+    ("icu", "Text", "data", "Examine the ICU packages for x86 and x86-64 before choosing an equivalent."),
+    ("lsteamclient steam_helper umu_helper discord-rpc-bridge", "External clients", "desktop",
+     "Separate client contracts from desktop services, processes and sessions."),
+    ("protonfixes", "Compatibility", "reference", "Extract general API cases without adding per-title rules."),
+    ("proton utilities.py filelock.py default_pfx.py", "Startup", "linux",
+     "Check the lifecycle, locking and creation of the Wine prefix against Black's environment."),
     ("compatibilitytool.vdf.template toolmanifest_arm64.vdf toolmanifest_x86_64.vdf "
-     "proton_3.7_tracked_files user_settings.sample.py xalia-fixups.gudl", "Configuración", "datos",
-     "Identificar manifiestos, ejemplos de configuración y archivos de migración del cliente."),
-    ("xz bzip2", "Compresión", "revisar", "Determinar si la descompresión se exige al instalar o durante la ejecución."),
-    ("banner-proton VERSION", "Versionado", "referencia", "Contrastar las versiones y procedencia declaradas en banner-proton/PINS con los objetos Git."),
-    ("patches", "Parches", "referencia", "Consultar el inventario por archivo y verificar la receta antes de atribuir un cambio."),
+     "proton_3.7_tracked_files user_settings.sample.py xalia-fixups.gudl", "Configuration", "data",
+     "Identify manifests, configuration samples and client migration files."),
+    ("xz bzip2", "Compression", "review", "Determine whether decompression is required at install time or at run time."),
+    ("banner-proton VERSION", "Versioning", "reference", "Check the versions and provenance declared in banner-proton/PINS against the Git objects."),
+    ("patches", "Patches", "reference", "Consult the per-file inventory and verify the recipe before attributing a change."),
     ("meson make Makefile Makefile.in configure.sh docker .github steampipe_fixups.py symstore",
-     "Herramientas", "compilación", "Separar dependencias de construcción, empaquetado y símbolos de las API en ejecución."),
-    (".coderabbit.yaml .gitattributes .gitignore .gitmodules", "Repositorio", "referencia",
-     "Distinguir metadatos de desarrollo de los componentes distribuibles."),
-    ("LICENSE LICENSE.proton dist.LICENSE", "Licencias", "referencia", "Consultar los términos propios y los de cada dependencia."),
+     "Tools", "build", "Separate build, packaging and symbol dependencies from runtime APIs."),
+    (".coderabbit.yaml .gitattributes .gitignore .gitmodules", "Repository", "reference",
+     "Tell development metadata apart from distributable components."),
+    ("LICENSE LICENSE.proton dist.LICENSE", "Licenses", "reference", "Consult the project's own terms and those of each dependency."),
     ("docs README.md CODECS.md PROGRESS_LOG.md WC3-CERTFIX.md proton_video_playback_checklist",
-     "Documentación", "referencia", "Separar antecedentes y listas de comprobación de resultados verificados en Black."),
+     "Documentation", "reference", "Separate background and checklists from results verified in Black."),
 ]
 
 PATCH_GROUPS = {
-    "discordrpc": ("Discord", "escritorio", "Identificar la dependencia del servicio de presencia y del cliente."),
-    "dxvk": ("DXVK", "revisar", "Contrastar pérdida de foco, HDR, presentación y bloqueos de recursos compartidos."),
-    "game-patches": ("Compatibilidad", "referencia", "Aislar la conducta general de la API sin copiar condiciones por título."),
-    "ge-video-rework": ("Multimedia", "revisar", "Revisar negociación, drenaje y sincronización de Media Foundation y DirectShow."),
-    "low_latency_layer": ("Capas Vulkan", "compilación", "Verificar la resolución de rutas de la capa al instalar."),
-    "lsteamclient": ("Steam Input", "escritorio", "Separar el contrato de entrada y foco del cliente nativo."),
-    "openvr": ("OpenVR", "compilación", "Revisar supuestos sobre el compilador del SDK."),
-    "pipewire": ("PipeWire", "linux", "Contrastar el mapa de canales ALSA con la salida de audio de destino."),
-    "proton": ("Integración Proton", "revisar", "Identificar el subsistema afectado antes de adaptar reloj, carga o presentación."),
-    "proton-ds5-haptic": ("Mandos", "revisar", "Contrastar conexión en caliente, XInput, HID y audio háptico."),
-    "steam_helper": ("Lanzadores", "escritorio", "Distinguir el cierre de procesos auxiliares del ciclo de vida del juego."),
-    "vkd3d-proton": ("Direct3D 12", "revisar", "Contrastar esperas de presentación, ejecución de lotes y áreas de dibujo."),
-    "vrclient": ("OpenVR", "compilación", "Revisar dependencias de Clang y libc++."),
-    "wine-mono": (".NET", "revisar", "Contrastar metadatos, delegados y reflexión con pruebas del entorno administrado."),
-    "wineopenxr": ("OpenXR", "escritorio", "Verificar detección del entorno XR y dependencia de SteamVR."),
-    "bluetooth-le": ("Bluetooth LE", "revisar", "Comparar enumeración de dispositivos, eventos y retirada."),
-    "em-fixups": ("Integración Wine", "revisar", "Separar llamadas Win32 de las adaptaciones del escritorio y del servidor."),
-    "llvm-libc": ("Cargador Linux", "linux", "Identificar supuestos de libc sobre hilos y carga de procesos."),
-    "mta-certificate": ("Certificados", "revisar", "Contrastar propiedades de certificados expuestas por crypt32."),
-    "pending": ("Propuestas Wine", "revisar", "Delimitar la DLL y la conducta propuesta antes de contrastarla con Black."),
-    "qcap-dshow-fixes": ("Captura DirectShow", "revisar", "Comparar negociación de medios y transferencia de estructuras WOW64."),
-    "wine-staging": ("Wine Staging", "revisar", "Identificar la interfaz afectada y cotejarla con la versión de Wine fijada."),
-    "wine-wayland": ("Wayland", "escritorio", "Aislar foco, eventos de entrada y presentación del protocolo Wayland."),
-    "wineland-child-rendering": ("Ventanas hijas", "escritorio", "Contrastar composición y recorte de ventanas hijas fuera del compositor Wayland."),
-    "winepipewire": ("PipeWire", "linux", "Distinguir enumeración de audio de la integración con el servicio Linux."),
+    "discordrpc": ("Discord", "desktop", "Identify the dependency on the presence service and the client."),
+    "dxvk": ("DXVK", "review", "Check focus loss, HDR, presentation and shared resource locks."),
+    "game-patches": ("Compatibility", "reference", "Isolate the general API behavior without copying per-title conditions."),
+    "ge-video-rework": ("Multimedia", "review", "Review negotiation, draining and synchronization of Media Foundation and DirectShow."),
+    "low_latency_layer": ("Vulkan layers", "build", "Verify how the layer's paths resolve at install time."),
+    "lsteamclient": ("Steam Input", "desktop", "Separate the input and focus contract from the native client."),
+    "openvr": ("OpenVR", "build", "Review assumptions about the SDK's compiler."),
+    "pipewire": ("PipeWire", "linux", "Check the ALSA channel map against the target audio output."),
+    "proton": ("Proton integration", "review", "Identify the affected subsystem before adapting clock, loading or presentation."),
+    "proton-ds5-haptic": ("Controllers", "review", "Check hot plugging, XInput, HID and haptic audio."),
+    "steam_helper": ("Launchers", "desktop", "Tell the shutdown of helper processes apart from the game's lifecycle."),
+    "vkd3d-proton": ("Direct3D 12", "review", "Check present waits, batch execution and draw areas."),
+    "vrclient": ("OpenVR", "build", "Review the Clang and libc++ dependencies."),
+    "wine-mono": (".NET", "review", "Check metadata, delegates and reflection with tests of the managed runtime."),
+    "wineopenxr": ("OpenXR", "desktop", "Verify XR runtime detection and the dependency on SteamVR."),
+    "bluetooth-le": ("Bluetooth LE", "review", "Compare device enumeration, events and removal."),
+    "em-fixups": ("Wine integration", "review", "Separate Win32 calls from the desktop and server adaptations."),
+    "llvm-libc": ("Linux loader", "linux", "Identify libc assumptions about threads and process loading."),
+    "mta-certificate": ("Certificates", "review", "Check the certificate properties exposed by crypt32."),
+    "pending": ("Wine proposals", "review", "Pin down the DLL and the proposed behavior before checking it against Black."),
+    "qcap-dshow-fixes": ("DirectShow capture", "review", "Compare media negotiation and WOW64 structure transfer."),
+    "wine-staging": ("Wine Staging", "review", "Identify the affected interface and compare it with the pinned Wine version."),
+    "wine-wayland": ("Wayland", "desktop", "Separate focus, input events and presentation from the Wayland protocol."),
+    "wineland-child-rendering": ("Child windows", "desktop", "Check composition and clipping of child windows outside the Wayland compositor."),
+    "winepipewire": ("PipeWire", "linux", "Tell audio enumeration apart from the integration with the Linux service."),
 }
 
 
 def _fex_patch(path):
     number = int(path.name.split("-", 1)[0])
     if "rpmalloc" in path.parts or number in (2, 7):
-        return "FEX y herramientas", "compilación", "Comprobar requisitos del compilador, del asignador y de la instalación."
+        return "FEX and tools", "build", "Check the compiler, allocator and installation requirements."
     if number in (5, 15, 19):
-        return "FEX y escritorio", "escritorio", "Separar los puentes OpenGL, EGL o Wayland de la traducción de CPU."
+        return "FEX and desktop", "desktop", "Separate the OpenGL, EGL or Wayland thunks from CPU translation."
     if number == 30:
-        return "FEX y Vulkan", "revisar", "Distinguir el puente de ABI de 32 bits de las llamadas Vulkan del anfitrión."
+        return "FEX and Vulkan", "review", "Tell the 32-bit ABI thunk apart from the host's Vulkan calls."
     if number in (3, 6, 20, 27, 33, 34, 35, 37, 40, 43, 44, 45, 46):
-        return "FEX y memoria", "revisar", "Contrastar límites, permisos de páginas e invalidación del código traducido."
+        return "FEX and memory", "review", "Check limits, page permissions and invalidation of translated code."
     if number in (8, 9, 10, 11, 12, 36, 38, 41):
-        return "FEX y contexto", "revisar", "Verificar restauración de registros, pila y excepciones al cruzar la ABI."
+        return "FEX and context", "review", "Verify the restoration of registers, stack and exceptions across the ABI."
     if number in (39, 47):
-        return "FEX y caché", "revisar", "Delimitar las regiones decodificadas que se leen al guardar bloques."
+        return "FEX and cache", "review", "Pin down the decoded regions that are read when saving blocks."
     if number == 42:
-        return "FEX y CPU", "revisar", "Probar tamaño de dirección de 32 bits en operaciones de cadenas."
-    return "FEX y Linux", "linux", "Separar interfaces de procesos y llamadas Linux de las API de Windows."
+        return "FEX and CPU", "review", "Test 32-bit address size in string operations."
+    return "FEX and Linux", "linux", "Separate process interfaces and Linux calls from the Windows APIs."
 
 
 def _patch(path):
     scope = path.parent.relative_to("patches")
     if path.suffix != ".patch":
         if "tests" in scope.parts:
-            return "test", (".NET", "referencia", "Evaluar la prueba y sus datos de entrada sin ejecutar código externo.")
+            return "test", (".NET", "reference", "Evaluate the test and its input data without running external code.")
         if path.suffix == ".sh":
-            return "script", ("Preparación", "compilación", "Leer condiciones de selección y orden de los parches.")
+            return "script", ("Preparation", "build", "Read the selection conditions and order of the patches.")
         if path.suffix == ".md":
-            return "docs", ("Documentación", "referencia", "Consultar las restricciones documentadas para esta serie.")
-        return "config", ("Metadatos", "datos", "Verificar la configuración o la referencia de versión de la serie.")
+            return "docs", ("Documentation", "reference", "Consult the restrictions documented for this series.")
+        return "config", ("Metadata", "data", "Verify the configuration or version reference of the series.")
     group = scope.parts[0]
     if group == "fex":
         return "patch", _fex_patch(path)
     if group == "wine-hotfixes":
         group = scope.parts[1]
         if path.name.startswith(("winewayland-", "winex11-")) or scope.name.startswith("winex11-"):
-            return "patch", ("Ventanas Linux", "escritorio", "Separar el comportamiento Win32 de X11 y Wayland.")
+            return "patch", ("Linux windows", "desktop", "Separate the Win32 behavior from X11 and Wayland.")
     return "patch", PATCH_GROUPS[group]
 
 

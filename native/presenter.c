@@ -14,6 +14,7 @@
 struct BlackPresenter {
     int fd;
     unsigned registered, busy;
+    int resizable;
     BlackInput *input;
 };
 
@@ -65,6 +66,7 @@ static int map_input(BlackPresenter *p) {
         return rc;
     if (fd < 0)
         return -EPROTO;
+    p->resizable = msg.connected;
     if (msg.type != INPUT_READY || ASharedMemory_getSize(fd) < sizeof(BlackInput)) {
         close(fd);
         return -EPROTO;
@@ -173,6 +175,22 @@ int black_present_register(BlackPresenter *p, unsigned slot, AHardwareBuffer *bu
     if (!rc)
         p->registered |= 1u << slot;
     return rc > 0 ? -rc : rc;
+}
+
+int black_present_resizable(const BlackPresenter *p) { return p && p->resizable; }
+
+int black_present_resize(BlackPresenter *p) {
+    if (!black_present_resizable(p))
+        return -EINVAL;
+    if (p->busy & (p->busy - 1)) // Only the one on screen has no release yet.
+        return -EBUSY;
+    Message msg = {.type = RESIZE};
+    int rc = send_packet(p->fd, &msg, -1);
+    if (!rc)
+        rc = response(p->fd, RESIZE, 0);
+    if (!rc)
+        p->registered = p->busy = 0;
+    return rc;
 }
 
 static int submit_packet(BlackPresenter *p, unsigned slot, int acquire_fd, Message msg) {

@@ -3,7 +3,7 @@
 #include <string.h>
 
 enum { REGISTER = 1, PRESENT, CONNECTED, REGISTERED, COMPLETE,
-       INPUT_REQUEST, INPUT_READY, PRESENT_POLICY };
+       INPUT_REQUEST, INPUT_READY, PRESENT_POLICY, RESIZE };
 
 typedef struct {
     uint8_t type, slot;
@@ -12,6 +12,7 @@ typedef struct {
     BlackPad pad;
 } Message;
 
+// INPUT_READY is connected if the display answers RESIZE, which drops every slot.
 // INPUT_REQUEST has no buffer slot. Zero selects the original refresh policy.
 static inline uint8_t black_target_fps(const char *text) {
     if (!text || !*text)

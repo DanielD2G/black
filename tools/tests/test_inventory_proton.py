@@ -31,11 +31,11 @@ class ProtonInventoryTests(unittest.TestCase):
             self.assertFalse(inventory._test_exists(root, [], case))
 
     def test_patch_reviews_require_exact_objects_and_reproducible_evidence(self):
-        patch = dict(source="x.patch", object="a" * 40, kind="patch", status="revisar")
+        patch = dict(source="x.patch", object="a" * 40, kind="patch", status="review")
         other = dict(patch, source="helper.sh", status="linux", kind="script")
         review = dict(source=patch["source"], object=patch["object"], state="verified",
-                      behavior="Copia sin retener el búfer.", evidence="src/win.rs,probes/test.c",
-                      test="probe:test", pending="Solo datos sin compresión.")
+                      behavior="Copies without retaining the buffer.", evidence="src/win.rs,probes/test.c",
+                      test="probe:test", pending="Uncompressed data only.")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in ("src/win.rs", "probes/test.c"):
@@ -98,15 +98,15 @@ class ProtonInventoryTests(unittest.TestCase):
 
     def test_distinguishes_helpers_and_fex_platforms(self):
         for path, kind, status in (
-            ("fex/apply.sh", "script", "compilación"),
-            ("fex/release", "config", "datos"),
-            ("fex/rpmalloc/0001-build.patch", "patch", "compilación"),
-            ("fex/0042-strings.patch", "patch", "revisar"),
+            ("fex/apply.sh", "script", "build"),
+            ("fex/release", "config", "data"),
+            ("fex/rpmalloc/0001-build.patch", "patch", "build"),
+            ("fex/0042-strings.patch", "patch", "review"),
             ("fex/0001-system.patch", "patch", "linux"),
-            ("fex/0019-display.patch", "patch", "escritorio"),
-            ("ge-video-rework/disabled/README.md", "docs", "referencia"),
-            ("wine-mono/tests/sample.cs", "test", "referencia"),
-            ("wine-mono/tests/generator.py", "test", "referencia"),
+            ("fex/0019-display.patch", "patch", "desktop"),
+            ("ge-video-rework/disabled/README.md", "docs", "reference"),
+            ("wine-mono/tests/sample.cs", "test", "reference"),
+            ("wine-mono/tests/generator.py", "test", "reference"),
         ):
             with self.subTest(path=path):
                 actual, info = inventory._patch(PurePosixPath("patches") / path)

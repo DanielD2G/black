@@ -6,6 +6,7 @@
 //!
 //! - `backups/`: every file as it was before Black changed it.
 //! - `staged/`, `journal`: a group of changes on its way to disk.
+//! - `user.reg`: the registry of the user, which no prefix gets back.
 //! - `files/`: with BLACK_SAVE_SHARED=0 or without BLACK_USER_FILES, the user
 //!   folder, ProgramData and what the game writes next to itself. Its first
 //!   copy comes from BLACK_USER_FILES.
@@ -29,7 +30,7 @@ const MAX_FILES: usize = 65536;
 const MAX_FOLDERS: usize = 8192;
 /// How long the bytes of a file that stays open must rest before they are
 /// saved, in 100 ns units: after a flush, without one, and at most.
-const REST: [u64; 3] = [10_000_000, 50_000_000, 600_000_000];
+pub(in crate::win) const REST: [u64; 3] = [10_000_000, 50_000_000, 600_000_000];
 const USER: &str = r"c:\users\player";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -392,16 +393,7 @@ impl Local {
                 list.push_str(path);
                 list.push('\n');
             }
-            saves.link.send(Change {
-                place: Place::Own,
-                relative: "gone".into(),
-                state: State::File {
-                    bytes: Arc::new(list.into_bytes()),
-                    modified: now(),
-                    readonly: false,
-                    open: false,
-                },
-            });
+            saves.link.note("gone", list);
         }
     }
 

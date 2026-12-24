@@ -25,6 +25,11 @@ BlackPresenter *black_present_open(uid_t app_uid);
 // Game process only. Accept the Binder endpoint and negotiate shared input.
 BlackPresenter *black_present_open_local(void);
 int black_present_register(BlackPresenter *p, unsigned slot, AHardwareBuffer *buffer);
+// Whether the display takes images of another size once it has some.
+int black_present_resizable(const BlackPresenter *p);
+// Forgets every slot, so that they can be registered again. All frames must have
+// completed. The last one stays on screen until the next.
+int black_present_resize(BlackPresenter *p);
 // Borrows acquire_fd, or -1 when rendering is complete.
 int black_present_submit(BlackPresenter *p, unsigned slot, int acquire_fd);
 int black_present_submit_policy(BlackPresenter *p, unsigned slot, int acquire_fd,

@@ -10,7 +10,7 @@ const POINTER: u64 = 0x80004003;
 pub(super) const INVALID_CALL: u64 = 0x887a0001;
 const NOT_FOUND: u64 = 0x887a0002;
 const MORE_DATA: u64 = 0x887a0003;
-const UNSUPPORTED: u64 = 0x887a0004;
+pub(super) const UNSUPPORTED: u64 = 0x887a0004;
 
 pub(super) const IUNKNOWN: u128 = 0x46000000000000c00000000000000000;
 pub(super) const OBJECT: u128 = 0x2e7aa643eb28e09b463976f3aec22fb8;
@@ -787,6 +787,7 @@ impl System {
                     self.swap_present(b as u32, c as u32)
                 }
             }
+            (Swap, "ResizeBuffers" | "ResizeBuffers1") => self.swap_resize11(cpu, image),
             (
                 Swap,
                 "GetDesc"

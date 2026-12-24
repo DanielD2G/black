@@ -571,6 +571,7 @@ build draws11-image -DBLACK_IMAGE=1 -Itarget -Wall -Wextra -Werror -Wl,--entry,e
 build mrt11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/mrt11.c -ld3d11
 build skin11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/skin11.c -ld3d11
 build inflight11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/inflight11.c -ld3d11 -ldxgi -luser32 -lkernel32
+build resize11 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/resize11.c -ld3d11 -ldxgi -luser32
 build colors11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/colors11.c -ld3d11
 build pixelstore11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/pixelstore11.c -ld3d11
 build bufferread11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/bufferread11.c -ld3d11

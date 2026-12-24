@@ -2074,6 +2074,39 @@ const uint8_t *black_gpu_frame12(Gpu *g, uint32_t w, uint32_t h, int *bgra) {
     return g->readback.mapped;
 }
 
+// Lets go of the images of a chain and of all that was made from them, so that
+// its slots can take others of another size.
+static int drop_targets(Gpu *g) {
+    if (g->recording)
+        CHECK(black_gpu_submit(g));
+    CHECK(black_gpu_complete(g, 1));
+    CHECK(vkDeviceWaitIdle(g->device));
+    free_upscale(g);
+    g->upscale = NULL;
+    for (uint32_t i = 0; i < g->target_count; ++i) {
+        Target *t = &g->targets[i];
+        const VkImageView views[] = {t->view, t->alternate_view};
+        for (unsigned v = 0; v < 2; ++v)
+            if (views[v])
+                discard_depth_pairs(g, views[v], VK_NULL_HANDLE);
+        vkDestroyFramebuffer(g->device, t->fb, NULL);
+        vkDestroyFramebuffer(g->device, t->alternate_fb, NULL);
+        vkDestroyImageView(g->device, t->view, NULL);
+        vkDestroyImageView(g->device, t->alternate_view, NULL);
+        free_target(g, t);
+#ifdef BLACK_DISPLAY
+        *t = (Target){.slot = t->slot, .release_fd = -1};
+#else
+        *t = (Target){0};
+#endif
+    }
+    free_host_buffer(g, &g->readback);
+    g->readback = (HostBuffer){0};
+    g->copied = g->readable = 0;
+    g->current = g->targets;
+    return VK_SUCCESS;
+}
+
 static int offscreen_chain(Gpu *g, uint32_t width, uint32_t height, uint32_t count) {
     if (count < 2 || count > 3 || g->current->image)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -2088,6 +2121,11 @@ static int offscreen_chain(Gpu *g, uint32_t width, uint32_t height, uint32_t cou
     }
     g->current = g->targets;
     return VK_SUCCESS;
+}
+
+static int offscreen_resize(Gpu *g, uint32_t width, uint32_t height, uint32_t count) {
+    CHECK(drop_targets(g));
+    return offscreen_chain(g, width, height, count);
 }
 
 static int offscreen_submit(Gpu *g, int *fd) {
@@ -2158,7 +2196,8 @@ static const struct {
     int (*create)(Gpu *, uint32_t, uint32_t, uint32_t);
     int (*flip)(Gpu *, void *, int *);
     int (*drain)(Gpu *, double *, int *);
-} offscreen_ops11 = {offscreen_chain, offscreen_flip11, offscreen_drain};
+    int (*resize)(Gpu *, uint32_t, uint32_t, uint32_t);
+} offscreen_ops11 = {offscreen_chain, offscreen_flip11, offscreen_drain, offscreen_resize};
 
 const void *const black_swap = &offscreen_ops11;
 

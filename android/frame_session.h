@@ -150,9 +150,27 @@ static bool frames(Session *s, int w, int h, Start start) {
             start(true);
             msg = {};
             msg.type = INPUT_READY;
+            msg.connected = 1;
             rc = send_packet(s->fd, &msg, fd);
             close(fd);
             if (rc) return false;
+            continue;
+        }
+        if (msg.type == RESIZE && s->local && fence < 0) {
+            // SurfaceFlinger keeps the image that it shows.
+            for (auto &slot : s->slots) {
+                if (__atomic_load_n(&slot.pending, __ATOMIC_ACQUIRE))
+                    return false;
+                if (slot.buffer)
+                    AHardwareBuffer_release(slot.buffer);
+                slot.buffer = nullptr;
+            }
+            pthread_mutex_lock(&lock);
+            s->acknowledged = previous = -1;
+            pthread_mutex_unlock(&lock);
+            size = {};
+            if (send_packet(s->fd, &msg, -1))
+                return false;
             continue;
         }
         bool present = s->local ? msg.type == PRESENT_POLICY && msg.connected <= 4

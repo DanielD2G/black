@@ -98,7 +98,7 @@ def pair(serial, offer, send, wait):
     if port < 1024 or not any(public):
         raise RuntimeError("Invalid local display key or port")
     deadline = time.monotonic() + wait
-    print("[Black] Esperando a DroidDeck Black en primer plano", flush=True)
+    print("[Black] Waiting for DroidDeck Black in the foreground", flush=True)
     while True:
         result = provider(serial, "prepare")
         if result != "pending":
@@ -114,7 +114,7 @@ def pair(serial, offer, send, wait):
     send(public + other)
     if provider(serial, "connect", result + public.hex() + str(port)) != "ok":
         raise RuntimeError("Display lab connection refused")
-    print("[Black] Pantalla autorizada para esta ejecución", flush=True)
+    print("[Black] Screen authorized for this run", flush=True)
 
 
 def launch(serial, native, folder, round_no=None):

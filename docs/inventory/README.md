@@ -1,86 +1,86 @@
-# Qué falta en Black
+# What is missing in Black
 
-El corte del 14 de diciembre de 2026 corresponde a la primera publicación de Black bajo licencia MIT. Se validó en una Mac M3 Pro sin iniciar Steam, juegos ni dispositivos. Las tres referencias son fuentes de comportamiento y pruebas. Black ejecuta PE x64 con su propio traductor ARM64 y sus servicios de Windows.
+The December 14, 2026 cut corresponds to the first publication of Black under the MIT license. It was validated on an M3 Pro Mac without starting Steam, games or devices. The three references are sources of behavior and tests. Black runs x64 PE files with its own ARM64 translator and its Windows services.
 
-**[Descargar el inventario](black-inventory.zip)**. Descomprimir y abrir `index.html` para explorar las 16 tablas sin red. En **Subsistemas**, filtrar por prioridad **P0**. En **Parches de Proton**, seleccionar **Cobertura de Black** para consultar la conducta, los archivos de evidencia y el trabajo pendiente. Abrir una fila con clic o Enter. El botón de descarga exporta todas las coincidencias del filtro.
+**[Download the inventory](black-inventory.zip)**. Unzip it and open `index.html` to explore the 16 tables without a network. In **Subsystems**, filter by priority **P0**. In **Proton patches**, select **Black coverage** to look up the behavior, the evidence files and the pending work. Open a row with a click or Enter. The download button exports all the matches of the filter.
 
-## Resultados en la Mac
+## Results on the Mac
 
-| Evidencia | Referencia histórica `a09b01f` | Primera publicación | Alcance |
+| Evidence | Historical reference `a09b01f` | First publication | Scope |
 | --- | ---: | ---: | --- |
-| Formas x64 rechazadas en el filtro de usuario de FEX | 57 | 2 | El filtro deja fuera EVEX y las formas sin correspondencia por nombre. |
-| Muestras aceptadas por el emisor o la VM | 7.181 | 7.547 | La selección puede conducir a la entrega de una excepción. |
-| Pruebas ASM x64 de FEX con resultado exacto | 472 | 2.236 | La referencia contiene 2.291 programas x64. |
-| Contratos presentes en el esquema de Wine | 204 | 204 | La presencia de un contrato no acredita todas las funciones del módulo. |
-| Declaraciones x64 de Wine observadas en pruebas positivas | 512 | 702 | Se comprueba al menos una resolución en una prueba con el resultado previsto. |
-| Resoluciones por módulo, operación, tipo de prueba y programa | 10.837 | 11.560 | Una operación puede aparecer en varios programas. |
+| x64 forms rejected in FEX's user filter | 57 | 2 | The filter leaves out EVEX and the forms with no match by name. |
+| Samples accepted by the emitter or the VM | 7,181 | 7,547 | The selection may lead to the delivery of an exception. |
+| FEX x64 ASM tests with exact result | 472 | 2,236 | The reference contains 2,291 x64 programs. |
+| Contracts present in Wine's schema | 204 | 204 | The presence of a contract does not attest to all the functions of the module. |
+| Wine x64 declarations observed in positive tests | 512 | 702 | At least one resolution is checked in a test with the expected result. |
+| Resolutions by module, operation, test type and program | 10,837 | 11,560 | An operation may appear in several programs. |
 
-El comparador no detectó pérdidas de codificaciones, contratos, pruebas ASM aprobadas ni resoluciones. Las [mediciones en ARM64](../mac.md#validación-del-inventario-en-arm64) separan tiempo de ejecución, presión de caché y trabajo paralelo. La compilación cruzada para Android se realizó en la Mac. Las pruebas posteriores en [la Legion](../legion.md) se registran por separado.
+The comparer detected no losses of encodings, contracts, passing ASM tests or resolutions. The [measurements on ARM64](../mac.md#validating-the-inventory-on-arm64) separate execution time, cache pressure and parallel work. Cross-compilation for Android was done on the Mac. The later tests on [the Legion](../legion.md) are recorded separately.
 
-## Decisiones y prioridades
+## Decisions and priorities
 
-El [registro de 66 subsistemas](subsystems.tsv) separa el alcance de la implementación, las pruebas y los límites. Las cinco áreas previamente sin implementación tienen ahora una primera ruta funcional. Se comprobaron procesos secundarios, DirectSound y XAudio2, lectura de audio y vídeo sin compresión, un subconjunto de OpenGL y Vulkan del invitado, y DirectDraw y Direct3D 9. Ningún subsistema completo se da por cerrado en este corte.
+The [record of 66 subsystems](subsystems.tsv) separates the scope of the implementation, the tests and the limits. The five areas that previously had no implementation now have a first working path. Secondary processes, DirectSound and XAudio2, reading of uncompressed audio and video, a subset of guest OpenGL and Vulkan, and DirectDraw and Direct3D 9 were checked. No complete subsystem is considered closed in this cut.
 
-| Referencia | Parcial | Por verificar | Fuera del alcance directo |
+| Reference | Partial | To be verified | Outside direct scope |
 | --- | ---: | ---: | ---: |
 | FEX | 11 | 1 | 2 |
 | Wine | 35 | 1 | 0 |
-| Integraciones de Proton | 13 | 1 | 2 |
+| Proton integrations | 13 | 1 | 2 |
 | **Total** | **59** | **3** | **4** |
 
-Los cuatro grupos fuera de alcance cubren el entorno Linux de FEX, otros formatos como WOW64 y ARM64EC, el lanzador y los prefijos de Proton, y los controladores y el empaquetado de escritorio. Un parche de esos entornos puede contener comportamiento Win32 aplicable. Por eso se revisó cada parche por separado. Hay 30 áreas P0, 28 P1 y 4 P2. El tamaño de las tareas varía demasiado para deducir un porcentaje de compatibilidad global.
+The four out-of-scope groups cover FEX's Linux environment, other formats such as WOW64 and ARM64EC, the Proton launcher and prefixes, and desktop drivers and packaging. A patch from those environments may contain applicable Win32 behavior. That is why each patch was reviewed separately. There are 30 P0 areas, 28 P1 and 4 P2. The size of the tasks varies too much to deduce a global compatibility percentage.
 
-| Prioridad P0 | Próxima comprobación |
+| P0 priority | Next check |
 | --- | --- |
-| Memoria y paralelismo | Extender las pruebas de alias a escritores concurrentes y revisar el orden de memoria. Los accesos atómicos desalineados mantienen un único escritor. |
-| CPU y excepciones | Distinguir lectura y escritura en los fallos de datos. Comparar bits, redondeo, excepciones y estado tras reanudar. |
-| DLL, ABI y servicios de Windows | Verificar llamadas, errores y efectos en memoria por contrato. Comprobar el límite de trabajadores activos por puerto IOCP y la entrega de E/S pendiente. |
-| Gráficos, presentación, entrada y audio | Comprobar píxeles y dependencias entre colas, eventos de mando y continuidad de audio. Medir por separado cada ruta. |
+| Memory and parallelism | Extend the alias tests to concurrent writers and review memory ordering. Misaligned atomic accesses keep a single writer. |
+| CPU and exceptions | Distinguish reads and writes in data faults. Compare bits, rounding, exceptions and state after resuming. |
+| DLL, ABI and Windows services | Verify calls, errors and memory effects per contract. Check the limit of active workers per IOCP port and the delivery of pending I/O. |
+| Graphics, presentation, input and audio | Check pixels and dependencies between queues, controller events and audio continuity. Measure each path separately. |
 
-## FEX y CPU
+## FEX and CPU
 
-- `cpu` enumera las 4.690 formas que iced-x86 1.22 considera instrucciones de modo 64. La prueba decodificó 24.138 muestras y consultó la selección de la VM o el emisor real. Las columnas terminadas en `_hex` guardan cada muestra separada por un espacio. Las instrucciones sintéticas no se ejecutan.
-- El emisor aceptó todas las muestras de 2.081 formas. Otras 39 pasan por la VM y 46 son condicionales. Se aceptaron 7.388 muestras en el emisor y 159 en la VM. Las condicionales incluyen XGETBV y excepciones por características deshabilitadas, instrucciones ilegales o privilegios insuficientes.
-- Se rechazaron 2.197 formas, entre ellas 1.733 EVEX y 88 sin CPL3. Hay 327 sin muestra. La etiqueta `emitted` sólo confirma emisión para los operandos generados.
-- El filtro `review=user_candidate` conserva SYSCALL y SYSENTER. Las llamadas al sistema del invitado necesitan una política de ABI de Windows. No se deben enviar sus números de servicio al núcleo anfitrión. El filtro tampoco detecta semántica incompleta de instrucciones ya admitidas.
-- `fex_tables` conserva 3.688 entradas de inicializadores de 42 tablas antes de expansión. `fex_mnemonics` registra 940 nombres, con 818 coincidencias exactas, 28 alias, 66 genéricos, 18 de 32 bits, 2 reservados y 8 sin correspondencia. `fex_delta` registra 54 diferencias en cinco archivos entre las dos revisiones, limitadas a X86Tables, OpcodeDispatcher y las pruebas ASM. Se incluyen 14 nombres VEX adicionales en la revisión de Proton.
-- `fex_asm` contiene 2.291 pruebas x64 y 260 de 32 bits. En dieciocho series se reprodujeron los valores de registro de 2.236 programas x64. Las catorce matrices de accesos ModRM exigen `RAX = 1` después de atravesar los casos de borde sin excepción. Otros 29 programas sin `RegData` llegaron al marcador de salida y se identifican como `completed`. Las doce discrepancias corresponden a siete casos de 3DNow!, uno de MXCSR, tres de x87 y uno de SLDT. Tres programas necesitan instrucciones Geode que el decodificador descarta en modo de 64 bits. Los once restantes incluyen llamadas o descriptores de Linux, diferencias de perfil de CPU y referencias inconsistentes. Las columnas `result` y `evidence` detallan cada caso. Entre todas las series se comprobaron los valores de 147 programas de `X87_F64` con la configuración habitual de Black.
-- `fex_suites` añade 275 archivos sin duplicar esos ensambladores. Los 108 JSON de InstructionCountCI contienen 8.347 entradas, 38 marcadas para omitir. Quedan 8.131 x64 y 178 de 32 bits para evaluar con las características del anfitrión indicadas en cada archivo.
+- `cpu` enumerates the 4,690 forms that iced-x86 1.22 considers 64-bit mode instructions. The test decoded 24,138 samples and queried the selection of the VM or the real emitter. The columns ending in `_hex` store each sample separated by a space. The synthetic instructions are not executed.
+- The emitter accepted all the samples of 2,081 forms. Another 39 go through the VM and 46 are conditional. 7,388 samples were accepted in the emitter and 159 in the VM. The conditional ones include XGETBV and exceptions for disabled features, illegal instructions or insufficient privileges.
+- 2,197 forms were rejected, among them 1,733 EVEX and 88 without CPL3. There are 327 without a sample. The `emitted` label only confirms emission for the generated operands.
+- The `review=user_candidate` filter keeps SYSCALL and SYSENTER. Guest system calls need a Windows ABI policy. Their service numbers must not be sent to the host kernel. The filter also does not detect incomplete semantics of already supported instructions.
+- `fex_tables` keeps 3,688 initializer entries from 42 tables before expansion. `fex_mnemonics` records 940 names, with 818 exact matches, 28 aliases, 66 generic, 18 32-bit, 2 reserved and 8 with no match. `fex_delta` records 54 differences in five files between the two revisions, limited to X86Tables, OpcodeDispatcher and the ASM tests. 14 additional VEX names are included in the Proton revision.
+- `fex_asm` contains 2,291 x64 tests and 260 32-bit ones. In eighteen series the register values of 2,236 x64 programs were reproduced. The fourteen ModRM access matrices require `RAX = 1` after going through the edge cases without an exception. Another 29 programs without `RegData` reached the exit marker and are identified as `completed`. The twelve discrepancies correspond to seven cases of 3DNow!, one of MXCSR, three of x87 and one of SLDT. Three programs need Geode instructions that the decoder discards in 64-bit mode. The remaining eleven include Linux calls or descriptors, CPU profile differences and inconsistent references. The `result` and `evidence` columns detail each case. Across all the series, the values of 147 `X87_F64` programs were checked with Black's usual configuration.
+- `fex_suites` adds 275 files without duplicating those assemblers. The 108 InstructionCountCI JSON files contain 8,347 entries, 38 marked to be skipped. 8,131 x64 and 178 32-bit ones remain to be evaluated with the host features indicated in each file.
 
 ## Wine
 
-`wine_modules` y `wine_exports` cubren 750 directorios de módulos y 735 archivos .spec. Las 135.214 declaraciones se clasifican por módulo, arquitectura, tipo, marca de stub y procedencia. El filtro `scope=x64` conserva 67.194 declaraciones, entre ellas 11.697 reenvíos. Incluye alias, datos y nombres privados. Deja aparte 41.996 de otras arquitecturas, 19.108 stubs de Wine, 3.583 heredadas, 3.224 de controladores y 109 de pruebas.
+`wine_modules` and `wine_exports` cover 750 module directories and 735 .spec files. The 135,214 declarations are classified by module, architecture, type, stub mark and origin. The `scope=x64` filter keeps 67,194 declarations, among them 11,697 forwards. It includes aliases, data and private names. It sets aside 41,996 from other architectures, 19,108 Wine stubs, 3,583 inherited, 3,224 from drivers and 109 from tests.
 
-| Evidencia x64 | Declaraciones | Qué permite concluir |
+| x64 evidence | Declarations | What it allows concluding |
 | --- | ---: | --- |
-| `observed` | 702 | Black resolvió ese nombre u ordinal en una prueba positiva que terminó con el resultado previsto. Falta comprobar cada variante. |
-| `qualified` | 1.310 | Aparecen juntos el módulo y la función en el código Rust. Puede tratarse de una ruta incompleta o un rechazo explícito. |
-| `name_only` | 4.433 | Aparece el símbolo. Falta confirmar su asociación con esa DLL. |
-| `unmatched` | 60.749 | El análisis textual no encontró el nombre. Puede haber resolución por alias, ordinal, DLL invitada, generación de código u otra ruta. |
+| `observed` | 702 | Black resolved that name or ordinal in a positive test that finished with the expected result. Each variant remains to be checked. |
+| `qualified` | 1,310 | The module and the function appear together in the Rust code. It may be an incomplete path or an explicit rejection. |
+| `name_only` | 4,433 | The symbol appears. Its association with that DLL remains to be confirmed. |
+| `unmatched` | 60,749 | The textual analysis did not find the name. There may be resolution by alias, ordinal, guest DLL, code generation or another path. |
 
-`black_calls` separa 1.268 pares de módulo y operación de las pruebas positivas y 128 de las negativas. Incluye contratos y métodos internos sin entrada directa en las tablas de Wine. Se registró cada llamada al resolverla en una compilación instrumentada. Los 603 programas PE de Black cumplieron el resultado esperado, incluidos 91 casos negativos. Una prueba positiva puede comprobar un error esperado de una API.
+`black_calls` separates 1,268 module and operation pairs from the positive tests and 128 from the negative ones. It includes contracts and internal methods with no direct entry in Wine's tables. Each call was recorded when resolved in an instrumented build. Black's 603 PE programs met the expected result, including 91 negative cases. A positive test may check an expected error of an API.
 
-`wine_apisets` compara la consulta real de Black `ApiSetQueryApiSetPresenceEx` y su selección de DLL con 672 contratos. Wine proporciona destino para 555. Black declara disponibles 204, con 163 destinos iguales, 29 alternativos y 12 del CRT atendidos en el contrato mismo. Los 351 restantes con destino no se anuncian. Otros 117 carecen de destino en Wine. Una redirección diferente puede ser válida si el anfitrión implementa el mismo comportamiento.
+`wine_apisets` compares Black's real `ApiSetQueryApiSetPresenceEx` query and its DLL selection with 672 contracts. Wine provides a target for 555. Black declares 204 available, with 163 identical targets, 29 alternative ones and 12 of the CRT served in the contract itself. The remaining 351 with a target are not advertised. Another 117 have no target in Wine. A different redirection can be valid if the host implements the same behavior.
 
-`wine_tests` registra 904 asociaciones entre 342 módulos y 842 fuentes C únicas. Se comprobaron 235 vectores adaptados de dos fuentes de rutas y entorno. Quedan sin ejecutar 879 asociaciones con START_TEST y 23 sin esa macro detectada. `wine_idl` enumera 5.074 declaraciones de interfaz o clase y `wine_server` registra 323 solicitudes internas. Para conocer el comportamiento pendiente hay que contrastar los métodos, sus efectos y sus errores. No es necesario reproducir el protocolo privado de wineserver en Black.
+`wine_tests` records 904 associations between 342 modules and 842 unique C sources. 235 vectors adapted from two sources of paths and environment were checked. 879 associations with START_TEST and 23 without that macro detected remain unexecuted. `wine_idl` enumerates 5,074 interface or class declarations and `wine_server` records 323 internal requests. To know the pending behavior, the methods, their effects and their errors must be compared. It is not necessary to reproduce wineserver's private protocol in Black.
 
 ## Proton
 
-`proton_components` cubre 82 entradas raíz y 11 submódulos anidados, incluidas 45 dependencias fijadas por Git. `proton_patches` conserva las 1.090 modificaciones y 17 archivos auxiliares. Las marcas `pending` y `disabled` son propiedades de las rutas. No se infiere que todos esos cambios estén activos en una distribución de Proton.
+`proton_components` covers 82 root entries and 11 nested submodules, including 45 dependencies pinned by Git. `proton_patches` keeps the 1,090 modifications and 17 auxiliary files. The `pending` and `disabled` marks are properties of the paths. It is not inferred that all those changes are active in a Proton distribution.
 
-El [mapa de comportamiento](proton-review.tsv) cubre los 1.090 parches. El campo `status` mantiene la clasificación de origen. El campo `state` evalúa qué hace Black. De los 459 parches que no pertenecían al primer grupo de revisión, 131 contienen conductas ausentes y 143 tienen cobertura parcial. Un mismo comportamiento puede aparecer en varios cambios.
+The [behavior map](proton-review.tsv) covers the 1,090 patches. The `status` field keeps the source classification. The `state` field assesses what Black does. Of the 459 patches that did not belong to the first review group, 131 contain absent behaviors and 143 have partial coverage. The same behavior may appear in several changes.
 
-| Cobertura | Parches | Criterio |
+| Coverage | Patches | Criterion |
 | --- | ---: | --- |
-| `missing` | 459 | Falta la conducta identificada. |
-| `partial` | 301 | Se implementó una parte y queda una diferencia concreta. |
-| `unverified` | 0 | La lectura del código no alcanza para decidir. |
-| `verified` | 47 | Una prueba identificada comprueba la conducta concreta aplicable. |
-| `out_of_scope` | 283 | Se registra por qué ese mecanismo no interviene en la ruta directa. |
+| `missing` | 459 | The identified behavior is missing. |
+| `partial` | 301 | A part was implemented and a concrete difference remains. |
+| `unverified` | 0 | Reading the code is not enough to decide. |
+| `verified` | 47 | An identified test checks the concrete applicable behavior. |
+| `out_of_scope` | 283 | The reason why that mechanism plays no part in the direct path is recorded. |
 
-Las pruebas de esta publicación cubren el origen de un flujo multimedia, el orden de lectura al combinar audio y vídeo y la identidad de los mandos Sony en HID, DirectInput y XInput. Los informes de mando se inyectaron en la Mac.
+The tests of this publication cover the source of a multimedia flow, the read order when combining audio and video, and the identity of Sony controllers in HID, DirectInput and XInput. The controller reports were injected on the Mac.
 
-El generador rechaza entradas ausentes, duplicados, identificadores de objeto distintos del árbol fijado y rutas de evidencia inválidas. Una fila verificada necesita un caso de prueba existente. Las pruebas citadas en las filas verificadas se ejecutaron en la Mac. Las demás filas proceden del análisis del código y las pruebas disponibles. Se pueden reproducir los casos verificados mediante estas órdenes desde la raíz de Black.
+The generator rejects absent entries, duplicates, object identifiers that differ from the pinned tree and invalid evidence paths. A verified row needs an existing test case. The tests cited in the verified rows were run on the Mac. The other rows come from analysis of the code and the available tests. The verified cases can be reproduced with these commands from the root of Black.
 
 ```sh
 cargo test --locked --offline --lib -- truncated_after_a_completed_instruction_reports_next_page_but_original_rip mouse_leave_posts_once_to_the_owner_and_preserves_the_exit_point us_scan_codes_cover_the_keyboard_and_extended_modifiers dwm_frame_bounds_follow_the_live_surface
@@ -99,9 +99,9 @@ c++ -std=c++20 -Wall -Wextra -Werror -O2 probes/screen-frames.cpp -o target/test
 target/test-screen-frames
 ```
 
-## Reproducción en Mac ARM64
+## Reproduction on an ARM64 Mac
 
-Usar las dependencias de compilación de [Black](../../README.md), MinGW x64 con GNU as y ld, Python y las fuentes indicadas. Se necesita un checkout limpio de [FEX](https://github.com/FEX-Emu/FEX) en `490bb02f6e6b7b50f17049e5bb254bd5a6a2b779`, con los objetos de `89de358992ff7d14a789010f320d067866d9697d` disponibles, y acceso local al commit `b1ffec60acdbc2e6654eb150a3594c28a79acd57` de [Proton](https://github.com/Droid-Deck/DroidDeck-Proton). Las opciones `--fex` y `--proton` permiten señalar otras ubicaciones sin modificar repositorios compartidos.
+Use the build dependencies of [Black](../../README.md), MinGW x64 with GNU as and ld, Python and the indicated sources. You need a clean checkout of [FEX](https://github.com/FEX-Emu/FEX) at `490bb02f6e6b7b50f17049e5bb254bd5a6a2b779`, with the objects of `89de358992ff7d14a789010f320d067866d9697d` available, and local access to commit `b1ffec60acdbc2e6654eb150a3594c28a79acd57` of [Proton](https://github.com/Droid-Deck/DroidDeck-Proton). The `--fex` and `--proton` options allow pointing to other locations without modifying shared repositories.
 
 ```sh
 tools/inventory --check-reviews
@@ -111,15 +111,15 @@ tools/inventory --wine-archive .local/inventory/wine.tar.gz
 BLACK_PROTON_ROOT=../DroidDeck-Proton BLACK_FEX_ROOT=../DroidDeck-Proton/FEX python3 -m unittest discover -s tools/tests
 ```
 
-El control de referencias comprueba la revisión, las rutas y los nombres de las pruebas antes de lanzar compilaciones. El modo independiente no requiere el archivo de Wine ni una copia de FEX. La captura completa verifica el SHA-256 del archivo de Wine antes de analizarlo. El inventario publicado se generó en una copia limpia con todos los programas PE recompilados desde las fuentes. La opción `--reuse-pe` permite emplear programas de prueba propios de la misma revisión.
+The reference check verifies the revision, the paths and the test names before launching builds. The standalone mode does not require the Wine archive or a copy of FEX. The full capture verifies the SHA-256 of the Wine archive before analyzing it. The published inventory was generated in a clean copy with all the PE programs rebuilt from the sources. The `--reuse-pe` option allows using your own test programs from the same revision.
 
-El informe se escribe en `target/inventory/`. El archivo `manifest.json` incluye las revisiones externas, una huella de las fuentes Rust, sondas, mapas y herramientas seleccionadas y las sumas de las tablas. Las 16 tablas coinciden byte por byte con las de la validación previa a la publicación. La suma SHA-256 del ZIP es `1fc7c5386204c02a438194fd198352fd6e837e2cb64f3c39c653bae6a0628335`. La instrumentación de llamadas sólo se compila con `black_inventory`.
+The report is written to `target/inventory/`. The `manifest.json` file includes the external revisions, a fingerprint of the Rust sources, probes, maps and selected tools, and the checksums of the tables. The 16 tables match byte for byte those of the validation before publication. The SHA-256 sum of the ZIP is `1fc7c5386204c02a438194fd198352fd6e837e2cb64f3c39c653bae6a0628335`. The call instrumentation is only compiled with `black_inventory`.
 
-### Comparar dos cortes
+### Comparing two cuts
 
 ```sh
 cp docs/inventory/black-inventory.zip target/inventory/before.zip
 tools/compare-inventories target/inventory/before.zip target/inventory/black-inventory.zip
 ```
 
-Sólo comparar paquetes propios. Se verifican las revisiones y las sumas de las tablas leídas. El código de salida 1 pide revisar evidencias que desaparecieron, incluso si otra DLL recibe la misma llamada. En este corte el comparador terminó con código 0. Un cambio de referencia o un paquete inválido produce el código 2.
+Only compare your own packages. The revisions and the checksums of the tables read are verified. Exit code 1 asks you to review evidence that disappeared, even if another DLL receives the same call. In this cut the comparer finished with code 0. A change of reference or an invalid package produces code 2.

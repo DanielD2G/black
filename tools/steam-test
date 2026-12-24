@@ -867,7 +867,7 @@ def next_run(deadline):
         if saved:
             tty.setcbreak(fd, termios.TCSANOW)
         print(
-            f"[Black] Enter para recompilar y ejecutar, q para salir ({LOOP_WAIT} s)", flush=True
+            f"[Black] Enter to rebuild and run, q to quit ({LOOP_WAIT} s)", flush=True
         )
         valid = True
         while (remaining := deadline - time.monotonic()) > 0:

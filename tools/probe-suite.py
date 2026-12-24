@@ -661,6 +661,7 @@ PROBES = {
         "depth11-sv": "0xd1124000",
         "attachment11-swap": "0xa1101000",
         "inflight11": "0x1f111f11",
+        "resize11": "0x7e512e11",
         "prime11": "0x5052494d",
         "surfaces12swap": "0x53555246",
         "render12-draw": "0x11c00",

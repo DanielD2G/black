@@ -393,26 +393,20 @@ impl System {
         let home = std::env::var_os("BLACK_USER_FILES").filter(|v| !v.is_empty());
         let home = home.as_deref().map(std::path::Path::new);
         let saved = self.open_saves(home)?;
-        if let Some(home) = home {
-            self.import_user(home, saved)?;
-        }
-        Ok(())
-    }
-
-    /// Brings in what a prefix holds for its user. Files already come from the
-    /// folder of saves if there is one, but that folder has no registry.
-    fn import_user(&mut self, home: &std::path::Path, saved: bool) -> Result<()> {
-        if !saved {
+        if let Some(home) = home.filter(|_| !saved) {
             self.import_user_files(home)
                 .map_err(|e| format!("user files: {e}"))?;
         }
-        // The folder is drive_c/users/NAME of a prefix, next to its hives.
-        if let Some(prefix) = home.ancestors().nth(3)
-            && let Ok(hive) = std::fs::read(prefix.join("user.reg"))
-        {
-            self.registry.import(&String::from_utf8_lossy(&hive));
-        }
+        self.import_settings(home);
         Ok(())
+    }
+
+    /// Brings in the registry of the user, from the folder of saves and from
+    /// the prefix that holds `home`.
+    fn import_settings(&mut self, home: Option<&std::path::Path>) {
+        // The folder is drive_c/users/NAME of a prefix, next to its hives.
+        let prefix = home.and_then(|home| Some(home.ancestors().nth(3)?.join("user.reg")));
+        self.registry.restore(prefix, self.files.save_link());
     }
 
     /// Copies the documents and settings under a host user folder into the

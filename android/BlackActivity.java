@@ -172,25 +172,25 @@ public final class BlackActivity extends Activity implements SurfaceHolder.Callb
         panel.setGravity(Gravity.CENTER);
         root.addView(panel);
         label("DroidDeck Black", 25, Color.WHITE);
-        status = label("Esperando al juego", 16, 0xffbcbfc6);
+        status = label("Waiting for the game", 16, 0xffbcbfc6);
         int gap = (int)(getResources().getDisplayMetrics().density * 16);
         status.setPadding(gap, gap, gap, gap);
-        selected = test = action("Probar pantalla y mando");
+        selected = test = action("Test screen and controller");
         test.setFocusedByDefault(true);
-        cpu = action("Probar CPU x64 y memoria");
+        cpu = action("Test x64 CPU and memory");
         if (Probe.CRASH_TEST) {
             cpu.setOnLongClickListener(v -> {
                 startTest(cpu, false);
                 return true;
             });
         }
-        probe = action("Ejecutar prueba x64 de Direct3D 12");
-        triangle = action("Mover triángulo x64 de Direct3D " + Probe.API);
+        probe = action("Run x64 Direct3D 12 test");
+        triangle = action("Move x64 triangle, Direct3D " + Probe.API);
         triangle.setOnLongClickListener(v -> {
             startTest(triangle, false);
             return true;
         });
-        label("Toca para B · Mantén pulsado para A", 13, 0xffbcbfc6);
+        label("Tap for B · Press and hold for A", 13, 0xffbcbfc6);
         setContentView(root);
         test.requestFocus();
         WindowInsetsController insets = getWindow().getInsetsController();

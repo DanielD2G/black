@@ -90,7 +90,7 @@ JNIEXPORT jstring JNICALL Java_com_danielg_droiddeck_black_PatternService_runPro
     AAssetManager *manager = AAssetManager_fromJava(env, assets);
     const char *name = cpu ? "thread-code.exe" : interactive ? "triangle.exe" : "clear12.exe";
     AAsset *exe = AAssetManager_open(manager, name, AASSET_MODE_BUFFER);
-    char message[512] = "Error al leer el programa x64";
+    char message[512] = "Error reading the x64 program";
     int rc = -1;
     if (exe) {
         const void *file = AAsset_getBuffer(exe);

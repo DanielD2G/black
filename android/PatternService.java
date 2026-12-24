@@ -61,8 +61,8 @@ public final class PatternService extends Service {
                 int value = cacheProgress();
                 if (value != last && value != -1) {
                     Bundle data = new Bundle();
-                    String status = value < 0 ? "Ejecución sin caché" :
-                        value == 100 ? "Código preparado" : "Preparando código · " + value + " %";
+                    String status = value < 0 ? "Running without cache" :
+                        value == 100 ? "Code ready" : "Preparing code · " + value + " %";
                     data.putString("report", status);
                     reply.send(1, data);
                 }

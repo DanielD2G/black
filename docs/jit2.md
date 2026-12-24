@@ -1,65 +1,65 @@
-# ABI de regiones ARM64
+# ARM64 region ABI
 
-| Estado x64 | Registro físico |
+| x64 state | Physical register |
 |---|---|
 | RAX, RCX, RDX, R8…R11 | x8…x14 |
 | RBX, RSP, RBP, RSI, RDI | x19, x20, x21, x22, x29 |
 | R12…R15 | x23…x26 |
 | XMM0…5, XMM6…13, XMM14…15 | v16…21, v8…15, v30…31 |
-| SF, ZF, !CF, OF | NZCV, igual a Cpu.nzcv |
-| PF, AF | x15 = Cpu.parity, paridad par del byte bajo y bit 4 de x15 xor (x15 >> 32) |
-| Cpu del hilo, BASE invitada | x28, x27 |
-| Temporales | x0…x7, x16, x17, v0…7 y v22…29 |
+| SF, ZF, !CF, OF | NZCV, same as Cpu.nzcv |
+| PF, AF | x15 = Cpu.parity, even parity of the low byte and bit 4 of x15 xor (x15 >> 32) |
+| Thread's Cpu, guest BASE | x28, x27 |
+| Temporaries | x0…x7, x16, x17, v0…7 and v22…29 |
 
-x18 queda reservado. x30 cuenta importaciones en vuelo libre y lleva el saldo
-con plazo explícito. RSP es una VA. Los enlaces conservan NZCV y entregan
-destinos indirectos en x0. La caché guarda registros lógicos que el publicador
-reasigna una sola vez antes de añadir los literales.
+x18 is reserved. x30 counts imports in free flight and carries the balance
+with an explicit deadline. RSP is a VA. Links preserve NZCV and deliver
+indirect targets in x0. The cache stores logical registers that the publisher
+reassigns only once before adding the literals.
 
-El puente toma RCX, RDX, R8 y R9 de x9…12. Devuelve RAX en x8. Si un
-manejador puede rechazar la llamada, conserva el estado para reanudarla.
-AAPCS64 preserva sólo d8…15. Los XMM pueden quedar en Cpu hasta la siguiente
-región vectorial. Las mitades altas YMM permanecen en Cpu entre regiones.
-El marco anfitrión de 656 bytes guarda el estado y la salida en SP+0 y +8,
-la pila de 256 retornos y su cursor en +192 y +200, el ayudante x87 en +208
-416 bytes de trabajo en +224 y el traspaso a importaciones nativas en +640. El puente restaura FPCR y FPSR al salir.
+The bridge takes RCX, RDX, R8 and R9 from x9…12. It returns RAX in x8. If a
+handler can reject the call, it keeps the state to resume it.
+AAPCS64 preserves only d8…15. The XMMs can stay in Cpu until the next
+vector region. The upper YMM halves remain in Cpu between regions.
+The 656-byte host frame stores the state and the exit at SP+0 and +8,
+the stack of 256 returns and its cursor at +192 and +200, the x87 helper at +208
+416 bytes of work at +224 and the handoff to native imports at +640. The bridge restores FPCR and FPSR on exit.
 
-En entradas enlazadas o mixtas, los XMM permanecen en Cpu hasta la primera
-región SIMD. El volcado omite el banco si Cpu ya tiene la copia vigente.
+On linked or mixed entries, the XMMs remain in Cpu until the first
+SIMD region. The spill skips the bank if Cpu already has the current copy.
 
-Cada publicación registra su rango de PC, la salida y sitios ordenados por
-índice de palabra ARM de 4 bytes desde la entrada. Cada sitio da la IP x64
-y el prefijo completado. Una carga anticipada señala el inicio del par.
-La señal guarda el fallo y entrega la IP en x0 al volcado. Si SP+216 está
-activo en un acceso de un fragmento vectorial, Cpu ya contiene el estado
-incluidos los elementos retirados por gather. En otro caso se vuelcan los
-registros físicos. La VM reintenta en nivel 1 y retira el registro al invalidar.
+Each publication records its PC range, the exit and sites ordered by
+index of the 4-byte ARM word from the entry. Each site gives the x64 IP
+and the completed prefix. A preload points to the start of the pair.
+The signal stores the fault and hands the IP in x0 to the spill. If SP+216 is
+active on an access of a vector fragment, Cpu already contains the state
+including the elements retired by gather. Otherwise the physical
+registers are spilled. The VM retries at level 1 and removes the record on invalidation.
 
-## Hilos invitados en paralelo
+## Guest threads in parallel
 
-Con un segundo hilo invitado cada vuelo alterna entre el nivel 1 y el código
-optimizado en vez de volver al planificador en cada importación o salto frío.
-Una importación nativa alcanzada desde código optimizado pasa por el traspaso
-de SP+640. Si el manejador la rechaza o hay una espera interrumpida pendiente,
-la completa el nivel 1. El saldo de x30 acota el vuelo y sirve de muestreo. Un
-bloque muestreado que cruza a nivel 1 queda pedido para compilar al instalar.
-`BLACK_N2_PARALLEL=0` restaura el recorrido anterior.
+With a second guest thread, each flight alternates between level 1 and the
+optimized code instead of returning to the scheduler on each import or cold jump.
+A native import reached from optimized code goes through the handoff
+at SP+640. If the handler rejects it or there is a pending interrupted wait,
+level 1 completes it. The x30 balance bounds the flight and serves as sampling. A
+sampled block that crosses to level 1 is left requested for compilation on install.
+`BLACK_N2_PARALLEL=0` restores the previous path.
 
-La tabla de destinos indirectos tiene 8192 cubos de dos vías. Un salto por
-registro consulta la tabla sin caché por sitio. Una llamada indirecta conserva
-una vía por sitio antes de la tabla.
+The indirect target table has 8192 two-way buckets. A register jump
+queries the table without a per-site cache. An indirect call keeps
+one way per site ahead of the table.
 
-Con `BLACK_TSO=1` los accesos escalares de alineación desconocida usan LDAPR,
-LDAPUR, STLR y STLUR en lugar de una barrera. Un acceso que cruza 16 bytes
-falla. El manejador anota la IP x64 y la región se reconstruye con barrera
-sólo en ese sitio. A partir de 4096 sitios se deja de presumir.
-`BLACK_TSO_ALIGNED=0` conserva la barrera en todos.
+With `BLACK_TSO=1`, scalar accesses of unknown alignment use LDAPR,
+LDAPUR, STLR and STLUR instead of a barrier. An access that crosses 16 bytes
+faults. The handler notes the x64 IP and the region is rebuilt with a barrier
+only at that site. From 4096 sites on, the presumption is dropped.
+`BLACK_TSO_ALIGNED=0` keeps the barrier on all of them.
 
-PF y AF sólo se calculan si algún camino los lee. Al final de cada región se
-decodifican hasta 24 instrucciones tras cada salida, por ambas ramas. Código
-desconocido o una búsqueda agotada cuentan como lectura. CALL, RET y un salto
-indirecto descartan PF y AF y conservan los otros cuatro. Un fallo puede
-entregar PF y AF antiguos si el camino reanudado los sobrescribe.
-`BLACK_N2_FLAGS=0` los calcula siempre. Este interruptor y el anterior forman
-parte de la clave de la caché. `tools/legion-cycle` acepta los tres para una
-comparación A/B.
+PF and AF are only computed if some path reads them. At the end of each region,
+up to 24 instructions are decoded after each exit, along both branches. Unknown
+code or an exhausted search count as a read. CALL, RET and an indirect
+jump discard PF and AF and preserve the other four. A fault may
+deliver old PF and AF if the resumed path overwrites them.
+`BLACK_N2_FLAGS=0` always computes them. This switch and the previous one are
+part of the cache key. `tools/legion-cycle` accepts all three for an
+A/B comparison.

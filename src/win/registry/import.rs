@@ -1,8 +1,9 @@
-//! The settings applications keep in the user hive of a Wine prefix. They are
-//! copied into the registry that lives in memory, and never written back.
+//! Reads a user hive as Wine writes it into the registry that lives in memory.
+//! It may belong to a Wine prefix, which is never written back, or be the one
+//! that `hive` left when the guest last ran.
 use super::{MAX_BYTES, MAX_KEYS, MAX_VALUES, Registry, Tree, Value};
 
-/// Keys that describe the system that owns the prefix, not an application.
+/// Keys that describe the system that owns a prefix, not an application.
 const SYSTEM: [&str; 4] = ["classes", "microsoft", "valve", "wine"];
 
 /// Undoes the escapes of a quoted string and returns what follows its end.
@@ -74,27 +75,37 @@ fn data(source: &str) -> Option<(u32, Vec<u8>)> {
 }
 
 impl Registry {
-    pub(in crate::win) fn import(&mut self, hive: &str) {
+    /// Of a hive that is not `ours`, only the settings of applications count.
+    pub(super) fn import(&mut self, hive: &str, ours: bool) {
         self.opens.with(|table, _| {
             table.invalidate();
-            self.tree.import(hive);
+            self.tree.import(hive, ours);
         })
     }
 }
 
 impl Tree {
-    fn import(&mut self, hive: &str) {
+    fn import(&mut self, hive: &str, ours: bool) {
         let mut key: Option<String> = None;
         let mut lines = hive.lines();
         while let Some(line) = lines.next() {
             if let Some(name) = line.strip_prefix('[') {
                 key = name.rsplit_once(']').and_then(|(name, _)| {
                     let quoted = format!("\"{name}\"");
-                    self.import_key(&String::from_utf16_lossy(&unquote(&quoted)?.0))
+                    self.import_key(&String::from_utf16_lossy(&unquote(&quoted)?.0), ours)
                 });
                 continue;
             }
             let Some(key) = &key else { continue };
+            if let Some(class) = line.strip_prefix("#class=") {
+                if let Some(node) = self.keys.get_mut(key)
+                    && let Some((class, _)) = unquote(class)
+                {
+                    self.bytes += class.len() * 2;
+                    node.class = String::from_utf16_lossy(&class);
+                }
+                continue;
+            }
             let (name, rest) = if let Some(rest) = line.strip_prefix('@') {
                 (String::new(), rest)
             } else if let Some((name, rest)) = unquote(line) {
@@ -122,7 +133,10 @@ impl Tree {
                 name: name.clone(),
                 data,
             };
-            let node = self.keys.get_mut(key).unwrap();
+            let node = match key.as_str() {
+                "" => &mut self.user,
+                key => self.keys.get_mut(key).unwrap(),
+            };
             match node.values.insert(name.to_lowercase(), value) {
                 Some(old) => self.bytes -= old.data.len(),
                 None => self.values += 1,
@@ -130,11 +144,20 @@ impl Tree {
         }
     }
 
-    fn import_key(&mut self, name: &str) -> Option<String> {
+    fn import_key(&mut self, name: &str, ours: bool) -> Option<String> {
         let path = name.to_lowercase();
-        let vendor = path.strip_prefix(r"software\")?.split('\\').next()?;
+        if !ours {
+            let vendor = path.strip_prefix(r"software\")?.split('\\').next()?;
+            if SYSTEM.contains(&vendor) {
+                return None;
+            }
+        } else if path.is_empty() {
+            return Some(path);
+        }
         let depth = path.matches('\\').count();
-        if SYSTEM.contains(&vendor)
+        if path
+            .split('\\')
+            .any(|part| part.is_empty() || part.contains('\0'))
             || depth > 32
             || self.keys.len() - self.machine_keys + depth + 1 > MAX_KEYS
         {
@@ -154,6 +177,7 @@ fn imports_application_settings_and_skips_the_system() {
          [Software\\\\Studio\\\\Director's Cut\\\\Graphics] 1797222529\n#time=1dd\n\
          \"Quality\"=dword:0000010a\n@=\"a\\\\b\\\"\\x00e9\"\n\
          \"Blob\"=hex:01,02,\\\n  03\n\"Path\"=str(2):\"%USERPROFILE%\"\n\"bad\"=what\n",
+        false,
     );
     let tree = &registry.tree;
     assert!(tree.node(r"software\wine").is_none());

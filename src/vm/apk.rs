@@ -66,11 +66,11 @@ unsafe extern "C" fn black_run_apk(
         }
         let rc = present(gpu);
         if rc != 0 {
-            return Err(format!("{summary}\nError de presentación {rc}"));
+            return Err(format!("{summary}\nPresentation error {rc}"));
         }
         Ok(format!("{summary}\nTextura Direct3D 12 presentada"))
     })
-    .unwrap_or_else(|_| Err("Fallo interno de Black".into()));
+    .unwrap_or_else(|_| Err("Black internal error".into()));
     let (status, text) = match report {
         Ok(text) => (0, text),
         Err(error) => (1, error),

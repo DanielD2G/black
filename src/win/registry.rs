@@ -1,5 +1,6 @@
 mod fast;
 pub(crate) use fast::View;
+mod hive;
 mod import;
 mod values;
 use super::windows::layouts::KLIDS;
@@ -20,6 +21,8 @@ const MAX_VALUES: usize = 8192;
 pub(super) struct Registry {
     tree: Tree,
     opens: fast::Opens,
+    /// The disk, if the settings of the guest outlive it.
+    link: Option<std::sync::Arc<super::files::saves::Link>>,
 }
 
 #[derive(Default)]
@@ -31,6 +34,8 @@ struct Tree {
     keyboard_layouts_loaded: bool,
     bytes: usize,
     values: usize,
+    /// When the guest made the first and the last change that is not on disk.
+    changed: Option<(u64, u64)>,
 }
 fn timestamp() -> u64 {
     116444736000000000
@@ -45,6 +50,8 @@ struct Key {
     name: String,
     class: String,
     modified: u64,
+    /// Goes away with the guest, like everything below it.
+    volatile: bool,
     values: BTreeMap<String, Value>,
 }
 impl Default for Key {
@@ -53,6 +60,7 @@ impl Default for Key {
             name: String::new(),
             class: String::new(),
             modified: timestamp(),
+            volatile: false,
             values: BTreeMap::new(),
         }
     }
@@ -226,6 +234,11 @@ impl Tree {
         }
     }
 
+    fn touch(&mut self) {
+        let now = timestamp();
+        self.changed = Some((self.changed.map_or(now, |(first, _)| first), now));
+    }
+
     fn insert_path(&mut self, base: &str, path: &str, original: &str, class: String) {
         let now = timestamp();
         let start = base.len() + usize::from(!base.is_empty());
@@ -249,6 +262,7 @@ impl Tree {
                         name: name.to_owned(),
                         class: String::new(),
                         modified: now,
+                        volatile: false,
                         values: BTreeMap::new(),
                     },
                 );
@@ -521,6 +535,7 @@ impl Tree {
             table
                 .handles
                 .retain(|_, (path, _)| path != &key && !path.starts_with(&prefix));
+            self.touch();
             return Ok(0);
         }
         let mut key = std::borrow::Cow::Borrowed(base);
@@ -606,6 +621,9 @@ impl Tree {
                 let base_len = base.len();
                 table.invalidate();
                 self.insert_path(&key[..base_len], &key, original.trim_matches('\\'), class);
+                let volatile = extended && img.read64(sp + 40)? as u32 & 1 != 0;
+                self.keys.get_mut(&key).unwrap().volatile = volatile;
+                self.touch();
             }
             let granted = if access & MAXIMUM_ALLOWED != 0 {
                 rights
@@ -653,6 +671,7 @@ impl Tree {
                 node.modified = timestamp();
                 self.bytes -= old.data.len();
                 self.values -= 1;
+                self.touch();
                 return Ok(0);
             }
             return Ok(2);
@@ -691,6 +710,7 @@ impl Tree {
             };
             self.bytes = next;
             self.values += usize::from(old.is_none());
+            let same = old.is_some_and(|v| v.ty == ty && v.data == data);
             let original = old.map_or(original, |v| v.name.clone());
             values.insert(
                 name,
@@ -701,6 +721,9 @@ impl Tree {
                 },
             );
             node.modified = timestamp();
+            if !same {
+                self.touch();
+            }
             return Ok(0);
         }
         let Some(value) = values.get(&name) else {

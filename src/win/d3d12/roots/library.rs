@@ -322,12 +322,12 @@ impl System {
 #[test]
 fn archive_roundtrip_rejects_truncation_duplicates_and_damage() {
     let mut lib = Archive::default();
-    assert_eq!(lib.store("prueba 🚀".into(), [1; 32], None), 0);
-    assert_eq!(lib.store("prueba 🚀".into(), [2; 32], None), ARG);
+    assert_eq!(lib.store("test 🚀".into(), [1; 32], None), 0);
+    assert_eq!(lib.store("test 🚀".into(), [2; 32], None), ARG);
     let mut blob = vec![0; HEADER + lib.bytes];
     lib.serialize(&mut blob);
     assert_eq!(
-        Archive::parse(&blob).unwrap().entries["prueba 🚀"].key,
+        Archive::parse(&blob).unwrap().entries["test 🚀"].key,
         [1; 32]
     );
     for n in 1..blob.len() {

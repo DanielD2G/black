@@ -1,4 +1,4 @@
-"""Standalone Spanish explorer for the local inventory."""
+"""Standalone explorer for the local inventory."""
 
 import base64
 import gzip
@@ -18,10 +18,10 @@ def render(tables: dict[str, list[dict]]) -> str:
 
 
 _PAGE = r"""<!doctype html>
-<html lang="es">
+<html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Inventario de Black</title>
+<title>Black inventory</title>
 <style>
 :root {
   color-scheme: light dark;
@@ -105,71 +105,71 @@ nav {gap:6px}
 <main>
 <header>
   <div>
-    <h1><span>Black</span> Inventario</h1>
-    <p id="guide">La falta de evidencia no confirma una ausencia.</p>
+    <h1><span>Black</span> Inventory</h1>
+    <p id="guide">Lack of evidence does not confirm absence.</p>
   </div>
-  <button id="save" title="Descargar todas las filas filtradas" disabled>Descargar TSV</button>
+  <button id="save" title="Download all filtered rows" disabled>Download TSV</button>
 </header>
 <fieldset id="controls">
   <div id="filters">
-    <label>Tabla<select id="table"></select></label>
-    <label>Buscar en todas las columnas<input type="search" id="query" autocomplete="off" placeholder="Símbolo, instrucción, archivo…"></label>
-    <button id="reset">Limpiar</button>
+    <label>Table<select id="table"></select></label>
+    <label>Search all columns<input type="search" id="query" autocomplete="off" placeholder="Symbol, instruction, file…"></label>
+    <button id="reset">Clear</button>
   </div>
 </fieldset>
-<section id="grid" tabindex="0" aria-label="Resultados">
-  <noscript>Activá JavaScript para explorar el inventario.</noscript>
+<section id="grid" tabindex="0" aria-label="Results">
+  <noscript>Enable JavaScript to explore the inventory.</noscript>
   <p id="message" role="status"></p>
   <table><thead id="head"></thead><tbody id="body"></tbody></table>
 </section>
 <footer>
   <output id="count"></output>
-  <nav aria-label="Paginación">
-    <button id="prev" aria-label="Página anterior">←</button>
-    <span>Página</span><input id="page" aria-label="Ir a página" type="number" min="1" value="1">
+  <nav aria-label="Pagination">
+    <button id="prev" aria-label="Previous page">←</button>
+    <span>Page</span><input id="page" aria-label="Go to page" type="number" min="1" value="1">
     <span id="pages"></span>
-    <button id="next" aria-label="Página siguiente">→</button>
+    <button id="next" aria-label="Next page">→</button>
   </nav>
 </footer>
 </main>
-<dialog id="detail"><form method="dialog"><button>Cerrar</button></form><dl id="fields"></dl></dialog>
+<dialog id="detail"><form method="dialog"><button>Close</button></form><dl id="fields"></dl></dialog>
 <script type="application/json" id="inventory">__TABLES__</script>
 <script>
 "use strict";
 const byId = id => document.getElementById(id);
 const tables = JSON.parse(byId("inventory").textContent);
-const number = new Intl.NumberFormat("es-AR");
+const number = new Intl.NumberFormat("en-US");
 const selector = byId("table"), query = byId("query"), page = byId("page");
 const pageSize = 50;
 const guides = {
-  subsystems: ["Subsistemas", "Empezá por P0. Cada fila detalla qué funciona, qué falta y dónde comprobarlo."],
-  cpu: ["Formas x64", "rejected indica que todas las muestras fueron rechazadas. emitted solo confirma emisión. unsampled queda sin medir."],
-  wine_exports: ["Exportaciones de Wine", "Filtrá por x64 y unmatched para investigar nombres sin evidencia. observed indica una llamada en una prueba positiva."],
-  wine_modules: ["Módulos de Wine", "Los recuentos corresponden a declaraciones. qualified requiere validar el comportamiento y name_only requiere confirmar la DLL."],
-  wine_idl: ["Interfaces de Wine", "Declaraciones IDL. Es necesario evaluar sus métodos por separado."],
-  wine_server: ["Protocolo de Wine", "Pedidos internos de Wine. Black puede resolver el mismo comportamiento con otro diseño."],
-  wine_apisets: ["Contratos API de Wine", "La consulta de presencia de Black y la DLL elegida se comparan con Wine. Una respuesta positiva requiere validar cada función."],
-  wine_tests: ["Pruebas de Wine", "Fuentes por módulo. vector_subset indica que se ejecutaron algunos casos adaptados a Black."],
-  fex_suites: ["Otras pruebas de FEX", "Suites fuera del listado ASM. Los conteos de instrucciones representan casos de la referencia pendientes de evaluación."],
-  proton_components: ["Componentes de Proton", "Clasificación por función. Cada dependencia conserva la revisión fijada por Proton."],
-  proton_patches: ["Parches de Proton", "Filtrá por cobertura de Black para consultar la conducta, las pruebas y lo pendiente. Estado describe la clasificación de origen. La presencia del parche no confirma que Proton lo haya aplicado."],
-  fex_asm: ["Pruebas de FEX", "passed confirma los valores de registro. completed sólo comprueba que se llegó al final. mismatch muestra el valor esperado y el observado. unsupported indica una instrucción rechazada. not_run conserva el motivo de exclusión."],
-  fex_tables: ["Tablas de FEX", "Declaraciones de decodificación y despacho en la revisión de referencia, antes de expandir las tablas."],
-  fex_mnemonics: ["Instrucciones de FEX", "El cruce por nombre incluye distintas codificaciones. Las coincidencias requieren verificar los operandos."],
-  fex_delta: ["Cambios de FEX en Proton", "Diferencias entre la referencia 490bb02 y la revisión 89de358 fijada en Proton."],
-  black_calls: ["Llamadas observadas", "positive indica una prueba con retorno esperado. negative corresponde a un fallo previsto."],
+  subsystems: ["Subsystems", "Start with P0. Each row details what works, what is missing and where to check it."],
+  cpu: ["x64 forms", "rejected means that all samples were rejected. emitted only confirms emission. unsampled was not measured."],
+  wine_exports: ["Wine exports", "Filter by x64 and unmatched to investigate names without evidence. observed means a call in a positive test."],
+  wine_modules: ["Wine modules", "Counts refer to declarations. qualified requires validating the behavior and name_only requires confirming the DLL."],
+  wine_idl: ["Wine interfaces", "IDL declarations. Their methods must be evaluated separately."],
+  wine_server: ["Wine protocol", "Wine internal requests. Black may provide the same behavior with a different design."],
+  wine_apisets: ["Wine API contracts", "Black's presence query and the chosen DLL are compared with Wine. A positive answer requires validating each function."],
+  wine_tests: ["Wine tests", "Sources by module. vector_subset means that some cases adapted to Black were run."],
+  fex_suites: ["Other FEX tests", "Suites outside the ASM list. Instruction counts are reference cases still to be evaluated."],
+  proton_components: ["Proton components", "Classified by function. Each dependency keeps the revision pinned by Proton."],
+  proton_patches: ["Proton patches", "Filter by Black coverage to see the behavior, the tests and what is pending. Status describes the source classification. The presence of a patch does not confirm that Proton applied it."],
+  fex_asm: ["FEX tests", "passed confirms the register values. completed only checks that the end was reached. mismatch shows the expected and the observed value. unsupported means a rejected instruction. not_run keeps the reason for exclusion."],
+  fex_tables: ["FEX tables", "Decode and dispatch declarations at the reference revision, before the tables are expanded."],
+  fex_mnemonics: ["FEX instructions", "Matching by name covers different encodings. Matches require verifying the operands."],
+  fex_delta: ["FEX changes in Proton", "Differences between reference 490bb02 and revision 89de358 pinned in Proton."],
+  black_calls: ["Observed calls", "positive means a test with the expected return. negative is an expected failure."],
 };
 const filterNames = new Map([
-  ["status","Estado"], ["priority","Prioridad"], ["project","Proyecto"], ["match","Coincidencia"],
-  ["state","Cobertura de Black"], ["module","Módulo"], ["family","Familia"], ["scope","Ámbito"],
-  ["encoding","Codificación"], ["mode","Modo"], ["lanes","Selección"], ["kind","Tipo"],
-  ["entry","Entrada"], ["cpl3","CPL3"], ["review","Revisar"], ["result","Resultado"], ["outcome","Prueba"], ["change","Cambio"]
+  ["status","Status"], ["priority","Priority"], ["project","Project"], ["match","Match"],
+  ["state","Black coverage"], ["module","Module"], ["family","Family"], ["scope","Scope"],
+  ["encoding","Encoding"], ["mode","Mode"], ["lanes","Selection"], ["kind","Kind"],
+  ["entry","Entry"], ["cpl3","CPL3"], ["review","Review"], ["result","Result"], ["outcome","Test"], ["change","Change"]
 ]);
 const titles = new Map(Object.entries({
-  priority:"Prioridad", project:"Proyecto", subsystem:"Subsistema", status:"Estado", pending:"Pendiente",
-  implemented:"Implementado", evidence:"Evidencia", module:"Módulo", symbol:"Símbolo", scope:"Ámbito",
-  state:"Cobertura de Black", behavior:"Comportamiento", object:"Objeto Git", marker:"Marca", test:"Prueba exacta",
-  probes:"Pruebas", source:"Fuente", samples:"Muestras", detail:"Detalle", code:"Forma", encoding:"Codificación"
+  priority:"Priority", project:"Project", subsystem:"Subsystem", status:"Status", pending:"Pending",
+  implemented:"Implemented", evidence:"Evidence", module:"Module", symbol:"Symbol", scope:"Scope",
+  state:"Black coverage", behavior:"Behavior", object:"Git object", marker:"Marker", test:"Exact test",
+  probes:"Probes", source:"Source", samples:"Samples", detail:"Detail", code:"Form", encoding:"Encoding"
 }));
 let columns = [], rows = [], matches = [], filters = [], searchText, timer, current = 1;
 
@@ -188,7 +188,7 @@ function showPage(requested) {
   body.replaceChildren();
   for (const row of visible) {
     const tr = body.insertRow();
-    tr.title = "Ver fila completa";
+    tr.title = "View full row";
     tr.tabIndex = 0;
     tr.onclick = () => {
       const fields = byId("fields");
@@ -205,17 +205,17 @@ function showPage(requested) {
     });
   }
   byId("message").hidden = visible.length > 0;
-  byId("message").textContent = rows.length ? "Sin resultados. Probá con menos filtros." : "Tabla vacía.";
+  byId("message").textContent = rows.length ? "No results. Try fewer filters." : "Empty table.";
   const range = matches.length ? number.format(start+1) + "–" + number.format(start+visible.length) : "0";
-  byId("count").textContent = range + " de " + number.format(matches.length) +
-    (matches.length === rows.length ? " filas" : " coincidencias en " + number.format(rows.length) + " filas");
+  byId("count").textContent = range + " of " + number.format(matches.length) +
+    (matches.length === rows.length ? " rows" : " matches in " + number.format(rows.length) + " rows");
   byId("save").disabled = !matches.length || Boolean(timer);
   byId("prev").disabled = current === 1;
   byId("next").disabled = current === total;
   page.value = current;
   page.max = total;
   page.disabled = total === 1;
-  byId("pages").textContent = "de " + number.format(total);
+  byId("pages").textContent = "of " + number.format(total);
   byId("grid").scrollTop = 0;
 }
 
@@ -239,7 +239,7 @@ function addFilter(name, label) {
   if (!values.size) return;
   const wrapper = element("label", label);
   const select = document.createElement("select");
-  select.add(new Option("Todos", ""));
+  select.add(new Option("All", ""));
   for (const val of [...values].sort()) select.add(new Option(val, val));
   select.onchange = applyFilters;
   wrapper.append(select);
@@ -260,13 +260,13 @@ async function loadTable() {
   showPage(1);
   const message = byId("message");
   if (!tables.length) {
-    message.textContent = "Inventario sin tablas.";
+    message.textContent = "Inventory has no tables.";
     return;
   }
-  message.textContent = "Abriendo tabla…";
+  message.textContent = "Opening table…";
   try {
     if (!window.DecompressionStream) {
-      message.textContent = "Abrí este archivo en un navegador con soporte para DecompressionStream.";
+      message.textContent = "Open this file in a browser that supports DecompressionStream.";
       return;
     }
     const [name, , packed] = tables[selector.selectedIndex];
@@ -285,7 +285,7 @@ async function loadTable() {
     filterNames.forEach((label, key) => addFilter(key, label));
     applyFilters();
   } catch (error) {
-    message.textContent = "No se pudo abrir la tabla. " + error.message;
+    message.textContent = "Could not open the table. " + error.message;
   } finally {
     byId("controls").disabled = false;
   }

@@ -16,16 +16,16 @@ from types import SimpleNamespace
 
 SMOKE = ("--smoke", "--smoke-bugs")
 EXCLUSIONS = {
-    "FEX_bugs/32bit_syscall.asm": "Invoca int 0x80 con la ABI de Linux de 32 bits.",
-    "FEX_bugs/pdep_overlap.asm": "RegData exige dos valores incompatibles para RBX.",
-    "Secondary/06_XX_00_2.asm": "Necesita modificar la LDT mediante una llamada de Linux.",
-    "Secondary/07_XX_00.asm": "SGDT exige el valor de la tabla virtual de Linux. Black usa una GDT Win64 fija.",
-    "TwoByte/0F_02.asm": "Llama al servicio time de Linux por su número de sistema.",
-    **{f"Primary/Primary_{case}.asm": "Los selectores solicitados no existen en la GDT de usuario Win64."
+    "FEX_bugs/32bit_syscall.asm": "Invokes int 0x80 with the 32-bit Linux ABI.",
+    "FEX_bugs/pdep_overlap.asm": "RegData requires two incompatible values for RBX.",
+    "Secondary/06_XX_00_2.asm": "Needs to modify the LDT through a Linux call.",
+    "Secondary/07_XX_00.asm": "SGDT requires the value of the Linux virtual table. Black uses a fixed Win64 GDT.",
+    "TwoByte/0F_02.asm": "Calls the Linux time service by its system call number.",
+    **{f"Primary/Primary_{case}.asm": "The requested selectors do not exist in the Win64 user GDT."
        for case in ("8C", "8C_2")},
-    **{f"Primary/Primary_{case}.asm": "Usa un salto relativo de 16 bits de AMD. El perfil actual decodifica rel32."
+    **{f"Primary/Primary_{case}.asm": "Uses an AMD 16-bit relative jump. The current profile decodes rel32."
        for case in ("E8", "E9")},
-    **{f"PrimaryGroup/5_FF_05_03_o64{suffix}.asm": "La prueba escribe CS en +4 de un puntero m16:64 que toma CS en +8."
+    **{f"PrimaryGroup/5_FF_05_03_o64{suffix}.asm": "The test writes CS at +4 of an m16:64 pointer that takes CS at +8."
        for suffix in ("", "_imm")},
 }
 CORE = Path("FEXCore/Source/Interface/Core")

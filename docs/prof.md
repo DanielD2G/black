@@ -1,80 +1,80 @@
-# Perfilador
+# Profiler
 
-`BLACK_PERF=1` activa un muestreador de CPU dentro de Black. `tools/prof` lo lanza, lo resume y compara corridas. Con el interruptor apagado no se ejecuta nada nuevo en ninguna ruta.
+`BLACK_PERF=1` enables a CPU sampler inside Black. `tools/prof` launches it, summarizes it and compares runs. With the switch off, nothing new runs on any path.
 
-## Uso
+## Usage
 
 ```sh
-tools/prof record --label lua -- target/lua/luaS.exe      # Mac: ejecuta y resume
+tools/prof record --label lua -- target/lua/luaS.exe      # Mac: runs and summarizes
 tools/prof record --label hades --gpu --legion "$SERIAL" hades --display --seconds 170
-tools/prof report                                          # última corrida
-tools/prof report .local/cycles/20261217-213748-xxxx.log  # registro con "perf saved"
-tools/prof diff RUN_A RUN_B                                # delta y veredicto de ruido
-tools/prof focus RUN 'dispatch_locked'                     # llamadores y llamados
+tools/prof report                                          # last run
+tools/prof report .local/cycles/20261217-213748-xxxx.log  # log with "perf saved"
+tools/prof diff RUN_A RUN_B                                # delta and noise verdict
+tools/prof focus RUN 'dispatch_locked'                     # callers and callees
 ```
 
-`--legion` pasa el resto de argumentos a `tools/legion-cycle` y respeta su bloqueo. Para el recorrido con mando de `pass.sh`, basta con añadir `BLACK_PERF=1` al entorno y luego ejecutar `tools/prof report` sobre el registro del ciclo. `steam-test` comprime `black.perf` en la tablet, lo trae a `.local/perf/` y escribe `perf saved RUTA` en el registro.
+`--legion` passes the rest of the arguments to `tools/legion-cycle` and respects its lock. For the `pass.sh` run with a controller, it is enough to add `BLACK_PERF=1` to the environment and then run `tools/prof report` on the cycle's log. `steam-test` compresses `black.perf` on the tablet, brings it to `.local/perf/` and writes `perf saved PATH` in the log.
 
-`--after S` y `--before S` limitan el muestreo a un intervalo en segundos desde el arranque. `--min-draws N` descarta las ventanas de cuadros con menos dibujos por cuadro, por ejemplo menús. `--gpu` añade `BLACK_GPU_STATS=1 BLACK_PRESENT_STATS=1`. `--hz N` cambia la frecuencia pedida (997 por defecto).
+`--after S` and `--before S` limit sampling to an interval in seconds from startup. `--min-draws N` discards frame windows with fewer draws per frame, for example menus. `--gpu` adds `BLACK_GPU_STATS=1 BLACK_PRESENT_STATS=1`. `--hz N` changes the requested frequency (997 by default).
 
-## Salida
+## Output
 
-Cada corrida vive en `.local/prof/<id>/`:
+Each run lives in `.local/prof/<id>/`:
 
-- `summary.md` es el resumen en texto. Es lo primero que conviene leer. Las tablas indican sus unidades, y cada recorte termina con `TRUNCATED: n ... omitted`.
-- `summary.json` contiene los mismos datos con el esquema `black-prof/1`.
-- `stacks.folded` son las pilas plegadas para speedscope, inferno o flamegraph.pl.
-- `trace.json` es una traza de Chrome que se abre en ui.perfetto.dev. Lleva la CPU por segundo, el desglose por hilo y las ventanas de cuadros.
-- `black.perf` y `run.log` son las entradas sin procesar.
+- `summary.md` is the summary in text. It is the first thing worth reading. The tables indicate their units, and each cut ends with `TRUNCATED: n ... omitted`.
+- `summary.json` contains the same data with the `black-prof/1` schema.
+- `stacks.folded` holds the folded stacks for speedscope, inferno or flamegraph.pl.
+- `trace.json` is a Chrome trace that opens in ui.perfetto.dev. It carries CPU per second, the breakdown per thread and the frame windows.
+- `black.perf` and `run.log` are the raw inputs.
 
-El resumen separa el arranque, los cuadros y la GPU de la CPU por función:
+The summary separates startup, frames and GPU from CPU per function:
 
-- **Arranque**: `ready_ms` y `elapsed_ms`.
-- **Cuadros**: FPS con intervalo de confianza del 95 % entre ventanas, y percentiles del intervalo de presentación. Por cuadro, los ms de CPU, grabación, ejecución, publicación y traducción.
-- **GPU**: mediana por pase.
-- **CPU**: se muestra de dos maneras. *Owner* atribuye cada muestra al primer marco de Black al subir por la pila, así el tiempo del driver o de libc queda dentro del subsistema que lo pidió. *Leaf layer* dice dónde corría la instrucción.
-- **Hilos**: CPU por hilo, con su hilo invitado.
-- **Funciones**: las del juego van por `módulo+rva` de la función, según `.pdata`, con el bloque más caliente y la parte en tier 2. Las del anfitrión se simbolizan con `llvm-symbolizer` sobre el binario local, que se reconoce por su tamaño (`--binary` para forzarlo).
+- **Startup**: `ready_ms` and `elapsed_ms`.
+- **Frames**: FPS with a 95% confidence interval across windows, and percentiles of the presentation interval. Per frame, the ms of CPU, recording, execution, publication and translation.
+- **GPU**: median per pass.
+- **CPU**: shown in two ways. *Owner* attributes each sample to the first Black frame going up the stack, so driver or libc time stays within the subsystem that asked for it. *Leaf layer* says where the instruction was running.
+- **Threads**: CPU per thread, with its guest thread.
+- **Functions**: the game's are listed by the function's `module+rva`, according to `.pdata`, with the hottest block and the part in tier 2. The host's are symbolized with `llvm-symbolizer` on the local binary, which is recognized by its size (`--binary` to force it).
 
-`diff` compara FPS, percentiles, ms por cuadro, GPU, participación por capa y funciones. Marca `noise` cuando el cambio cae dentro del intervalo del 95 %. Para los FPS se usa la varianza entre ventanas, y para las participaciones, el error binomial de las muestras.
+`diff` compares FPS, percentiles, ms per frame, GPU, share per layer and functions. It marks `noise` when the change falls within the 95% interval. For FPS the variance across windows is used, and for the shares, the binomial error of the samples.
 
-## Funcionamiento y costo
+## Operation and cost
 
-`ITIMER_PROF` cuenta la CPU de todo el proceso y entrega cada vencimiento al hilo que la consumió. Los hilos en espera nunca se interrumpen.
+`ITIMER_PROF` counts the CPU of the whole process and delivers each expiry to the thread that consumed it. Waiting threads are never interrupted.
 
-El manejador lee los registros interrumpidos. Si el PC es código traducido, consulta el registro de bloques de `native/faults` sin bloqueos y guarda la dirección invitada del bloque. En código traducido no recorre la pila, porque x29 y x30 son registros invitados. En código nativo recorre la cadena de x29 dentro de los límites de la pila del hilo: en macOS los da pthread, y en Android, la tabla de `/proc/self/maps` que publica el escritor. Después ocupa una ranura de un anillo MPMC de 8192 entradas. Si el anillo está lleno, descarta la muestra y la cuenta.
+The handler reads the interrupted registers. If the PC is translated code, it queries the block record of `native/faults` without locks and stores the guest address of the block. In translated code it does not walk the stack, because x29 and x30 are guest registers. In native code it walks the x29 chain within the bounds of the thread's stack: on macOS pthread provides them, and on Android, the `/proc/self/maps` table that the writer publishes. Then it takes a slot in an MPMC ring of 8192 entries. If the ring is full, it discards the sample and counts it.
 
-Un hilo escritor agrega por segundo, interna las pilas y simboliza las direcciones nativas con `dladdr`. Las direcciones invitadas las nombra el hilo de la VM en cada ventana de cuadros y al terminar.
+A writer thread aggregates per second, interns the stacks and symbolizes the native addresses with `dladdr`. The guest addresses are named by the VM thread at each frame window and at the end.
 
-En la Mac, para que el registro de bloques cubra todo el tier 1 como en Android, Black registra todos los bloques mientras el muestreador está activo. `BLACK_PERF=1` también activa `BLACK_LOAD_STATS=1` para tener ventanas de cuadros.
+On the Mac, so that the block record covers all of tier 1 as on Android, Black records all the blocks while the sampler is active. `BLACK_PERF=1` also enables `BLACK_LOAD_STATS=1` to have frame windows.
 
-El propio archivo mide el costo del perfilador: la línea `C` lleva los ciclos del manejador y la CPU del escritor. `summary.md` lo muestra en `profiler cost`. Banco de Lua en serie:
+The file itself measures the cost of the profiler: the `C` line carries the handler's cycles and the writer's CPU. `summary.md` shows it under `profiler cost`. Lua bench run serially:
 
-| | por muestra (manejador) | escritor | total | muestras por segundo de CPU |
+| | per sample (handler) | writer | total | samples per CPU second |
 |---|---|---|---|---|
-| Mac M3 Pro | 0,45 µs | 34 ms | 0,54 % | 219 |
-| Android (emulador) | 1,06 µs | 3,8 ms | 0,14 % | 252 |
+| Mac M3 Pro | 0.45 µs | 34 ms | 0.54% | 219 |
+| Android (emulator) | 1.06 µs | 3.8 ms | 0.14% | 252 |
 
-En la Mac, seis pares intercalados medidos con `/usr/bin/time -l` dieron +0,4 % de instrucciones, y los ciclos y el tiempo quedaron dentro del ruido. La cifra no incluye la entrega de la señal por el kernel, de unos pocos µs por muestra.
+On the Mac, six interleaved pairs measured with `/usr/bin/time -l` gave +0.4% instructions, and cycles and time stayed within the noise. The figure does not include signal delivery by the kernel, of a few µs per sample.
 
-## Límites
+## Limits
 
-- Solo hay muestras de CPU. El tiempo esperando a la GPU, al vsync o a cerrojos aparece en las secciones de cuadros y de GPU, no en funciones.
-- La tasa real depende del tick del kernel: unas 250 muestras por segundo de CPU en Android y 180–260 en macOS. Cada muestra vale una fracción del CPU medido en su ventana, así que los ms son proporcionales y no conteos fijos.
-- Las funciones del juego no tienen nombre si el ejecutable no trae símbolos. Se identifican por `módulo+rva`, que es estable entre corridas del mismo binario.
-- Si el proceso muere, se pierde como mucho el último segundo, y no se escribe la línea `E`.
+- There are only CPU samples. Time waiting on the GPU, vsync or locks appears in the frame and GPU sections, not in functions.
+- The actual rate depends on the kernel tick: about 250 samples per CPU second on Android and 180–260 on macOS. Each sample is worth a fraction of the CPU measured in its window, so the ms are proportional and not fixed counts.
+- The game's functions have no name if the executable carries no symbols. They are identified by `module+rva`, which is stable across runs of the same binary.
+- If the process dies, at most the last second is lost, and the `E` line is not written.
 
-## Formato de `black.perf`
+## `black.perf` format
 
-Es texto, con un registro por línea. Las direcciones y las marcas de tiempo van en hexadecimal.
+It is text, with one record per line. Addresses and timestamps are in hexadecimal.
 
 ```text
 black-perf 1 hz= pid= freq= start= base= os= exe_size= exe=
-S id tid gtid kind guest pc lr frames...       # pila internada; kind 0 nativo, 1 tier 1, 2 tier 2
+S id tid gtid kind guest pc lr frames...       # interned stack; kind 0 native, 1 tier 1, 2 tier 2
 W start end user_us sys_us samples dropped id:n ...
 C now handler_ticks= writer_us=
-N pc módulo+desplazamiento símbolo
-G ip sitio función
-T tid nombre
+N pc module+offset symbol
+G ip site function
+T tid name
 E now samples= dropped= stacks=
 ```

@@ -1,4 +1,4 @@
-"""Fuentes de pruebas de FEX fuera de fex_asm, sin ejecutar ni compilar casos."""
+"""FEX test sources outside fex_asm, without running or building cases."""
 
 import hashlib
 import json
@@ -17,9 +17,9 @@ EXTERNAL = {
 
 
 def _counts(data, oid, source):
-    # Un clon parcial puede descargar objetos al leerlos con git show.
+    # A partial clone may download objects when git show reads them.
     if hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest() != oid:
-        raise ValueError(f"{source} no coincide con el objeto {oid}")
+        raise ValueError(f"{source} does not match object {oid}")
     document = json.loads(data)
     features = document.get("Features", {})
     instructions = document["Instructions"]
@@ -32,36 +32,36 @@ def _counts(data, oid, source):
 
 def _classification(family, file, mode):
     if family in EXTERNAL and file.name == "CMakeLists.txt":
-        return "externa", "binarios", f"Requiere {EXTERNAL[family]}. Casos externos sin contar."
+        return "external", "binaries", f"Requires {EXTERNAL[family]}. External cases not counted."
     if family == "ThunkFunctionalTests":
-        return "plataforma", "Linux", "Requiere glxinfo y vulkaninfo con y sin puentes de FEX."
+        return "platform", "Linux", "Requires glxinfo and vulkaninfo with and without FEX thunks."
     if file.name == "CMakeLists.txt":
-        return "infraestructura", "compilación", "Define objetivos o selecciona pruebas de FEX."
+        return "infrastructure", "build", "Defines targets or selects FEX tests."
     if file.suffix in (".md", ".asm"):
-        return "referencia", "documentación", "Ejemplo o guía del formato de pruebas."
+        return "reference", "documentation", "Example or guide to the test format."
     if file.suffix in (".mac", ".h") or family == "Utilities":
-        return "infraestructura", "soporte", "Macros, cabeceras o herramientas de apoyo."
+        return "infrastructure", "support", "Macros, headers or helper tools."
     if not file.suffix or file.name.startswith("Disabled_Tests"):
-        return "referencia", "configuración", "Selección, fallos conocidos o resultados esperados de FEX."
+        return "reference", "configuration", "FEX test selection, known failures or expected results."
     if family == "InstructionCountCI":
         if mode == "32":
-            return "separada", "x86 de 32 bits", "Separar el modo invitado de 32 bits del análisis x64."
-        return "adaptar", "ARM64", "Medir la emisión de Black con funciones del host equivalentes. Los recuentos de FEX son referencias."
+            return "separate", "32-bit x86", "Keep the 32-bit guest mode separate from the x64 analysis."
+        return "adapt", "ARM64", "Measure Black's emission with equivalent host features. FEX counts are references."
     if family == "FEXCore/Emitter":
-        return "adaptar", "ARM64", "Contrastar las codificaciones del emisor de Black con pruebas propias."
+        return "adapt", "ARM64", "Check the encodings of Black's emitter with its own tests."
     if family == "FEXMingwTests":
-        return "evaluar", "Windows", "Evaluar la variante x64 y adaptar las pruebas de excepciones a Black."
+        return "evaluate", "Windows", "Evaluate the x64 variant and adapt the exception tests to Black."
     if family == "FEXLinuxTests":
         if mode == "32":
-            return "separada", "Linux x86 de 32 bits", "Prueba específica del invitado Linux de 32 bits."
+            return "separate", "32-bit x86 Linux", "Test specific to the 32-bit Linux guest."
         if file.parent.name in ("cpu", "signal", "smc"):
-            return "evaluar", "Linux", "Aislar los requisitos de CPU, fallos o código automodificable de la interfaz Linux."
-        return "plataforma", "Linux", "Depende de interfaces del invitado Linux."
+            return "evaluate", "Linux", "Separate the CPU, fault or self-modifying code requirements from the Linux interface."
+        return "platform", "Linux", "Depends on interfaces of the Linux guest."
     if family == "ThunkLibs":
-        return "plataforma", "ABI", "Pruebas del generador de puentes de FEX."
+        return "platform", "ABI", "Tests of the FEX thunk generator."
     if family in ("FEXCore/APITests", "APITests"):
-        return "evaluar", "API interna", "Revisar si existe un contrato equivalente en Black."
-    raise ValueError(f"Fuente sin clasificar: {file}")
+        return "evaluate", "internal API", "Check whether Black has an equivalent contract."
+    raise ValueError(f"Unclassified source: {file}")
 
 
 def collect(path: Path) -> list[dict[str, str]]:

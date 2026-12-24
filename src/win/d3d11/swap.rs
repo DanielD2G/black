@@ -9,6 +9,7 @@ pub(super) struct Presenter {
     pub(super) create: unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> i32,
     pub(super) flip: unsafe extern "C" fn(*mut c_void, *mut BlackPad, *mut i32) -> i32,
     pub(super) drain: unsafe extern "C" fn(*mut c_void, *mut f64, *mut i32) -> i32,
+    resize: unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> i32,
 }
 
 unsafe extern "C" {
@@ -215,6 +216,60 @@ impl System {
         }
         Ok(true)
     }
+    /// Buffers of another size for the same chain. As in Windows, the guest has to
+    /// let go of the old ones first, and they do not keep their contents.
+    pub(in crate::win) fn swap_resize11(&mut self, cpu: &Cpu, image: &Image) -> Result<u64> {
+        let g = &mut self.gpu;
+        if g.chain.buffers == 0 {
+            return Ok(0x887a0001);
+        }
+        let old = g.chain.info;
+        let sp = cpu.gpr[4];
+        let or = |value: u64, old: u32| if value as u32 == 0 { old } else { value as u32 };
+        let count = or(cpu.gpr[2], old[7]);
+        let format = or(image.read64(sp + 40)?, old[2]);
+        let flags = image.read64(sp + 48)? as u32;
+        if g.target != 0 || (flags ^ old[11]) & (0x40 | present::ALLOW_TEARING) != 0 {
+            return Ok(dxgi::INVALID_CALL);
+        }
+        let Some((client_width, client_height)) = self.windows.surface(g.chain.hwnd) else {
+            return Ok(dxgi::INVALID_CALL);
+        };
+        let width = or(cpu.gpr[8], client_width);
+        let height = or(cpu.gpr[9], client_height);
+        #[cfg(feature = "lab")]
+        if g.draw.remote.is_some() {
+            return Ok(dxgi::UNSUPPORTED);
+        }
+        let Some(api) = g.chain.presenter else {
+            return Ok(dxgi::UNSUPPORTED);
+        };
+        if !(1..=4096).contains(&width)
+            || !(1..=4096).contains(&height)
+            || !(2..=3).contains(&count)
+            || !matches!(format, 28 | 87)
+            || flags & !(0x42 | present::ALLOW_TEARING) != 0
+        {
+            return Ok(dxgi::UNSUPPORTED);
+        }
+        match unsafe { (api.resize)(g.raw, width, height, count) } {
+            -8 => return Ok(dxgi::UNSUPPORTED), // The display only takes one size.
+            status => check(status, "swap chain resize")?,
+        }
+        g.submitted = false;
+        g.format = format;
+        g.width = width;
+        g.height = height;
+        g.chain.buffers = count;
+        [g.chain.info[0], g.chain.info[1], g.chain.info[2]] = [width, height, format];
+        [g.chain.info[7], g.chain.info[11]] = [count, flags];
+        #[cfg(not(feature = "apk"))]
+        if g.chain.capture.take().is_some() {
+            g.chain.capture = crate::win::capture::Capture::open("D3D11", g.raw, width, height);
+        }
+        self.gpu.material.invalidate_target_reads();
+        Ok(0)
+    }
     pub(in crate::win) fn swap_info11(
         &mut self,
         image: &mut Image,
@@ -418,7 +473,7 @@ impl System {
         }
         let mode = if queued != 0 { 'B' } else { 'A' };
         Ok(Some(format!(
-            "Direct3D 11 · {mode} · {} cuadros a {fps:.1} FPS",
+            "Direct3D 11 · {mode} · {} frames at {fps:.1} FPS",
             stats.count
         )))
     }

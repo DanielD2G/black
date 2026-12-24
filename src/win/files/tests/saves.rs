@@ -334,7 +334,10 @@ fn settings_come_from_the_prefix_with_and_without_a_folder_of_saves() {
         if saved {
             player.open(&mut g);
         }
-        g.sys.import_user(&player.prefix(""), saved).unwrap();
+        if !saved {
+            g.sys.import_user_files(&player.prefix("")).unwrap();
+        }
+        g.sys.import_settings(Some(&player.prefix("")));
         let key = g.text(0, r"Software\Studio\Graphics", false);
         let value = g.text(64, "Quality", false);
         let (data, size) = (g.image.base + 128, g.image.base + 136);
@@ -346,4 +349,110 @@ fn settings_come_from_the_prefix_with_and_without_a_folder_of_saves() {
         let profile = format!(r"{FOLDER}\Profile1.sav");
         assert_eq!(read(&mut g, &profile).as_deref(), Some("night 1"));
     }
+}
+
+const USER: u64 = 0xffff_ffff_8000_0001;
+
+fn set(g: &mut Guest, key: &str, name: &str, number: u32) {
+    let (key, name) = (g.text(0, key, false), g.text(256, name, false));
+    let (data, out) = (g.image.base + 512, g.image.stack - 128);
+    g.image.put64(data, number.into()).unwrap();
+    assert_eq!(g.call("RegCreateKeyA", &[USER, key, out]), 0);
+    let h = g.image.read64(out).unwrap();
+    assert_eq!(g.call("RegSetValueExA", &[h, name, 0, 4, data, 4]), 0);
+    assert_eq!(g.call("RegCloseKey", &[h]), 0);
+}
+
+fn get(g: &mut Guest, key: &str, name: &str) -> Option<u32> {
+    let (key, name) = (g.text(0, key, false), g.text(256, name, false));
+    let (data, size) = (g.image.base + 512, g.image.base + 520);
+    g.image.put64(size, 4).unwrap();
+    let args = [USER, key, name, 0xffff, 0, data, size];
+    let found = g.call("RegGetValueA", &args) == 0;
+    found.then(|| get32(&g.image, data).unwrap())
+}
+
+/// What a guest leaves in the registry is there the next time, on top of what
+/// the prefix said when nobody else has written there since.
+#[test]
+fn settings_outlive_the_guest() {
+    for shared in [false, true] {
+        let player = Player::new(shared);
+        let prefix = player.dir.join("user.reg");
+        let ours = player.dir.join("black/user.reg");
+        let hive = |quality: u32| {
+            format!(
+                "WINE REGISTRY Version 2\n\n[Software\\\\Studio] 1\n\
+                 \"Quality\"=dword:{quality:08x}\n\"Old\"=dword:00000001\n"
+            )
+        };
+        fs::write(&prefix, hive(1)).unwrap();
+        let studio = r"Software\Studio";
+        let open = || {
+            let mut g = player.play();
+            g.sys.import_settings(Some(&player.prefix("")));
+            g
+        };
+        let mut g = open();
+        assert_eq!(get(&mut g, studio, "Quality"), Some(1));
+        drop(g);
+        assert!(!ours.exists(), "nothing changed");
+
+        let mut g = open();
+        set(&mut g, studio, "Quality", 2);
+        set(&mut g, r"Software\Microsoft\Game", "Mine", 3);
+        let key = g.text(0, studio, false);
+        let name = g.text(256, "Old", false);
+        let out = g.image.stack - 128;
+        assert_eq!(g.call("RegOpenKeyA", &[USER, key, out]), 0);
+        let h = g.image.read64(out).unwrap();
+        assert_eq!(g.call("RegDeleteValueA", &[h, name]), 0);
+        drop(g);
+        assert_eq!(fs::read_to_string(&prefix).unwrap(), hive(1));
+
+        let written = fs::read(&ours).unwrap();
+        let mut g = open();
+        assert_eq!(get(&mut g, studio, "Quality"), Some(2));
+        assert_eq!(get(&mut g, studio, "Old"), None);
+        assert_eq!(get(&mut g, r"Software\Microsoft\Game", "Mine"), Some(3));
+        // The same value again is no reason to write.
+        fs::remove_file(&ours).unwrap();
+        set(&mut g, studio, "Quality", 2);
+        drop(g);
+        assert!(!ours.exists());
+        fs::write(&ours, written).unwrap();
+
+        // Another program used the prefix after the guest.
+        let late = SystemTime::now() + std::time::Duration::from_secs(60);
+        fs::write(&prefix, hive(7)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&prefix)
+            .and_then(|f| f.set_modified(late))
+            .unwrap();
+        let mut g = open();
+        assert_eq!(get(&mut g, studio, "Quality"), Some(7));
+        assert_eq!(get(&mut g, r"Software\Microsoft\Game", "Mine"), Some(3));
+    }
+}
+
+/// A guest that dies keeps the settings that had been still for a while.
+#[test]
+fn settings_reach_the_disk_while_the_guest_runs() {
+    let player = Player::new(true);
+    let mut g = player.play();
+    g.sys.import_settings(None);
+    set(&mut g, r"Software\Studio", "Quality", 5);
+    let ours = player.dir.join("black/user.reg");
+    let start = std::time::Instant::now();
+    while !ours.exists() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        g.sys.prepare_files(&mut Default::default());
+    }
+    let hive = fs::read_to_string(&ours).unwrap();
+    assert!(
+        hive.contains("[Software\\\\Studio]\n\"Quality\"=dword:00000005\n"),
+        "{hive}"
+    );
 }

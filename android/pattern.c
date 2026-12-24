@@ -18,10 +18,10 @@
 #endif
 
 #define REQUIRE(test) do { if (!(test)) { \
-    snprintf(report, capacity, "Error en la prueba (%d)\n%s", __LINE__, #test); goto done; \
+    snprintf(report, capacity, "Test error (%d)\n%s", __LINE__, #test); goto done; \
 } } while (0)
 #define CHECK(call) do { int rc = (call); if (rc) { \
-    snprintf(report, capacity, "Error en la prueba (%d)\n%s", __LINE__, strerror(-rc)); goto done; \
+    snprintf(report, capacity, "Test error (%d)\n%s", __LINE__, strerror(-rc)); goto done; \
 } } while (0)
 #define EXT(type, name) type name = (type)eglGetProcAddress(#name); REQUIRE(name)
 enum { WIDTH = 960, HEIGHT = 540 };
@@ -58,7 +58,7 @@ static int run(uid_t app, int frames, char *report, size_t capacity) {
     EGLSurface surface = EGL_NO_SURFACE;
     BlackPresenter *p = black_present_open(app);
     if (!p) {
-        snprintf(report, capacity, "No se pudo abrir la pantalla\n%s", strerror(errno));
+        snprintf(report, capacity, "Could not open the screen\n%s", strerror(errno));
         return 1;
     }
     EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -153,10 +153,10 @@ static int run(uid_t app, int frames, char *report, size_t capacity) {
                  abs(pad.rx) > 4096 || abs(pad.ry) > 4096;
     }
     double fps = frames / (now() - start);
-    snprintf(report, capacity, "%s\n%d cuadros a %.1f FPS · %d liberaciones (%d con señal)\n"
-             "%s · Botones 0x%04x · %s", renderer, frames, fps, frames - 1, fences,
-             connected ? "Mando conectado" : "Sin mando", buttons,
-             stick ? "Movimiento de stick detectado" : "Sin movimiento de stick");
+    snprintf(report, capacity, "%s\n%d frames at %.1f FPS · %d releases (%d with fence)\n"
+             "%s · Buttons 0x%04x · %s", renderer, frames, fps, frames - 1, fences,
+             connected ? "Controller connected" : "No controller", buttons,
+             stick ? "Stick movement detected" : "No stick movement");
     status = 0;
 done:
     for (int i = 0; i < BLACK_SLOTS; ++i)

@@ -12,6 +12,15 @@ static int64_t now_ns(void) {
     return time.tv_sec * INT64_C(1000000000) + time.tv_nsec;
 }
 
+static int chain_images(Gpu *g, uint32_t width, uint32_t height) {
+    for (uint32_t i = 0; i < g->target_count; ++i) {
+        g->current = &g->targets[i];
+        CHECK(black_gpu_target(g, width, height));
+        CHECK(black_present_register(g->presenter, i, g->current->frame));
+    }
+    return VK_SUCCESS;
+}
+
 static int chain(Gpu *g, uint32_t width, uint32_t height, uint32_t count) {
     if (!g->display)
         return offscreen_chain(g, width, height, count);
@@ -45,11 +54,7 @@ static int chain(Gpu *g, uint32_t width, uint32_t height, uint32_t count) {
     g->previous = -1;
     g->waiting = -1;
     g->buffered = g->local_gpu || (buffered && count == 3);
-    for (uint32_t i = 0; i < count; ++i) {
-        g->current = &g->targets[i];
-        CHECK(black_gpu_target(g, width, height));
-        CHECK(black_present_register(g->presenter, i, g->current->frame));
-    }
+    CHECK(chain_images(g, width, height));
     if (g->local_gpu && !g->upscale && exchange_enabled12()) {
         Target *spare = g->current = &g->exchange.spare;
         CHECK(black_gpu_target(g, width, height));
@@ -134,6 +139,25 @@ static int acquire_frame(Gpu *g) {
         return VK_SUCCESS;
     while (g->pending_frames + (g->previous >= 0) >= (int)g->target_count)
         CHECK(next_feedback(g));
+    return VK_SUCCESS;
+}
+
+// The last frame stays on screen until the first one of the new size.
+static int resize(Gpu *g, uint32_t width, uint32_t height, uint32_t count) {
+    if (!g->display)
+        return offscreen_resize(g, width, height, count);
+    if (!black_present_resizable(g->presenter))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (g->recording)
+        CHECK(black_gpu_submit(g));
+    CHECK(black_gpu_complete(g, 1));
+    while (g->pending_frames)
+        CHECK(next_feedback(g));
+    CHECK(drop_targets(g));
+    CHECK(black_present_resize(g->presenter));
+    g->previous = -1;
+    CHECK(chain_images(g, width, height));
+    g->current = g->targets;
     return VK_SUCCESS;
 }
 
@@ -273,7 +297,8 @@ static const struct {
     int (*create)(Gpu *, uint32_t, uint32_t, uint32_t);
     int (*flip)(Gpu *, BlackPad *, int *);
     int (*drain)(Gpu *, double *, int *);
-} swap_ops = {chain, flip, drain};
+    int (*resize)(Gpu *, uint32_t, uint32_t, uint32_t);
+} swap_ops = {chain, flip, drain, resize};
 
 const void *const black_swap = &swap_ops;
 

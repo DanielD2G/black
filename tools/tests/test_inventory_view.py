@@ -25,13 +25,13 @@ class InventoryView(unittest.TestCase):
 
     def test_payload_is_deterministic_and_preserves_sparse_rows(self):
         tables = {
-            "pruebas": [{"símbolo": "á\t😀\n", "n": 0}, {"n": 3, "flag": False}],
+            "tests": [{"símbolo": "á\t😀\n", "n": 0}, {"n": 3, "flag": False}],
             "empty": [],
         }
         page = render(tables)
         self.assertEqual(page, render(tables))
         self.assertEqual(self.unpack(page), {
-            "pruebas": (["símbolo", "n", "flag"], [["á\t😀\n", 0, None], [None, 3, False]]),
+            "tests": (["símbolo", "n", "flag"], [["á\t😀\n", 0, None], [None, 3, False]]),
             "empty": ([], []),
         })
         self.assertEqual(self.unpack(render({})), {})

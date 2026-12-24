@@ -40,9 +40,9 @@ class FexSuitesTests(unittest.TestCase):
             "unittests/InstructionCountCI/CMakeLists.txt",
         ])
         self.assertEqual([(r["status"], r["mode"]) for r in rows], [
-            ("referencia", ""), ("referencia", ""), ("adaptar", ""),
-            ("separada", "32"), ("evaluar", "64"), ("evaluar", "32/64"),
-            ("externa", ""), ("infraestructura", ""),
+            ("reference", ""), ("reference", ""), ("adapt", ""),
+            ("separate", "32"), ("evaluate", "64"), ("evaluate", "32/64"),
+            ("external", ""), ("infrastructure", ""),
         ])
         self.assertTrue(all(r["cases"] == "" for r in rows))
 
@@ -55,8 +55,8 @@ class FexSuitesTests(unittest.TestCase):
         self.assertEqual((row["enabled"], row["env"]), ("AFP,FLAGM", "FEX_TEST=1"))
         row, = self.collect(["unittests/InstructionCountCI/other.json"],
                             b'{"Features":{"Bitness":32},"Instructions":{}}')
-        self.assertEqual((row["status"], row["cases"]), ("separada", "0"))
+        self.assertEqual((row["status"], row["cases"]), ("separate", "0"))
 
     def test_reject_modified_fixture(self):
-        with self.assertRaisesRegex(ValueError, "no coincide"):
+        with self.assertRaisesRegex(ValueError, "does not match"):
             suites._counts(b'{"Instructions":{}}', "0" * 40, "changed.json")

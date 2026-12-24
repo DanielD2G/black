@@ -355,6 +355,7 @@ impl System {
     pub(crate) fn prepare_files(&mut self, state: &mut NativeFiles) {
         let files = &mut self.files;
         if files.resident().overdue() {
+            self.registry.sweep();
             files.sweep();
         }
         if let Some(mut local) = files.local.take() {

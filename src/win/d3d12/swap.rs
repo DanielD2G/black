@@ -895,7 +895,7 @@ impl System {
             }
             let mode = if queued != 0 { 'B' } else { 'A' };
             Ok(Some(format!(
-                "Direct3D 12 · {mode} · {} cuadros a {fps:.1} FPS",
+                "Direct3D 12 · {mode} · {} frames at {fps:.1} FPS",
                 g.swap.frames
             )))
         }

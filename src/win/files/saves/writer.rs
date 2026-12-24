@@ -144,8 +144,26 @@ impl Link {
         }
     }
 
+    /// Keep a file of Black itself, next to the saves.
+    pub(in crate::win) fn note(&self, name: &str, text: String) {
+        self.send(Change {
+            place: Place::Own,
+            relative: name.into(),
+            state: State::File {
+                bytes: Arc::new(text.into_bytes()),
+                modified: now(),
+                readonly: false,
+                open: false,
+            },
+        });
+    }
+
+    pub(in crate::win) fn noted(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
     /// Wait until everything sent so far is on disk.
-    pub(in crate::win::files) fn flush(&self) -> bool {
+    pub(in crate::win) fn flush(&self) -> bool {
         let (tx, rx) = mpsc::channel();
         self.tx.send(Message::Flush(tx)).is_ok()
             && rx.recv_timeout(Duration::from_secs(20)) == Ok(true)

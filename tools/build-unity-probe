@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Build the BlackProbe Win64 Mono player with Unity 6000.3.30f1 on Mac."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = ROOT / "target"
+DEST = TARGET / "unity-probe"
+PLAYER = Path("Project/Output/BlackProbe.exe")
+
+
+def complete(folder):
+    output = (folder / PLAYER).parent
+    return all((output / name).is_file() for name in (
+        "BlackProbe.exe", "UnityPlayer.dll", "BlackProbe_Data/Managed/Assembly-CSharp.dll",
+        "MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll",
+    ))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("editor", type=Path, help="Unity.app/Contents/MacOS/Unity with Windows Build Support (Mono)")
+    editor = parser.parse_args().editor.expanduser().resolve()
+    if not editor.is_file() or not os.access(editor, os.X_OK):
+        parser.error(f"Expected a Unity editor executable at {editor}")
+    inputs = {
+        "ProjectSettings/ProjectVersion.txt": (
+            b"m_EditorVersion: 6000.3.30f1\nm_EditorVersionWithRevision: 6000.3.30f1 (2fdaaa454674)\n"
+        ),
+        "Packages/manifest.json": b'{"dependencies":{}}\n',
+        "Assets/BlackProbe.cs": (ROOT / "probes/unity/BlackProbe.cs").read_bytes(),
+        "Assets/Editor/BlackBuild.cs": (ROOT / "probes/unity/BlackBuild.cs").read_bytes(),
+    }
+    if TARGET.is_symlink() or DEST.is_symlink():
+        parser.error("Refusing to build through a symlink")
+    if DEST.exists():
+        project = DEST / "Project"
+        if not complete(DEST) or not all(
+            (project / name).is_file() and (project / name).read_bytes() == data
+            for name, data in inputs.items()
+        ):
+            parser.error(f"Refusing to overwrite {DEST}")
+        print(DEST / PLAYER)
+        return
+
+    TARGET.mkdir(exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix="unity-probe-", dir=TARGET))
+    project = stage / "Project"
+    for name, data in inputs.items():
+        path = project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    (project / "Output").mkdir()
+    log = stage / "build.log"
+    run = subprocess.run([
+        editor, "-batchmode", "-nographics", "-quit", "-projectPath", project,
+        "-buildTarget", "Win64", "-executeMethod", "BlackBuild.Build", "-logFile", log,
+    ], cwd=project, stdout=sys.stderr)
+    if run.returncode or not complete(stage):
+        raise SystemExit(f"Missing Win64 Mono build or editor failure. See {log}")
+    stage.rename(DEST)
+    print(DEST / PLAYER)
+
+
+if __name__ == "__main__":
+    main()

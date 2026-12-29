@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+import argparse
+import os
+from pathlib import Path
+import statistics
+import subprocess
+
+parser = argparse.ArgumentParser(description="Measure cold JIT publication in a high-address DLL")
+parser.add_argument("serial", nargs="?", help="Android device serial (default: run on host)")
+args = parser.parse_args()
+root = Path(__file__).resolve().parents[1]
+out = root / "target/heavy"
+out.mkdir(parents=True, exist_ok=True)
+dll = out / "Startup.dll"
+exe = out / "heavy.exe"
+samples = 7
+cc = ["x86_64-w64-mingw32-gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-nostdlib",
+      "-Wl,--no-insert-timestamp"]
+subprocess.run(cc + ["-shared", "-Wl,--entry,DllMain,--image-base,0x6f4000000000,--export-all-symbols",
+                     "-o", dll, "probes/startup/heavy.S", "-lkernel32"], cwd=root, check=True)
+subprocess.run(cc + ["-DHEAVY_EXE", "-Wl,--entry,entry", "-o", exe, "probes/startup/heavy.S", "-lkernel32"],
+               cwd=root, check=True)
+
+env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+if args.serial:
+    env["BLACK_TEST_DLL"] = str(dll)
+    commands = [["tools/android-test", args.serial] + [exe] * samples]
+else:
+    subprocess.run(["cargo", "build", "--release", "--locked"], cwd=root, env=env, check=True)
+    env.update(BLACK_GAME_ROOT=str(out), BLACK_GAME_EXE=exe.name)
+    commands = [["target/release/black", exe]] * samples
+
+times, mappings = [], []
+for command in commands:
+    result = subprocess.run(command, cwd=root, env=env, text=True, stdout=subprocess.PIPE)
+    print(result.stdout, end="")
+    result.check_returncode()
+    runs = result.stdout.split("elapsed_us=")[1:]
+    if len(runs) != (samples if args.serial else 1):
+        raise SystemExit("Unexpected number of JIT measurements")
+    for run in runs:
+        lines = ("elapsed_us=" + run).splitlines()
+        fields = dict(item.split("=", 1) for item in lines[0].split() if "=" in item)
+        steps = [item for line in lines if line.startswith("phase=")
+                 for item in line.split() if item.startswith("translated_instructions=")]
+        returns = [line for line in lines if line.startswith("returned ")]
+        if steps != ["translated_instructions=1695768"] or returns != ["returned 0x2104efa7"]:
+            raise SystemExit("Incorrect instruction count or rolling hash")
+        times.append(int(fields["elapsed_us"]))
+        mappings.append(int(fields["mappings"]))
+
+print(f"runs={samples} median_us={statistics.median(times)} median_mappings={statistics.median(mappings)}")

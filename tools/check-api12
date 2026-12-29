@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Check COM slot registration and named dispatch against vkd3d-proton's IDL.
+
+The DXGI files in vkd3d-proton are partial. Complete them from the matching
+MinGW interfaces. A routed method can still return a feature-specific HRESULT.
+"""
+import argparse
+from pathlib import Path
+import re
+import subprocess as sp
+
+ROOT = Path(__file__).resolve().parents[1]
+D3D = {
+    "Device10": "Device", "GraphicsCommandList7": "List",
+    "CommandAllocator": "Allocator", "CommandQueue": "Queue", "Fence1": "Fence",
+    "Heap1": "MemoryHeap", "Resource2": "Resource", "DescriptorHeap": "Descriptors",
+    "PipelineState": "Pipeline", "PipelineLibrary1": "Library",
+    "RootSignature": "Signature", "QueryHeap": "QueryHeap", "CommandSignature": "Indirect",
+}
+DXGI = {"SwapChain4": "Swap", "Factory7": "Factory", "Adapter4": "Adapter", "Output6": "Output"}
+ALIASES = {"QueueSignal": "Signal", "QueueWait": "Wait", "QueueDesc": "GetDesc",
+           "ResetList": "Reset", "ResetAllocator": "Reset", "ListType": "GetType",
+           "FenceSignal": "Signal"}
+
+
+def interfaces(ref):
+    definitions = {}
+    for path in [ref / "vkd3d_unknown.idl", ref / "vkd3d_d3d12.idl", *sorted(ref.glob("vkd3d_dxgi*.idl"))]:
+        src = re.sub(r"/\*.*?\*/|//[^\n]*", "", path.read_text(), flags=re.S)
+        for name, parent, body in re.findall(r"interface\s+(\w+)(?:\s*:\s*(\w+))?\s*\{([^{}]*)\}", src):
+            methods = re.findall(r"\b(\w+)\s*\([^;]*?\)\s*;", body)
+            definitions[name] = (parent, methods)
+
+    def inherited(name):
+        parent, own = definitions[name]
+        return (inherited(parent) if parent else []) + own
+
+    for name, kind in D3D.items():
+        interface = "ID3D12" + name
+        yield interface, kind, inherited(interface)
+    sysroot = sp.check_output(["x86_64-w64-mingw32-gcc", "-print-sysroot"], text=True).strip()
+    sdk = Path(sysroot) / "x86_64-w64-mingw32/include"
+    headers = "\n".join(p.read_text() for p in sdk.glob("dxgi*.h"))
+    for name, kind in DXGI.items():
+        interface = "IDXGI" + name
+        body = headers.split("typedef struct " + interface + "Vtbl {", 1)[1].split("}", 1)[0]
+        methods = re.findall(r"STDMETHODCALLTYPE\s*\*(\w+)\s*\)", body)
+        base = interface.rstrip("0123456789")
+        available = [i for i in definitions if i.rstrip("0123456789") == base]
+        if available:
+            known = inherited(max(available))
+            # Use the IDL spelling except for missing or differently named SDK methods.
+            for i, method in enumerate(known):
+                if method in methods and methods.index(method) != i:
+                    raise ValueError(f"DXGI slot mismatch {interface}::{method} at {i}")
+        yield interface, kind, methods
+
+
+def slots(source):
+    return {int(n): name for n, name in re.findall(r'\(\s*(\d+)\s*,\s*"(\w+)"\s*\)', source)}
+
+
+def arms(source):
+    result = {}
+    for keys, body in re.findall(r"(?m)^            ([\w() |:]+) => (.*?)(?=^            [\w() |:]+ => |^        \})", source, re.S):
+        for key in keys.split("|"):
+            result[key.strip().split("(")[0]] = slots(body)
+    return result
+
+
+def sources(rev):
+    if rev:
+        def git(*args):
+            return sp.check_output(["git", *args], cwd=ROOT, text=True)
+        paths = git("ls-tree", "-r", "--name-only", rev, "src/win").splitlines()
+        return {p: git("show", f"{rev}:{p}") for p in paths
+                if p.endswith(".rs") and p.startswith(("src/win/d3d12", "src/win/dxgi")) and "test" not in p}
+    return {str(p.relative_to(ROOT)): p.read_text() for p in (ROOT / "src/win").rglob("*.rs")
+            if p.relative_to(ROOT / "src/win").parts[0].startswith(("d3d12", "dxgi")) and "test" not in p.name}
+
+
+def compare(ref, rev, summary):
+    files = sources(rev)
+    d, r, x = (files["src/win/" + p + ".rs"] for p in ("d3d12", "d3d12/roots", "dxgi"))
+    table = arms(d.split("fn methods(self)", 1)[1].split("const OBJECT_METHODS")[0])
+    if "List => Method::TABLE" in d:
+        methods = d.split("list_methods! {", 1)[1].split("}", 1)[0]
+        table["List"] = {int(n): method for n, method in re.findall(r"(\d+) => (\w+)", methods)}
+    shared = slots(d.split("const OBJECT_METHODS", 1)[1].split("];", 1)[0])
+    roots = arms(r.split("fn root_object(", 1)[1].split("let mut table", 1)[0])
+    dxgi = arms(x.split("fn methods(self)", 1)[1].split("#[derive", 1)[0])
+    common = slots(x.split("fn dxgi_object(", 1)[1].split("fn dxgi_call", 1)[0])
+    # Do not count a name occurring only in a table as a handler.
+    code = re.sub(r'\(\s*\d+\s*,\s*"\w+"\s*\)', '', '\n'.join(files.values()))
+    handlers = set(re.findall(r'"(\w+)"', code))
+    handlers.update(re.findall(r"Method::(\w+)", code))
+    missing = 0
+    for interface, kind, methods in interfaces(ref):
+        if kind in DXGI.values():
+            registered = common | dxgi.get(kind, {})
+        elif kind in ("Library", "Pipeline", "Signature", "Descriptors"):
+            registered = ({i: methods[i] for i in range(3)} if "OBJECT_METHODS" not in r else shared.copy())
+            if "OBJECT_METHODS" in r and "GetDevice" in r:
+                registered[7] = "GetDevice"
+            registered.update(roots.get(kind, {}))
+            if kind not in roots:
+                registered.clear()
+        else:
+            registered = shared | table.get(kind, {})
+            if kind != "Device":
+                registered[7] = "GetDevice"
+        gaps = []
+        for i, method in enumerate(methods):
+            name = registered.get(i, "")
+            routed = name in handlers or name.startswith(("SetGraphicsRoot", "SetComputeRoot"))
+            if not routed or ALIASES.get(name, name) != method:
+                gaps.append(f"{i}.{method}" + (f"({name})" if name else ""))
+        missing += len(gaps)
+        print(f"{interface} {len(methods)-len(gaps)}/{len(methods)}", *([] if summary else gaps))
+    return int(missing != 0)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ref", type=Path, default=ROOT / ".local/ref/vkd3d-proton/include")
+    parser.add_argument("--rev", help="compare a local Git revision instead of the working tree")
+    parser.add_argument("--summary", action="store_true")
+    args = parser.parse_args()
+    raise SystemExit(compare(args.ref, args.rev, args.summary))

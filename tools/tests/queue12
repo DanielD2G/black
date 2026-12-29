@@ -1,0 +1,83 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+sdk=${ANDROID_HOME:-"$HOME/Library/Android/sdk"}
+ndk=${ANDROID_NDK_HOME:-"$sdk/ndk/27.3.13750724"}
+tools/build-probe replay12 replay12-turns passclears12 passread12 passuav12 immediate12 images12 uploadpages12 \
+    colorarray12-zero colorarray12-columns colorarray12-solid colorarray12-mixed
+clang -O2 -Wall -Wextra -Werror -dynamiclib \
+    -idirafter "${BLACK_VULKAN_HEADERS:-$ndk/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include}" \
+    -L"${BLACK_MOLTENVK_DIR:-$sdk/emulator/lib64/vulkan}" -lMoltenVK \
+    -o target/queue12.dylib tools/vulkan-shim/queue12.c
+black=${BLACK_BIN:-target/mac/release/black}
+run() {
+    log=target/queue12-$1.log
+    shift
+    env DYLD_INSERT_LIBRARIES="$PWD/target/queue12.dylib" "$@" >"$log" 2>&1 &
+}
+for mode in transient pool buffer gather apart; do
+    run $mode BLACK_COMMAND_POOL=$mode "$black" target/replay12.exe
+done
+# Every way in turns within one run, and the same pixels as without turns.
+run steady "$black" target/replay12-turns.exe
+run turns BLACK_TRIAL12=1:0,4294967296,8589934592,12884901888,17179869184,21474836480 \
+    "$black" target/replay12-turns.exe
+run clears "$black" target/passclears12.exe
+run constants "$black" target/images12.exe
+run pages BLACK_TRIAL12= "$black" target/uploadpages12.exe
+run read "$black" target/passread12.exe
+run uav "$black" target/passuav12.exe
+run ordered BLACK_FREE_ORDER=0 "$black" target/passuav12.exe
+run zero "$black" target/colorarray12-zero.exe
+run columns "$black" target/colorarray12-columns.exe
+run solid "$black" target/colorarray12-solid.exe
+run mixed "$black" target/colorarray12-mixed.exe
+run immediate BLACK_STAGE_IMMEDIATE12=0 "$black" target/immediate12.exe
+run staged BLACK_STAGE_IMMEDIATE12=1 "$black" target/immediate12.exe
+wait
+
+failed=0
+check() {
+    log=target/queue12-$1.log
+    grep -Ex "returned $2" "$log" || failed=1
+    grep '^queue12 ' "$log" || failed=1
+    # The first reset may come before the thread has begun anything.
+    # What the counts have to be, as a condition on the values by name.
+    awk -v name="$1" '/^queue12 / { for (i = 2; i <= NF; ++i) { split($i, p, "="); n[p[1]] = p[2] } }
+        END { if (!('"$3"')) { print "queue12: wrong counts for " name; exit 1 } }' "$log" || failed=1
+}
+check transient 0x52179966 'n["transient"] && !n["individual"] && n["resets"] > 1 && n["resets"] - n["inline"] <= 1'
+check pool 0x52179966 '!n["transient"] && !n["individual"] && n["resets"]'
+check buffer 0x52179966 '!n["transient"] && n["individual"] && !n["resets"] && n["begins"]'
+check gather 0x52179966 '!n["transient"] && !n["individual"] && n["resets"] * 4 < n["begins"]'
+check apart 0x52179966 '!n["transient"] && !n["individual"] && n["resets"] && n["inline"] * 4 < n["begins"]'
+check steady '0x[[:xdigit:]]+' '!n["individual"]'
+pixels=$(sed -n 's/^returned //p' target/queue12-steady.log)
+check turns "$pixels" 'n["transient"] && n["individual"] && n["inline"] < n["resets"]'
+grep -q 'compat trial12 off=21474836480 ' target/queue12-turns.log || failed=1
+
+# Five orders for each format include a batch boundary before a draw or a copy.
+# Each pair of rectangle clears through the same view still shares one pass.
+check clears 0x9a55c1ea 'n["passes"] > 0 && n["passes"] <= 136'
+# Four changes in each of twelve lists, even though each draws sixteen strips.
+check constants 0x494d4731 'n["pushes"] == 48'
+# The probe checks the intermediate read and the whole heap after both
+# permutations and the last overlapping write, including untouched bytes.
+check pages 0x5ca70041 'n["copies"] == 145 && n["copy_waits"] == 79'
+# Each partial clear shares its pass with the blit. The first source
+# may still need a pass to materialize its pending full clear.
+check read 0x2000 'n["passes"] >= 8 && n["passes"] <= 9'
+# The resource and global UAV barriers divide 24 draws into three groups.
+check uav 0x12001800 'n["passes"] == 3'
+check ordered 0x12001800 'n["passes"] == 24'
+# The full grid clears exactly the two layers in its view. A narrower grid
+# must still dispatch the shader, leaving the last sixteen columns intact.
+check zero 0xca124000 '!n["dispatches"] && n["clears"] >= 2'
+check columns 0xca124000 'n["dispatches"] == 1'
+# The blue tile is uniform. A single green corner requires the whole dispatch.
+check solid 0xca124000 '!n["dispatches"] && n["clears"] >= 2'
+check mixed 0xca124000 'n["dispatches"] == 1'
+# Markers and ordinary writes have to reach the same offsets through either path.
+check immediate 0x57424931 'n["writes"] > 0'
+check staged 0x57424931 '!n["writes"] && n["copies"] > 0'
+exit $failed

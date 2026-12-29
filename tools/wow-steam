@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""Write src/wow/steam.txt, the methods of every version of the Steam interfaces,
+and src/wow/layouts.txt, the structures that Windows lays out differently.
+
+A 32-bit program takes the arguments of a method off the stack itself, so the
+bridge has to know the types even of a method that Black does not forward. The
+order of the methods also differs between Windows and the native client where a
+name has several forms. Proton keeps both orders for all versions:
+
+    git clone --depth 1 https://github.com/ValveSoftware/Proton
+    tools/wow-steam Proton/lsteamclient > src/wow/steam.txt
+    tools/wow-steam --layouts Proton/lsteamclient > src/wow/layouts.txt
+
+The lines follow the format of tools/wow-signatures. Behind "@" come the number
+of the method in the native client, its result and its parameters:
+
+    i  32 bits or less     b  bool        l  64 bits     f d  floating point
+    s  text                p  plain data  h  pointer to a returned identifier
+    v  nothing             x  a type that Black does not convert
+    a  pointer to a list of texts
+    A to Z  pointer to the structure with that letter in layouts.txt
+
+The functions in C that call a method carry the name of the method behind "@" when
+it is not in their own name. The headers of every SDK list them, so their folders
+have to be there too.
+
+Windows aligns the fields of a structure to 8 bytes and the native client to 4.
+A line of layouts.txt gives both sizes, native first, and then the pieces that
+move, as native offset, Windows offset and length:
+
+    S letter name native windows pieces...    the parameter of a method
+    C number native windows pieces...         the data of a callback
+
+A callback that is missing has the same bytes on both sides, or has a pointer.
+"""
+import re
+import sys
+from pathlib import Path
+
+INTS = {"int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "char"}
+LONGS = {"int64_t", "uint64_t", "CSteamID", "CGameID"}
+# The letters of the structures that a method reads or fills.
+STRUCTURES = {name: chr(65 + i) for i, name in enumerate((
+    "LeaderboardEntry_t_104", "LeaderboardEntry_t_111x", "LeaderboardEntry_t_123",
+    "SteamUGCDetails_t_126", "SteamUGCDetails_t_128x", "SteamUGCDetails_t_160"))}
+
+PLAIN = INTS | LONGS | {"void", "float", "double"}
+
+FUNCTIONS = """
+F CreateInterface cu u u
+F Steam_ReleaseThreadLocalMemory cv i
+F SteamAPI_Init ci
+F SteamAPI_InitSafe ci
+F SteamAPI_InitFlat ci u
+F SteamAPI_Shutdown cv
+F SteamAPI_IsSteamRunning ci
+F SteamAPI_RestartAppIfNecessary ci i
+F SteamAPI_ReleaseCurrentThreadMemory cv
+F SteamAPI_RunCallbacks cv
+F SteamAPI_RegisterCallback cv u i
+F SteamAPI_UnregisterCallback cv u
+F SteamAPI_RegisterCallResult cv u l
+F SteamAPI_UnregisterCallResult cv u l
+F SteamAPI_GetHSteamUser ci
+F SteamAPI_GetHSteamPipe ci
+F SteamAPI_SetMiniDumpComment cv u
+F SteamAPI_WriteMiniDump cv i u i
+F SteamAPI_SetTryCatchCallbacks cv i
+F SteamAPI_GetSteamInstallPath cu
+F SteamInternal_SteamAPI_Init ci u u
+F SteamInternal_ContextInit cu u
+F SteamInternal_CreateInterface cu u
+F SteamInternal_FindOrCreateUserInterface cu i u
+F SteamInternal_FindOrCreateGameServerInterface cu i u
+F SteamInternal_GameServer_Init ci i i i i i u
+F SteamGameServer_Init ci i i i i i u
+F SteamGameServer_Shutdown cv
+F SteamGameServer_RunCallbacks cv
+F SteamGameServer_BSecure ci
+F SteamGameServer_GetSteamID cl
+F SteamGameServer_GetHSteamPipe ci
+F SteamGameServer_GetHSteamUser ci
+F SteamAPI_ManualDispatch_Init cv
+F SteamAPI_ManualDispatch_RunFrame cv i
+F SteamAPI_ManualDispatch_GetNextCallback ci i u
+F SteamAPI_ManualDispatch_FreeLastCallback cv i
+F SteamAPI_ManualDispatch_GetAPICallResult ci i l u i i u
+""".strip()
+
+
+def clean(text):
+    return " ".join(text.replace("*", " * ").replace("const ", "").split())
+
+
+def kind(text):
+    """The letter of a type, for the program and for the native client."""
+    constant = "const char *" in " ".join(text.replace("*", " *").split())
+    name = clean(text)
+    if name in INTS:
+        return "i", "i"
+    if name in LONGS:
+        return "l", "l"
+    if name in ("float", "double"):
+        return name[0], name[0]
+    if name.endswith("*"):
+        target = name[:-1].strip()
+        if constant and target == "char":
+            return "u", "s"
+        if target == "w_SteamParamStringArray_t":
+            return "u", "a"
+        if target.removeprefix("w_") in STRUCTURES and target.startswith("w_"):
+            return "u", STRUCTURES[target[2:]]
+        # Structures with a prefix have another layout in the native client.
+        plain = target in PLAIN or re.fullmatch(r"[A-Z]\w*_t|InputHandle_t", target)
+        return "u", "p" if plain else "x"
+    return None, "x"
+
+
+def plain(text):
+    """A header without its comments."""
+    return re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", text, flags=re.S))
+
+
+def simple(text):
+    """Without comments, and with one word for the type of a function."""
+    text = re.sub(r"/\*.*?\*/", "", text)
+    text = re.sub(r",\n\s+", ", ", text).replace("( ", "(").replace(" )", ")")
+    return re.sub(r"\w+ \([^()]*\*[^()]*?(\w+)\)\([^()]*\)", r"callback *\1", text)
+
+
+def split(text):
+    text = text.strip()
+    return [p.strip() for p in text.split(",")] if text else []
+
+
+def native_orders(source):
+    """The number of each method and the types that tell its forms apart."""
+    orders = {}
+    for match in re.finditer(r"^struct u_(ISteam\w+)\n\{\n#ifdef __cplusplus\n(.*?)^#endif", source, re.M | re.S):
+        methods = {}
+        for slot, line in enumerate(re.findall(r"virtual .*? = 0;", match[2])):
+            found = re.match(r"virtual (.*?)(~?\w+)\( (.*)\) = 0;", line)
+            methods.setdefault(found[2], []).append((slot, found[1], split(found[3])))
+        orders[match[1]] = methods
+    return orders
+
+
+SIZES = {"int8_t": 1, "uint8_t": 1, "char": 1, "int16_t": 2, "uint16_t": 2, "int32_t": 4, "uint32_t": 4,
+         "float": 4, "int64_t": 8, "uint64_t": 8, "double": 8}
+OPAQUE = {"CSteamID": 8, "CGameID": 8, "SteamIPAddress_t": 20}
+
+
+class Structures:
+    """The structures of Proton, laid out again for each alignment."""
+
+    def __init__(self, source):
+        self.known = {}
+        pattern = r"^#pragma pack\( push, (\d) \)\nstruct (\w+)\n\{\n(.*?)^\};"
+        for pack, name, body in re.findall(pattern, source, re.M | re.S):
+            body = re.sub(r"#ifdef __cplusplus.*?#endif[^\n]*\n", "", body, flags=re.S)
+            self.known[name] = int(pack), [line.strip() for line in body.splitlines() if line.strip()]
+        for of, name in re.findall(r"^typedef struct (\w+) (\w+);", source, re.M):
+            if of != name and of in self.known:
+                self.known.setdefault(name, self.known[of])
+
+    def field(self, line):
+        """The name, type and count of a field. None if Black cannot move it."""
+        if match := re.fullmatch(r"struct \{ uint8_t _\[(\d+)\]; \} (\w+);", line):
+            return match[2], "uint8_t", int(match[1])
+        if match := re.fullmatch(r"[UW]\d\d_ARRAY\((\w+), (\d+), (\w+)\);", line):
+            return match[3], match[1], int(match[2])
+        if match := re.fullmatch(r"(\w+) \(?(\w+)\)?(?:\[(\d+)\])?;", line):
+            return match[2], match[1], int(match[3] or 1)
+        return None
+
+    def layout(self, name, limit=None):
+        """The size, alignment and fields of a structure, or None if it has a pointer."""
+        pack, lines = self.known[name]
+        pack = min(pack, limit or pack)
+        at, widest, fields = 0, 1, []
+        for line in lines:
+            if not (field := self.field(line)):
+                return None
+            label, of, count = field
+            if label.startswith("__pad_"):
+                continue
+            inner = None
+            if of in SIZES:
+                size, align = SIZES[of], SIZES[of]
+            elif of in OPAQUE:
+                size, align = OPAQUE[of], 1
+            elif inner := self.layout(of, limit) if of in self.known else None:
+                size, align = inner[0], inner[1]
+            else:
+                return None
+            align = min(align, pack)
+            widest = max(widest, align)
+            at = (at + align - 1) // align * align
+            if inner:
+                # What moves inside of a structure moves with it.
+                fields += [(at + i * size + start, length) for i in range(count) for start, length in inner[2]]
+            else:
+                fields.append((at, size * count))
+            at += size * count
+        return (at + widest - 1) // widest * widest, widest, fields
+
+    def pair(self, name):
+        """The native and Windows sizes and what moves between them."""
+        prefixed = f"u64_{name}" in self.known
+        native = self.layout(f"u64_{name}") if prefixed else self.layout(name, 4)
+        windows = self.layout(f"w64_{name}" if prefixed else name)
+        if not native or not windows:
+            return None
+        pieces = []
+        for (source, size), (target, _) in zip(native[2], windows[2], strict=True):
+            last = pieces[-1] if pieces else None
+            if last and last[0] + last[2] == source and last[1] + last[2] == target:
+                last[2] += size
+            else:
+                pieces.append([source, target, size])
+        return native[0], windows[0], " ".join(":".join(map(str, p)) for p in pieces)
+
+
+def layouts(root):
+    structures = Structures((root / "steamclient_structs_generated.h").read_text())
+    for name, letter in STRUCTURES.items():
+        print("S", letter, name, *structures.pair(name))
+    numbers, bases = {}, {}
+    order = lambda p: (int(re.search(r"\d+", p.parent.name)[0]), p.parent.name)
+    headers = sorted(root.glob("steamworks_sdk_*/*.h"), key=order, reverse=True)
+    texts = [p.read_text(errors="replace") for p in headers]
+    for text in texts:
+        for name, value in re.findall(r"(k_[iI]\w+Callbacks)\s*=\s*(\d+)", text):
+            bases.setdefault(name, int(value))
+    for text in texts:
+        for name, value in re.findall(r"^struct (\w+)[^{;]*\{\s*enum\s*\{\s*k_iCallback\s*=\s*([^}]*?)\s*\}", text, re.M):
+            base, _, step = value.partition("+")
+            base = bases.get(base.strip(), base.strip())
+            numbers.setdefault(name, int(base) + int(step or 0))
+    found = {}
+    for full in structures.known:
+        name = re.sub(r"^[uw]\d\d_", "", full)
+        plain = re.sub(r"_\d\d\d\w?$", "", name)
+        if plain not in numbers or full[:4] in ("u32_", "w32_", "w64_"):
+            continue
+        pair = structures.pair(name)
+        if pair and pair[0] != pair[1]:
+            version = re.search(r"_(\d\d\d\w?)$", name)
+            found.setdefault((numbers[plain], pair[0]), []).append((version[1] if version else "", pair))
+    for (number, _), pairs in sorted(found.items()):
+        print("C", number, *max(pairs)[1])
+
+
+def flat(root, tables):
+    """The functions in C of every SDK, with the types of the methods that they call."""
+    found = {}
+    order = lambda p: (int(re.search(r"\d+", p.parent.name)[0]), p.parent.name)
+    for header in sorted(root.glob("steamworks_sdk_*/steam_api_flat.h"), key=order):
+        versions, forms = {}, {}
+        for path in sorted(header.parent.glob("*.h")):
+            text = plain(path.read_text(errors="replace"))
+            for name, version in re.findall(r'#define\s+(STEAM\w*?)_INTERFACE_VERSION(?:_SteamAPI)?\s+"(\w+)"', text):
+                versions.setdefault(name, version)
+            for interface, body in re.findall(r"^class (ISteam\w+)[^;{]*\{(.*?)^\};", text, re.M | re.S):
+                seen = {}
+                for own, name in re.findall(r"(?:STEAM_FLAT_NAME\(\s*(\w+)\s*\)[^;]*?)?virtual[^;(]*?(\w+)\s*\(", body):
+                    seen[name] = seen.get(name, 0) + 1
+                    forms[interface, own] = name if seen[name] == 1 else f"{name}_{seen[name]}"
+        text = plain(header.read_text(errors="replace"))
+        for result, function in re.findall(r"S_API\s+([^;(]*?)\b(SteamAPI_\w+)\s*\(", text):
+            if match := re.fullmatch(r"SteamAPI_Steam(\w+?)(?:_SteamAPI)?_v\d+", function):
+                interface = re.search(r"ISteam(\w+)", result)[1]
+                version = versions.get("STEAM" + interface.upper())
+                if version in tables and not match[1].startswith("GameServer"):
+                    found[function] = ["cc" + version], None
+                continue
+            match = re.fullmatch(r"SteamAPI_(ISteam(\w+?))_(\w+)", function)
+            version = match and versions.get("STEAM" + match[2].upper())
+            if version not in tables:
+                continue
+            name = forms.get((match[1], match[3]), match[3])
+            # Older headers give a number to the other forms of a method.
+            if name not in tables[version] and re.search(r"[A-Za-z]\d$", name):
+                name = f"{name[:-1]}_{int(name[-1]) + 2}"
+            if name not in tables[version]:
+                # A function can lack the word that marks its method as old.
+                name = next((m for m in tables[version] if re.sub("_?DEPRECATED_?", "", m) == name), None)
+            if not name:
+                continue
+            (head, *words), native = tables[version][name]
+            result, letters = head[1:], native.lstrip("0123456789?")
+            # A method leaves an identifier or a structure at the address behind the object. A
+            # function returns up to 8 bytes, and takes any other address before the object.
+            if letters.startswith("vh"):
+                result, words = "l", words[:1] + words[2:]
+            elif letters.startswith("vx") and name == "GetDigitalActionData":
+                result, words = "i", words[:1] + words[2:]
+            shape = ["c" + result, *words]
+            known = found.get(function, (shape, name))[0]
+            # Only the size of a parameter counts. New ones come behind the others.
+            sizes = lambda words: [w.replace("i", "u") for w in words]
+            if len(known) > len(shape) and sizes(known[1:])[:len(words)] == sizes(words):
+                shape = known
+            found[function] = shape, name
+    for function, (shape, name) in found.items():
+        own = re.sub(r"^SteamAPI_(ISteam[^_]+_)?", "", function)
+        print("F", function, *shape, *([f"@{name}"] if name and name != own else []))
+
+
+def main():
+    if sys.argv[1] == "--layouts":
+        return layouts(Path(sys.argv[2]))
+    root = Path(sys.argv[1])
+    orders = native_orders((root / "unix_private_generated.h").read_text())
+    manual = "".join(simple(p.read_text()) for p in sorted(root.glob("steam_*_manual.c")))
+    print(FUNCTIONS)
+    print("T 9001 tv u u i l")
+    print("T 9002 tv u u")
+    print("T 9003 ti u")
+    print("T 9004 cv u")
+    tables = {}
+    structures = Structures((root / "steamclient_structs_generated.h").read_text())
+    for path in sorted(root.glob("winISteam*.c")):
+        source = simple(path.read_text())
+        sizes = {name: int(size) for name, size in
+                 re.findall(r"^DEFINE_THISCALL_WRAPPER\((\w+), (\d+)\)", manual + source, re.M)}
+        shapes = {name: (result, split(rest)) for result, name, rest in
+                  re.findall(r"^(\w[\w \*]*?)\s*__thiscall (\w+)\(struct w_iface \*_this(?:, )?(.*?)\)$", manual + source, re.M)}
+        for table in re.finditer(r"^__ASM_BLOCK_BEGIN\((\w+)_vtables\)(.*?)^__ASM_BLOCK_END", source, re.M | re.S):
+            full = table[1]
+            interface = full.removeprefix("win")
+            version = interface.split("_", 1)[1]
+            print(f"I {version} - -")
+            methods = tables[version] = {}
+            for name in re.findall(r"VTABLE_ADD_FUNC\((\w+)\)", table[2]):
+                method = name[len(full) + 1:]
+                if name not in shapes:
+                    # A destructor and the like take nothing but the object.
+                    print(f"M {method} tu u @?x")
+                    continue
+                result, parameters = shapes[name]
+                wide, native = kind(result)
+                if clean(result) == "void":
+                    wide = native = "v"
+                elif clean(result) == "int8_t":
+                    native = "b"
+                elif native in ("p", "x") and not (parameters and parameters[0].endswith("_ret")):
+                    native = "x"
+                out, letters, used = [], [], 4
+                for parameter in parameters:
+                    text = re.sub(r"\w+$", "", parameter)
+                    letter, inner = kind(text)
+                    if parameter.endswith("_ret"):
+                        inner = "h" if clean(text) == "CSteamID *" else "x"
+                        native = "v"
+                    # The size that Proton gives a method leaves out the padding of a structure.
+                    block = "w32_" + clean(text).removeprefix("w_")
+                    if letter is None and block in structures.known and (found := structures.layout(block)):
+                        letter = f"V{found[0]}"
+                    out.append(letter)
+                    letters.append(inner)
+                    used += 0 if letter is None else 8 if letter in "ld" else 4
+                # What is left over belongs to structures by value.
+                rest = (sizes.get(name, used) - used) // max(1, out.count(None))
+                out = [o or f"V{rest}" for o in out]
+                base = re.sub(r"_(\d)$", "", method)
+                forms = orders.get(interface, {}).get(base) or orders.get(interface, {}).get(method) or []
+                index = int(method[len(base) + 1:]) - 1 if method != base else 0
+                slot = forms[index][0] if index < len(forms) else "?"
+                shape, native = ["t" + (wide or "u"), "u", *out], f"{slot}{native}{''.join(letters)}"
+                methods[method] = shape, native
+                print("M", method, *shape, f"@{native}")
+    flat(root, tables)
+
+
+if __name__ == "__main__":
+    main()

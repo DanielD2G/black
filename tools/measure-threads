@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Compare identical checked x64 workloads on two ARM64 translator builds."""
+import argparse
+import os
+import re
+import resource
+import statistics
+import subprocess
+import time
+
+parser = argparse.ArgumentParser()
+parser.add_argument("binaries", nargs="+")
+parser.add_argument("--runs", type=int, default=7)
+args = parser.parse_args()
+if args.runs < 1:
+    parser.error("--runs must be positive")
+tests = {"thread-exit": ("0x0", 1_000_000), "import-static": ("0x494d5054", 120_000)}
+for n in ["work-1", "work-2", "work-4", "work-8", "mixer"]:
+    tests["thread-" + n] = ("0xbd3fcc14", 0)
+subprocess.run(["tools/build-probe", "--parallel", *tests], check=True)
+
+
+def cpu():
+    r = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return (r.ru_utime + r.ru_stime) * 1000
+
+
+# Interleave worker counts as well as binaries to spread host load changes
+# over the whole comparison. The first complete round only warms the inputs.
+samples = {name: {binary: [] for binary in args.binaries} for name in tests}
+for i in range(args.runs + 1):
+    order = 1 if i % 2 else -1
+    for name in list(tests)[::order]:
+        value = tests[name][0]
+        for binary in args.binaries[::order]:
+            start, used = time.perf_counter(), cpu()
+            out = subprocess.check_output([binary, f"target/{name}.exe"], text=True, timeout=60,
+                                          env=dict(os.environ, BLACK_PARALLEL="1"))
+            wall, used = 1000 * (time.perf_counter() - start), cpu() - used
+            if f"returned {value}" not in out.splitlines():
+                raise SystemExit(out)
+            elapsed = int(re.search(r"elapsed_us=(\d+)", out)[1]) / 1000
+            if i:
+                samples[name][binary].append((elapsed, used, wall - elapsed))
+
+for name, (value, calls) in tests.items():
+    for binary, values in samples[name].items():
+        elapsed, used, outside = map(statistics.median, zip(*values))
+        cost = f" ns/call={elapsed * 1e6 / calls:.2f}" if calls else ""
+        print(f"{binary} {name} result={value} guest_wall_ms={elapsed:.3f} "
+              f"process_cpu_ms={used:.3f} outside_vm_ms={outside:.3f}{cost}", flush=True)

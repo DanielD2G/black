@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+if [ "$#" -eq 0 ]; then
+    echo "usage: tools/check-pipeline12 LOG ..." >&2
+    exit 2
+fi
+root=$(CDPATH="" cd -- "$(dirname "$0")/.." && pwd)
+mkdir -p "$root/target"
+tmp=$(mktemp -d "$root/target/pso12.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+for log in "$@"; do
+    test -r "$log" && test -f "$log" || { echo "Unreadable log" >&2; exit 2; }
+done
+rustc --edition=2024 "$root/tools/pipeline12.rs" -o "$tmp/check"
+cat -- "$@" | "$tmp/check"

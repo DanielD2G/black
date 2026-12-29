@@ -1,0 +1,884 @@
+#!/usr/bin/env python3
+"""Write src/wow/signatures.txt from the mingw-w64 headers.
+
+A 32-bit program passes 4-byte pointers and structures packed for them, while
+Black implements Windows for 64-bit programs. The bridge in src/wow converts
+each call from the types in this table, so it has to know every function, COM
+interface and callback, and every structure whose layout depends on the size of
+a pointer. The headers are parsed once per target and both results are joined.
+
+Needs the libclang package of Python and both mingw-w64 toolchains:
+
+    python3 -m venv VENV && VENV/bin/pip install libclang
+    VENV/bin/python tools/wow-signatures > src/wow/signatures.txt
+"""
+import glob
+import re
+import sys
+
+import clang.cindex as ci
+from clang.cindex import CursorKind, TypeKind
+
+HEADERS = """
+winsock2.h windows.h ws2tcpip.h mswsock.h iphlpapi.h icmpapi.h winternl.h shlobj.h shellapi.h shlwapi.h
+setupapi.h cfgmgr32.h hidsdi.h xinput.h dinput.h d3d9.h d3d10_1.h d3d11.h d3d11_1.h
+d3d11_2.h d3d11_3.h d3d11_4.h dxgi.h dxgi1_2.h dxgi1_3.h dxgi1_4.h dxgi1_5.h dxgi1_6.h
+d3dcompiler.h dsound.h xaudio2.h mmsystem.h mmdeviceapi.h audioclient.h audiopolicy.h
+endpointvolume.h avrt.h dbghelp.h psapi.h tlhelp32.h winhttp.h wincrypt.h
+bcrypt.h ole2.h oleauto.h objbase.h imm.h uxtheme.h dwmapi.h mfapi.h mfidl.h
+mfreadwrite.h powrprof.h userenv.h winver.h wtsapi32.h GL/gl.h shellscalingapi.h
+roapi.h winstring.h commdlg.h commctrl.h ddraw.h msacm.h lmcons.h lmapibuf.h
+stdio.h stdlib.h string.h wchar.h math.h time.h io.h direct.h process.h conio.h
+locale.h mbstring.h sys/stat.h sys/timeb.h sys/utime.h fcntl.h signal.h search.h
+wbemcli.h dshow.h inputscope.h msctf.h ncrypt.h softpub.h wintrust.h mscat.h
+""".split()
+
+# Headers that were added later. What they declare goes behind everything else,
+# so that the numbers of the rest stay and a difference can be read.
+LATER = """
+wininet.h evntprov.h evntrace.h sddl.h aclapi.h ntsecapi.h security.h secext.h
+pathcch.h appmodel.h winldap.h wmsdkidl.h
+""".split()
+# The interfaces of those that Black gives. wmsdkidl.h has sixty more.
+LATER_INTERFACES = {"IWMSyncReader"}
+
+# Functions that no header has, or only one that cannot be read with the others.
+DECLARED = r"""
+#undef GetEnvironmentStringsA
+#undef InetNtopA
+#undef InetPtonA
+#undef RtlCopyMemory
+#undef RtlCopyMemoryNonTemporal
+#undef RtlFillMemory
+#undef RtlGenRandom
+#undef RtlMoveMemory
+#undef RtlZeroMemory
+#undef ldap_err2string
+#undef ldap_first_attribute
+#undef ldap_get_dn
+#undef ldap_get_values_len
+#undef ldap_init
+#undef ldap_memfree
+#undef ldap_next_attribute
+#undef ldap_search_s
+#undef ldap_simple_bind_s
+extern "C" {
+typedef void(WINAPI *black_apc)(void *, void *, void *);
+typedef int(__cdecl *black_new)(size_t);
+typedef void(__cdecl *black_end)(void);
+typedef void(__cdecl *black_invalid)(const wchar_t *, const wchar_t *, const wchar_t *, unsigned, uintptr_t);
+struct black_object;
+
+// kernel32, ntdll
+LPSTR WINAPI GetEnvironmentStringsA(void);
+LONG WINAPI ApiSetQueryApiSetPresenceEx(const UNICODE_STRING *, BOOLEAN *, BOOLEAN *);
+LONG WINAPI NtAllocateVirtualMemoryEx(HANDLE, void **, SIZE_T *, ULONG, ULONG, void *, ULONG);
+LONG WINAPI NtDelayExecution(BOOLEAN, const LARGE_INTEGER *);
+LONG WINAPI NtQueryDirectoryFile(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void *, ULONG, int,
+                                 BOOLEAN, UNICODE_STRING *, BOOLEAN);
+LONG WINAPI NtQueueApcThread(HANDLE, black_apc, void *, void *, void *);
+LONG WINAPI NtSetTimerResolution(ULONG, BOOLEAN, ULONG *);
+LONG WINAPI NtTestAlert(void);
+LONG WINAPI NtYieldExecution(void);
+SIZE_T WINAPI RtlCompareMemoryUlong(const void *, SIZE_T, ULONG);
+void WINAPI RtlCopyMemory(void *, const void *, SIZE_T);
+void WINAPI RtlCopyMemoryNonTemporal(void *, const void *, SIZE_T);
+void WINAPI RtlFillMemory(void *, SIZE_T, int);
+void WINAPI RtlFillMemoryUlong(void *, SIZE_T, ULONG);
+LONG WINAPI RtlFlsAlloc(PFLS_CALLBACK_FUNCTION, ULONG *);
+LONG WINAPI RtlFlsFree(ULONG);
+LONG WINAPI RtlFlsGetValue(ULONG, void **);
+LONG WINAPI RtlFlsSetValue(ULONG, void *);
+DWORD WINAPI RtlGetLastWin32Error(void);
+LONG WINAPI RtlGetVersion(OSVERSIONINFOW *);
+void WINAPI RtlMoveMemory(void *, const void *, SIZE_T);
+ULONG WINAPI RtlNtStatusToDosErrorNoTeb(LONG);
+void WINAPI RtlSetLastWin32Error(DWORD);
+LONG WINAPI RtlVerifyVersionInfo(OSVERSIONINFOEXW *, ULONG, ULONGLONG);
+void WINAPI RtlZeroMemory(void *, SIZE_T);
+
+// The errors of the Windows Runtime and the factories of its classes
+HRESULT WINAPI DllGetActivationFactory(HSTRING, black_object **);
+HRESULT WINAPI GetRestrictedErrorInfo(black_object **);
+HRESULT WINAPI RoGetErrorReportingFlags(UINT *);
+BOOL WINAPI RoOriginateError(HRESULT, HSTRING);
+BOOL WINAPI RoOriginateErrorW(HRESULT, UINT, const wchar_t *);
+BOOL WINAPI RoOriginateLanguageException(HRESULT, HSTRING, IUnknown *);
+HRESULT WINAPI RoSetErrorReportingFlags(UINT);
+BOOL WINAPI RoTransformError(HRESULT, HRESULT, HSTRING);
+HRESULT WINAPI SetRestrictedErrorInfo(black_object *);
+
+// Graphics
+typedef struct { ULONG NumAdapters; void *pAdapters; } black_adapters;
+typedef struct { const wchar_t *pDeviceName; UINT hAdapter; LUID AdapterLuid; } black_adapter_name;
+typedef struct { UINT hAdapter; UINT Type; void *pPrivateDriverData; UINT PrivateDriverDataSize; } black_adapter_info;
+LONG WINAPI D3DKMTCloseAdapter(const UINT *);
+LONG WINAPI D3DKMTEnumAdapters2(black_adapters *);
+LONG WINAPI D3DKMTOpenAdapterFromDeviceName(black_adapter_name *);
+LONG WINAPI D3DKMTQueryAdapterInfo(const black_adapter_info *);
+HRESULT WINAPI DXGIGetDebugInterface(REFIID, void **);
+HRESULT WINAPI DxcCreateInstance(REFCLSID, REFIID, void **);
+
+// Sound. XAPOFX1_5.dll has the third one without its last two arguments.
+HRESULT WINAPI CreateAudioReverb(black_object **);
+HRESULT WINAPI CreateAudioVolumeMeter(black_object **);
+HRESULT __cdecl CreateFX(REFCLSID, black_object **, const void *, UINT32);
+void __cdecl X3DAudioCalculate(const BYTE *, const void *, const void *, UINT32, void *);
+HRESULT __cdecl X3DAudioInitialize(UINT32, float, BYTE *);
+
+// OpenGL
+BOOL WINAPI wglChoosePixelFormat(HDC, const PIXELFORMATDESCRIPTOR *);
+int WINAPI wglDescribePixelFormat(HDC, int, UINT, PIXELFORMATDESCRIPTOR *);
+const char *WINAPI wglGetExtensionsStringARB(HDC);
+const char *WINAPI wglGetExtensionsStringEXT(void);
+int WINAPI wglGetPixelFormat(HDC);
+BOOL WINAPI wglSetPixelFormat(HDC, int, const PIXELFORMATDESCRIPTOR *);
+BOOL WINAPI wglSwapBuffers(HDC);
+void WINAPI glBlendColorEXT(float, float, float, float);
+void WINAPI glBlendEquationEXT(UINT);
+void WINAPI glBlendFuncSeparateEXT(UINT, UINT, UINT, UINT);
+
+// Security
+void *WINAPI ASN1_CreateModule(ULONG, ULONG, ULONG, ULONG, const void *, const void *, const void *,
+                               const ULONG *, ULONG);
+void WINAPI ASN1_CloseModule(void *);
+BOOL WINAPI ImageEnumerateCertificates(HANDLE, WORD, DWORD *, DWORD *, DWORD);
+BOOL WINAPI ImageGetCertificateData(HANDLE, DWORD, WIN_CERTIFICATE *, DWORD *);
+BOOL WINAPI ImageGetCertificateHeader(HANDLE, DWORD, WIN_CERTIFICATE *);
+BOOL WINAPI ProcessPrng(BYTE *, SIZE_T);
+BOOLEAN WINAPI RtlGenRandom(void *, ULONG);
+BOOLEAN WINAPI SystemFunction036(void *, ULONG);
+
+// Other libraries
+wchar_t *WINAPI CharNextWrapW(const wchar_t *);
+wchar_t *WINAPI CharPrevWrapW(const wchar_t *, const wchar_t *);
+HRESULT WINAPI DllGetVersion(DLLVERSIONINFO *);
+HRESULT WINAPI GameInputCreate(black_object **);
+void *WINAPI ImmLockIMC(HIMC);
+void *WINAPI ImmLockIMCC(HANDLE);
+BOOL WINAPI ImmUnlockIMC(HIMC);
+BOOL WINAPI ImmUnlockIMCC(HANDLE);
+const char *WINAPI InetNtopA(int, const void *, char *, size_t);
+int WINAPI InetPtonA(int, const char *, void *);
+char *LDAPAPI ldap_err2string(ULONG);
+char *LDAPAPI ldap_first_attribute(LDAP *, LDAPMessage *, BerElement **);
+char *LDAPAPI ldap_get_dn(LDAP *, LDAPMessage *);
+berval **LDAPAPI ldap_get_values_len(LDAP *, LDAPMessage *, const char *);
+LDAP *LDAPAPI ldap_init(const char *, ULONG);
+void LDAPAPI ldap_memfree(char *);
+char *LDAPAPI ldap_next_attribute(LDAP *, LDAPMessage *, BerElement *);
+ULONG LDAPAPI ldap_search_s(LDAP *, char *, ULONG, char *, char **, ULONG, LDAPMessage **);
+ULONG LDAPAPI ldap_set_optionA(LDAP *, int, void *);
+ULONG LDAPAPI ldap_simple_bind_s(LDAP *, char *, char *);
+void LDAPAPI ber_free(BerElement *, int);
+int WINAPI ReportFault(EXCEPTION_POINTERS *, DWORD);
+BOOL WINAPI SetupDiGetDeviceInterfacePropertyW(HDEVINFO, SP_DEVICE_INTERFACE_DATA *, const DEVPROPKEY *,
+                                               ULONG *, BYTE *, DWORD, DWORD *, DWORD);
+BOOL WINAPI SetupGetInfDriverStoreLocationW(const wchar_t *, void *, const wchar_t *, wchar_t *, DWORD, DWORD *);
+
+// Time zones
+void __cdecl ucal_close(void *);
+int __cdecl ucal_get(const void *, int, int *);
+int __cdecl ucal_getCanonicalTimeZoneID(const wchar_t *, int, wchar_t *, int, signed char *, int *);
+int __cdecl ucal_getDefaultTimeZone(wchar_t *, int, int *);
+const char *__cdecl ucal_getTZDataVersion(int *);
+int __cdecl ucal_getTimeZoneDisplayName(const void *, int, const char *, wchar_t *, int, int *);
+signed char __cdecl ucal_getTimeZoneTransitionDate(const void *, int, double *, int *);
+void *__cdecl ucal_open(const wchar_t *, int, const char *, int, int *);
+void *__cdecl ucal_openTimeZoneIDEnumeration(int, const char *, const int *, int *);
+void __cdecl ucal_setMillis(void *, double, int *);
+void __cdecl uenum_close(void *);
+int __cdecl uenum_count(void *, int *);
+const wchar_t *__cdecl uenum_unext(void *, int *, int *);
+
+// The runtime library of Microsoft
+int __cdecl _Cnd_broadcast(void *);
+void __cdecl _Cnd_destroy_in_situ(void *);
+int __cdecl _Cnd_init_in_situ(void *);
+int __cdecl _Cnd_signal(void *);
+void __cdecl _Mtx_destroy_in_situ(void *);
+int __cdecl _Mtx_init_in_situ(void *, int);
+int __cdecl _Mtx_lock(void *);
+int __cdecl _Mtx_unlock(void *);
+long long __cdecl _Query_perf_counter(void);
+long long __cdecl _Query_perf_frequency(void);
+char *__cdecl _Getdays(void);
+char *__cdecl _Getmonths(void);
+void *__cdecl _Gettnames(void);
+size_t __cdecl _Strftime(char *, size_t, const char *, const struct tm *, void *);
+wchar_t *__cdecl _W_Getdays(void);
+wchar_t *__cdecl _W_Getmonths(void);
+void *__cdecl _W_Gettnames(void);
+size_t __cdecl _Wcsftime(wchar_t *, size_t, const wchar_t *, const struct tm *, void *);
+UINT __cdecl ___lc_collate_cp_func(void);
+wchar_t **__cdecl ___lc_locale_name_func(void);
+void __cdecl __initialize_lconv_for_unsigned_char(void);
+int *__cdecl __p__commode(void);
+void __cdecl __std_terminate(void);
+size_t __cdecl __strncnt(const char *, size_t);
+size_t __cdecl __wcsncnt(const wchar_t *, size_t);
+short __cdecl _dclass(double);
+int __cdecl _dsign(double);
+short __cdecl _dtest(double *);
+short __cdecl _fdclass(float);
+int __cdecl _fdsign(float);
+short __cdecl _fdtest(float *);
+int __cdecl _get_stream_buffer_pointers(FILE *, char ***, char ***, int **);
+black_end __cdecl _get_terminate(void);
+black_invalid __cdecl _get_thread_local_invalid_parameter_handler(void);
+short __cdecl _ldclass(double);
+short __cdecl _ldtest(double *);
+void __cdecl _lock_locales(void);
+black_new __cdecl _query_new_handler(void);
+int __cdecl _seh_filter_dll(unsigned long, EXCEPTION_POINTERS *);
+int __cdecl _seh_filter_exe(unsigned long, EXCEPTION_POINTERS *);
+black_new __cdecl _set_new_handler(black_new);
+black_invalid __cdecl _set_thread_local_invalid_parameter_handler(black_invalid);
+int __cdecl _sopen_dispatch(const char *, int, int, int, int *, int);
+void __cdecl _unlock_locales(void);
+void __cdecl _wassert(const wchar_t *, const wchar_t *, unsigned);
+int __cdecl _wsopen_dispatch(const wchar_t *, int, int, int, int *, int);
+int __cdecl rand_s(unsigned *);
+black_end __cdecl set_terminate(black_end);
+}
+"""
+
+# Pointers to objects that live in place, whose size or contents differ.
+SHADOWS = {
+    "_RTL_CRITICAL_SECTION": "X",
+    "_RTL_SRWLOCK": "Y",
+    "_RTL_CONDITION_VARIABLE": "Y",
+    "_RTL_RUN_ONCE": "Y",
+    "_SLIST_HEADER": "Z",
+    "_OVERLAPPED": "O",
+}
+
+# Arrays: the parameter that holds how many elements there are. "*" means that
+# it points to the number. T1 to T3 count the subresources of a texture.
+COUNTS = {
+    "WaitForMultipleObjects": {1: "0"},
+    "WaitForMultipleObjectsEx": {1: "0"},
+    "MsgWaitForMultipleObjects": {1: "0"},
+    "MsgWaitForMultipleObjectsEx": {1: "0"},
+    "SendInput": {1: "0"},
+    "RegisterRawInputDevices": {0: "1"},
+    "GetRawInputDeviceList": {0: "*1"},
+    "GetRegisteredRawInputDevices": {0: "*1"},
+    "PrefetchVirtualMemory": {2: "1"},
+    "RegisterTraceGuidsA": {4: "3"},
+    "RegisterTraceGuidsW": {4: "3"},
+    "SHOpenFolderAndSelectItems": {2: "1"},
+    "WSAWaitForMultipleEvents": {1: "0"},
+    "WSASend": {1: "2"},
+    "WSASendTo": {1: "2"},
+    "WSARecv": {1: "2"},
+    "WSARecvFrom": {1: "2"},
+    "WSAPoll": {0: "1"},
+    "GetQueuedCompletionStatusEx": {1: "2"},
+    "CreateIconFromResource": {},
+    "SHGetPathFromIDListW": {},
+    "ID3D11Device::CreateTexture1D": {2: "T1"},
+    "ID3D11Device::CreateTexture2D": {2: "T2"},
+    "ID3D11Device::CreateTexture3D": {2: "T3"},
+    "ID3D11Device::CreateInputLayout": {1: "2"},
+    "ID3D11Device::CreateGeometryShaderWithStreamOutput": {3: "4"},
+    "ID3D11DeviceContext::VSSetConstantBuffers": {3: "2"},
+    "ID3D11DeviceContext::PSSetConstantBuffers": {3: "2"},
+    "ID3D11DeviceContext::GSSetConstantBuffers": {3: "2"},
+    "ID3D11DeviceContext::HSSetConstantBuffers": {3: "2"},
+    "ID3D11DeviceContext::DSSetConstantBuffers": {3: "2"},
+    "ID3D11DeviceContext::CSSetConstantBuffers": {3: "2"},
+    "ID3D11DeviceContext::VSGetConstantBuffers": {3: "2"},
+    "ID3D11DeviceContext::PSGetConstantBuffers": {3: "2"},
+    "ID3D11DeviceContext::GSGetConstantBuffers": {3: "2"},
+    "ID3D11DeviceContext::HSGetConstantBuffers": {3: "2"},
+    "ID3D11DeviceContext::DSGetConstantBuffers": {3: "2"},
+    "ID3D11DeviceContext::CSGetConstantBuffers": {3: "2"},
+    "ID3D11DeviceContext::VSSetShaderResources": {3: "2"},
+    "ID3D11DeviceContext::PSSetShaderResources": {3: "2"},
+    "ID3D11DeviceContext::GSSetShaderResources": {3: "2"},
+    "ID3D11DeviceContext::HSSetShaderResources": {3: "2"},
+    "ID3D11DeviceContext::DSSetShaderResources": {3: "2"},
+    "ID3D11DeviceContext::CSSetShaderResources": {3: "2"},
+    "ID3D11DeviceContext::VSGetShaderResources": {3: "2"},
+    "ID3D11DeviceContext::PSGetShaderResources": {3: "2"},
+    "ID3D11DeviceContext::GSGetShaderResources": {3: "2"},
+    "ID3D11DeviceContext::HSGetShaderResources": {3: "2"},
+    "ID3D11DeviceContext::DSGetShaderResources": {3: "2"},
+    "ID3D11DeviceContext::CSGetShaderResources": {3: "2"},
+    "ID3D11DeviceContext::VSSetSamplers": {3: "2"},
+    "ID3D11DeviceContext::PSSetSamplers": {3: "2"},
+    "ID3D11DeviceContext::GSSetSamplers": {3: "2"},
+    "ID3D11DeviceContext::HSSetSamplers": {3: "2"},
+    "ID3D11DeviceContext::DSSetSamplers": {3: "2"},
+    "ID3D11DeviceContext::CSSetSamplers": {3: "2"},
+    "ID3D11DeviceContext::VSGetSamplers": {3: "2"},
+    "ID3D11DeviceContext::PSGetSamplers": {3: "2"},
+    "ID3D11DeviceContext::GSGetSamplers": {3: "2"},
+    "ID3D11DeviceContext::HSGetSamplers": {3: "2"},
+    "ID3D11DeviceContext::DSGetSamplers": {3: "2"},
+    "ID3D11DeviceContext::CSGetSamplers": {3: "2"},
+    "ID3D11DeviceContext::VSSetShader": {2: "3"},
+    "ID3D11DeviceContext::PSSetShader": {2: "3"},
+    "ID3D11DeviceContext::GSSetShader": {2: "3"},
+    "ID3D11DeviceContext::HSSetShader": {2: "3"},
+    "ID3D11DeviceContext::DSSetShader": {2: "3"},
+    "ID3D11DeviceContext::CSSetShader": {2: "3"},
+    "ID3D11DeviceContext::VSGetShader": {2: "*3"},
+    "ID3D11DeviceContext::PSGetShader": {2: "*3"},
+    "ID3D11DeviceContext::GSGetShader": {2: "*3"},
+    "ID3D11DeviceContext::HSGetShader": {2: "*3"},
+    "ID3D11DeviceContext::DSGetShader": {2: "*3"},
+    "ID3D11DeviceContext::CSGetShader": {2: "*3"},
+    "ID3D11DeviceContext::IASetVertexBuffers": {3: "2"},
+    "ID3D11DeviceContext::IAGetVertexBuffers": {3: "2"},
+    "ID3D11DeviceContext::OMSetRenderTargets": {2: "1"},
+    "ID3D11DeviceContext::OMGetRenderTargets": {2: "1"},
+    "ID3D11DeviceContext::OMSetRenderTargetsAndUnorderedAccessViews": {2: "1", 6: "5"},
+    "ID3D11DeviceContext::OMGetRenderTargetsAndUnorderedAccessViews": {2: "1", 6: "5"},
+    "ID3D11DeviceContext::CSSetUnorderedAccessViews": {3: "2"},
+    "ID3D11DeviceContext::CSGetUnorderedAccessViews": {3: "2"},
+    "ID3D11DeviceContext::SOSetTargets": {2: "1"},
+    "ID3D11DeviceContext::SOGetTargets": {2: "1"},
+    "ID3D11DeviceContext1::VSSetConstantBuffers1": {3: "2"},
+    "ID3D11DeviceContext1::PSSetConstantBuffers1": {3: "2"},
+    "ID3D11DeviceContext1::GSSetConstantBuffers1": {3: "2"},
+    "ID3D11DeviceContext1::HSSetConstantBuffers1": {3: "2"},
+    "ID3D11DeviceContext1::DSSetConstantBuffers1": {3: "2"},
+    "ID3D11DeviceContext1::CSSetConstantBuffers1": {3: "2"},
+    "ID3D11DeviceContext1::VSGetConstantBuffers1": {3: "2"},
+    "ID3D11DeviceContext1::PSGetConstantBuffers1": {3: "2"},
+    "ID3D11DeviceContext1::GSGetConstantBuffers1": {3: "2"},
+    "ID3D11DeviceContext1::HSGetConstantBuffers1": {3: "2"},
+    "ID3D11DeviceContext1::DSGetConstantBuffers1": {3: "2"},
+    "ID3D11DeviceContext1::CSGetConstantBuffers1": {3: "2"},
+    "IDirect3DDevice9Ex::CheckResourceResidency": {1: "2"},
+    "IDirectInputDevice8W::GetDeviceData": {2: "*3"},
+    "IDirectInputDevice8A::GetDeviceData": {2: "*3"},
+    "IDirectInputDevice8W::SendDeviceData": {2: "*3"},
+    "IDirectInputDevice8A::SendDeviceData": {2: "*3"},
+    "IDirectSoundBuffer8::SetFX": {2: "1"},
+    "IDirectSoundNotify::SetNotificationPositions": {2: "1"},
+    "IDispatch::GetIDsOfNames": {2: "3"},
+    "IEnumWbemClassObject::Next": {3: "2"},
+}
+
+# Buffers whose length only their contents tell. Black reads and writes them in
+# the layout of the program, so they pass as they are.
+RAW = {
+    "CertGetEnhancedKeyUsage": {2},
+    "GetKeyboardLayoutList": {1},
+    "GetLogicalProcessorInformation": {0},
+    "GetLogicalProcessorInformationEx": {1},
+    "HttpOpenRequestA": {5},
+    "HttpOpenRequestW": {5},
+    "K32EnumProcessModules": {1},
+    "K32EnumProcessModulesEx": {1},
+    "MapViewOfFile3": {7},
+    "MapViewOfFile3FromApp": {7},
+    "RtlCaptureStackBackTrace": {2},
+    "SetupDiGetDeviceInterfaceDetailA": {2},
+    "SetupDiGetDeviceInterfaceDetailW": {2},
+    "VirtualAlloc2": {5},
+    "VirtualAlloc2FromApp": {5},
+    "__WSAFDIsSet": {1},
+    "ldap_search_s": {4},
+    "ldap_search_sA": {4},
+    "ldap_search_sW": {4},
+    "select": {1, 2, 3},
+}
+
+# Functions of Windows whose headers forget the convention. The import libraries
+# of MinGW say how much these take off the stack.
+STDCALL = set("""
+AddPrinterConnection2A AddPrinterConnection2W CM_Apply_PowerScheme CM_Delete_PowerScheme
+CM_Duplicate_PowerScheme CM_Import_PowerScheme CM_RestoreAll_DefaultPowerSchemes
+CM_Restore_DefaultPowerScheme CM_Set_ActiveScheme CM_Write_UserPowerKey ExtDeviceMode
+GetAppContainerNamedObjectPath GetOwnerModuleFromPidAndInfo I_RpcServerInqAddressChangeFn IsEqualGUID
+NtCurrentTeb ReportJobProcessingProgress RpcServerInqBindingHandle SslCrackCertificate SslEmptyCacheA
+SslEmptyCacheW SslFreeCertificate SslGenerateKeyPair SslGenerateRandomBits TraceMessageVa
+WTSRegisterSessionNotificationEx WindowsDeleteStringBuffer WindowsPreallocateStringBuffer
+WindowsPromoteStringBuffer
+""".split())
+
+# Structures that are only read, which the headers of MinGW do not say. Both of
+# these can be the same one.
+READ = {
+    "VariantChangeType": {1},
+    "VariantChangeTypeEx": {1},
+}
+
+# Parameters that hold the size of a structure.
+SIZES = {
+    "SendInput": {2: "tagINPUT"},
+    "RegisterRawInputDevices": {2: "tagRAWINPUTDEVICE"},
+    "GetRegisteredRawInputDevices": {2: "tagRAWINPUTDEVICE"},
+    "GetRawInputDeviceList": {2: "tagRAWINPUTDEVICELIST"},
+    "VirtualQuery": {2: "_MEMORY_BASIC_INFORMATION"},
+    "VirtualQueryEx": {3: "_MEMORY_BASIC_INFORMATION"},
+    "IDirectInputDevice8W::GetDeviceData": {1: "DIDEVICEOBJECTDATA"},
+    "IDirectInputDevice8A::GetDeviceData": {1: "DIDEVICEOBJECTDATA"},
+    "IDirectInputDevice8W::SendDeviceData": {1: "DIDEVICEOBJECTDATA"},
+    "IDirectInputDevice8A::SendDeviceData": {1: "DIDEVICEOBJECTDATA"},
+    "Shell_NotifyIconGetRect": {},
+}
+# A first member with one of these names holds the size of its structure.
+SIZE_FIELDS = {"cbSize", "dwSize", "cb", "nSize", "nLength", "dwLength", "lStructSize", "cbStruct",
+               "dwStructSize", "SizeOfStruct", "dwStructureSize"}
+# One that comes later.
+LATE_SIZES = {("_TP_CALLBACK_ENVIRON_V3", "Size")}
+# Structures which name their members differently in each header.
+LAYOUTS = {
+    "_MEMORY_BASIC_INFORMATION": "0,0,u 4,8,u 8,16,b4 12,24,u 16,32,b12",
+    # The type in the first word says what these hold: pointers or eight bytes.
+    "tagPROPVARIANT": "0,0,b8 8,8,v",
+    "tagVARIANT": "0,0,b8 8,8,v",
+}
+# Arrays behind a member, and the member that counts them.
+NESTED = {
+    ("_DIDATAFORMAT", "rgodf"): "dwNumObjs",
+    ("tagDISPPARAMS", "rgvarg"): "cArgs",
+    ("XAUDIO2_VOICE_SENDS", "pSends"): "SendCount",
+    ("XAUDIO2_EFFECT_CHAIN", "pEffectDescriptors"): "EffectCount",
+}
+# Functions whose types leave out what they give. The GUID of this one comes
+# after its object, and it only takes the one of this interface.
+RESULTS = {
+    "DirectDrawCreateEx": {1: "PcIDirectDraw7"},
+}
+# Interfaces of older versions, which these headers replace.
+OLDER = """
+#pragma pack(push, 1)
+MIDL_INTERFACE("8bcf1f58-9fe7-4583-8ac6-e2adc465c8bb") IXAudio2_7 : public IUnknown {
+    virtual HRESULT WINAPI GetDeviceCount(UINT32 *count) = 0;
+    virtual HRESULT WINAPI GetDeviceDetails(UINT32 index, void *details) = 0;
+    virtual HRESULT WINAPI Initialize(UINT32 flags, UINT32 processor) = 0;
+    virtual HRESULT WINAPI RegisterForCallbacks(IXAudio2EngineCallback *callback) = 0;
+    virtual void WINAPI UnregisterForCallbacks(IXAudio2EngineCallback *callback) = 0;
+    virtual HRESULT WINAPI CreateSourceVoice(struct IXAudio2SourceVoice_7 **voice, const WAVEFORMATEX *format,
+        UINT32 flags, float ratio, IXAudio2VoiceCallback *callback, const XAUDIO2_VOICE_SENDS *sends,
+        const XAUDIO2_EFFECT_CHAIN *effects) = 0;
+    virtual HRESULT WINAPI CreateSubmixVoice(IXAudio2SubmixVoice **voice, UINT32 channels, UINT32 rate, UINT32 flags,
+        UINT32 stage, const XAUDIO2_VOICE_SENDS *sends, const XAUDIO2_EFFECT_CHAIN *effects) = 0;
+    virtual HRESULT WINAPI CreateMasteringVoice(struct IXAudio2MasteringVoice_7 **voice, UINT32 channels, UINT32 rate,
+        UINT32 flags, UINT32 device, const XAUDIO2_EFFECT_CHAIN *effects) = 0;
+    virtual HRESULT WINAPI StartEngine() = 0;
+    virtual void WINAPI StopEngine() = 0;
+    virtual HRESULT WINAPI CommitChanges(UINT32 set) = 0;
+    virtual void WINAPI GetPerformanceData(XAUDIO2_PERFORMANCE_DATA *data) = 0;
+    virtual void WINAPI SetDebugConfiguration(const void *configuration, void *reserved) = 0;
+};
+struct IXAudio2MasteringVoice_7 : public IXAudio2Voice {};
+struct IXAudio2SourceVoice_7 : public IXAudio2Voice {
+    virtual HRESULT WINAPI Start(UINT32 flags, UINT32 set) = 0;
+    virtual HRESULT WINAPI Stop(UINT32 flags, UINT32 set) = 0;
+    virtual HRESULT WINAPI SubmitSourceBuffer(const XAUDIO2_BUFFER *buffer, const XAUDIO2_BUFFER_WMA *wma) = 0;
+    virtual HRESULT WINAPI FlushSourceBuffers() = 0;
+    virtual HRESULT WINAPI Discontinuity() = 0;
+    virtual HRESULT WINAPI ExitLoop(UINT32 set) = 0;
+    virtual void WINAPI GetState(XAUDIO2_VOICE_STATE *state) = 0;
+    virtual HRESULT WINAPI SetFrequencyRatio(float ratio, UINT32 set) = 0;
+    virtual void WINAPI GetFrequencyRatio(float *ratio) = 0;
+    virtual HRESULT WINAPI SetSourceSampleRate(UINT32 rate) = 0;
+};
+#pragma pack(pop)
+"""
+
+
+def parse(target, include, resource):
+    args = [
+        "-x", "c++", "-std=c++17", "-target", target, "-fms-extensions", "-fms-compatibility",
+        "-nostdinc", "-isystem", resource, "-isystem", include, "-D_WIN32_WINNT=0x0A00",
+        "-DWINVER=0x0A00", "-DNTDDI_VERSION=0x0A00000C", "-DDIRECTINPUT_VERSION=0x0800",
+        "-DCOBJMACROS=0", "-DUNICODE", "-D_UNICODE", "-D__STDC_WANT_SECURE_LIB__=1", "-w",
+        "-DMINGW_HAS_SECURE_API=1", "-DSECURITY_WIN32", "-ferror-limit=0",
+    ]
+    include = "#include <{}>\n".format
+    text = "".join(map(include, HEADERS)) + OLDER + "void later();\n" + "".join(map(include, LATER)) + DECLARED
+    unit = ci.Index.create().parse(
+        "all.cpp", args, [("all.cpp", text)],
+        ci.TranslationUnit.PARSE_SKIP_FUNCTION_BODIES | ci.TranslationUnit.PARSE_INCOMPLETE,
+    )
+    for d in unit.diagnostics:
+        if d.severity >= ci.Diagnostic.Error:
+            print(target, d, file=sys.stderr)
+    return unit
+
+
+class Table:
+    def __init__(self, narrow, wide, uuids):
+        self.uuids = uuids
+        self.wide = {}
+        self.collect(wide.cursor, self.wide)
+        self.narrow = {}
+        self.collect(narrow.cursor, self.narrow)
+        names = list(self.narrow)
+        self.later = set(names[names.index(("f", "later")):])
+        self.structs = {}
+        self.lines = []
+        self.types = {}
+        self.odd = set()
+
+    def collect(self, cursor, out):
+        for c in cursor.get_children():
+            if c.kind in (CursorKind.LINKAGE_SPEC, CursorKind.UNEXPOSED_DECL, CursorKind.NAMESPACE):
+                self.collect(c, out)
+            elif c.kind == CursorKind.FUNCTION_DECL:
+                out.setdefault(("f", c.spelling), c)
+            elif c.kind in (CursorKind.STRUCT_DECL, CursorKind.CLASS_DECL, CursorKind.UNION_DECL):
+                if c.is_definition():
+                    out[("s", c.type.get_canonical().spelling)] = c
+            elif c.kind == CursorKind.TYPEDEF_DECL:
+                out[("t", c.spelling)] = c
+
+    # --- structures -------------------------------------------------------
+    def fields(self, a, b, base32, base64, out):
+        """Join the fields of one structure in both layouts."""
+        fa, fb = list(a.type.get_canonical().get_fields()), list(b.type.get_canonical().get_fields())
+        if a.kind == CursorKind.UNION_DECL:
+            pairs = list(zip(fa, fb))
+            if not pairs:
+                return False
+            pairs.sort(key=lambda p: (-p[0].type.get_size(), -self.pointers(p[0].type)))
+            fa, fb = [pairs[0][0]], [pairs[0][1]]
+        if len(fa) != len(fb):
+            return False
+        for x, y in zip(fa, fb):
+            named = [f.spelling for f in (x, y) if not re.search(r"anonymous|unnamed|^$", f.spelling)]
+            if len(named) == 2 and named[0] != named[1]:
+                return False
+            if x.is_bitfield():
+                # Every bit field shares the storage unit of its declared type.
+                n = x.type.get_size()
+                ox = base32 + x.get_field_offsetof() // 8 // n * n
+                oy = base64 + y.get_field_offsetof() // 8 // n * n
+                if (ox, oy, f"b{n}") not in out:
+                    out.append((ox, oy, f"b{n}"))
+                continue
+            ox, oy = base32 + x.get_field_offsetof() // 8, base64 + y.get_field_offsetof() // 8
+            place = (a.type.get_canonical().spelling, x.spelling)
+            if place in LATE_SIZES or (ox == oy == 0 and x.spelling in SIZE_FIELDS and x.type.get_size() == 4):
+                out.append((ox, oy, "z"))
+                continue
+            nested = NESTED.get(place)
+            if nested:
+                tx, ty = x.type.get_canonical().get_pointee(), y.type.get_canonical().get_pointee()
+                offset = next(f.get_field_offsetof() // 8 for f in fa if f.spelling == nested)
+                out.append((ox, oy, f"N{self.struct(tx, ty)}@{offset}"))
+                continue
+            if not self.field(x.type, y.type, ox, oy, out):
+                return False
+        return True
+
+    def pointers(self, t):
+        t = t.get_canonical()
+        if t.kind == TypeKind.RECORD:
+            return sum(self.pointers(f.type) for f in t.get_fields())
+        return int(t.kind in (TypeKind.POINTER, TypeKind.LVALUEREFERENCE))
+
+    def field(self, x, y, ox, oy, out):
+        cx, cy = x.get_canonical(), y.get_canonical()
+        if cx.kind == TypeKind.CONSTANTARRAY:
+            ex, ey = cx.element_type, cy.element_type
+            if ex.get_size() == ey.get_size() and not self.differs(ex, ey):
+                out.append((ox, oy, f"b{cx.get_size()}"))
+                return True
+            for i in range(cx.element_count):
+                if not self.field(ex, ey, ox + i * ex.get_size(), oy + i * ey.get_size(), out):
+                    return False
+            return True
+        if cx.kind == TypeKind.RECORD:
+            if cx.get_size() == cy.get_size() and not self.differs(cx, cy):
+                out.append((ox, oy, f"b{cx.get_size()}"))
+                return True
+            return self.fields(cx.get_declaration(), cy.get_declaration(), ox, oy, out)
+        if cx.kind == TypeKind.POINTER:
+            fn = self.function(cx, cy)
+            out.append((ox, oy, f"K{fn}" if fn is not None else "u"))
+            return True
+        sx, sy = cx.get_size(), cy.get_size()
+        if sx == sy and sx > 0:
+            out.append((ox, oy, f"b{sx}"))
+            return True
+        if (sx, sy) == (4, 8):
+            out.append((ox, oy, "u"))
+            return True
+        return False
+
+    def differs(self, x, y):
+        x, y = x.get_canonical(), y.get_canonical()
+        if x.kind == TypeKind.CONSTANTARRAY:
+            return self.differs(x.element_type, y.element_type)
+        if x.kind == TypeKind.RECORD:
+            if x.get_size() != y.get_size():
+                return True
+            fx, fy = list(x.get_fields()), list(y.get_fields())
+            if len(fx) != len(fy):
+                return True
+            return any(
+                p.get_field_offsetof() != q.get_field_offsetof() or self.differs(p.type, q.type)
+                for p, q in zip(fx, fy)
+            )
+        if x.kind in (TypeKind.POINTER, TypeKind.LVALUEREFERENCE):
+            return True
+        return x.get_size() != y.get_size()
+
+    def struct(self, x, y):
+        """The number of a structure whose layout differs, or None."""
+        x, y = x.get_canonical(), y.get_canonical()
+        name = re.sub(r"^(const |volatile )+", "", x.spelling)
+        if name in self.structs:
+            return self.structs[name]
+        if x.get_size() <= 0 or y.get_size() <= 0 or not self.differs(x, y):
+            self.structs[name] = None
+            return None
+        number = sum(v is not None for v in self.structs.values())
+        self.structs[name] = number
+        line = len(self.lines)
+        self.lines.append("")
+        out = []
+        ok = self.fields(x.get_declaration(), y.get_declaration(), 0, 0, out)
+        if not ok:
+            self.odd.add(name)
+            out = []
+        merged = []
+        for a, b, kind in out:
+            if kind[0] == "b" and merged and merged[-1][2][0] == "b":
+                pa, pb, pk = merged[-1]
+                n = int(pk[1:])
+                if a >= pa + n and a - pa == b - pb and a - (pa + n) < 8:
+                    merged[-1] = (pa, pb, f"b{a - pa + int(kind[1:])}")
+                    continue
+            merged.append((a, b, kind))
+        text = " ".join(f"{a},{b},{k}" for a, b, k in merged)
+        if name in LAYOUTS:
+            ok, text = True, LAYOUTS[name]
+        label = "odd" if not ok else "ok"
+        self.lines[line] = f"S {name} {x.get_size()} {y.get_size()} {label} {text}".rstrip()
+        return number
+
+    # --- functions --------------------------------------------------------
+    def signature(self, x, y, owner="", this=False):
+        call = ci.conf.lib.clang_getFunctionTypeCallingConv(x.get_canonical())
+        convention = "s" if owner in STDCALL else {2: "s", 3: "x", 4: "t"}.get(call, "c")
+        params = ["u"] if this else []
+        shift = int(this)
+        ax, ay = list(x.argument_types()), list(y.argument_types())
+        for i, (p, q) in enumerate(zip(ax, ay)):
+            token = self.param(p, q)
+            sized = SIZES.get(owner, {}).get(i + shift)
+            if sized:
+                a, b = self.narrow[("s", sized)], self.wide[("s", sized)]
+                token = f"z{self.struct(a.type, b.type)}"
+            token = RESULTS.get(owner, {}).get(i + shift, token)
+            count = COUNTS.get(owner, {}).get(i + shift)
+            # How many of them it may give comes first.
+            if i == 1 and re.fullmatch(r"IEnum\w+::Next", owner) and owner not in COUNTS:
+                count = "1"
+            if count is not None and token[0] in "PQSR":
+                token += "#" + count
+            if i + shift in RAW.get(owner, ()):
+                token = "u"
+            if i in READ.get(owner, ()):
+                token = token.replace("S", "R")
+            params.append(token)
+        if x.is_function_variadic():
+            params.append(".")
+        ret = self.result(x.get_result(), y.get_result())
+        return f"{convention}{ret} {' '.join(params)}".rstrip()
+
+    def function(self, x, y):
+        """The number of the signature behind a pointer to a function, or None."""
+        px, py = x.get_pointee().get_canonical(), y.get_pointee().get_canonical()
+        if px.kind != TypeKind.FUNCTIONPROTO:
+            return None
+        key = px.spelling
+        if key in self.types:
+            return self.types[key]
+        self.types[key] = number = len(self.types)
+        line = len(self.lines)
+        self.lines.append("")
+        self.lines[line] = f"T {number} {self.signature(px, py)}"
+        return number
+
+    def result(self, x, y):
+        token = self.param(x, y)
+        if token[0] in "PQSRKXYZOg":
+            return "u"
+        return token
+
+    def interface(self, t):
+        t = t.get_canonical()
+        name = re.sub(r"^(const |volatile )+", "", t.spelling)
+        d = t.get_declaration()
+        if t.kind == TypeKind.RECORD and re.match(r"^(struct |class )?I[A-Z]", name):
+            d = d.get_definition() or d
+            # Callbacks and voices of XAudio2 are objects without IUnknown.
+            if any(c.kind == CursorKind.CXX_BASE_SPECIFIER
+                   or c.kind == CursorKind.CXX_METHOD and c.is_virtual_method() for c in d.get_children()):
+                return name.split()[-1]
+        return None
+
+    def param(self, x, y):
+        cx, cy = x.get_canonical(), y.get_canonical()
+        kind = cx.kind
+        if kind == TypeKind.VOID:
+            return "v"
+        if kind == TypeKind.FLOAT:
+            return "f"
+        if kind in (TypeKind.DOUBLE, TypeKind.LONGDOUBLE):
+            return "d"
+        if kind in (TypeKind.POINTER, TypeKind.LVALUEREFERENCE, TypeKind.INCOMPLETEARRAY):
+            if re.fullmatch(r"(const )?HKEY", x.spelling):
+                return "r"
+            # Numbers in both modes, some of which look like the address of a function.
+            if x.spelling == "HKL":
+                return "i"
+            if kind == TypeKind.INCOMPLETEARRAY:
+                px, py = cx.element_type, cy.element_type
+            else:
+                px, py = cx.get_pointee(), cy.get_pointee()
+            const = px.is_const_qualified()
+            base = px.get_canonical()
+            name = re.sub(r"^(const |volatile )+", "", base.spelling)
+            if name in ("_GUID", "GUID"):
+                return "g"
+            if name in SHADOWS:
+                return SHADOWS[name]
+            if self.function(cx, cy) is not None:
+                return f"K{self.function(cx, cy)}"
+            iface = self.interface(base)
+            if iface:
+                return f"c{iface}"
+            if base.kind == TypeKind.POINTER:
+                inner = self.interface(base.get_pointee())
+                if self.function(base, py.get_canonical()) is not None:
+                    inner = "u"
+                elif inner:
+                    inner = "c" + inner
+                elif base.get_pointee().get_canonical().kind == TypeKind.VOID:
+                    inner = "v"
+                else:
+                    inner = "u"
+                return ("Q" if const else "P") + inner
+            if base.kind == TypeKind.RECORD:
+                number = self.struct(base, py)
+                if number is not None:
+                    return ("R" if const else "S") + str(number)
+                return "u"
+            if base.get_size() == 4 and py.get_canonical().get_size() == 8:
+                return ("Q" if const else "P") + "u"
+            return "u"
+        if kind == TypeKind.RECORD:
+            n = cx.get_size()
+            if n != cy.get_size() or self.differs(cx, cy):
+                number = self.struct(cx, cy)
+                return f"W{number}"
+            return f"V{n}"
+        sx, sy = cx.get_size(), cy.get_size()
+        if (sx, sy) == (4, 8):
+            return "u"
+        if sx == 8:
+            return "l"
+        return "i"
+
+    # --- output -----------------------------------------------------------
+    def interfaces(self, later, done):
+        for (kind, name), c in sorted(self.narrow.items(), key=lambda v: v[0]):
+            if kind != "s" or c.kind == CursorKind.UNION_DECL or ((kind, name) in self.later) != later:
+                continue
+            if later and name not in LATER_INTERFACES:
+                continue
+            self.emit_interface(name, c, done)
+
+    def emit_interface(self, name, c, done):
+        if name in done:
+            return
+        methods = [m for m in c.get_children() if m.kind == CursorKind.CXX_METHOD and m.is_virtual_method()]
+        base = [b for b in c.get_children() if b.kind == CursorKind.CXX_BASE_SPECIFIER]
+        # A name of its own is enough: IXAudio2SubmixVoice adds no method to its base.
+        if not (methods or base or name in self.uuids) or not re.match(r"^I[A-Z]", name):
+            return
+        done.add(name)
+        parent = "-"
+        if base:
+            parent = base[0].type.get_canonical().spelling
+            if ("s", parent) in self.narrow:
+                self.emit_interface(parent, self.narrow[("s", parent)], done)
+        other = self.wide.get(("s", name))
+        if other is None:
+            return
+        peers = [m for m in other.get_children() if m.kind == CursorKind.CXX_METHOD and m.is_virtual_method()]
+        if len(peers) != len(methods):
+            print("methods differ", name, file=sys.stderr)
+            return
+        text = [
+            f"M {m.spelling} {self.signature(m.type, n.type, f'{name}::{m.spelling}', True)}"
+            for m, n in zip(methods, peers)
+        ]
+        self.lines.append(f"I {name} {self.uuids.get(name, '-')} {parent}")
+        self.lines.extend(text)
+
+    def functions(self, later):
+        for (kind, name), c in sorted(self.narrow.items(), key=lambda v: v[0]):
+            other = self.wide.get((kind, name))
+            if kind != "f" or other is None or ((kind, name) in self.later) != later:
+                continue
+            if name.startswith(("__builtin", "operator", "_mm", "_m_", "_Interlocked", "Interlocked", "VarI", "VarU", "VarR", "VarD", "VarC", "VarB")):
+                continue
+            if c.type.kind != TypeKind.FUNCTIONPROTO:
+                continue
+            self.lines.append(f"F {name} {self.signature(c.type, other.type, name)}")
+
+    def run(self):
+        done = set()
+        self.functions(False)
+        self.interfaces(False, done)
+        # Callers reach these through a void pointer or a message.
+        for name in EXTRA:
+            a, b = self.narrow.get(("s", name)), self.wide.get(("s", name))
+            if a is None or b is None:
+                print("missing structure", name, file=sys.stderr)
+                continue
+            self.struct(a.type, b.type)
+        self.functions(True)
+        self.interfaces(True, done)
+        print("# Generated by tools/wow-signatures. Do not edit.")
+        print("\n".join(self.lines))
+        print("Without a layout:", *sorted(self.odd), file=sys.stderr)
+
+
+EXTRA = """tagCREATESTRUCTW tagWINDOWPOS tagRAWINPUT tagRAWINPUTHEADER tagMDICREATESTRUCTW
+tagSTYLESTRUCT tagNMHDR tagCOPYDATASTRUCT _OVERLAPPED tagHELPINFO
+tagDRAWITEMSTRUCT tagTRACKMOUSEEVENT _MEMORY_BASIC_INFORMATION""".split()
+
+
+def number(text):
+    v = [int(x, 0) for x in re.findall(r"\b(?:0x[0-9a-fA-F]+|\d+)", text)]
+    return len(v) == 11 and f"{v[0]:08x}{v[1]:04x}{v[2]:04x}" + "".join(f"{b:02x}" for b in v[3:])
+
+
+def main():
+    # The library has to match the compiler headers used below.
+    ci.Config.set_library_file("/Library/Developer/CommandLineTools/usr/lib/libclang.dylib")
+    ci.conf.lib.clang_getFunctionTypeCallingConv.argtypes = [ci.Type]
+    root = "/opt/homebrew/opt/mingw-w64/toolchain-"
+    narrow = f"{root}i686/i686-w64-mingw32/include"
+    wide = f"{root}x86_64/x86_64-w64-mingw32/include"
+    for path in glob.glob("/Library/Developer/CommandLineTools/usr/lib/clang/*/include"):
+        resource = path
+    uuids = {}
+    apart = {}
+    for path, text in [(p, open(p, encoding="latin-1").read()) for p in glob.glob(narrow + "/*.h")] + [("", OLDER)]:
+        for m in re.finditer(r'MIDL_INTERFACE\("([0-9a-fA-F-]{36})"\)\s*(\w+)', text):
+            uuids.setdefault(m[2], m[1].replace("-", "").lower())
+        for m in re.finditer(r"__CRT_UUID_DECL\s*\(\s*(\w+)\s*,([^)]*)\)", text):
+            uuids.setdefault(m[1], number(m[2]))
+        # Older headers define them apart, and some of the names are not types.
+        for m in re.finditer(r"DEFINE_GUID\s*\(\s*IID_(\w+)\s*,([^)]*)\)", text):
+            apart.setdefault(m[1], number(m[2]))
+    uuids = {name: value for name, value in (apart | uuids).items() if value}
+    Table(parse("i686-w64-windows-gnu", narrow, resource), parse("x86_64-w64-windows-gnu", wide, resource), uuids).run()
+
+
+main()

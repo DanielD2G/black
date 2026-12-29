@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Check overlapped reads that are still under way while the program does something else.
+
+A lost wake-up only shows now and then, so every case runs many times, several at once.
+"""
+import argparse
+from array import array
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+WORK = ROOT / "target/read-check"
+WORDS = 300000
+LONG = 200 << 20
+# Program, environment and expected end. The name goes to the program as its argument.
+# The narrow ones are the same programs for 32 bits.
+CASES = {
+    "all": ("pending-reads", {}, "returned 0x52454144"),
+    "alone": ("pending-reads", {"BLACK_PARALLEL": "2"}, "returned 0x52454144"),
+    "serial": ("pending-reads", {"BLACK_PARALLEL": "0"}, "returned 0x52454144"),
+    "exit": ("pending-reads", {}, "returned 0x45584954"),
+    "stuck": ("pending-reads", {}, "stopped: no runnable guest thread"),
+    "limit": ("pending-reads", {}, "stopped: guest idle limit"),
+    "storm": ("read-storm", {}, "returned 0x53544f52"),
+    "single": ("read-storm", {"BLACK_READ_THREADS": "1", "BLACK_WORLD_FIFO": "0"}, "returned 0x53544f52"),
+    "narrow-all": ("narrow-pending-reads", {}, "returned 0x52454144"),
+    "narrow-serial": ("narrow-pending-reads", {"BLACK_PARALLEL": "0"}, "returned 0x52454144"),
+    "narrow-storm": ("narrow-read-storm", {}, "returned 0x53544f52"),
+    "long": ("long-read", {}, "returned 0x4c4f4e47"),
+    "narrow-long": ("narrow-long-read", {}, "returned 0x4c4f4e47"),
+}
+# These move gigabytes, so fewer times have to do.
+FEW = {"long": 5, "narrow-long": 5}
+
+
+def run(black, name, program, extra):
+    exe = f"{program}.exe"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+    env.update(BLACK_GAME_ROOT=str(WORK), BLACK_GAME_EXE=exe, BLACK_GAME_ARGS=name.removeprefix("narrow-"), **extra)
+    try:
+        out = subprocess.run([black, WORK / exe], env=env, text=True, errors="replace", timeout=60,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    ends = [line for line in out.splitlines() if line.startswith(("returned ", "stopped: "))]
+    return ends[0] if len(ends) == 1 else out[-500:]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--black", type=Path, help="use this binary instead of building target/mac/release/black")
+    parser.add_argument("--rounds", type=int, default=50)
+    parser.add_argument("--jobs", type=int, default=8)
+    args = parser.parse_args()
+    black = args.black
+    if black is None:
+        subprocess.run([ROOT / "tools/mac-build"], check=True)
+        black = ROOT / "target/mac/release/black"
+    WORK.mkdir(parents=True, exist_ok=True)
+    words = array("I", ((i * 0x9e3779b1) & 0xffffffff for i in range(WORDS)))
+    (WORK / "reads.bin").write_bytes(words.tobytes())
+    # All zeros, which take no room on the disk, but for the last word of every mebibyte.
+    with (WORK / "long.bin").open("wb") as file:
+        for i in range(1, (LONG >> 20) + 1):
+            file.seek((i << 20) - 4)
+            file.write(((i * 0x9e3779b1) & 0xffffffff).to_bytes(4, "little"))
+    for program in {program for program, _, _ in CASES.values()}:
+        source = program.removeprefix("narrow-")
+        kind, start = ("x86_64", "entry") if source == program else ("i686", "_entry")
+        subprocess.run([f"{kind}-w64-mingw32-gcc", "-O2", "-fno-tree-vectorize", "-nostdlib", "-Wall", "-Wextra",
+                        "-Werror", f"-Wl,--entry,{start},--no-insert-timestamp", "-o", WORK / f"{program}.exe",
+                        ROOT / f"probes/{source}.c", "-lmsvcrt", "-luser32", "-lkernel32"], check=True)
+    failed = False
+    for name, (program, extra, want) in CASES.items():
+        rounds = min(args.rounds, FEW.get(name, args.rounds))
+        with ThreadPoolExecutor(args.jobs) as pool:
+            ends = Counter(pool.map(lambda _: run(black.resolve(), name, program, extra), range(rounds)))
+        failed |= set(ends) != {want}
+        print(f"{name}: {'; '.join(f'{n} x {end}' for end, n in ends.items())}", flush=True)
+    sys.exit(failed)
+
+
+if __name__ == "__main__":
+    main()

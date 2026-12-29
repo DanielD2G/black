@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+if [ "$(uname -sm)" != "Darwin arm64" ]; then
+    echo "Apple Silicon required" >&2
+    exit 2
+fi
+sdk=${ANDROID_HOME:-"$HOME/Library/Android/sdk"}
+ndk=${ANDROID_NDK_HOME:-"$sdk/ndk/27.3.13750724"}
+export BLACK_MOLTENVK_DIR=${BLACK_MOLTENVK_DIR:-"$sdk/emulator/lib64/vulkan"}
+export BLACK_VULKAN_HEADERS=${BLACK_VULKAN_HEADERS:-"$ndk/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include"}
+for file in "$BLACK_MOLTENVK_DIR/libMoltenVK.dylib" "$BLACK_VULKAN_HEADERS/vulkan/vulkan.h"; do
+    if [ ! -f "$file" ]; then
+        echo "Missing $file. Check BLACK_MOLTENVK_DIR and BLACK_VULKAN_HEADERS." >&2
+        exit 2
+    fi
+done
+if [ "${1:-}" = --adreno ]; then
+    # Its headers come with those of a whole system, which must not hide the ones of the Mac.
+    exec clang -O1 -Wall -Wextra -Werror -dynamiclib -idirafter "$BLACK_VULKAN_HEADERS" \
+        -L"$BLACK_MOLTENVK_DIR" -lMoltenVK -o target/adreno.dylib tools/vulkan-shim/adreno.c
+fi
+if [ "${1:-}" = --lost ]; then
+    exec clang -O1 -Wall -Wextra -Werror -dynamiclib -idirafter "$BLACK_VULKAN_HEADERS" \
+        -L"$BLACK_MOLTENVK_DIR" -lMoltenVK -o target/lost.dylib tools/vulkan-shim/lost.c
+fi
+export CARGO_TARGET_DIR="$PWD/target/mac"
+tools/build-tessellation mac >&2
+export BLACK_TESS_DIR="$PWD/target/tessellation"
+case "${1:-}" in
+    --inventory)
+        export RUSTFLAGS="${RUSTFLAGS:-} --cfg black_inventory"
+        exec cargo build --target-dir target/inventory-mac --release --locked --bin black ;;
+    --ssbo) exec cargo build --target-dir target/ssbo --release --locked --features ssbo-dxil --bin black ;;
+    --lab-test) exec cargo test --target-dir target/mac-lab --release --locked --features apk,lab --lib ;;
+    --lab-lint) exec cargo clippy --target-dir target/mac-lab --locked --features apk,lab --all-targets -- -D warnings ;;
+    --lab) exec cargo build --target-dir target/mac-lab --release --locked --features apk,lab --bin black ;;
+    --fake-steam)
+        export BLACK_FAKE_STEAM=1
+        exec cargo build --target-dir target/fake-steam --profile iterate --locked --bin black ;;
+    --test) shift; exec cargo test --release --locked "$@" ;;
+    --lint) shift; exec cargo clippy --locked --all-targets "$@" -- -D warnings ;;
+    "") exec cargo build --locked --release --bin black ;;
+    *) echo "usage: tools/mac-build [--test [ARGS]|--lint|--inventory|--ssbo|--lab|--lab-test|--lab-lint|--adreno|--lost|--fake-steam]" >&2; exit 2 ;;
+esac

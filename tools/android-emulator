@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Manage only Black_API_34 on port 5584. Print the serial on success."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+AVD = "Black_API_34"
+PORT = 5584
+SERIAL = f"emulator-{PORT}"
+IMAGE = "system-images;android-34;default;arm64-v8a"
+SDK = Path(os.environ.get("ANDROID_HOME", os.environ.get("ANDROID_SDK_ROOT",
+                                                        Path.home() / "Library/Android/sdk")))
+LOG = Path(__file__).resolve().parents[1] / ".local/cycles/a2-android/avd.log"
+
+
+def tool(path):
+    return shutil.which(Path(path).name) or str(SDK / path)
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True, timeout=15).strip()
+
+
+def adb(*args):
+    return output(tool("platform-tools/adb"), "-s", SERIAL, *args)
+
+
+def device_state():
+    devices = output(tool("platform-tools/adb"), "devices")
+    for line in devices.splitlines():
+        fields = line.split()
+        if fields[:1] == [SERIAL]:
+            return fields[1]
+
+
+def verify_name():
+    if adb("emu", "avd", "name").splitlines() != [AVD, "OK"]:
+        raise RuntimeError(f"{SERIAL} does not identify as {AVD}")
+
+
+def create():
+    if AVD in output(tool("emulator/emulator"), "-list-avds").splitlines():
+        return
+    if not (SDK.joinpath(*IMAGE.split(";")) / "system.img").is_file():
+        subprocess.run([tool("cmdline-tools/latest/bin/sdkmanager"), IMAGE],
+                       stdout=sys.stderr, check=True)
+    subprocess.run([tool("cmdline-tools/latest/bin/avdmanager"), "create", "avd",
+                    "-n", AVD, "-k", IMAGE, "-d", "pixel_6"],
+                   input="no\n", text=True, stdout=sys.stderr, check=True)
+
+
+def ready(*, root=False):
+    state = device_state()
+    if not state or state == "offline":
+        return False
+    verify_name()
+    if state != "device":
+        raise RuntimeError(f"unexpected adb state: {state}")
+    props = adb("shell", "getprop sys.boot_completed; getprop ro.product.cpu.abi; "
+                "getprop ro.build.version.sdk; id -u").splitlines()
+    if len(props) != 4 or props[0] != "1":
+        return False
+    if props[1:3] != ["arm64-v8a", "34"]:
+        raise RuntimeError(f"unexpected ABI/API: {props[1:3]}")
+    if props[3] != "0":
+        if not root:
+            return False
+        reply = adb("root")
+        if "cannot" in reply:
+            raise RuntimeError(reply)
+        return False
+    return True
+
+
+def manage(action):
+    if action == "create":
+        create()
+        return
+    process = None
+    if action == "stop":
+        if not device_state():
+            return
+        verify_name()
+        adb("emu", "kill")
+    elif not device_state():
+        create()
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("ab") as log:
+            process = subprocess.Popen([
+                tool("emulator/emulator"), "-avd", AVD, "-no-window", "-no-audio",
+                "-no-snapshot", "-no-boot-anim", "-gpu", "swiftshader_indirect",
+                "-memory", "4096", "-cores", "4", "-port", str(PORT)],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=True)
+    deadline = time.monotonic() + (30 if action == "stop" else 300)
+    while time.monotonic() < deadline:
+        if process and process.poll() is not None:
+            raise RuntimeError(f"emulator exited, see {LOG}")
+        if action == "stop":
+            if not device_state():
+                return
+        elif ready(root=True):
+            return
+        time.sleep(1)
+    raise RuntimeError(f"timed out waiting for {AVD} to {action}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("create", "start", "stop"), nargs="?", default="start")
+    try:
+        manage(parser.parse_args().action)
+        print(SERIAL)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        sys.exit(f"android-emulator: {error}")

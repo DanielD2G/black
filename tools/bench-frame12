@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""What the thread that records spends on a frame of a real game (docs/frame12.md).
+
+    tools/bench-frame12 FOLDER VARIANT [VARIANT ...]
+
+FOLDER is a recording. A variant is NAME[=BINARY][,VARIABLE=VALUE ...], as in
+tools/bench-replay12, and variants run in turns. Pipelines and draws reach no
+driver, so a frame of the tablet runs on the Mac although Metal cannot compile
+its shaders. There is no picture to compare: this is only about time and calls.
+
+    tools/bench-frame12 .local/frame12/NAME old=target/bins/base new new,BLACK_COMMAND_POOL=gather
+"""
+import argparse
+import os
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
+frame12 = SourceFileLoader("frame12", str(ROOT / "tools/frame12")).load_module()
+variant = SourceFileLoader("bench", str(ROOT / "tools/bench-replay12")).load_module().variant
+SHIM = ROOT / "target/nodraw.dylib"
+
+
+def build():
+    sdk = Path(os.environ.get("ANDROID_HOME", Path.home() / "Library/Android/sdk"))
+    ndk = Path(os.environ.get("ANDROID_NDK_HOME", sdk / "ndk/27.3.13750724"))
+    vulkan = os.environ.get("BLACK_MOLTENVK_DIR", sdk / "emulator/lib64/vulkan")
+    subprocess.run(["clang", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror", "-dynamiclib", "-idirafter",
+                    ndk / "toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include", f"-L{vulkan}", "-lMoltenVK",
+                    "-o", SHIM, ROOT / "tools/vulkan-shim/nodraw.c"], check=True)
+    if not (frame12.BUILT / "repeat.exe").exists():
+        subprocess.run([ROOT / "tools/frame12", "build"], check=True)
+
+
+def samples(log):
+    for line in log.splitlines():
+        if line.startswith("nodraw "):
+            yield {k: v if k == "thread" else float(v) for k, v in re.findall(r"(\w+)=(\S+)", line)}
+
+
+def run(folder, binary, extra, loops, serial):
+    os.environ["BLACK"] = str(ROOT / binary)
+    keep = dict(os.environ)
+    os.environ.update({"BLACK_NET": "0", "DYLD_INSERT_LIBRARIES": str(SHIM), **extra})
+    try:
+        log = frame12.repeat(folder, ["exact=0", f"loops={loops}", f"serial={int(serial)}", "flights=1"])
+    finally:
+        os.environ.clear()
+        os.environ.update(keep)
+    found = list(samples(log))
+    total = [s for s in found if "thread" not in s]
+    if not total or "repeat: median_ms" not in log:
+        sys.exit(f"{binary} failed:\n{log[-2000:]}")
+    total, frame = total[0], total[0]["draws"] / loops
+    threads = {}
+    for s in found:
+        # The first quarter fills caches.
+        if "thread" in s and s["draws"] > total["draws"] / 4:
+            threads.setdefault(s["thread"], []).append(s)
+    spent = [[(t[-1][k] - t[0][k]) * unit / ((t[-1]["draws"] - t[0]["draws"]) / frame)
+              for k, unit in (("cycles", 1e-6), ("instructions", 1e-6), ("cpu", 1e3))]
+             for t in threads.values() if len(t) > 3]
+    return *max(spent), {k: v / loops for k, v in total.items()}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("variants", nargs="+", type=variant)
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--loops", type=int, default=150)
+    parser.add_argument("--serial", action="store_true", help="one thread calls in the recorded order: steadier counts")
+    args = parser.parse_args()
+    build()
+    results = {name: [] for name, *_ in args.variants}
+    # Stand-in pipelines must not warm or replace a game's driver cache.
+    # Some drivers eagerly compile every shader in it even at shutdown.
+    with tempfile.TemporaryDirectory(prefix="black-frame12-") as scratch:
+        for i, (_, _, extra) in enumerate(args.variants):
+            cache = os.environ.get("BLACK_SHADER_CACHE", os.path.join(scratch, str(i)))
+            extra.setdefault("BLACK_SHADER_CACHE", cache)
+        for turn in range(args.rounds):
+            for name, binary, extra in args.variants[::-1 if turn % 2 else 1]:
+                results[name].append(run(args.folder.resolve(), binary, extra, args.loops, args.serial))
+    base = None
+    print("busiest thread that submits, per frame: millions of cycles and instructions, CPU ms")
+    for name, found in results.items():
+        middle = [statistics.median(r[i] for r in found) for i in range(3)]
+        base = base or middle
+        print(f"{name:12} " + "  ".join(f"{m:7.2f} {100 * (m / b - 1):+6.1f}%" for m, b in zip(middle, base))
+              + "  cycles of each round " + " ".join(f"{r[0]:.1f}" for r in found))
+    print("calls per frame, with those of loading")
+    for name, found in results.items():
+        print(f"{name:12} " + " ".join(f"{k}={v:.1f}" for k, v in found[-1][3].items()))
+
+
+if __name__ == "__main__":
+    main()

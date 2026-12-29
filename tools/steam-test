@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""Runs one installed game with this checkout of Black through Steamroid and brings back what Black writes.
+
+  tools/steam-test SERIAL GAME [--seconds N] [--strict] [--fast]
+  tools/steam-test SERIAL hades --bench [--recording FILE]
+
+GAME is a name play.sh knows, a Steam app id or part of an installed name. Reserve the device with tools/droiddeckctl in Steamroid first.
+tools/black-switches.txt lists known BLACK_* variables. BLACK_GAME_ARGS adds arguments.
+The game reads a copy of its saves and leaves the real ones alone, unless BLACK_TEST_SAVES=shared.
+Exit codes: 0 the game was still running at the end or returned 0, 1 it stopped by itself, 2 the test failed.
+"""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+
+import black_bench as bench
+import steamroid
+
+ROOT = Path(__file__).resolve().parents[1]
+# Steamroid decides these. It refuses or replaces them.
+OWNED = {"BLACK_GAME_ROOT", "BLACK_GAME_EXE", "BLACK_GAME_ARGS", "BLACK_STEAM_ROOT", "BLACK_STEAM_PID",
+         "BLACK_PRESENT_FD", "BLACK_PRESENT_UID", "BLACK_OFFSCREEN", "BLACK_LAB_DIR"}
+# Folders of the device, so a path of this computer cannot reach the game.
+FOLDERS = {"BLACK_PERF_DIR", "BLACK_SHADER_FAILURE_DIR", "BLACK_SHADER_DUMP_DIR", "BLACK_IMAGE_DUMP_DIR", "BLACK_DUMP11",
+           "BLACK_PROGRAM_DATA", "BLACK_SAVE_DIR", "BLACK_USER_FILES", "BLACK_SHADER_CACHE", "BLACK_AOT_DIR",
+           "BLACK_CRT_DIR", "BLACK_FRAME12", "BLACK_FRAME12_OUT", "BLACK_FRAME_DIR", "BLACK_BENCH_FILE", "BLACK_JIT_MAP",
+           "BLACK_SCREENSHOT_DIR"}
+# Read by the build and the tools of this repository or of Steamroid, never by the game.
+TOOLS = {"BLACK_CACHE_DIR", "BLACK_BUILD_SEED", "BLACK_TESS_DIR", "BLACK_TESS_TESTS", "BLACK_NDK_HOME", "BLACK_FAST",
+         "BLACK_SOURCE", "BLACK_SHADER_DUMP12", "BLACK_IMAGE_DUMP12"}
+
+
+def documented():
+    return set((ROOT / "tools/black-switches.txt").read_text().splitlines())
+
+
+def switches(env):
+    """What the game receives, and the names that would be lost without a word."""
+    known = documented()
+    sent, lost = {}, []
+    for name, value in sorted(env.items()):
+        if not name.startswith("BLACK_") or name.startswith("BLACK_TEST_") or name in TOOLS or name == "BLACK_GAME_ARGS":
+            continue
+        if name in known and name not in OWNED and name not in FOLDERS:
+            sent[name] = value
+        elif not (name == "BLACK_DUMP11" and value == "1"):
+            lost.append(name)
+    return sent, lost
+
+
+def program_libraries(root):
+    root = Path(root)
+    if not root.is_absolute() or root.is_symlink() or not root.is_dir():
+        raise ValueError("expected absolute private ProgramData directory")
+    seen = set()
+    total = 0
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError("unexpected ProgramData link")
+        if path.is_dir() or path.suffix.lower() != ".dll":
+            continue
+        relative = path.relative_to(root)
+        name = relative.as_posix()
+        if (not path.is_file() or path.stat().st_nlink != 1 or len(name) > 240 or
+                any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.() -]*", part)
+                    or part.endswith((" ", ".")) for part in relative.parts) or
+                name.lower() in seen):
+            raise ValueError("invalid or ambiguous ProgramData library")
+        size = path.stat().st_size
+        total += size
+        if not size or total > 128 << 20 or len(seen) >= 256:
+            raise ValueError("ProgramData library limit")
+        seen.add(name.lower())
+        yield "ProgramData/" + name, path.read_bytes()
+    if not seen:
+        raise ValueError("no DLLs in BLACK_TEST_PROGRAM_DATA")
+
+
+def lab_file(folder, name, limit, minimum=64):
+    """A file Black wrote, brought to a folder of this computer."""
+    path = folder / name
+    if path.is_symlink():
+        raise ValueError("invalid file")
+    if not path.exists():
+        return None
+    if not path.is_file() or not minimum <= path.stat().st_size <= limit:
+        raise ValueError("invalid file")
+    data = path.read_bytes()
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def fetch_shaders(work, *, single=False):
+    suffix = "dxbc" if single else "pair"
+    result = lab_file(work, f"rejected.{suffix}", (1 if single else 2) << 20)
+    if not result:
+        return None
+    data, digest = result
+    expected = 1 if single else 2
+    if len(shader_blocks(data, expected)) != expected:
+        raise ValueError("unexpected shader data")
+    return save_shader(data, digest, suffix)
+
+
+def shader_blocks(data, limit):
+    blocks = []
+    start = 0
+    while start < len(data):
+        length = int.from_bytes(data[start + 24:start + 28], "little")
+        if (len(blocks) >= limit or data[start:start + 4] != b"DXBC"
+                or not 32 <= length <= min(1 << 20, len(data) - start)):
+            raise ValueError("invalid shader container")
+        blocks.append(memoryview(data)[start:start + length])
+        start += length
+    return blocks
+
+
+def fetch_shader_batch(work):
+    result = lab_file(work, "rejected.batch", 128 << 10)
+    if not result:
+        return []
+    blocks = shader_blocks(result[0], 16)
+    unique = {hashlib.sha256(blob).hexdigest(): blob for blob in blocks}
+    return [save_shader(blob, digest, "dxbc") for digest, blob in unique.items()]
+
+
+def diagnostic_key12(blob):
+    def word(offset):
+        if offset + 4 > len(blob):
+            raise ValueError("truncated DXIL metadata")
+        return int.from_bytes(blob[offset:offset + 4], "little")
+
+    count = word(28)
+    if (blob[:4] != b"DXBC" or word(20) != 1 or word(24) != len(blob)
+            or count > 64 or 32 + 4 * count > len(blob)):
+        raise ValueError("invalid DXIL header")
+    chunks, ranges = {}, []
+    for i in range(count):
+        start = word(32 + 4 * i)
+        end = start + 8 + word(start + 4)
+        if (start < 32 + count * 4 or start % 4 or end > len(blob)
+                or any(start < b and a < end for a, b in ranges)):
+            raise ValueError("invalid DXIL chunk bounds")
+        ranges.append((start, end))
+        tag = bytes(blob[start:start + 4])
+        if tag in (b"ISGN", b"OSGN", b"SHDR", b"SHEX"):
+            raise ValueError("mixed DXBC/DXIL chunks")
+        if tag in (b"SFI0", b"DXIL", b"ISG1", b"OSG1"):
+            if tag in chunks:
+                raise ValueError("duplicate DXIL chunk")
+            chunks[tag] = blob[start + 8:end]
+    flags, code = chunks.get(b"SFI0", bytes(8)), chunks.get(b"DXIL", b"")
+    if len(flags) != 8 or len(code) < 24:
+        raise ValueError("missing DXIL diagnostic metadata")
+    import struct
+    version, words, magic, model, offset, size = struct.unpack_from("<II4sIII", code)
+    stage = {0: "ps", 1: "vs", 3: "hs", 4: "ds", 5: "cs"}.get(version >> 16)
+    if (not stage or (stage in ("vs", "ps") and not any(flags)) or version & 0xfff0 != 0x60 or words * 4 != len(code)
+            or magic != b"DXIL" or model != 0x100 + (version & 15)
+            or offset < 16 or offset % 4 or size < 4 or 8 + offset + size != len(code)
+            or code[8 + offset:12 + offset] != b"BC\xc0\xde"):
+        raise ValueError("invalid DXIL program header")
+    return stage, int.from_bytes(flags, "little")
+
+
+class Diagnostic12Error(ValueError):
+    """Only local reason codes and numeric sample indices, never external error text."""
+
+
+def diagnostic_folder12():
+    local = ROOT / ".local"
+    if local.is_symlink():
+        # check-staged --keep links the verified snapshot to the repository's shared .local.
+        shared = ROOT.parent.parent / ".local"
+        marker = ROOT / ".verified-tree"
+        if (ROOT.parent.name != "target" or not re.fullmatch(r"verify-[a-z0-9_]{8}", ROOT.name)
+                or marker.is_symlink() or not marker.is_file()
+                or local.readlink() != shared or shared.is_symlink() or not shared.is_dir()
+                or shared.stat().st_mode & 0o077):
+            raise Diagnostic12Error("untrusted-root")
+        local = shared
+    folder = local / "diagnostics12"
+    if folder.is_symlink():
+        raise Diagnostic12Error("linked-directory")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if folder.stat().st_mode & 0o077:
+        raise Diagnostic12Error("directory-permissions")
+    return folder
+
+
+def compute_mask12():
+    value = os.environ.get("BLACK_TEST_CS_MASK12")
+    if value is None:
+        return None
+    if not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]{1,16}", value):
+        raise ValueError("BLACK_TEST_CS_MASK12 requires one hexadecimal mask")
+    return int(value, 16)
+
+
+def fetch_diagnostics12(work, compute_mask=None):
+    result = lab_file(work, "diagnostics12.batch", 256 << 10)
+    if not result:
+        return []
+    data, samples = memoryview(result[0]), {}
+    while data:
+        digest = bytes(data[:32])
+        size = int.from_bytes(data[56:60], "little")
+        blob = data[32:32 + size]
+        index = len(samples) + 1
+        if index > 16 or size < 32 or size != len(blob):
+            raise Diagnostic12Error(f"size sample={index}")
+        if hashlib.sha256(blob).digest() != digest:
+            raise Diagnostic12Error(f"digest sample={index}")
+        try:
+            key = diagnostic_key12(blob)
+        except ValueError:
+            raise Diagnostic12Error(f"metadata sample={index}") from None
+        if compute_mask is not None:
+            if key != ("cs", compute_mask):
+                raise Diagnostic12Error(f"unexpected compute mask sample={index}")
+            capacity = 16
+        else:
+            capacity = 4 if key in (("cs", 0), ("cs", 0x06000000)) else 1
+        if digest in samples or sum(sample[0] == key for sample in samples.values()) >= capacity:
+            raise Diagnostic12Error(f"duplicate sample={index}")
+        samples[digest] = (key, blob)
+        data = data[32 + size:]
+    try:
+        folder = diagnostic_folder12()
+        return [(stage, mask, save_blob(folder, blob, digest.hex(), "dxil").relative_to(folder.parent.parent))
+                for digest, ((stage, mask), blob) in samples.items()]
+    except OSError:
+        raise Diagnostic12Error("local-write") from None
+
+
+def report_diagnostics12(work, compute_mask=None):
+    try:
+        saved = fetch_diagnostics12(work, compute_mask)
+        if not saved:
+            raise Diagnostic12Error("missing-batch")
+        for stage, mask, path in saved:
+            print(f"diagnostic shader12 stage={stage} mask={mask:#018x} {path}")
+    except Diagnostic12Error as exc:
+        print(f"DXIL diagnostics unavailable ({exc})", file=sys.stderr)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        print("DXIL diagnostics unavailable (read)", file=sys.stderr)
+
+
+def fetch_trace(work):
+    # lab.pull already transferred this to a private directory. Move it on
+    # disk, without reading an entire multi-minute trace into Python memory.
+    path = work / "black.trace"
+    if path.is_symlink() or not path.is_file():
+        return None
+    with path.open("rb") as stream:
+        if stream.read(8) != b"BLKTRC2\0":
+            raise ValueError("unexpected trace data")
+        digest = hashlib.sha256()
+        stream.seek(0)
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    folder = ROOT / ".local" / "perf"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = folder / (digest.hexdigest()[:16] + ".trace")
+    import shutil
+    shutil.move(path, target)
+    return target.relative_to(ROOT)
+
+
+def fetch_perf(work):
+    result = lab_file(work, "black.perf", 256 << 20, minimum=11)
+    if not result:
+        return None
+    data, digest = result
+    if not data.startswith(b"black-perf "):
+        raise ValueError("unexpected perf data")
+    folder = ROOT / ".local" / "perf"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return save_blob(folder, data, digest[:16], "perf").relative_to(ROOT)
+
+
+def save_shader(data, digest, suffix):
+    folder = ROOT / ".local" / ("shaders11" if suffix == "dxbc" else "shader-pairs")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return save_blob(folder, data, digest, suffix).relative_to(ROOT)
+
+
+def save_blob(folder, data, digest, suffix):
+    path = folder / f"{digest}.{suffix}"
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
+        tmp.write(data)
+    os.replace(tmp.name, path)
+    return path
+
+
+def prepare(lab, env, recording=None):
+    """Fills the folder of the run and returns the variables that point to it."""
+    flag = lambda name: env.get(name) == "1"
+    # `out` comes back. What the game is given stays out of it.
+    folders, given = {"out", "in"}, {}
+    out = lab.path + "/out"
+    if flag("BLACK_PERF") or env.get("BLACK_PROFILER") in ("1", "flight"):
+        given["BLACK_PERF_DIR"] = out
+    if flag("BLACK_DUMP11"):
+        # One D3D11 frame for each file called `go` that appears there.
+        given["BLACK_DUMP11"] = out
+        print(f"each frame is asked for with: droiddeckctl adb shell touch {out}/go", flush=True)
+    if flag("BLACK_TEST_SHADER_PAIR") or flag("BLACK_TEST_SHADER_BATCH"):
+        given["BLACK_SHADER_FAILURE_DIR"] = out
+    if flag("BLACK_TEST_SHADER_BATCH"):
+        given["BLACK_SHADER_BATCH"] = "1"
+        if flag("BLACK_TEST_CS_ONLY"):
+            given["BLACK_CS_ONLY"] = "1"
+        if (mask := compute_mask12()) is not None:
+            given["BLACK_CS_MASK12"] = f"{mask:x}"
+    for name, target, folder in (("BLACK_SHADER_DUMP12", "BLACK_SHADER_DUMP_DIR", "out/shaders"),
+                                 ("BLACK_IMAGE_DUMP12", "BLACK_IMAGE_DUMP_DIR", "out/images")):
+        if flag(name):
+            folders.add(folder)
+            given[target] = f"{lab.path}/{folder}"
+    if flag("BLACK_TEST_TRACE"):
+        given.setdefault("BLACK_LOG", "recent")
+    saves = env.get("BLACK_TEST_SAVES")
+    if saves not in (None, "shared"):
+        raise ValueError("BLACK_TEST_SAVES only takes shared")
+    if recording is not None or saves is None:
+        folders.add("saves")
+        given.update(BLACK_SAVE_SHARED="0", BLACK_SAVE_DIR=lab.path + "/saves")
+    if recording is not None:
+        # An empty profile: the replay starts at the menu of a new game.
+        folders.add("in/user")
+        given.update(BLACK_USER_FILES=lab.path + "/in/user", BLACK_BENCH_FILE=lab.path + "/in/input.pad")
+    libraries = list(program_libraries(env["BLACK_TEST_PROGRAM_DATA"])) if env.get("BLACK_TEST_PROGRAM_DATA") else []
+    if libraries:
+        given["BLACK_PROGRAM_DATA"] = lab.path + "/in/ProgramData"
+    lab.create(*sorted(folders))
+    with tempfile.TemporaryDirectory() as tmp:
+        if recording is not None:
+            (Path(tmp) / "input.pad").write_bytes(bench.encode(recording))
+            lab.push(Path(tmp) / "input.pad", "in/input.pad")
+        for name, data in libraries:
+            path = Path(tmp) / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        if libraries:
+            lab.push(Path(tmp) / "ProgramData", "in/")
+    return given
+
+
+def prepare_frame12(serial, name):
+    """The recording outlives the folder of the run: tools/frame12 pull and drop take it from there."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", name):
+        raise ValueError("invalid BLACK_TEST_FRAME12")
+    lab = steamroid.Lab(serial, "frame12/" + name)
+    lab.remove()
+    lab.create()
+    lab.push(ROOT / "target/frame12/frame12.dll", "frame12.dll")
+    return {"BLACK_FRAME12": lab.path}
+
+
+def collect(work, output, env):
+    """Files what Black left in the folder of the run and names it."""
+    lines = output.splitlines()
+    trace = env.get("BLACK_PROFILER") in ("1", "flight")
+    if trace:
+        try:
+            path = fetch_trace(work)
+            print(f"trace saved {path}" if path else "trace unavailable (no black.trace)", flush=True)
+        except (OSError, ValueError) as exc:
+            print(f"trace unavailable ({exc})", file=sys.stderr)
+    if trace or env.get("BLACK_PERF") == "1":
+        try:
+            path = fetch_perf(work)
+            print(f"perf saved {path}" if path else "perf unavailable (no black.perf)", flush=True)
+        except (OSError, ValueError) as exc:
+            print(f"perf unavailable ({type(exc).__name__})", file=sys.stderr)
+    batch = env.get("BLACK_TEST_SHADER_BATCH") == "1"
+    if batch and any(line.startswith("compat shader11 batch rejected ") for line in lines):
+        try:
+            for path in fetch_shader_batch(work):
+                print(f"tools/check-embedded-shaders --shader11 {path}")
+        except (OSError, ValueError) as exc:
+            print(f"shader batch unavailable ({type(exc).__name__})", file=sys.stderr)
+    if batch and any(line.startswith("compat shader12 diagnostic ") for line in lines):
+        report_diagnostics12(work, compute_mask12())
+    single = "compat shader11 saved" in lines
+    if env.get("BLACK_TEST_SHADER_PAIR") == "1" and (single or "CreateGraphicsPipelineState rejected" in output):
+        try:
+            if path := fetch_shaders(work, single=single):
+                print(f"tools/check-embedded-shaders --{'shader11' if single else 'pair12'} {path}")
+        except (OSError, ValueError) as exc:
+            print(f"shader replay unavailable ({type(exc).__name__})", file=sys.stderr)
+
+
+def keep_dumps(work, env):
+    if not any(env.get(name) == "1" for name in ("BLACK_DUMP11", "BLACK_SHADER_DUMP12", "BLACK_IMAGE_DUMP12")):
+        return
+    root = ROOT / ".local/dumps"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = root / work.parent.name
+    work.rename(target)
+    print(f"dumps saved {target.relative_to(ROOT)}", flush=True)
+
+
+def outcome(answer):
+    """The exit code of this tool for an answer of play.sh."""
+    ended = answer.get("exit")
+    if answer.get("frame_ms") is None and not ended:
+        return 2
+    if ended and not ended.get("requested"):
+        return 0 if ended.get("code") == 0 else 1
+    return 0 if answer.get("ok") else 1
+
+
+def run(serial, game, seconds, *, strict=False, fast=False, recording=None, env=os.environ):
+    sent, lost = switches(env)
+    for name in lost:
+        print(f"warning: {name} does not reach the game, see tools/black-switches.txt", file=sys.stderr, flush=True)
+    if recording is not None:
+        sent.update(bench.FLAGS)
+    # A test never changes the achievements or statistics of the player, not even on their saves.
+    sent["BLACK_STEAM_ACHIEVEMENTS"] = "0"
+    lab = steamroid.Lab(serial, "run-" + secrets.token_hex(6))
+    playing = False
+    # Beside the final folders, so that a dump is moved and not copied.
+    local = ROOT / ".local"
+    local.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=local, prefix="run-") as tmp:
+        try:
+            sent.update(prepare(lab, env, recording))
+            if name := env.get("BLACK_TEST_FRAME12"):
+                sent.update(prepare_frame12(serial, name))
+            command = [game, "--black", ROOT, "--seconds", seconds]
+            if not fast:
+                command.append("--release")
+            if strict:
+                command.append("--strict")
+            for name, value in sent.items():
+                command += ["--env", f"{name}={value}"]
+            if env.get("BLACK_GAME_ARGS"):
+                command += ["--args", env["BLACK_GAME_ARGS"]]
+            playing = True
+            status, answer = steamroid.play(serial, *command)
+            if "log" not in answer:
+                raise RuntimeError(answer.get("error") or f"play.sh ended with {status}")
+            if answer.get("exit"):
+                playing = False
+            else:
+                steamroid.play(serial, "--stop")
+                playing = False
+            if answer.get("patches"):
+                raise RuntimeError("Steamroid applied patches: " + ", ".join(answer["patches"]))
+            output = steamroid.game_log(serial)
+            print(output.rstrip(), flush=True)
+            out = Path(tmp) / "out"
+            lab.pull("out", out)
+            collect(out, output, env)
+            keep_dumps(out, env)
+        finally:
+            try:
+                if playing:
+                    steamroid.play(serial, "--stop")
+            finally:
+                lab.remove()
+    result = outcome(answer)
+    ended = answer.get("exit") or {}
+    if recording is not None and result == 0:
+        if ended.get("requested"):
+            raise RuntimeError("the replay did not finish in time")
+        print(bench.summary(output, recording))
+    print(f"steamroid black={answer.get('black')} fps={answer.get('fps', 0):.3f} frames={answer.get('frames', 0)} "
+          f"first_frame_ms={answer.get('frame_ms')} closed={int(bool(ended.get('requested')))} code={ended.get('code')}")
+    if answer.get("error"):
+        print("error: " + answer["error"])
+    print(f"exit={result}", flush=True)
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("serial")
+    parser.add_argument("game")
+    parser.add_argument("--seconds", type=int, help="play time after the first frame (1-1800, default 40, or 600 with --bench)")
+    parser.add_argument("--strict", action="store_true", help="stop at the first thing Black does not support")
+    parser.add_argument("--fast", action="store_true", help="the quick build of tools/android-fast, not for measurements")
+    parser.add_argument("--bench", action="store_true", help="play the proposed Hades II inputs on an empty profile")
+    parser.add_argument("--recording", type=Path, help="private replay replacing the proposal")
+    parser.add_argument("--locked", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    if not re.fullmatch(r"[-a-zA-Z0-9_.:\[\]%]+", args.serial):
+        parser.error("SERIAL must identify a device")
+    if args.recording and not args.bench:
+        parser.error("--recording requires --bench")
+    if args.bench and args.game not in ("hades", "1145350"):
+        parser.error("the proposed replay requires Hades II")
+    recording = bench.read(args.recording or bench.PROPOSAL) if args.bench else None
+    seconds = args.seconds or (600 if args.bench else 40)
+    if not 1 <= seconds <= 1800:
+        parser.error("seconds must be between 1 and 1800")
+    if recording is not None:
+        if seconds * 1000 <= recording[-1].ms:
+            parser.error("timeout must exceed the replay duration")
+        origin = "local" if args.recording else "proposed"
+        print(f"bench_source={origin} sha256={bench.digest(recording)} scene_unverified=1", flush=True)
+    options = dict(strict=args.strict, fast=args.fast, recording=recording)
+    try:
+        if os.environ.get("BLACK_TEST_FRAME12"):
+            subprocess.run([ROOT / "frame12/build"], check=True)
+        if args.locked:
+            return run(args.serial, args.game, seconds, **options)
+        with steamroid.tablet_lock(args.serial):
+            return run(args.serial, args.game, seconds, **options)
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"Test failed. {exc}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,3 @@
+LIBRARY frame12.dll
+EXPORTS
+    D3D12CreateDevice = wrapped_create

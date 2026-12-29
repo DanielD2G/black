@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Kill a game that keeps saving and check that its saves survive.
+
+Every run is a process of its own over the same folder. Nothing outside
+target/save-check is read or written.
+"""
+import argparse
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+WORK = ROOT / "target/save-check"
+SLOT = "Saved Games/Check/Slot One.SAV"
+
+
+class Case:
+    def __init__(self, black, name, shared):
+        self.black, self.dir, self.shared = black, WORK / name, shared
+        shutil.rmtree(self.dir, ignore_errors=True)
+        self.game = self.dir / "Game"
+        self.prefix = self.dir / "drive_c/users/steamuser"
+        self.game.mkdir(parents=True)
+        if not shared:
+            # The shared one starts before Proton ever made its prefix.
+            (self.prefix / "Saved Games").mkdir(parents=True)
+        shutil.copy(WORK / "saves.exe", self.game / "Saves.exe")
+        self.home = self.prefix if shared else self.dir / "black/files/users/steamuser"
+
+    def start(self, mode):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+        env.update(BLACK_GAME_ROOT=str(self.game), BLACK_GAME_EXE="Saves.exe", BLACK_GAME_ARGS=mode,
+                   BLACK_USER_FILES=str(self.prefix), BLACK_SAVE_DIR=str(self.dir / "black"),
+                   BLACK_MAX_BLOCKS=str(2 ** 64 - 1), BLACK_OFFSCREEN="1")
+        if not self.shared:
+            env["BLACK_SAVE_SHARED"] = "0"
+        return subprocess.Popen([self.black, self.game / "Saves.exe"], env=env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def turn(self, mode="r"):
+        out = self.start(mode).communicate(timeout=60)[0]
+        value = re.search(r"returned 0x5a([0-9a-f]{6})$", out, re.M)
+        if not value:
+            sys.exit(f"{self.dir.name}: the saves are damaged\n{out}")
+        return int(value[1], 16)
+
+    def kill(self, mode, seconds, sig=signal.SIGKILL):
+        run = self.start(mode)
+        time.sleep(seconds)
+        if run.poll() is not None:
+            sys.exit(f"{self.dir.name}: the game stopped by itself\n{run.communicate()[0]}")
+        run.send_signal(sig)
+        run.communicate()
+
+
+def check(black, name, shared, rounds, seed):
+    case, dice = Case(black, name, shared), random.Random(seed)
+    # A program that ends takes nothing with it.
+    for turn in range(1, 6):
+        assert case.turn("o") == turn and case.turn() == turn
+    spelled = sorted(p.name for p in (case.home / SLOT).parent.iterdir())
+    assert spelled == ["Index.dat", "Slot One.SAV", "Slot One.bak"], spelled
+    # Dying with half a save open keeps the last whole one.
+    case.kill("h", 1)
+    assert case.turn() == 5
+    turn, groups = 5, 0
+    for number in range(rounds):
+        sig = signal.SIGTERM if number % 4 == 3 else signal.SIGKILL
+        case.kill("w", dice.uniform(0.15, 1.2), sig)
+        groups += (case.dir / "black/journal").exists()
+        now = case.turn()
+        assert now >= turn, f"{name}: went back from {turn} to {now}"
+        turn = now
+    assert turn > 5 + rounds, f"{name}: only {turn} turns"
+    installed = (case.game / "Beside.cfg").exists()
+    assert installed == shared
+    first = [p for p in (case.dir / "black/backups/home" / SLOT).iterdir() if p.suffix == ".first"]
+    assert len(first) == 1
+    print(f"{name}: {rounds} deaths, {groups} with a journal, {turn} turns saved", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reuse-mac", action="store_true", help="use target/mac/release/black as it is")
+    parser.add_argument("--rounds", type=int, default=20)
+    parser.add_argument("--seed", type=int, default=time.time_ns() % 100000)
+    args = parser.parse_args()
+    if not args.reuse_mac:
+        subprocess.run([ROOT / "tools/mac-build"], check=True)
+    WORK.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["x86_64-w64-mingw32-gcc", "-O2", "-fno-tree-vectorize", "-fno-builtin", "-nostdlib", "-Wall",
+                    "-Wextra", "-Werror", "-Wl,--entry,entry", "-o", WORK / "saves.exe", ROOT / "probes/saves.c",
+                    "-lkernel32"], check=True)
+    print(f"seed={args.seed}", flush=True)
+    for name, shared in (("private", False), ("shared", True)):
+        check(ROOT / "target/mac/release/black", name, shared, args.rounds, args.seed)
+
+
+if __name__ == "__main__":
+    main()

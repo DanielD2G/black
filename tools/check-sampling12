@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Measure D3D12 texture draws, UAV clears or compute dispatches including queue submission and GPU readback."""
+import argparse
+from pathlib import Path
+from statistics import median
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BLACK = ROOT / "target/mac/release/black"
+
+
+def measure(exe, tag):
+    result = subprocess.run([BLACK, exe], cwd=ROOT, env={}, text=True, timeout=60,
+                            capture_output=True)
+    values = [int(line.split()[1], 16) for line in result.stdout.splitlines()
+              if line.startswith("returned ")]
+    if result.returncode or len(values) != 1 or values[0] >> 48 != tag:
+        raise SystemExit(result.stderr + result.stdout)
+    record = (values[0] >> 24) & 0xffffff
+    total = values[0] & 0xffffff
+    return total / 1000, record / 1000, (total - record) / 1000
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-build", action="store_true", help="reuse the current Black binary")
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--draws", type=int, default=512)
+    workload.add_argument("--dispatches", type=int, help="compare DIRECT and COMPUTE command lists")
+    workload.add_argument("--clears", type=int, help="measure full and partial RGBA8 UAV clears")
+    args = parser.parse_args()
+    if args.clears is not None:
+        count = args.clears
+        if not 1 <= count <= 32760:
+            parser.error("--clears must be in 1..32760")
+        source, tag = "probes/compute12.c", 0xd31c
+        kind, operation = "region", "clears"
+        modes = {mode: [f"-DBLACK_BENCH_CLEAR={i}"] for i, mode in enumerate(("full", "rect", "alternating"))}
+    elif args.dispatches is not None:
+        count = args.dispatches
+        if not 1 <= count <= 32760:
+            parser.error("--dispatches must be in 1..32760")
+        source, tag = "probes/compute12.c", 0xd31c
+        kind, operation = "queue", "dispatches"
+        modes = {"direct": [], "compute": ["-DBLACK_COMPUTE_QUEUE"]}
+    else:
+        count = args.draws
+        if not 2 <= count <= 32768 or count % 2:
+            parser.error("--draws must be even and in 2..32768")
+        source, tag = "probes/sample12.c", 0xd313
+        kind, operation = "sampler", "draws"
+        modes = {"static": [], "heap": ["-DBLACK_HEAP"]}
+    if not args.no_build:
+        subprocess.run(["tools/mac-build"], cwd=ROOT, check=True)
+    samples = {mode: [] for mode in modes}
+    with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
+        folder = Path(tmp)
+        subprocess.run(["python3", "-I", "probes/shaders.py", "--d3d12", folder / "shaders12.h"],
+                       cwd=ROOT, check=True)
+        for mode, flags in modes.items():
+            subprocess.run([
+                "x86_64-w64-mingw32-gcc", "-O2", "-Wall", "-Wextra", "-Werror",
+                "-fno-tree-vectorize", "-nostdlib", "-Wl,--entry,entry,--no-insert-timestamp",
+                "-I", folder, f"-DBLACK_BENCH={count}", "-DBLACK_BENCH_SPLIT", *flags,
+                "-o", folder / f"{mode}.exe", source, "-ld3d12", "-lkernel32",
+            ], cwd=ROOT, check=True)
+        for trial in range(13):
+            for mode in (reversed(samples) if trial % 2 else samples):
+                elapsed = measure(folder / f"{mode}.exe", tag)
+                if trial:
+                    samples[mode].append(elapsed)
+    for mode, times in samples.items():
+        total, record, submit = zip(*times)
+        print(f"{kind}={mode} {operation}={count} + readback, verified_pixels=4096 "
+              f"median {median(total):.3f} ms, min {min(total):.3f} ms, max {max(total):.3f} ms, "
+              f"record_median {median(record):.3f} ms, submit_wait_map_median {median(submit):.3f} ms")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,15 @@
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+SOURCE = Path(__file__).with_name("ways11.c")
+
+
+class Ways11(unittest.TestCase):
+    def test_native(self):
+        with tempfile.TemporaryDirectory() as out:
+            program = Path(out) / "ways11"
+            subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", SOURCE, "-o", program], check=True)
+            run = subprocess.run([program], capture_output=True, text=True)
+        self.assertEqual((run.returncode, run.stdout), (0, ""))

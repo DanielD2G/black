@@ -1,0 +1,30 @@
+// RT_BITMAP stores a DIB without the file header. Width 3 requires padding.
+201 2
+BEGIN
+    40L, 3L, 2L, 1, 24, 0L, 26L, 0L, 0L, 0L, 0L,
+    0xffff,0x00ff,0,0xff00,0x00ff,0,
+    0,0x00ff,0x00ff,0x00ff,0,0,0x1234
+END
+
+202 2
+BEGIN
+    40L, 0x7fffffffL, 1L, 1, 32, 0L, 4L, 0L, 0L, 0L, 0L, 0L
+END
+
+NAMED 2
+BEGIN
+    40L, 2L, 0xffffffffL, 1, 8, 0L, 4L, 0L, 0L, 2L, 0L,
+    0x00123456L,0x00abcdefL,0x00000001L
+END
+
+LANGUAGE 9, 1
+LABEL PAYLOAD
+BEGIN
+    0x12345678L, 0xabcd
+END
+
+LANGUAGE 12, 1
+LABEL PAYLOAD
+BEGIN
+    0x13243546L
+END

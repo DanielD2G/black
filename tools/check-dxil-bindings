@@ -1,0 +1,891 @@
+#!/usr/bin/env python3
+"""Offline validation of fixed compute descriptors. No dispatch or runtime changes."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import struct
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+CAPTURES = runpy.run_path(str(ROOT / "tools/check-staged"))["captures"]
+METADATA = runpy.run_path(str(ROOT / "tools/steam-test"))["diagnostic_key12"]
+DXC = os.environ.get("DXC", "dxc")
+FORMATS = {28: "Rgba8", 16: "Rg32f", 41: "R32f"}
+
+
+class Unsupported(Exception):
+    pass
+
+
+def require(condition, why):
+    if not condition:
+        raise Unsupported(why)
+
+
+def dxil_links(text, flags, physical=False, audit=False):
+    """Prove a direct word load from t1,space1 independently of SPIR-V."""
+    calls = re.findall(r"^  (%\d+) = (.+)$", text, re.M)
+    defs = dict(calls)
+    require(len(defs) == len(calls), "ambiguous DXIL")
+    roots, heap, props = {}, {}, {}
+    for key, line in calls:
+        if "@dx.op.createHandleFromBinding(" in line:
+            binding = re.search(
+                r"ResBind \{ i32 (\d+), i32 (\d+), i32 (\d+), i8 (\d+) \}, i32 (\d+), i1 false\)",
+                line,
+            )
+            require(binding, "unknown static binding")
+            roots[key] = tuple(map(int, binding.groups()))
+        elif "@dx.op.createHandleFromHeap(" in line:
+            index = re.search(r"FromHeap\(i32 218, i32 (%\d+), i1 (true|false), i1 false\)", line)
+            require(index, "literal or nonuniform heap index")
+            heap[key] = index.groups()
+        elif "@dx.op.annotateHandle(" in line:
+            ann = re.search(
+                r"Handle (%\d+), %dx\.types\.ResourceProperties \{ i32 (\d+), i32 (\d+) \}", line
+            )
+            require(ann and ann[1] not in props, "ambiguous annotation")
+            props[ann[1]] = (key, int(ann[2]), int(ann[3]))
+    require(
+        len(heap) == len(re.findall(r"\bcall [^@\n]*@dx\.op\.createHandleFromHeap\(", text))
+        and props.keys() == roots.keys() | heap.keys(),
+        "unresolved handle",
+    )
+    raw = (1, 1, 1, 0, 1)
+    cb = (14, 14, 0, 2, 14)
+    require(len(roots) == 2 and set(roots.values()) == {raw, cb}, "static register map")
+    handles = {reg: props[key] for key, reg in roots.items()}
+    ubo, kind, size = handles[cb]
+    require(kind == 13 and size in (4, 8, 12, 16) and handles[raw][1:] == (11, 0), "root types")
+    ssbo = handles[raw][0]
+
+    def trace(index):
+        value = re.fullmatch(r"extractvalue %dx\.types\.ResRet\.i32 (%\d+), 0", defs.get(index, ""))
+        require(value, "indirect index")
+        load = re.search(
+            rf"@dx\.op\.rawBufferLoad\.i32\(i32 139, %dx\.types\.Handle {ssbo}, i32 (%\d+), i32 undef, i8 1, i32 4\)",
+            defs.get(value[1], ""),
+        )
+        require(load, "unknown RAW source")
+        base, delta = load[1], 0
+        add = re.fullmatch(r"add (?:(?:nuw|nsw) )*i32 (%\d+), (\d+)", defs.get(base, ""))
+        if add:
+            base, delta = add[1], int(add[2])
+        require(delta % 4 == 0 and delta <= 0xFFFFFFFC, "bad displacement")
+        lane = re.fullmatch(
+            r"extractvalue %dx\.types\.CBufRet\.i32 (%\d+), ([0-3])", defs.get(base, "")
+        )
+        require(lane and int(lane[2]) * 4 < size, "invalid constant word")
+        require(
+            f"@dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle {ubo}, i32 0)"
+            in defs.get(lane[1], ""),
+            "unknown CBV source",
+        )
+        return int(lane[2]), delta
+
+    links = {}
+    views = {}
+    fmt = None
+    outputs = {}
+    unsigned = {}
+    for key, (idx, sampler) in heap.items():
+        _, kind, data = props[key]
+        if audit and kind == 2 and data in (265, 517, 521, 1033):
+            slot = 0
+        elif audit and kind in (4098, 4100) and data in (265, 521):
+            slot = 160
+        elif kind == 2 and data in (265, 1033):
+            slot = 0
+        elif kind == 14 and data == 0:
+            slot = 128
+        elif not audit and kind == 4098 and data in (265, 521, 1033):
+            slot = 160
+            proposed = {265: 41, 521: 16, 1033: 28}[data]
+            require(fmt in (None, proposed), "inconsistent UAV types")
+            fmt = proposed
+        else:
+            raise Unsupported("unsupported view")
+        require((slot == 128) == (sampler == "true"), "heap class")
+        source = trace(idx)
+        kinds = links.setdefault(slot, set())
+        require(physical or not kinds or source in kinds, "different indices for one binding")
+        view = (kind, data)
+        if audit and slot == 160:
+            outputs[props[key][0]] = source
+        if audit and data == 517:
+            unsigned[props[key][0]] = source
+        require(views.setdefault(source, view) == view or not physical, "incompatible heap views")
+        kinds.add(source)
+    classes = {0, 128, 160} if flags & 0x4000000 else {0, 160}
+    require(set(links) == classes, "descriptor classes")
+    result = []
+    for slot in sorted(links):
+        limit = {0: 127, 128: 16, 160: 8}[slot]
+        require(len(links[slot]) <= limit, "too many heap descriptors")
+        for index, source in enumerate(sorted(links[slot])):
+            result.append([slot + index + int(slot == 0 and index > 0), *source])
+    require(len(result) <= 30, "descriptor count")
+    if audit:
+        stores = re.findall(r"@dx\.op\.textureStore\.f32\(i32 67, %dx\.types\.Handle (%\d+),", text)
+        require(set(stores) == outputs.keys(), "unresolved UAV writes")
+        loads = dict(
+            re.findall(
+                r"^  (%\d+) = call %dx\.types\.ResRet\.i32 @dx\.op\.textureLoad\.i32\(i32 66, %dx\.types\.Handle (%\d+),",
+                text,
+                re.M,
+            )
+        )
+        require(set(loads.values()) == unsigned.keys(), "unresolved unsigned SRV")
+        channels = re.findall(r"extractvalue %dx\.types\.ResRet\.i32 (%\d+), (\d+)", text)
+        shapes = {}
+        for slot, word, offset in result:
+            if 128 <= slot < 144:
+                continue
+            source = (word, offset)
+            kind, data = views[source]
+            count = sum(outputs[k] == source for k in stores) if slot >= 160 else 0
+            lanes = sorted(
+                int(lane)
+                for load, lane in channels
+                if load in loads and unsigned[loads[load]] == source
+            )
+            if data == 517:
+                require(lanes and max(lanes) < 2, "invalid uint2 selector")
+            shapes[slot] = [
+                "3D" if kind == 4100 else "2D",
+                "uint" if data == 517 else "float",
+                data >> 8,
+                count,
+                lanes,
+            ]
+        require(
+            any(d == "3D" or scalar == "uint" for d, scalar, *_ in shapes.values()), "ordinary view"
+        )
+        return shapes, result
+    return fmt, result
+
+
+def buffer_layout(text):
+    require("@dx.op.createHandleFromHeap(" not in text, "indirect buffer")
+    nodes = dict(re.findall(r"^!(\d+) = !\{(.*)\}$", text, re.M))
+    root = re.search(r"^!dx.resources = !\{!(\d+)\}$", text, re.M)
+    require(root, "missing resource metadata")
+    lists = re.fullmatch(r"null, !(\d+), (?:!(\d+)|null), null", nodes.get(root[1], ""))
+    require(lists, "expected only UAVs and constants")
+    result = {}
+    for uniform, group_id in enumerate(lists.groups()):
+        if not group_id:
+            continue
+        for i, node in enumerate(nodes.get(group_id, "").split(", ")):
+            entry = re.fullmatch(
+                rf"i32 {i}, %.+\* undef, !\"\", i32 0, i32 (\d+), i32 1, i32 (\d+), (.+)",
+                nodes.get(node.removeprefix("!"), ""),
+            )
+            require(entry, "buffer space, range or metadata")
+            reg, kind, tail = int(entry[1]), int(entry[2]), entry[3]
+            slot = (144 if uniform else 160) + reg
+            require(reg < (14 if uniform else 8) and slot not in result, "buffer register")
+            if uniform:
+                require(tail == "null" and 0 < kind <= 65536 and kind % 4 == 0, "CBV size")
+                result[slot] = ("CBV", (kind + 15) // 16)
+            elif kind == 11 and tail == "i1 false, i1 false, i1 false, null":
+                result[slot] = ("RAW", 0)
+            else:
+                flags = re.fullmatch(r"i1 false, i1 (true|false), i1 false, !(\d+)", tail)
+                require(kind == 12 and flags, "buffer kind, coherence or order")
+                stride = re.fullmatch(r"i32 1, i32 (\d+)", nodes.get(flags[2], ""))
+                require(
+                    stride and 4 <= int(stride[1]) <= 2048 and int(stride[1]) % 4 == 0, "stride"
+                )
+                result[slot] = ("structured", int(stride[1]) // 4)
+                if flags[1] == "true":
+                    result[slot + 8] = ("counter", 0)
+    return result
+
+
+def inspect_buffers(text, layout):
+    caps = sorted(re.findall(r"OpCapability (\w+)", text))
+    require(
+        set(caps)
+        <= {"Shader", "GroupNonUniform", "GroupNonUniformArithmetic", "GroupNonUniformBallot"},
+        "buffer capability",
+    )
+    defs = dict(re.findall(r"^\s*(%\d+) = (.*)$", text, re.M))
+    slots = dict(re.findall(r"OpDecorate (%\d+) Binding (\d+)", text))
+    sets = dict(re.findall(r"OpDecorate (%\d+) DescriptorSet (\d+)", text))
+    aliases = set(re.findall(r"OpDecorate (%\d+) Aliased\b", text))
+    require(slots.keys() == sets.keys() and set(sets.values()) == {"0"}, "buffer set")
+    require(set(map(int, slots.values())) == layout.keys(), "buffer registers")
+    seen = {}
+    for key, slot in slots.items():
+        kind, vectors = layout[int(slot)]
+        var = defs[key].split()
+        cls = "Uniform" if kind == "CBV" else "StorageBuffer"
+        require(var[0] == "OpVariable" and var[2] == cls, "descriptor type")
+        block = defs[var[1]].split()[-1]
+        require(
+            f"OpDecorate {block} Block" in text
+            and f"OpMemberDecorate {block} 0 Offset 0\n" in text,
+            "buffer block",
+        )
+        fields = defs[block].split()
+        require(len(fields) == 2 and fields[0] == "OpTypeStruct", "buffer members")
+        value = defs[fields[1]].split()
+        if kind == "CBV":
+            require(
+                value[0] == "OpTypeArray" and int(defs[value[2]].split()[-1]) == vectors,
+                "CBV layout",
+            )
+            vector = defs[value[1]].split()
+            require(
+                vector[0] == "OpTypeVector"
+                and vector[2] == "4"
+                and defs[vector[1]] == "OpTypeFloat 32",
+                "CBV vector",
+            )
+            require(f"OpDecorate {fields[1]} ArrayStride 16\n" in text, "CBV stride")
+        elif kind == "counter":
+            require(value == ["OpTypeInt", "32", "0"], "counter type")
+        else:
+            require(value[0] == "OpTypeRuntimeArray", "SSBO data")
+            element = defs[value[1]].split()
+            lanes = 1
+            if element[0] == "OpTypeVector":
+                lanes = int(element[2])
+                element = defs[element[1]].split()
+            require(element == ["OpTypeInt", "32", "0"] and lanes in (1, 2, 4), "SSBO word type")
+            require(f"OpDecorate {fields[1]} ArrayStride {4 * lanes}\n" in text, "SSBO stride")
+        if slot in seen:
+            require(
+                kind in ("RAW", "structured") and {key, seen[slot]} <= aliases, "unexpected alias"
+            )
+        seen[slot] = key
+    return caps
+
+
+def run(cmd, data=None):
+    return sp.check_output(cmd, input=data, timeout=15)
+
+
+def disassemble(blob):
+    run(["spirv-val", "--target-env", "vulkan1.1", "-"], blob)
+    return run(["spirv-dis", "--raw-id", "-"], blob).decode()
+
+
+def group(text):
+    groups = re.findall(r"OpExecutionMode %\d+ LocalSize (\d+) (\d+) (\d+)", text)
+    require(len(groups) == 1, "compute local size")
+    return list(map(int, groups[0]))
+
+
+def inspect_views(text, shapes):
+    defs = dict(re.findall(r"^\s*(%\d+) = (.*)$", text, re.M))
+    slots = {key: int(slot) for key, slot in re.findall(r"OpDecorate (%\d+) Binding (\d+)", text)}
+    non_readable = set(re.findall(r"OpDecorate (%\d+) NonReadable\b", text))
+    require("OpCapability StorageImageWriteWithoutFormat" in text, "missing format requirement")
+    require("OpImageRead " not in text and "OpImageTexelPointer " not in text, "readable view")
+    for key, slot in slots.items():
+        if slot not in shapes:
+            continue
+        _, pointer, storage = defs[key].split()
+        require(storage == "UniformConstant", "image storage")
+        ty = defs[defs[pointer].split()[-1]].split()
+        dim, scalar, *_ = shapes[slot]
+        require(
+            ty[0] == "OpTypeImage"
+            and ty[2:] == [dim, "0", "0", "0", "2" if slot >= 160 else "1", "Unknown"],
+            "image shape",
+        )
+        require(
+            defs[ty[1]] == {"float": "OpTypeFloat 32", "uint": "OpTypeInt 32 0"}[scalar],
+            "image scalar",
+        )
+        require((key in non_readable) == (slot >= 160), "image access")
+    channels = re.findall(r"OpCompositeExtract %\d+ (%\d+) (\d+)", text)
+    fetched = {}
+    for fetch, image in re.findall(r"(%\d+) = OpImageFetch %\d+ (%\d+) ", text):
+        load = defs[image].split()
+        require(len(load) == 3 and load[0] == "OpLoad" and load[2] in slots, "indirect image load")
+        slot = slots[load[2]]
+        require(slot in shapes and slot < 128, "unknown sampled image")
+        if shapes[slot][1] == "uint":
+            fetched.setdefault(slot, []).extend(int(lane) for tag, lane in channels if tag == fetch)
+    require(
+        {s: sorted(v) for s, v in fetched.items()}
+        == {s: f[4] for s, f in shapes.items() if f[1] == "uint"},
+        "changed unsigned channels",
+    )
+    writes = {}
+    for image in re.findall(r"^\s*OpImageWrite (%\d+) ", text, re.M):
+        load = defs[image].split()
+        require(len(load) == 3 and load[0] == "OpLoad" and load[2] in slots, "indirect image write")
+        slot = slots[load[2]]
+        writes[slot] = writes.get(slot, 0) + 1
+    require(
+        writes == {n: shape[3] for n, shape in shapes.items() if n >= 160}, "changed UAV writes"
+    )
+
+
+def inspect(text, links, fmt, physical=False, audit=False):
+    caps = sorted(re.findall(r"OpCapability (\w+)", text))
+    allowed = {"Shader", "ImageQuery", "StorageImageExtendedFormats"}
+    if physical:
+        allowed |= {
+            "GroupNonUniformQuad",
+            "ImageGatherExtended",
+            "ComputeDerivativeGroupQuadsNV",
+            "ComputeDerivativeGroupQuadsKHR",
+        }
+    if audit:
+        allowed |= {
+            "GroupNonUniform",
+            "GroupNonUniformArithmetic",
+            "StorageImageWriteWithoutFormat",
+        }
+        inspect_views(text, fmt)
+    require(set(caps) <= allowed, "capability")
+    slots = re.findall(r"OpDecorate (%\d+) Binding (\d+)", text)
+    sets = dict(re.findall(r"OpDecorate (%\d+) DescriptorSet (\d+)", text))
+    defs = dict(re.findall(r"^\s*(%\d+) = (.*)$", text, re.M))
+    expected = {1: "SSBO", 144: "UBO"}
+    for slot, _, _ in links:
+        if audit and slot >= 160:
+            expected[slot] = fmt[slot][0] + "UAV:Unknown"
+            continue
+        expected[slot] = (
+            "2DSRV:Unknown" if slot < 128 else "Sampler" if slot < 144 else "2DUAV:" + FORMATS[fmt]
+        )
+    require(len(slots) == len(sets) == len(expected), "descriptor count")
+    for key, slot in slots:
+        require(sets.get(key) == "0", "set other than zero")
+        var = defs[key].split()
+        ty = defs[defs[var[1]].split()[-1]].split()
+        require(ty[0] != "OpTypeRuntimeArray", "runtime descriptor array")
+        name = {"Uniform": "UBO", "StorageBuffer": "SSBO"}.get(var[2], ty[0].removeprefix("OpType"))
+        if ty[0] == "OpTypeImage":
+            name = ty[2] + ("UAV" if ty[6] == "2" else "SRV") + ":" + ty[7]
+        require(expected.pop(int(slot), None) == name, "unexpected binding or type")
+    return caps
+
+
+def transform(tmp, blob, flags, guarded, physical=False, audit=False):
+    typed = physical and flags == 0x2000800
+    buffers = physical and flags in (0, 0x4000)
+    quad = physical and flags in (0x2004000, 0x6004000)
+    if audit:
+        require(physical and quad and not guarded, "view profile flags")
+    require(buffers or typed or quad or flags in (0x2000000, 0x6000000), "shader flags")
+    count = struct.unpack_from("<I", blob, 28)[0]
+    for pos in struct.unpack_from(f"<{count}I", blob, 32):
+        require(blob[pos : pos + 4] != b"RTS0", "embedded root signature")
+        if blob[pos : pos + 4] == b"DXIL":
+            require(struct.unpack_from("<I", blob, pos + 8)[0] == 0x50066, "shader model")
+    path = tmp / "input.dxil"
+    path.write_bytes(blob)
+    text = run([DXC, "-dumpbin", path]).decode()
+    if audit:
+        quad = "@dx.op.quadOp." in text
+        arithmetic = "@dx.op.waveActiveOp.f32(" in text
+        require(quad or arithmetic, "expected quad or wave arithmetic")
+    if buffers:
+        layout = buffer_layout(text)
+    else:
+        fmt, expected = dxil_links(text, flags, physical, audit)
+        if typed:
+            require(
+                fmt == 16 and sum(slot >= 160 for slot, _, _ in expected) == 1, "typed UAV layout"
+            )
+    reference = sp.run([tmp / "reference"], input=blob, capture_output=True, timeout=15)
+    if reference.returncode == 3:
+        raise Unsupported("conversion")
+    reference.check_returncode()
+    source = reference.stdout
+    initial = disassemble(source)
+    require(
+        typed == ("OpCapability StorageImageReadWithoutFormat" in initial), "typed UAV capability"
+    )
+    local_size = group(initial)
+    if physical:
+        if audit:
+            require(
+                arithmetic == ("OpCapability GroupNonUniformArithmetic" in initial),
+                "view wave operation",
+            )
+        wave = re.search(r" = OpGroupNonUniform\w+ ", initial)
+        require(bool(flags & 0x4000) == bool(wave), "subgroup requirement mismatch")
+        require(
+            quad == ("OpCapability GroupNonUniformQuad" in initial), "quad requirement mismatch"
+        )
+        if quad:
+            require(" DerivativeGroupQuads" in initial, "missing 2D derivative group")
+        logical = re.findall(r"NumThreads=\((\d+),\s*(\d+),\s*(\d+)\)", text)
+        require(
+            len(logical) == 1 and list(map(int, logical[0])) == local_size, "DXIL group mismatch"
+        )
+    if buffers:
+        caps = inspect_buffers(initial, layout)
+        bindings = [[slot, *layout[slot]] for slot in sorted(layout)]
+        return dict(
+            buffers=bindings, group=local_size, capabilities=caps, words=[len(source) // 4]
+        ), source
+    if audit:
+        source = run(
+            [
+                "spirv-opt",
+                "--target-env=vulkan1.1",
+                "--inline-entry-points-exhaustive",
+                "--eliminate-dead-functions",
+                "-",
+                "-o",
+                "-",
+            ],
+            source,
+        )
+        disassemble(source)
+        opts = ["--views"]
+    else:
+        opts = [str(fmt)]
+        if guarded or physical:
+            opts.append("--guarded" if guarded else "--physical")
+    p = sp.run([tmp / "specialize", *opts], input=source, capture_output=True, timeout=15)
+    if p.returncode == 1:
+        raise Unsupported(p.stderr.decode().strip())
+    p.check_returncode()
+    links = [list(map(int, line.split())) for line in p.stderr.decode().splitlines()]
+    require(links == expected, "DXIL/SPIR-V disagreement")
+    inspect(disassemble(p.stdout), links, fmt, physical, audit)
+    clean = run(
+        [
+            "spirv-opt",
+            "--target-env=vulkan1.1",
+            "--eliminate-dead-code-aggressive",
+            "--preserve-bindings",
+            "-",
+            "-o",
+            "-",
+        ],
+        p.stdout,
+    )
+    out = disassemble(clean)
+    require(group(out) == local_size, "changed group geometry")
+    caps = inspect(out, links, fmt, physical, audit)
+    if typed:
+        require("OpImageRead " in out and "OpImageWrite " in out, "missing typed UAV operation")
+    if quad:
+        require(
+            "OpGroupNonUniformQuad" in out and " DerivativeGroupQuads" in out,
+            "missing quad operation",
+        )
+    if audit:
+        if arithmetic:
+            require("OpGroupNonUniformFAdd " in out, "missing wave sum")
+        return dict(
+            links=links,
+            images=[[s, *v] for s, v in fmt.items()],
+            group=local_size,
+            capabilities=caps,
+        ), out
+    return dict(
+        links=links,
+        hypothetical_uav_dxgi=fmt,
+        group=local_size,
+        capabilities=caps,
+        words=[len(code) // 4 for code in (source, p.stdout, clean)],
+    ), clean
+
+
+def negatives(tmp, blob, physical):
+    source = run([tmp / "reference"], blob)
+    text = disassemble(source)
+
+    def reject(code, fmt=28):
+        opts = ["--physical"] if physical else []
+        p = sp.run(
+            [tmp / "specialize", str(fmt), *opts], input=code, capture_output=True, timeout=5
+        )
+        if p.returncode != 1 or p.stdout:
+            raise RuntimeError("invalid binding mutation was not rejected cleanly")
+
+    for pattern, value in [
+        (r"Binding 144\b" if physical else r"Binding 14\b", "Binding 13"),
+        (r"DescriptorSet 0\b" if physical else r"DescriptorSet 8\b", "DescriptorSet 4"),
+        (r"OpMemberDecorate (%\d+) 0 Offset 0", r"OpMemberDecorate \1 0 Offset 16"),
+        (r"OpConstant (%\d+) 2\b", r"OpConstant \1 1"),
+        (r"OpConstant (%\d+) 36\b", r"OpConstant \1 35"),
+        (r"OpDecorate %\d+ NonWritable", ""),
+        (r"OpDecorate %\d+ NonReadable", ""),
+    ]:
+        changed, n = re.subn(pattern, value, text, count=1)
+        if n != 1:
+            raise RuntimeError("missing mutation target " + pattern)
+        code = run(["spirv-as", "--target-env", "spv1.3", "-", "-o", "-"], changed.encode())
+        disassemble(code)
+        reject(code)
+    reject(source, 17)
+    reject(source[:-4])
+    path = tmp / "negative.dxil"
+    path.write_bytes(blob)
+    ir = run([DXC, "-dumpbin", path]).decode()
+    for pattern, value in [
+        (r"(%\d+), i1 false, i1 false\)", r"\1, i1 false, i1 true)"),
+        (r"%\d+, i1 false, i1 false\)", "0, i1 false, i1 false)"),
+        (r"i32 4098, i32 1033", "i32 12290, i32 1033"),
+        (
+            r"extractvalue %dx.types.CBufRet.i32 (%\d+), 0",
+            r"extractvalue %dx.types.CBufRet.i32 \1, 3",
+        ),
+    ]:
+        changed, n = re.subn(pattern, value, ir, count=1)
+        if n != 1:
+            raise RuntimeError("missing DXIL mutation target " + pattern)
+        try:
+            dxil_links(changed, 0x2000000, physical)
+        except Unsupported:
+            continue
+        raise RuntimeError("accepted DXIL mutation " + pattern)
+
+
+def check_multiple(code):
+    """Follow both sample/quad/write paths after specialization and dead code removal."""
+    text = disassemble(code)
+    defs = dict(re.findall(r"^\s*(%\d+) = (.*)$", text, re.M))
+    slots = dict(re.findall(r"OpDecorate (%\d+) Binding (\d+)", text))
+
+    def binding(key):
+        op, _, var = defs[key].split()
+        if op != "OpLoad":
+            raise RuntimeError("expected descriptor load")
+        return int(slots[var])
+
+    paths = set()
+    for image, value in re.findall(r"OpImageWrite (%\d+) %\d+ (%\d+)", text):
+        components = defs[value].split()
+        if components[0] != "OpCompositeConstruct" or len(components) != 6:
+            raise RuntimeError("unexpected write shape")
+        for index, component in enumerate(components[2:]):
+            extract = defs[component].split()
+            quad = extract[0] == "OpGroupNonUniformQuadSwap"
+            if quad:
+                extract = defs[extract[3]].split()
+            if extract[0] != "OpCompositeExtract" or int(extract[3]) != index:
+                raise RuntimeError("unexpected sample channel")
+            sample = defs[extract[2]].split()
+            pair = defs[sample[2]].split()
+            if sample[0] != "OpImageSampleExplicitLod" or pair[0] != "OpSampledImage":
+                raise RuntimeError("unexpected texture operation")
+            paths.add((binding(pair[2]), binding(pair[3]), quad, binding(image)))
+    if paths != {(0, 128, True, 160), (2, 129, False, 161)}:
+        raise RuntimeError(f"changed descriptor uses {paths}")
+
+
+def view_fixture(tmp, case, blob, flags):
+    try:
+        result, text = transform(tmp, blob, flags, False, True, True)
+    except Unsupported:
+        if case in ("views_alias", "views_nonuniform"):
+            return
+        raise
+    if case == "views_volume":
+        images = [
+            [0, "2D", "float", 1, 0, []],
+            [160, "2D", "float", 1, 1, []],
+            [161, "3D", "float", 2, 1, []],
+        ]
+        links = [[0, 0, 4], [160, 0, 36], [161, 0, 40]]
+    elif case == "views_uint":
+        images = [
+            [0, "2D", "float", 1, 0, []],
+            [2, "2D", "uint", 2, 0, [1]],
+            [160, "2D", "float", 2, 1, []],
+            [161, "2D", "float", 1, 1, []],
+        ]
+        links = [[0, 0, 4], [2, 0, 12], [160, 0, 36], [161, 0, 40]]
+    else:
+        raise RuntimeError(f"expected {case} rejection")
+    if result["images"] != images or result["links"] != links or result["group"] != [8, 8, 1]:
+        raise RuntimeError(f"unexpected {case} contract {result}")
+    changes = [(160, 3, 2), (161, 0, "3D" if case == "views_uint" else "2D")]
+    if case == "views_uint":
+        changes += [(2, 1, "float"), (2, 4, [0])]
+    for slot, field, value in changes:
+        bad = {n: shape for n, *shape in images}
+        bad[slot][field] = value
+        try:
+            inspect_views(text, bad)
+        except Unsupported:
+            continue
+        raise RuntimeError(f"{case} accepted a changed view at {slot}")
+
+
+def fixtures(tmp, directory, guarded, physical, views):
+    cases = (
+        "main",
+        "group",
+        "scalar",
+        "sample",
+        "branch",
+        "extent",
+        "late",
+        "skip",
+        "pair",
+        "empty",
+        "static",
+        "space",
+    )
+    rejected = {
+        "dynamic_loop": "unbounded loop",
+        "other_mip": "unsupported fetch level or operands",
+    }
+    if guarded:
+        cases += ("guarded", "conditional", *rejected)
+    physical_cases = ("multiple", "far", "other_space", "array", "mixed")
+    if physical:
+        cases += (*physical_cases, "ssbo", "maximal", "typed", "typed_conflict", "typed_wide")
+    audit_cases = ("views_uint", "views_volume", "views_alias", "views_nonuniform")
+    if views:
+        cases += audit_cases
+    if directory:
+        directory.mkdir()
+    for case in cases:
+        name = "cs_" + case
+        source = (
+            "guarded.hlsl"
+            if case in ("guarded", "conditional") or case in rejected
+            else "csheap.hlsl"
+        )
+        if case in audit_cases:
+            source = "views.hlsl"
+        elif case in physical_cases:
+            source = "physical.hlsl"
+        elif case in ("ssbo", "maximal"):
+            source = "ssbo.hlsl"
+        elif case.startswith("typed"):
+            source = "typed.hlsl"
+        path = tmp / "fixture.dxil"
+        sp.run(
+            [
+                DXC,
+                ROOT / "probes/dxil" / source,
+                "-Fo",
+                path,
+                "-E",
+                name,
+                "-T",
+                "cs_6_6",
+                "-O3",
+                "-Qstrip_debug",
+                "-Qstrip_reflect",
+            ],
+            check=True,
+            timeout=15,
+        )
+        blob = path.read_bytes()
+        stage, flags = METADATA(blob)
+        if stage != "cs":
+            raise RuntimeError("expected compute shader")
+        negative = case in ("empty", "static", "space", *physical_cases[1:])
+        if physical and negative:
+            p = sp.run([tmp / "reference"], input=blob, capture_output=True, timeout=15)
+            if p.returncode != 3 or p.stdout:
+                raise RuntimeError(f"{name} passed C resource scan")
+        negative |= case in ("typed_conflict", "typed_wide")
+        try:
+            result, code = transform(tmp, blob, flags, guarded, physical)
+        except Unsupported as exc:
+            if case in audit_cases:
+                view_fixture(tmp, case, blob, flags)
+                continue
+            if negative or (case in rejected and rejected[case] in str(exc)):
+                continue
+            raise RuntimeError(f"{name} rejected: {exc}") from exc
+        if case in audit_cases:
+            raise RuntimeError("ordinary layout must reject " + case)
+        if case in ("ssbo", "maximal"):
+            constants = [[145, "CBV", 1], [146, "CBV", 1], [152, "CBV", 1]]
+            expected = constants if case == "maximal" else []
+            expected += [
+                [160, "RAW", 0],
+                [161, "RAW", 0],
+                [162, "structured", 24],
+                [163, "structured", 2],
+                [171, "counter", 0],
+            ]
+            if result["buffers"] != expected or result["group"] != [64, 1, 1]:
+                raise RuntimeError(f"{name} unexpected buffer layout {result}")
+            continue
+        links = [[0, 0, 4], [160, 0, 36]]
+        if case in ("sample", "branch", "extent", "late", "conditional"):
+            links.insert(1, [128, 0, 20])
+        fmt = {"scalar": 41, "pair": 16}.get(case, 28)
+        size = [8, 4, 2] if case == "group" else [8, 8, 1]
+        if case == "multiple":
+            check_multiple(code)
+            links = [[0, 0, 4], [2, 0, 12], [128, 0, 20], [129, 0, 24], [160, 0, 36], [161, 0, 40]]
+            size = [16, 4, 1]
+        if case == "typed":
+            fmt = 16
+        if (
+            negative
+            or case in rejected
+            or result["links"] != links
+            or result["hypothetical_uav_dxgi"] != fmt
+            or result["group"] != size
+        ):
+            raise RuntimeError(f"{name} unexpected specialization {result}")
+        if case == "main":
+            negatives(tmp, blob, physical)
+        if directory:
+            (directory / (name + ".dxil")).write_bytes(blob)
+            (directory / (name + ".spv")).write_bytes(code)
+            (directory / (name + ".json")).write_text(json.dumps(result, indent=2) + "\n")
+    unsupported = 3 + (len(rejected) if guarded else 0) + 6 * physical
+    if views:
+        print("view_contracts=2 view_negatives=2 view_mutations_rejected=6")
+    print(
+        f"synthetic={len(cases) - len(audit_cases) * views - unsupported} unsupported={unsupported} mutations_rejected=13"
+    )
+
+
+def regression(old, rows):
+    for name, prev in old.items():
+        if name not in rows:
+            yield f"missing {name}"
+        elif "view_contract" in prev and rows[name].get("view_contract") != prev["view_contract"]:
+            yield f"changed view contract {name}"
+        elif "rejected" not in prev:
+            keys = ("buffers",) if "buffers" in prev else ("links", "hypothetical_uav_dxgi")
+            if any(rows[name].get(k) != prev[k] for k in (*keys, "group", "capabilities")):
+                yield f"regressed {name}"
+
+
+def compare(tmp, args):
+    files = list(CAPTURES(args.captures.absolute(), ".dxil"))
+    if not 1 <= len(files) <= 768 or any(f.stat().st_size > 256 << 10 for f in files):
+        raise ValueError("expected 1 to 768 diagnostics of at most 256 KiB")
+    rows = {}
+    for file in files:
+        blob = file.read_bytes()
+        if hashlib.sha256(blob).hexdigest() != file.stem:
+            raise ValueError("capture changed")
+        stage, flags = METADATA(blob)
+        if stage != "cs":
+            continue
+        try:
+            result, _ = transform(tmp, blob, flags, args.guarded, args.physical)
+        except Unsupported as exc:
+            result = {"rejected": str(exc)}
+            if args.views:
+                try:
+                    result["view_contract"], _ = transform(tmp, blob, flags, False, True, True)
+                except Unsupported as why:
+                    result["view_rejection"] = str(why)
+        rows[file.name] = result
+        print(file.name, json.dumps(result))
+    count = sum("rejected" not in row for row in rows.values())
+    print(f"compute={len(rows)} fixed={count} rejected={len(rows) - count}")
+    if args.views:
+        print(
+            "additional_view_contracts=" + str(sum("view_contract" in row for row in rows.values()))
+        )
+    if not rows:
+        raise ValueError("expected compute diagnostics")
+    errors = []
+    if args.baseline:
+        old = json.loads(args.baseline.read_text())
+        if not isinstance(old, dict) or not old:
+            raise ValueError("invalid baseline")
+        errors.extend(regression(old, rows))
+    if args.report:
+        with args.report.open("x") as f:
+            json.dump(rows, f, indent=2, sort_keys=True)
+            f.write("\n")
+    if count < args.minimum:
+        errors.append(f"expected at least {args.minimum} fixed shaders")
+    if errors:
+        raise SystemExit("\n".join(errors))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path, help="trusted dxil-spirv source tree")
+    parser.add_argument("build", type=Path, help="matching CMake build with dxil-spirv-c-shared")
+    parser.add_argument(
+        "--physical",
+        action="store_true",
+        help="check physical image and SSBO layouts, offline only",
+    )
+    parser.add_argument(
+        "--guarded", action="store_true", help="restrict to checked acyclic kernels"
+    )
+    parser.add_argument(
+        "--emit-fixtures", type=Path, help="new directory for synthetic DXIL and SPIR-V only"
+    )
+    parser.add_argument(
+        "--views",
+        action="store_true",
+        help="report missing image contracts separately on physical rejection",
+    )
+    parser.add_argument("--captures", type=Path, help="optional trusted diagnostics")
+    parser.add_argument("--report", type=Path, help="new local report file")
+    parser.add_argument("--baseline", type=Path, help="check previous report for regressions")
+    parser.add_argument("--minimum", type=int, default=0, help="minimum fixed compute captures")
+    args = parser.parse_args()
+    if args.minimum < 0 or (not args.captures and (args.report or args.baseline or args.minimum)):
+        parser.error("use --captures for comparison options and a nonnegative minimum")
+    if args.views and not args.physical:
+        parser.error("--views requires --physical")
+    if args.physical and (args.guarded or args.emit_fixtures):
+        parser.error("--physical is for layout validation only")
+    build = args.build.resolve(strict=True)
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        sp.run(
+            [
+                "cc",
+                "-O2",
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-DBLACK_REFERENCE_FIXED",
+                *(["-DBLACK_REFERENCE_PHYSICAL"] if args.physical else []),
+                *(["-DBLACK_REFERENCE_VIEWS"] if args.views else []),
+                "-I",
+                args.source.resolve(strict=True),
+                ROOT / "probes/reference_dxil.c",
+                "-L",
+                build,
+                "-Xlinker",
+                "-rpath",
+                "-Xlinker",
+                build,
+                "-ldxil-spirv-c-shared",
+                "-o",
+                tmp / "reference",
+            ],
+            check=True,
+        )
+        sp.run(
+            [
+                "rustc",
+                "--edition=2024",
+                "-Dwarnings",
+                ROOT / "probes/specialize_dxil.rs",
+                "-o",
+                tmp / "specialize",
+            ],
+            check=True,
+        )
+        fixtures(tmp, args.emit_fixtures, args.guarded, args.physical, args.views)
+        if args.captures:
+            compare(tmp, args)
+
+
+if __name__ == "__main__":
+    main()

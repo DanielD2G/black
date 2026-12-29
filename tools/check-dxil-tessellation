@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Translate fresh DXIL patch stages, validate SPIR-V and verify the curved edge in a Windows PE."""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+TEST = ROOT / "target/tessellation/mac/tess_test"
+
+
+def compile_shader(source, out, entry, profile, *args):
+    sp.run([os.environ.get("DXC", "dxc"), source, "-Fo", out, "-E", entry, "-T", profile,
+            "-HV", "2021", "-O3", "-Qstrip_debug", "-Qstrip_reflect", "-Vd", *args], check=True)
+
+
+def test(tmp, black):
+    source = ROOT / "probes/dxil/tessellation.hlsl"
+    header = tmp / "patch12.h"
+    with header.open("w") as f:
+        for entry, profile, stage in [("vertex", "vs", 1), ("pixel", "ps", 0),
+                                      ("hull", "hs", 3), ("domain", "ds", 4)]:
+            shader = tmp / (entry + ".dxil")
+            compile_shader(source, shader, entry, profile + "_6_0")
+            name = "fragment" if entry == "pixel" else entry
+            data = ",".join(str(n) for n in shader.read_bytes())
+            print(f"static const unsigned char {name}[] = {{{data}}};", file=f)
+            if stage in (3, 4):
+                spirv = shader.with_suffix(".spv")
+                sp.run([TEST, shader, str(stage), spirv, "100"], check=True)
+                sp.run([os.environ.get("SPIRV_VAL", "spirv-val"), "--target-env", "vulkan1.1", spirv],
+                       check=True)
+    for kind in ("CBV", "SRV", "UAV", "ROOT", "CLIP", "WAVE"):
+        shader = tmp / (kind + ".dxil")
+        compile_shader(ROOT / "native/tessellation/tests/reject.hlsl", shader, "domain", "ds_6_0",
+                       f"-D{kind}=1")
+        sp.run([TEST, shader, "4", "-", "-5" if kind in ("CLIP", "WAVE") else "-4"], check=True)
+    sp.run([TEST, tmp / "vertex.dxil", "4", "-", "-3"], check=True)
+    sp.run(["python3", "-I", ROOT / "probes/shaders.py", "--d3d12", tmp / "shaders12.h"], check=True)
+    pe = tmp / "patch12.exe"
+    sp.run(["x86_64-w64-mingw32-gcc", "-O2", "-fno-tree-vectorize", "-nostdlib", "-DBLACK_TESSELLATION",
+            "-I", tmp, "-Wall", "-Wextra", "-Werror", "-Wl,--entry,entry,--no-insert-timestamp",
+            "-o", pe, ROOT / "probes/linelist12.c", "-ld3d12"], check=True)
+    run = sp.run([black, pe], text=True, stdout=sp.PIPE,
+                 env=dict(os.environ, BLACK_OFFSCREEN="1", BLACK_EXPERIMENTAL_D3D12="1"), timeout=30)
+    if run.returncode or run.stdout.splitlines()[-1:] != ["returned 0xd12c1000"]:
+        raise SystemExit("D3D12 tessellation failed\n" + run.stdout[-1024:])
+    print("patch12: 4096 pixels OK")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--black", type=Path, required=True)
+    options = parser.parse_args()
+    sp.run([ROOT / "tools/build-tessellation", "mac"], check=True)
+    with tempfile.TemporaryDirectory(prefix="patch12-", dir=ROOT / "target") as folder:
+        test(Path(folder), options.black.resolve())

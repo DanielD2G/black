@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Build the offline inventory from pinned sources and Black's own x64 test programs."""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import csv
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import zipfile
+
+import inventory_calls
+import inventory_fex as fex
+import inventory_fex_suites
+import inventory_proton as proton
+import inventory_view
+import inventory_wine as wine
+import inventory_wine_tests
+
+ROOT = Path(__file__).resolve().parents[1]
+BINARY = ROOT / "target/inventory-mac/release/black"
+
+
+def read_tsv(text):
+    rows = list(csv.DictReader(io.StringIO(text), delimiter="\t"))
+    if not rows or any(None in row or None in row.values() for row in rows):
+        raise ValueError("incomplete TSV")
+    return rows
+
+
+def encode(rows):
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=tuple(rows[0]), delimiter="\t", lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return out.getvalue().encode()
+
+
+def source_hash():
+    digest = hashlib.sha256()
+    inputs = [ROOT / name for name in ("Cargo.toml", "Cargo.lock", "build.rs", "tools/probe-suite.py",
+                                       "tools/check-fex-lanes", "tools/check-wine-paths", "tools/mac-build",
+                                       "tools/build-probe", "tools/check-staged", "tools/check-paths",
+                                       "android/frame_session.h", "android/screen.cpp", "android/latch_stats.h",
+                                       "android/channel.h", "android/frame_message.h", "native/frame_types.h",
+                                       "native/presenter.c", "native/presenter.h", "docs/inventory/proton-review.tsv",
+                                       "docs/inventory/subsystems.tsv")]
+    inputs.extend((ROOT / "src").rglob("*.rs"))
+    inputs.extend(p for p in (ROOT / "probes").rglob("*") if p.is_file())
+    inputs.extend((ROOT / "tools").glob("fex_*.py"))
+    inputs.extend((ROOT / "tools").glob("inventory*"))
+    for path in sorted(inputs):
+        digest.update(path.relative_to(ROOT).as_posix().encode() + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def write_report(output, tables, source):
+    output.mkdir(parents=True, exist_ok=True)
+    manifest = {"black_sources_sha256": source,
+                "proton": proton.REV, "wine": wine.REV, "wine_archive_sha256": wine.SHA256,
+                "black_fex": fex.BLACK_FEX, "proton_fex": fex.PROTON_FEX, "tables": {}}
+    for name, rows in tables.items():
+        data = encode(rows)
+        (output / f"{name}.tsv").write_bytes(data)
+        info = {"rows": len(rows), "sha256": hashlib.sha256(data).hexdigest()}
+        manifest["tables"][name] = info
+        print(f"{name} rows={len(rows)}", flush=True)
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    html = inventory_view.render(tables)
+    (output / "index.html").write_text(html, encoding="utf-8")
+    archive = output / "black-inventory.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        for file in ["manifest.json", "index.html", *(f"{n}.tsv" for n in tables)]:
+            z.writestr(zipfile.ZipInfo(file), (output / file).read_bytes(),
+                       compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
+    print(archive)
+
+
+def cpu_inventory():
+    return read_tsv(subprocess.check_output([ROOT / "tools/inventory-cpu"], cwd=ROOT, text=True))
+
+
+def check_contracts(contracts):
+    names = "".join(row["contract"] + "\n" for row in contracts)
+    results = read_tsv(subprocess.check_output(
+        [ROOT / "tools/inventory-cpu", "--api-sets"], input=names, cwd=ROOT, text=True))
+    for row, result in zip(contracts, results, strict=True):
+        if row["contract"] != result["contract"]:
+            raise ValueError("contract sequence changed")
+        row.update(result)
+        row["status"] = wine.compare_contract(row)
+
+
+def check_lanes(path, rows):
+    counts = Counter(r["selector"] for r in rows if r["lanes"] in ("included", "completion"))
+
+    def check(selector):
+        n = counts[selector]
+        args = [] if selector == "default" else [selector]
+        run = subprocess.check_output([ROOT / "tools/check-fex-lanes", "--fex", path,
+                                       "--black", BINARY, "--strict", "--min-passed", str(n), *args],
+                                      cwd=ROOT, text=True)
+        kind = "completed" if selector in fex.SMOKE else "passed"
+        passed = set(re.findall(rf"^{kind} '([^']+)' ", run, re.M))
+        selected = [r for r in rows if r["selector"] == selector and r["lanes"] in ("included", "completion")]
+        root_groups = {"--mmx", "--shifts", "--avx", "--legacy", "--integer", "--x87", "--x87-f64",
+                       "--precision", "--bugs", "--isa", "--root", "--more", "--widths", "--flags"}
+        prefix = "unittests/ASM/"
+        if selector not in root_groups and selector not in fex.SMOKE:
+            prefix += "SSELanePreservation/" if selector == "default" else "VEX/"
+        if {r["file"] for r in selected} != {prefix + name for name in passed}:
+            raise ValueError(f"fixture list changed for {selector}")
+        return selector, selected, run.splitlines()[-1]
+
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        for selector, selected, summary in workers.map(check, sorted(counts, key=lambda key: (-counts[key], key))):
+            for row in selected:
+                row["result"] = "completed" if selector in fex.SMOKE else "passed"
+            print(selector, summary, flush=True)
+    for selector in ("--differences", *fex.EXTRA_DIAGNOSTICS):
+        diag = subprocess.run([ROOT / "tools/check-fex-lanes", "--fex", path, "--black", BINARY,
+                               "--strict", selector], cwd=ROOT, text=True, stdout=subprocess.PIPE)
+        if selector == "--differences":
+            fex.record_differences(rows, diag.stdout, diag.returncode)
+        else:
+            fex.record_extra_differences(rows, selector, diag.stdout, diag.returncode)
+        print(selector, diag.stdout.splitlines()[-1], flush=True)
+    for row in rows:
+        row.setdefault("result", "not_run")
+
+
+def check_wine(files):
+    with tempfile.TemporaryDirectory() as temp:
+        tests = []
+        for path in wine.PATH_TESTS:
+            out = Path(temp) / Path(path).name
+            out.write_bytes(files[path].encode())
+            tests.append(out)
+        subprocess.run([ROOT / "tools/check-wine-paths", *tests, "--black", BINARY], cwd=ROOT, check=True)
+
+
+def verify_checkout(path):
+    git = ["git", "-C", path]
+    if subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip() != fex.BLACK_FEX:
+        raise ValueError(f"expected FEX {fex.BLACK_FEX}")
+    if subprocess.check_output([*git, "status", "--porcelain", "--untracked-files=all", "--",
+                                fex.CORE, "unittests/ASM", "unittests/32Bit_ASM"]):
+        raise ValueError("unexpected local changes to reference files")
+
+
+def join(cpu, tables):
+    crosswalk = fex.crosswalk(tables["fex_tables"], cpu)
+    links = {r["cpu_mnemonic"]: r["mnemonic"] for r in crosswalk if r["cpu_mnemonic"]}
+    for row in cpu:
+        row["fex_label"] = links.get(row["mnemonic"], "")
+        row["review"] = ("user_candidate" if row["fex_label"] and row["cpl3"] == "true"
+                         and row["encoding"] in ("Legacy", "VEX", "D3NOW")
+                         and row["status"] in ("partial", "rejected") else "")
+    tables["fex_mnemonics"] = crosswalk
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--wine-archive", type=Path, help="pinned proton-wine source archive")
+    mode.add_argument("--check-reviews", action="store_true",
+                      help="validate the patch map against the pinned Proton tree without compiling")
+    parser.add_argument("--fex", type=Path, default=ROOT.parent / "DroidDeck-Proton/FEX")
+    parser.add_argument("--proton", type=Path, default=ROOT.parent / "DroidDeck-Proton")
+    parser.add_argument("--output", type=Path, default=ROOT / "target/inventory")
+    parser.add_argument("--reuse-pe", type=Path, metavar="DIR",
+                        help="reuse a trusted directory of Black's own PE suite instead of building it")
+    args = parser.parse_args()
+    source = None if args.check_reviews else source_hash()
+    patches = proton.collect(args.proton.resolve())
+    reviews = read_tsv((ROOT / "docs/inventory/proton-review.tsv").read_text())
+    proton.attach_reviews(patches["proton_patches"], reviews, ROOT)
+    if args.check_reviews:
+        print(f"Validated {len(reviews)} reviews against Proton {proton.REV}")
+        return
+    path = args.fex.resolve()
+    verify_checkout(path)
+    files = wine.sources(args.wine_archive)
+    folder = (args.reuse_pe or ROOT / "target").resolve()
+    subsystems = read_tsv((ROOT / "docs/inventory/subsystems.tsv").read_text())
+    subsystems = [{k: row[k] for k in ("priority", "project", "subsystem", "status",
+                                        "pending", "implemented", "evidence")} for row in subsystems]
+    subsystems.sort(key=lambda r: (r["priority"] == "NA", r["priority"]))
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        cpu = pool.submit(cpu_inventory)
+        tests = pool.submit(inventory_wine_tests.collect, args.wine_archive)
+        pe = None if args.reuse_pe else pool.submit(
+            subprocess.run, ["tools/build-probe", "--parallel"], cwd=ROOT, check=True)
+        subprocess.run(["tools/mac-build", "--inventory"], cwd=ROOT, check=True,
+                       env={k: v for k, v in os.environ.items() if not k.startswith(("BLACK_", "STEAM"))})
+        reference = fex.collect(path)
+        lanes = pool.submit(check_lanes, path, reference["fex_asm"])
+        check_wine(files)
+        if pe:
+            pe.result()
+        calls = inventory_calls.collect(folder)
+        tables = {"subsystems": subsystems, "cpu": cpu.result()}
+        join(tables["cpu"], reference)
+        lanes.result()
+    tables.update(wine.collect(files, calls))
+    check_contracts(tables["wine_apisets"])
+    tables.update(wine_tests=tests.result())
+    tables.update(reference)
+    tables.update(fex_suites=inventory_fex_suites.collect(path), fex_delta=fex.collect_delta(path))
+    tables.update(patches)
+    tables.update(black_calls=calls)
+    if source != source_hash():
+        raise ValueError("Black sources changed during capture")
+    write_report(args.output.resolve(), tables, source)
+
+
+if __name__ == "__main__":
+    main()

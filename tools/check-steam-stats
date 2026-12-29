@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Check what Black offers of Steam on a Mac with a simulated client.
+
+A Windows program calls ISteamUserStats 011, 012 and 013, with callbacks and with manual
+dispatch, and as a 32-bit program too. Others use the rest of the interfaces and take screenshots with Direct3D 11 and 12.
+A 32-bit one looks at what reaches the account through other interfaces, and calls the functions in C of the SDK.
+The client records the calls that reach it. No Steam account takes part.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+import itertools
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import zlib
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = ROOT / "target/fake-steam"
+GAME = TARGET / "root/steamapps/common/Game"
+EXPORTS = """SteamAPI_Init SteamAPI_IsSteamRunning SteamAPI_GetHSteamUser SteamAPI_GetHSteamPipe
+SteamInternal_FindOrCreateUserInterface SteamAPI_RegisterCallback SteamAPI_RegisterCallResult
+SteamAPI_RunCallbacks SteamAPI_ManualDispatch_Init SteamAPI_ManualDispatch_RunFrame
+SteamAPI_ManualDispatch_GetNextCallback SteamAPI_ManualDispatch_FreeLastCallback
+SteamAPI_ManualDispatch_GetAPICallResult SteamAPI_Shutdown SteamAPI_ISteamUserStats_GetStatInt32
+SteamAPI_ISteamUserStats_GetStat0 SteamAPI_ISteamUserStats_GetAchievementName
+SteamAPI_ISteamUserStats_FindLeaderboard SteamAPI_RestartAppIfNecessary SteamAPI_SteamUserStats_v012""".split()
+# Only a 32-bit program has these.
+NARROW_EXPORTS = """SteamInternal_CreateInterface SteamAPI_ISteamClient_GetISteamUtils SteamAPI_SteamUser_v020
+SteamAPI_ISteamUser_BLoggedOn SteamAPI_ISteamUser_GetSteamID SteamAPI_SteamFriends_v017
+SteamAPI_ISteamFriends_GetFriendByIndex SteamAPI_ISteamFriends_GetFriendPersonaName SteamAPI_SteamUserStats_v011
+SteamAPI_ISteamUserStats_SetStatFloat SteamAPI_ISteamUserStats_RequestUserStats SteamAPI_SteamInput_v006
+SteamAPI_ISteamInput_GetDigitalActionData SteamAPI_ISteamInput_GetAnalogActionData
+SteamAPI_InitSafe SteamUser SteamUserStats SteamClient SteamVideo""".split()
+WRITES = [
+    "SetStat int kills 5", "SetStat float accuracy 0.75", "UpdateAvgRateStat rate 2.5 60.5",
+    "IndicateAchievementProgress ACH_FIRST 3/10", "SetAchievement ACH_FIRST", "StoreStats",
+]
+# On without the switch, except with a private copy of the saves.
+ON = (None, "1")
+PRIVATE = "private saves"
+CHANGES = ("SetStat", "UpdateAvg", "Indicate", "SetAch", "Store", "Clear", "Reset")
+OTHERS = (0, 11, 12)
+RECEIVED = "received result=1 user=1100001" + "00000001"
+READS = [
+    "GetStat int 1", "kills 3", "GetStat float 1", "accuracy 50%", "GetStat unknown 0", "count 2",
+    "ACH_OLD achieved=1 time=1000", "ACH_FIRST achieved=0 time=0", "title Primer logro",
+]
+
+
+def run(*command, **options):
+    subprocess.run([str(part) for part in command], cwd=ROOT, check=True, **options)
+
+
+def build():
+    TARGET.mkdir(parents=True, exist_ok=True)
+    for machine, dll, exports in (("x86_64", "steam_api64", EXPORTS), ("i686", "steam_api", EXPORTS + NARROW_EXPORTS)):
+        (TARGET / f"{dll}.def").write_text(f"LIBRARY {dll}.dll\nEXPORTS\n" + "\n".join(exports) + "\n")
+        run(f"{machine}-w64-mingw32-dlltool", "-d", TARGET / f"{dll}.def", "-l", TARGET / f"lib{machine}.a")
+    # The library that comes with a game. Black only reads the versions of an old SDK there.
+    GAME.mkdir(parents=True, exist_ok=True)
+    versions = ["SteamUser018", "STEAMUSERSTATS_INTERFACE_VERSION011", "SteamClient017"]
+    (GAME / "steam_api.dll").write_bytes(b"MZ\0" + "".join(f"{v}\0" for v in versions).encode())
+    (TARGET / "root/androidarm64").mkdir(parents=True, exist_ok=True)
+    jobs = [["clang++", "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-format-security",
+             "-shared", "-fvisibility=hidden", "-o", TARGET / "root/androidarm64/libsteamclient.so",
+             ROOT / "tools/tests/steam_client.cpp"]]
+    for version, manual, narrow in itertools.product((11, 12, 13), (False, True), (False, True)):
+        machine, entry = ("i686", "_entry") if narrow else ("x86_64", "entry")
+        jobs.append([f"{machine}-w64-mingw32-gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-nostdlib", "-fno-builtin",
+                     f"-DVERSION={version}", *(["-DMANUAL"] if manual else []), f"-Wl,--entry,{entry},--no-insert-timestamp",
+                     "-o", program(version, manual, narrow), ROOT / "probes/steam-stats.c", TARGET / f"lib{machine}.a",
+                     "-luser32", "-lkernel32"])
+    jobs.append(["i686-w64-mingw32-gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-nostdlib", "-fno-builtin",
+                 "-Wl,--entry,_entry,--no-insert-timestamp", "-o", GAME / "narrow-steam.exe",
+                 ROOT / "probes/narrow-steam.c", TARGET / "libi686.a", "-luser32", "-lkernel32"])
+    for capture in OTHERS:
+        libraries = {0: [], 11: ["-ld3d11", "-ldxgi"], 12: ["-ld3d12", "-ldxgi"]}[capture]
+        jobs.append(["x86_64-w64-mingw32-gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-nostdlib", "-fno-builtin",
+                     *([f"-DCAPTURE={capture}"] if capture else []), "-Wl,--entry,entry,--no-insert-timestamp",
+                     "-o", TARGET / f"interfaces-{capture}.exe", ROOT / "probes/steam-interfaces.c", TARGET / "libx86_64.a",
+                     *libraries, "-luser32", "-lkernel32"])
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(lambda job: run(*job), jobs))
+    run("tools/mac-build", "--fake-steam")
+
+
+def program(version, manual, narrow):
+    return TARGET / f"stats-{version}{'-manual' if manual else ''}{'-32' if narrow else ''}.exe"
+
+
+def play(program, mode, switch, extra=None):
+    """Run a program once. Return what the program saw, the calls to the client and the log of Black."""
+    steam = subprocess.Popen(["sleep", "60"])
+    # The client ends this process in one scenario. Collect it so that its id disappears.
+    threading.Thread(target=steam.wait, daemon=True).start()
+    with tempfile.TemporaryDirectory() as folder:
+        log = Path(folder) / "calls"
+        log.touch()
+        environment = {k: v for k, v in os.environ.items() if not k.startswith(("BLACK_", "Steam", "DDNATV"))}
+        environment.update(
+            SteamAppId="480", SteamGameId="480", BLACK_STEAM_ROOT=str(TARGET / ("empty" if mode == "absent" else "root")), BLACK_STEAM_WINDOW="0",
+            BLACK_GUEST_DEBUG="1",
+            BLACK_STEAM_PID=str(steam.pid), FAKE_STEAM_LOG=str(log), FAKE_STEAM_MODE=mode,
+        )
+        environment.update(extra or {})
+        if switch is not None:
+            environment["BLACK_STEAM_ACHIEVEMENTS"] = switch
+        try:
+            result = subprocess.run([TARGET / "iterate/black", program], env=environment,
+                                    capture_output=True, text=True, timeout=50)
+        finally:
+            steam.kill()
+        if "returned 0x53544154" not in result.stdout:
+            raise AssertionError(f"status {result.returncode}\n{result.stdout}\n{result.stderr}")
+        guest, black = [], []
+        for line in result.stderr.splitlines():
+            text = line.removeprefix("guest debug ")
+            guest.append(json.loads(text)) if text != line else black.append(line)
+        return guest, log.read_text().splitlines(), "\n".join(black)
+
+
+def expected(version, manual, mode, switch, narrow):
+    """What the game must see."""
+    if mode == "absent":
+        return ["Steam unavailable", "restart 0", "running 0", "statistics 0"]
+    on = int(switch in ON)
+    # Black sends no call after the client ends, and the game hears that in every answer.
+    ended = on and mode == "end"
+    alive = int(not ended)
+    lines = [] if version == 13 else ["RequestCurrentStats 1"]
+    lines += [RECEIVED, *READS]
+    lines += [f"SetStat int {on}", f"SetStat float {on}", f"UpdateAvgRateStat {on}", f"Indicate {on}"]
+    lines += [f"SetAchievement {on}", f"StoreStats {int(on and mode != 'refuse')}"]
+    if ended:
+        lines += ["connection lost"]
+    elif on:
+        lines += ["achievement ACH_FIRST 3/10"]
+        lines += {"refuse": [], "fail": ["stored result=2"]}.get(mode, ["stored result=1", "achievement ACH_FIRST 0/0"])
+    lines += [f"GetAchievement {alive}", f"achieved {on if alive else 9}"]
+    if not narrow:
+        lines += [f"flat int {alive}", f"kills {(5 if on else 3) if alive else -1}", f"flat float {alive}"]
+        lines += [f"accuracy {(75 if on else 50) if alive else -100}%", "flat name " + ("ACH_FIRST" if alive else "")]
+        lines += ["leaderboard 0"]
+    lines += [f"RequestUserStats {alive}"]
+    if alive and manual:
+        lines += [f"completed size=24 ok={int(mode != 'lost')} failed=0"] + ([RECEIVED] if mode != "lost" else [])
+    elif alive:
+        lines += ["call result failed=1 handle=1234"] if mode == "lost" else ["call result failed=0 handle=1234", RECEIVED]
+    return lines + ["ClearAchievement 0", "ResetAllStats 0", f"running {alive}"]
+
+
+def check(case):
+    version, manual, mode, switch, narrow = case
+    with tempfile.TemporaryDirectory() as folder:
+        extra = {"BLACK_SAVE_DIR": f"{folder}/saves", "BLACK_USER_FILES": f"{folder}/user"}
+        if switch == PRIVATE:
+            extra["BLACK_SAVE_SHARED"] = "0"
+        lines, calls, log = play(program(version, manual, narrow), mode, None if switch == PRIVATE else switch, extra)
+    problems = []
+    wanted = expected(*case)
+    if lines != wanted:
+        problems.append("game saw\n    " + "\n    ".join(lines) + "\n  instead of\n    " + "\n    ".join(wanted))
+    changes = [call for call in calls if call.startswith(CHANGES)]
+    if changes != (WRITES if switch in ON and mode != "absent" else []):
+        problems.append(f"changes sent: {changes}")
+    problems += [call for call in calls if "unexpected" in call or "another user" in call or "free without" in call]
+    if switch == "1" and mode == "end" and calls[calls.index("StoreStats") + 1:] != ["release user", "release pipe"]:
+        problems.append(f"calls after the client ended: {calls[calls.index('StoreStats') + 1:]}")
+    if "76561197960265729" in log or "110000100000001" in log:
+        problems.append("the log names the user")
+    label = f"version=0{version} {'manual' if manual else 'callbacks'} mode={mode} switch={switch}{' 32-bit' if narrow else ''}"
+    print(("FAIL " if problems else "ok   ") + label, *problems, sep="\n  " if problems else "", flush=True)
+    return not problems
+
+
+def picture(path):
+    """The rows of a PNG as Black writes them: RGB, with the Sub filter."""
+    data = path.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    at, packed = 8, b""
+    while at < len(data):
+        size, kind = int.from_bytes(data[at:at + 4]), data[at + 4:at + 8]
+        body = data[at + 8:at + 8 + size]
+        assert zlib.crc32(kind + body) == int.from_bytes(data[at + 8 + size:at + 12 + size])
+        if kind == b"IHDR":
+            width, height = int.from_bytes(body[:4]), int.from_bytes(body[4:8])
+        packed += body if kind == b"IDAT" else b""
+        at += 12 + size
+    raw, rows = zlib.decompress(packed), []
+    for y in range(height):
+        row = bytearray(raw[y * (3 * width + 1):][:3 * width + 1])
+        assert row.pop(0) == 1
+        for x in range(3, len(row)):
+            row[x] = row[x] + row[x - 3] & 255
+        rows.append(bytes(row))
+    return rows
+
+
+FRIENDS = ["name Jugador", "state 1", "friend Amistad", "stranger []", "friend by index 1 0", "clan []", "presence 0"]
+INTERFACES = [
+    "owner 1 1100001" + "00000001", "family sharing 1", "beta 1 public", *FRIENDS, *FRIENDS,
+    "input 0", "controllers 0", "type 0", "stick 1 0 0 ee", "language spanish", "country []", "event 41",
+]
+
+
+def check_other(case):
+    """The other interfaces, with the answers of BLACK_STEAM_GAPS, and the screenshots."""
+    capture, mode, switch = case
+    problems = []
+    with tempfile.TemporaryDirectory() as folder:
+        extra = {"BLACK_STEAM_GAPS": "1", "BLACK_OFFSCREEN": "1"}
+        if mode != "nowhere":
+            extra["BLACK_SCREENSHOT_DIR"] = f"{folder}/shots"
+        lines, calls, log = play(TARGET / f"interfaces-{capture}.exe", mode, switch, extra)
+        files = sorted(Path(folder).glob("shots/*"))
+        if capture:
+            library = int(mode == "library" and switch == "1")
+            wanted = [*[f"ready library={library} result={2 if mode == 'nowhere' else 1}"] * 2, "hooked 1", "requested",
+                      f"write {library}", "short write 0", "huge write 0"]
+            back, front = bytes((51, 102, 153)), bytes((255, 0, 204))
+            corner = front if capture == 12 else back
+            sent = [f"WriteScreenshot 200x120 size=72000 first={','.join(map(str, corner))}"] * 2 + ["WriteScreenshot 4x2 size=24 first=9,8,7"]
+            if switch != "1":
+                sent = []
+            if len(files) != 2 * (mode != "nowhere"):
+                problems.append(f"files {files}")
+            elif any(picture(file) != [corner * 50 + back * 150] * 30 + [back * 200] * 90 for file in files):
+                problems.append("wrong pixels")
+        else:
+            wanted, sent = INTERFACES, ["timeline Victoria|Sala 3|steam_crown 7 -1.5 2"]
+    if lines != wanted:
+        problems.append("game saw\n    " + "\n    ".join(lines) + "\n  instead of\n    " + "\n    ".join(wanted) + "\n" + log)
+    if calls != [*sent, "release user", "release pipe"]:
+        problems.append(f"calls {calls}")
+    label = f"screenshot Direct3D {capture} mode={mode} switch={switch}" if capture else "interfaces"
+    print(("FAIL " if problems else "ok   ") + label, *problems, sep="\n  " if problems else "", flush=True)
+    return not problems
+
+
+def check_narrow(switch):
+    """What a 32-bit program changes in the account, and the functions in C of the SDK."""
+    with tempfile.TemporaryDirectory() as folder:
+        extra = {"BLACK_SAVE_DIR": f"{folder}/saves", "BLACK_USER_FILES": f"{folder}/user", "BLACK_STEAM_GAPS": "1"}
+        private = switch.endswith(PRIVATE)
+        if private:
+            extra["BLACK_SAVE_SHARED"] = "0"
+        choice = {"default": None, PRIVATE: None}.get(switch, switch[:1])
+        extra.update(BLACK_GAME_ROOT=str(GAME), BLACK_GAME_EXE="narrow-steam.exe")
+        lines, calls, log = play(GAME / "narrow-steam.exe", "normal", choice, extra)
+    saves, on = int(not private), int(choice == "1" or choice is None and not private)
+    wanted = [
+        f"FileWrite {saves}", "GetFileCount 1", f"FileDelete {saves}", f"SubscribeItem {on}", "GetNumSubscribedItems 1",
+        f"TriggerItemDrop {on}", "GetResultStatus 1", f"WriteScreenshot {on}", f"SetPersonaName {on}", "method stick 1 0 ee",
+        "input 0", "user 1 1100001" + "00000001", "completed 1", "failed 0", "answer 1", "failed 0 result=1 user=1100001" + "00000001",
+        "flat int 1", "kills 3", "flat float 1", "accuracy 50%", "flat name ACH_FIRST", f"flat write {on}",
+        "friend 1100001" + "00000002 Amistad", "flat button 0", "flat stick 1 0 ee", "client 1", "client user 1", "client messages 1",
+        "bot 1", f"bot is {on}", "old 1 1 1 1", "no video 0",
+    ]
+    storage, workshop = "STEAMREMOTESTORAGE_INTERFACE_VERSION014", "STEAMUGC_INTERFACE_VERSION010"
+    sent = [(saves, f"{storage} 0"), (1, f"{storage} 18"), (saves, f"{storage} 6"), (on, f"{workshop} 55"), (1, f"{workshop} 57"),
+            (on, "STEAMINVENTORY_INTERFACE_V002 18"), (1, "STEAMINVENTORY_INTERFACE_V002 0"),
+            (on, "STEAMSCREENSHOTS_INTERFACE_VERSION002 0"), (on, "SteamFriends015 1"), (1, "RequestUserStats same user"),
+            (1, "GetAPICallResult kind=1101 size=20"), (1, "GetStat int kills"), (1, "GetStat float accuracy"),
+            (1, "GetAchievementName 1"), (on, "SetStat float accuracy 0.75"), (1, "STEAMUNIFIEDMESSAGES_INTERFACE_VERSION001 3"),
+            (on, "SteamGameServer012 25"), (1, "release user"), (1, "release pipe")]
+    problems = []
+    if lines != wanted:
+        problems.append("game saw\n    " + "\n    ".join(lines) + "\n  instead of\n    " + "\n    ".join(wanted) + "\n" + log)
+    if calls != [call for reaches, call in sent if reaches]:
+        problems.append("calls\n    " + "\n    ".join(calls))
+    print(("FAIL " if problems else "ok   ") + f"32-bit account switch={switch}", *problems, sep="\n  " if problems else "", flush=True)
+    return not problems
+
+
+def main():
+    if "--no-build" not in sys.argv:
+        build()
+    cases = list(itertools.product((11, 12, 13), (False, True), ("normal", "refuse", "fail", "end", "lost"), ("1",), (False, True)))
+    cases += itertools.product((11, 12, 13), (False, True), ("normal",), (None, PRIVATE, "0", "yes"), (False, True))
+    cases.append((12, False, "absent", "1", False))
+    with ThreadPoolExecutor(3) as pool:
+        results = list(pool.map(check, cases))
+        others = [(0, "normal", None), *itertools.product((11, 12), ("normal", "library", "nowhere"), ("1",))]
+        others += itertools.product((11, 12), ("library",), (None, "0"))
+        results += pool.map(check_other, others)
+        results += pool.map(check_narrow, ("default", "1", "0", PRIVATE, f"0 and {PRIVATE}", f"1 and {PRIVATE}"))
+    print(f"{sum(results)}/{len(results)} scenarios")
+    return 0 if all(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

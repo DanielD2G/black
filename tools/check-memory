@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+unset BLACK_GAME_ROOT BLACK_GAME_EXE BLACK_STEAM_ROOT BLACK_STEAM_PID
+mkdir -p target
+x86_64-w64-mingw32-gcc "$@" -O2 -fno-tree-vectorize -Werror -Wall -nostdlib -Wl,--entry,entry -o target/memory.exe probes/memory.c -lkernel32
+cargo build --release --locked
+out=$(target/release/black target/memory.exe) || { echo "$out"; exit 1; }
+echo "$out"
+echo "$out" | grep -qx 'returned 0x2a'

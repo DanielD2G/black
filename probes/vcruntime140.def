@@ -1,0 +1,8 @@
+LIBRARY vcruntime140.dll
+EXPORTS
+    __intrinsic_setjmpex
+    longjmp
+    __CxxFrameHandler3
+    _CxxThrowException
+    __std_terminate
+    __C_specific_handler

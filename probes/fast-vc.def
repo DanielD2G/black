@@ -1,0 +1,5 @@
+LIBRARY vcruntime140.dll
+EXPORTS
+    strstr
+    __intrinsic_setjmp
+    longjmp

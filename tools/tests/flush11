@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+sdk=${ANDROID_HOME:-"$HOME/Library/Android/sdk"}
+ndk=${ANDROID_NDK_HOME:-"$sdk/ndk/27.3.13750724"}
+lib=${BLACK_MOLTENVK_DIR:-"$sdk/emulator/lib64/vulkan"}
+mkdir -p target
+clang -std=c11 -Wall -Wextra -Werror -idirafter "${BLACK_VULKAN_HEADERS:-$ndk/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include}" \
+    tools/tests/flush11.c -framework IOSurface -L"$lib" -lMoltenVK -Wl,-rpath,"$lib" -o target/flush11
+export BLACK_OFFSCREEN=1
+BLACK_SERIAL_FRAMES11=1 target/flush11
+BLACK_SERIAL_FRAMES11=0 exec target/flush11

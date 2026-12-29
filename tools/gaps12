@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Find D3D12 GPU gaps that coincide with work or waits on the producer.
+
+Use BLACK_GPU_STATS=1 BLACK_PRESENT_STATS=1 BLACK_TIMELINE12=producer:50
+BLACK_ASKS12=owner. Pass a local game log. No device or symbol server needed.
+"""
+import argparse
+import json
+import re
+import sys
+from bisect import bisect_right
+from collections import Counter
+from pathlib import Path
+from typing import NamedTuple
+
+NS = 1_000_000
+VALUE = re.compile(r"(\w+)=(-?\d+)")
+PRODUCER = re.compile(
+    r"(\w+)=(\d+),(\d+),(-?\d+),(-?\d+),(-?\d+),(-?\d+)"
+    r"(?:,(\d+)(?:,(step-[\w-]+),(\d+),(\d+),(\d+))?)?"
+)
+STAGES = ("before", "recording", "driver", "submit", "after", "gpu")
+
+
+class Batch(NamedTuple):
+    number: int
+    gap: int
+    begin: int
+    queued: int
+    enter: int
+    leave: int
+    start: int
+    end: int
+
+
+class Span(NamedTuple):
+    start: int
+    end: int
+    name: str
+    tid: int
+    cpu: int
+    major: int
+    origin: int
+    finish: int
+    busy: int = -1
+    ready: int = -1
+    voluntary: int = -1
+    involuntary: int = -1
+    command: str = ""
+    index: int = 0
+    cmd_start: int = 0
+    cmd_end: int = 0
+
+
+def batch(row):
+    """Place host marks inside the interval between GPU completion and next start."""
+    if not row["calibrated"] or not row.get("queued_ns"):
+        return None
+    hi = row["queued_ns"] + row["lead_ns"]
+    lo = hi - max(0, row["idle_ns"])
+    mid = [row[k + "_ns"] for k in ("begin", "queued", "enter", "leave")]
+    if mid != sorted(mid) or row["busy_ns"] < 0:
+        return None
+    return Batch(row["frame"], lo, *(min(hi, max(lo, t)) for t in mid), hi, hi + row["busy_ns"])
+
+
+def unpack(line):
+    head, tid, lost, *items = line.split()[1:]
+    if head != "producer12" or not tid.startswith("tid=") or not lost.startswith("lost="):
+        raise ValueError("invalid producer header")
+    result = []
+    for item in items:
+        m = PRODUCER.fullmatch(item)
+        if not m:
+            raise ValueError("invalid producer span")
+        phase, *values = m.groups(default="0")
+        start, dt, cpu, major, vol, inv, ready = map(int, values[:7])
+        cmd = values[7] if values[7] != "0" else ""
+        index, left, right = map(int, values[8:])
+        end = start + dt
+        if cmd and (phase != "record" or not start <= left < right <= end):
+            raise ValueError("command outside its recording span")
+        if ready and (phase not in ("empty", "away", "open") or not start <= ready <= end):
+            raise ValueError("invalid wake timestamp")
+        row = Span(start, ready or end, phase, int(tid[4:]), cpu, major, start, end,
+                   voluntary=vol, involuntary=inv, command=cmd, index=index, cmd_start=left, cmd_end=right)
+        if row.end > row.start:
+            result.append(row)
+        if ready and ready < end:
+            result.append(row._replace(start=ready, end=end, name="wake"))
+    return int(lost[5:]), result
+
+
+def owner(line):
+    fields = dict(s.split("=", 1) for s in line.split()[2:])
+    a, b = int(fields["from_ns"]), int(fields["to_ns"])
+    if b < a or not fields["op"]:
+        raise ValueError("invalid owner span")
+    same = fields["tid"] == fields["end_tid"]
+    return Span(a, b, fields["op"], int(fields["tid"]), int(fields["cpu_us"]) if same else -1,
+                int(fields["major"]) if same else -1, a, b, int(fields["busy"]), int(fields["ready"]))
+
+
+def trace(lines, phase=None, periods=None):
+    frames, batches, producer, owners = [], [], [], []
+    stats = Counter()
+    block = turns = 0
+    for line in lines:
+        if not line.startswith("compat "):
+            continue
+        if line.startswith("compat trial12 file="):
+            block, turns = block + 1, 0
+        elif line.startswith("compat trial12 off="):
+            turns += 1
+        # Only filter screen timestamps. Other threads flush either side of these markers.
+        elif line.startswith("compat latency12 frame="):
+            if (phase is None or block == phase) and (periods is None or turns < periods):
+                row = {k: int(v) for k, v in VALUE.findall(line)}
+                frames.append((row["frame"], row["gpu_ns"], row["display_ns"]))
+        elif line.startswith("compat gpu_batch frame="):
+            edges = batch({k: int(v) for k, v in VALUE.findall(line)})
+            if edges:
+                batches.append(edges)
+            else:
+                stats["invalid_batches"] += 1
+        elif line.startswith("compat producer12 "):
+            lost, spans = unpack(line)
+            stats["lost_spans"] += lost
+            producer.extend(spans)
+        elif line.startswith("compat owner12 "):
+            owners.append(owner(line))
+    if len(frames) < 2 or not batches:
+        raise ValueError("need at least two presents and calibrated GPU batches in this capture")
+    for spans in (producer, owners):
+        spans.sort()
+        if any(x.end > y.start for x, y in zip(spans, spans[1:])):
+            raise ValueError("overlapping traces, select a single process and queue")
+    if any(x.end > y.end for x, y in zip(batches, batches[1:])):
+        raise ValueError("GPU completion times out of order")
+    stats.update(presents=len(frames), producer_spans=len(producer), owner_spans=len(owners))
+    return frames, batches, producer, owners, stats
+
+
+class Intervals:
+    def __init__(self, spans):
+        self.spans = spans
+        self.ends = [s.end for s in spans]
+
+    def clip(self, start, end):
+        for i in range(bisect_right(self.ends, start), len(self.ends)):
+            s = self.spans[i]
+            if s.start >= end:
+                break
+            yield s, max(start, s.start), min(end, s.end)
+
+
+def recording(spans, steps):
+    """Constrain CPU placement to the observed portion of each record span."""
+    result = Counter()
+    worst = None
+    for s, dt in spans.items():
+        if s.major > 0:
+            result["with_major_fault"] += dt
+        if s.cpu < 0:
+            result["unknown_cpu"] += dt
+            continue
+        # Thread CPU covers the full span. Don't prorate a fault or a sleep
+        # across the clipped portion. Allow for the two µs-resolution clocks.
+        total = s.finish - s.origin
+        low = max(0, dt - (s.cpu + 2) * 1000)
+        high = min(dt, max(0, total - max(0, s.cpu - 2) * 1000))
+        result["off_cpu_min"] += low
+        result["off_cpu_max"] += high
+        if low and (not worst or low > worst["off_cpu_min_ns"]):
+            worst = dict(tid=s.tid, start_ns=s.origin, end_ns=s.finish, overlap_ns=dt,
+                         off_cpu_min_ns=low, off_cpu_max_ns=high, cpu_us=s.cpu, major=s.major,
+                         voluntary=s.voluntary, involuntary=s.involuntary)
+            if steps[s]:
+                worst.update(command=s.command, index=s.index, command_start_ns=s.cmd_start,
+                             command_end_ns=s.cmd_end, command_overlap_ns=steps[s],
+                             command_off_cpu_min_ns=max(0, steps[s] - (s.cpu + 2) * 1000))
+    return result, worst
+
+
+def peak(peaks, name, batch, start, end, tid=None):
+    """Keep a single uninterrupted contribution to this interval, already clipped."""
+    if end <= start or (name in peaks and end - start <= peaks[name]["duration_ns"]):
+        return
+    peaks[name] = dict(batch=batch, start_ns=start, end_ns=end, duration_ns=end - start)
+    if tid is not None:
+        peaks[name]["tid"] = tid
+
+
+def analyze(frames, batches, producers, holders, stats):
+    ends = [b.end for b in batches]
+    producer, owners = Intervals(producers), Intervals(holders)
+    for (n, lo, left), (frame, hi, right) in zip(frames, frames[1:]):
+        if n + 1 != frame or not 0 < left < right or not 0 < lo < hi:
+            stats["invalid_intervals"] += 1
+            continue
+        times, phases, holds = Counter(), Counter(), Counter()
+        records, commands, steps = Counter(), Counter(), Counter()
+        initial, arrivals = Counter(), Counter()
+        details, parked = [], []
+        stage_peaks, producer_peaks = {}, {}
+        cursor = lo
+        deviation = 0
+        for i in range(bisect_right(ends, lo), len(batches)):
+            batch = batches[i]
+            if batch.gap >= hi:
+                break
+            deviation += abs(max(lo, batch.gap) - cursor)
+            cursor = min(hi, batch.end)
+            for name, a, b in zip(STAGES, batch[1:], batch[2:]):
+                start, stop = max(lo, a), min(hi, b)
+                times[name] += max(0, stop - start)
+                if name != "gpu":
+                    peak(stage_peaks, name, batch.number, start, stop)
+            start, stop = max(lo, batch.gap), min(hi, batch.queued)
+            if stop <= start:
+                continue
+            for s, a, b in producer.clip(start, stop):
+                phases[s.name] += b - a
+                peak(producer_peaks, s.name, batch.number, a, b, s.tid)
+                if s.name == "record":
+                    records[s] += b - a
+                    if s.command and s.cmd_start < b and s.cmd_end > a:
+                        overlap = min(b, s.cmd_end) - max(a, s.cmd_start)
+                        commands[s.command] += overlap
+                        steps[s] += overlap
+                # A caller may take the device after the producer went to
+                # sleep. This is evidence about a lack of work, not contention.
+                if s.name in ("empty", "open"):
+                    parked.append(dict(phase=s.name, tid=s.tid, start_ns=a, end_ns=b))
+                    for hold, x, y in owners.clip(a, b):
+                        arrivals[hold.name] += y - x
+                if s.name != "away":
+                    continue
+                for hold, x, y in owners.clip(a, b):
+                    holds[hold.name] += y - x
+                    initial["pending" if hold.busy else "no_pending"] += y - x
+                    details.append(dict(op=hold.name, tid=hold.tid, start_ns=x, end_ns=y,
+                                        hold_start_ns=hold.start, hold_end_ns=hold.end,
+                                        hold_cpu_us=hold.cpu, hold_major=hold.major,
+                                        busy_at_start=hold.busy, ready_at_end=hold.ready))
+        deviation += hi - cursor
+        if not times or deviation > min(100_000, (hi - lo) // 100):
+            stats["missing_coverage"] += 1
+            continue
+        phases["unknown"] = times["before"] + times["recording"] - sum(phases.values())
+        holds["unknown"] = phases["away"] - sum(holds.values())
+        initial["unknown"] = holds["unknown"]
+        record, worst = recording(records, steps)
+        yield dict(frame=frame, display_ns=right - left, gpu_interval_ns=hi - lo,
+                   start_ns=lo, end_ns=hi, record_ns=record, worst_pause=worst, command_ns=commands,
+                   idle_ns=sum(times.values()) - times["gpu"], stages_ns=times,
+                   stage_peaks=stage_peaks, producer_peaks=producer_peaks,
+                   producer_ns=phases, away_ns=holds, at_acquisition_ns=initial,
+                   while_parked_ns=arrivals, parked=parked, spans=details)
+
+
+def owners_by_thread(spans):
+    by_call = Counter()
+    count = Counter()
+    seen = set()
+    for s in spans:
+        key = (s["op"], s["tid"])
+        by_call[key] += s["end_ns"] - s["start_ns"]
+        if s["hold_start_ns"] not in seen:
+            seen.add(s["hold_start_ns"])
+            count[key] += 1
+    for key, duration in by_call.most_common():
+        yield key[0], key[1], duration, count[key]
+
+
+def report(rows, stats, slow, top):
+    print("coverage", len(rows), "of", stats["presents"] - 1, "intervals", dict(stats))
+    for group, part in (("all", rows), ("slow", [r for r in rows if r["display_ns"] > slow * NS])):
+        if not part:
+            continue
+        mean_gap = sum(r["idle_ns"] for r in part) / NS / len(part)
+        print(group, len(part), f"intervals, mean ms per interval, gap={mean_gap:.4f}")
+        for key in ("stages_ns", "producer_ns", "record_ns", "command_ns", "away_ns",
+                    "at_acquisition_ns", "while_parked_ns"):
+            total = Counter()
+            for row in part:
+                total.update(row[key])
+            if total:
+                print(key[:-3], " ".join(f"{k}={v / NS / len(part):.4f}" for k, v in total.most_common()))
+    if top == 0:
+        return
+    print("largest GPU gaps per interval (ms), owner overlaps are a subset of away")
+    for row in sorted(rows, key=lambda r: -r["idle_ns"])[:top]:
+        print(f"frame={row['frame']} display={row['display_ns'] / NS:.3f} gap={row['idle_ns'] / NS:.3f}",
+              " ".join(f"{k}={v / NS:.3f}" for k, v in row["producer_ns"].most_common(4)))
+        print("  stages", " ".join(f"{k}={v / NS:.3f}" for k, v in row["stages_ns"].most_common()))
+        for group in ("stage_peaks", "producer_peaks"):
+            if row[group]:
+                name, span = max(row[group].items(), key=lambda item: item[1]["duration_ns"])
+                tid = f" tid={span['tid']}" if "tid" in span else ""
+                print(f"  longest {name}={span['duration_ns'] / NS:.3f} batch={span['batch']}{tid}",
+                      f"offset={(span['start_ns'] - row['start_ns']) / NS:.3f}")
+        if row["command_ns"]:
+            print("  commands", " ".join(f"{k}={v / NS:.3f}" for k, v in row["command_ns"].most_common(4)))
+        s = row["worst_pause"]
+        if s and s["off_cpu_min_ns"] >= 100_000:
+            print(f"  record tid={s['tid']} off-cpu={s['off_cpu_min_ns'] / NS:.3f}..{s['off_cpu_max_ns'] / NS:.3f}",
+                  f"whole_span={(s['end_ns'] - s['start_ns']) / NS:.3f} cpu_us={s['cpu_us']}",
+                  f"major={s['major']} vol={s['voluntary']} inv={s['involuntary']}")
+            if "command" in s:
+                print(f"    {s['command']} index={s['index']} overlap={s['command_overlap_ns'] / NS:.3f}",
+                      f"off-cpu-min={s['command_off_cpu_min_ns'] / NS:.3f}")
+        if row["at_acquisition_ns"].get("pending"):
+            print(f"  work pending at acquisition={row['at_acquisition_ns']['pending'] / NS:.3f}")
+        for op, tid, duration, n in owners_by_thread(row["spans"]):
+            print(f"  {op} tid={tid} overlap={duration / NS:.3f} spans={n}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=Path)
+    parser.add_argument("--phase", type=int, help="one-based BLACK_TRIAL12 file marker")
+    parser.add_argument("--periods", type=int, help="number of periods to read from that marker")
+    parser.add_argument("--slow-ms", type=float, default=60)
+    parser.add_argument("--top", type=int, default=10)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    if args.top < 0 or args.slow_ms < 0 or (args.phase is not None and args.phase < 1):
+        parser.error("expected nonnegative --top and --slow-ms and a positive --phase")
+    if args.periods is not None and (not args.phase or args.periods <= 0):
+        parser.error("--periods needs a positive count and --phase")
+    try:
+        with args.log.open(errors="replace") as log:
+            data = trace(log, args.phase, args.periods)
+        rows = list(analyze(*data))
+        if not rows:
+            raise ValueError("no complete display interval with GPU coverage")
+    except (ValueError, KeyError, OSError) as e:
+        parser.error(str(e))
+    if args.json:
+        json.dump(dict(coverage=data[-1], intervals=rows), sys.stdout)
+        print()
+    else:
+        report(rows, data[-1], args.slow_ms, args.top)
+
+
+if __name__ == "__main__":
+    main()

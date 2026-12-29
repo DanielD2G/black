@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Run pinned Wine path and environment test vectors through a standalone x64 PE."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+# The412Banner/proton-wine 23ea0b02ace10ef0fe19e34d3ade6c421dce4ff8, dlls/*/tests.
+PATH_HASH = "5b25493dbb572c8804b79d53b6d578a4402e6ef6db1706f6e8677d8c2c7ba50a"
+ENV_HASH = "deaef089c0b64c34616f981edf8fbe96189f40512a9f1f6bd0298d24338767fa"
+STRING = r'"(?:\\.|[^"\\])*"'
+HEADER = """#include <windows.h>
+#include <pathcch.h>
+#include <stdint.h>
+static int equal(const WCHAR *a,const WCHAR *b) {
+    while (*a && *a==*b) {++a;++b;}
+    return *a==*b;
+}
+static int same(const char *a,const char *b) {
+    while (*a && *a==*b) {++a;++b;}
+    return *a==*b;
+}
+static void put(WCHAR *a,const WCHAR *b) { while ((*a++=*b++)) {} }
+uint64_t entry(void) {
+    WCHAR w[512]; char a[512];
+    if (!SetEnvironmentVariableW(L"TVAR",L"WINE")) return 0;
+"""
+
+
+def pinned(path, digest):
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"unrecognized Wine source: {path}")
+    return data.decode()
+
+
+def rows(source, marker, pattern, expected):
+    table = source.split(marker, 1)[1].split("};", 1)[0]
+    values = re.findall(pattern, re.sub(r"/\*.*?\*/", "", table, flags=re.S))
+    if len(values) != expected:
+        raise ValueError(f"{marker}: read {len(values)} cases, expected {expected}")
+    return values
+
+
+def cases(paths, env):
+    for op, count in (("Append", 38), ("Combine", 45)):
+        pattern = r"\{\s*(%s),\s*(%s),\s*(%s)\s*\}" % (STRING, STRING, STRING)
+        for x, y, z in rows(paths, op.lower() + "_tests[] =", pattern, count):
+            call = (f"(put(w,L{x}),PathCchAppend(w,512,L{y}))" if op == "Append"
+                    else f"PathCchCombine(w,512,L{x},L{y})")
+            yield op, f"{call} != S_OK || !equal(w,L{z})"
+
+    pattern = r"\{\s*(%s),\s*(%s|NULL),\s*(S_OK|S_FALSE|E_INVALIDARG)(?:,\s*([^}]*))?\s*\}" % (STRING, STRING)
+    for x, y, hr, size in rows(paths, "removefilespec_tests[] =", pattern, 54):
+        size = size.strip().replace("ARRAY_SIZE", "sizeof") or "512"
+        check = f"(put(w,L{x}),PathCchRemoveFileSpec(w,{size})) != {hr}"
+        yield "RemoveFileSpec", check if y == "NULL" else f"{check} || !equal(w,L{y})"
+
+    for api in ("ExpandEnvironmentStringsW", "ExpandEnvironmentStringsA"):
+        section = env.split(f"static void test_{api}(void)", 1)[1]
+        pattern = r"\{\s*L?(%s),\s*L?(%s),\s*(\d+),\s*(\d+)\s*\}" % (STRING, STRING)
+        for x, y, size, result in rows(section, "} tests[] =", pattern, 49):
+            if api.endswith("W"):
+                yield api, f'(put(w,L"abcdefghijklmnopqrstuv"),{api}(L{x},w,{size})) != {result} || !equal(w,L{y})'
+            else:
+                yield api, f"(a[0]=88,{api}({x},a,{size})) != {result} || !same(a,{y})"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("paths", type=Path, help="dlls/kernelbase/tests/path.c")
+    parser.add_argument("environment", type=Path, help="dlls/kernel32/tests/environ.c")
+    parser.add_argument("--black", type=Path, default=ROOT / "target/mac/release/black")
+    args = parser.parse_args()
+    tests = list(cases(pinned(args.paths, PATH_HASH), pinned(args.environment, ENV_HASH)))
+    body = "".join(f"if ({check}) return {i};\n" for i, (_, check) in enumerate(tests, 1))
+    with tempfile.TemporaryDirectory(prefix="black-paths-") as tmp:
+        source, pe = Path(tmp) / "test.c", Path(tmp) / "test.exe"
+        source.write_text(HEADER + body + "return 0xcd0111;\n}\n")
+        subprocess.run(["x86_64-w64-mingw32-gcc", "-O2", "-nostdlib", "-fno-builtin", "-fno-tree-vectorize",
+                        "-Wl,--entry,entry,--no-insert-timestamp", source, "-o", pe, "-lpathcch", "-lkernel32"],
+                       check=True, timeout=60)
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("BLACK_", "STEAM"))}
+        result = subprocess.run([args.black.resolve(), pe], cwd=tmp, env=env, timeout=30, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    codes = re.findall(r"^returned (0x[0-9a-f]+)$", result.stdout, re.M)
+    if result.returncode or codes != ["0xcd0111"]:
+        i = int(codes[0], 16) if len(codes) == 1 else 0
+        if 0 < i <= len(tests):
+            raise SystemExit(f"failed case {i} ({tests[i - 1][0]})")
+        raise SystemExit(result.stdout[-500:] or "Wine path probe failed")
+    print(f"Wine paths and environment {len(tests)}/{len(tests)} passed")
+
+
+if __name__ == "__main__":
+    main()

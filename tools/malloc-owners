@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Resolve BLACK_MEMORY_STATS stacks against the matching unstripped Black."""
+import argparse
+from bisect import bisect_right
+from collections import Counter
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+
+
+def symbols(binary):
+    sdk = Path(os.getenv("ANDROID_HOME", Path.home() / "Library/Android/sdk"))
+    ndk = Path(os.getenv("ANDROID_NDK_HOME", sdk / "ndk/27.3.13750724"))
+    nm = shutil.which("llvm-nm") or next((ndk / "toolchains/llvm/prebuilt").glob("*/bin/llvm-nm"), None)
+    if not nm:
+        raise SystemExit("Set ANDROID_NDK_HOME or put llvm-nm on PATH")
+    with binary.open("rb") as f:
+        base = 0 if f.read(4) == b"\x7fELF" else 0x100000000
+    lines = subprocess.check_output([nm, "--numeric-sort", "--demangle", binary], text=True)
+    pcs, names = [], []
+    for line in lines.splitlines():
+        m = re.match(r"([0-9a-fA-F]+) [tT] (.*)", line)
+        if m:
+            pcs.append(int(m[1], 16) - base)
+            names.append(m[2])
+    if not pcs:
+        raise SystemExit("No code symbols. Use the unstripped binary from the same build")
+
+    def resolve(offset):
+        index = bisect_right(pcs, int(offset, 16)) - 1
+        return names[index] if index >= 0 else "black+" + offset
+    return resolve
+
+
+def report(lines, resolve, stacks):
+    print(lines[0])
+    totals, samples = Counter(), Counter()
+    for line in lines[1:]:
+        _, _, kind, size, count, *pcs = line.split()
+        frames = [resolve(pc) for pc in pcs]
+        owner = next((name for name in frames if not name.startswith(
+            ("<alloc::", "alloc::", "core::", "<core::", "hashbrown::", "<hashbrown::", "___rust",
+             "__rust", "black_resiz", "_black_resiz", "black::native::blocks::", "<black::native::blocks::"))),
+            frames[0] if frames else "?")
+        key = (kind, " <- ".join(frames) if stacks else owner)
+        totals[key] += int(size)
+        samples[key] += int(count)
+    for (kind, name), size in totals.most_common():
+        print(f"{size / 2**20:8.2f} MiB {samples[kind, name]:5} {kind:6} {name}")
+
+
+def main():
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("log", type=Path)
+    parser.add_argument("--all", action="store_true", help="show every snapshot")
+    parser.add_argument("--stacks", action="store_true", help="show callers too")
+    args = parser.parse_args()
+    resolve = symbols(args.binary)
+    group = []
+    with args.log.open(errors="replace") as log:
+        for line in log:
+            match = re.search(r"compat malloc_(live|stack) .*", line)
+            if not match:
+                continue
+            if match[1] == "live":
+                if args.all and group:
+                    report(group, resolve, args.stacks)
+                group = []
+            group.append(match[0])
+    if not group:
+        parser.error("no malloc samples")
+    report(group, resolve, args.stacks)
+
+
+if __name__ == "__main__":
+    main()

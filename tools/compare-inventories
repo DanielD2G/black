@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Compare two trusted Black inventory snapshots. Report evidence lost even if totals grew."""
+import argparse
+from collections import Counter
+import csv
+import hashlib
+import io
+import json
+from pathlib import Path
+import sys
+import zipfile
+
+
+def read(archive, manifest, table):
+    data = archive.read(table + ".tsv")
+    if hashlib.sha256(data).hexdigest() != manifest["tables"][table]["sha256"]:
+        raise ValueError(f"incorrect digest for {table}")
+    yield from csv.DictReader(io.StringIO(data.decode()), delimiter="\t")
+
+
+def collect(archive, manifest):
+    evidence = {}
+    counts = Counter()
+    samples = set()
+    for row in read(archive, manifest, "cpu"):
+        counts["cpu_" + row["status"]] += 1
+        if row["review"] == "user_candidate":
+            counts["cpu_user_candidates"] += 1
+        for key in ("emitted_hex", "vm_hex"):
+            samples.update((row["code"], value) for value in row[key].split())
+    evidence["accepted_encodings"] = samples
+    evidence["api_sets_present"] = {(r["contract"],) for r in read(archive, manifest, "wine_apisets")
+                                    if r["present"] == "1"}
+    cases = list(read(archive, manifest, "fex_asm"))
+    evidence["fex_passed"] = {(r["file"],) for r in cases if r["result"] == "passed"}
+    evidence["fex_completed"] = {(r["file"],) for r in cases if r["result"] == "completed"}
+    evidence["resolved_calls"] = {(r["module"], r["symbol"], r["outcome"], name)
+                                  for r in read(archive, manifest, "black_calls")
+                                  for name in r["probes"].split(",")}
+    return counts, evidence
+
+
+def compare(before, after):
+    snapshots = []
+    for path in (before, after):
+        with zipfile.ZipFile(path) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+            pins = tuple(manifest[k] for k in ("proton", "wine", "wine_archive_sha256", "black_fex", "proton_fex"))
+            snapshots.append((pins, *collect(archive, manifest)))
+    (pins, a, old), (new_pins, b, new) = snapshots
+    if pins != new_pins:
+        raise ValueError("reference revisions differ")
+    for name in sorted(a.keys() | b.keys()):
+        print(f"{name} before={a[name]} after={b[name]}")
+    losses = 0
+    for label, prior in old.items():
+        current = new[label]
+        missing = prior - current
+        if label == "fex_completed":
+            missing -= new["fex_passed"]
+        print(f"{label} before={len(prior)} after={len(current)} "
+              f"gained={len(current - prior)} lost={len(missing)}")
+        for key in sorted(missing):
+            print("lost", label, *key, sep="\t")
+            if label == "resolved_calls":
+                for other in sorted(current - prior):
+                    if other[1:] == key[1:]:
+                        print("possible_redirect", *key, other[0], sep="\t")
+        losses += len(missing)
+    return losses
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("before", type=Path)
+    parser.add_argument("after", type=Path)
+    args = parser.parse_args()
+    try:
+        sys.exit(int(compare(args.before, args.after) != 0))
+    except (KeyError, OSError, ValueError, zipfile.BadZipFile) as exc:
+        parser.error(str(exc))

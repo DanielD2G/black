@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Try every format, view and state of Direct3D 12 that level 12_0 obliges, and say which ones Black gets wrong.
+
+  tools/check-matrix12                          everything that probes/matrix12 has code for
+  tools/check-matrix12 --serial SERIAL --black FILE    one job on a reserved tablet, using an Android build
+  tools/check-matrix12 --quick                  the formats of a scene and each state: after a change
+  tools/check-matrix12 --cell 'make/*' caps/28  only these cells
+  tools/check-matrix12 --resume                 what the last run left open
+  tools/check-matrix12 --compare OLD NEW        two results: what is right now, what is new, what is something else
+  tools/check-matrix12 --spoil 1 --cell ...     test the probe itself: each check of values has to fail
+  tools/check-matrix12 --alone                  the same: no cell may need another one beside it
+
+A process that crashes, stops or says nothing more costs only the cell that did it, and the next one goes on behind it.
+Each run has a folder under .local/matrix12 with result.txt, caps.txt and the logs. result.txt has a line for each check that
+is not right: the check, the verdict, who is in the way on the tablet, and the words of the probe and of Black.
+
+  crash lost time stop   the process ended there: by a signal, a lost device, silence, an error of Black
+  wrong mixed            wrong values, always or only beside other cells
+  mute                   the probe finished the cell without an answer, or did not look at all of its values
+  lie gap                refused although Black announces it, or although the level obliges it. Also what the level obliges
+                         and Black does not announce
+  silent                 not announced either, but right
+  lived                  the process went on, and that is all that this check asks
+  absent loose           refused and allowed to be, accepted and not obliged to be: harmless
+  open                   not run
+
+Exit code: 0 the same as the expected list in tools/matrix12, 1 not the same or a line of the journal that nobody can read,
+3 not finished.
+"""
+import argparse
+from contextlib import ExitStack
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import fnmatch
+import itertools
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools/matrix12"))
+import cells
+import drive
+import judge
+
+RESULTS = ROOT / ".local/matrix12"
+WORK = ROOT / "target"
+KNOWN = {cell[0]: cell for cell in cells.cells}
+BATCH = 32
+FLOOD = 256 << 20  # Bytes of a log that nobody would read.
+SWITCHES = dict(BLACK_GAME_EXE="matrix12.exe", BLACK_GUEST_DEBUG="1", BLACK_SURVEY="1", BLACK_NOTES="all", BLACK_EXPERIMENTAL_D3D12="1",
+                BLACK_PIPELINE_THREADS="0", BLACK_OFFSCREEN="1", BLACK_LOCAL_GPU="0", BLACK_AOT="0", BLACK_SHADER_CACHE="")
+
+
+class Tablet:
+    """One run in a private folder on the reserved device. Keep its logs if the connection breaks."""
+
+    def __init__(self, args, output, check):
+        import steamroid
+
+        self.serial, self.output, self.check = args.serial, output, check
+        steamroid.require_idle(self.serial)
+        self.folder = steamroid.shell(self.serial, "umask 077 && mktemp -d /data/local/tmp/matrix12.XXXXXXXX").strip()
+        if not re.fullmatch(r"/data/local/tmp/matrix12\.[A-Za-z0-9]{8}", self.folder):
+            raise RuntimeError("invalid matrix folder on tablet")
+        print(f"tablet logs in {self.folder}", flush=True)
+        self.send(args.black, "black")
+        self.send(args.probe, "matrix12.exe")
+        steamroid.shell(self.serial, f"chmod 700 {self.folder}/black")
+
+    def send(self, path, name):
+        import steamroid
+
+        self.check()
+        steamroid.controller(self.serial, "adb", "push", path, f"{self.folder}/{name}")
+
+    def __call__(self, text, seconds):
+        import steamroid
+
+        path = self.output / "cells.txt"
+        path.write_text(text)
+        self.send(path, path.name)
+        log = next(path for i in itertools.count(1) if not (path := self.output / f"run-0-{i}.log").exists())
+        env = " ".join(f"{k}={v}" for k, v in SWITCHES.items())
+        self.check()
+        response = steamroid.shell(self.serial, f"cd {self.folder} || exit 1; {env} BLACK_GAME_ROOT={self.folder} "
+                                   f"timeout {seconds + 15} ./black matrix12.exe >{log.name} 2>&1; "
+                                   f"echo exit=$? >>{log.name}; cat {log.name}", timeout=seconds + 25)
+        log.write_text(response)
+        body, _, code = response.rpartition("exit=")
+        if not code.strip().isdecimal() or not body:
+            raise RuntimeError(f"incomplete tablet log in {log}")
+        return body, int(code)
+
+
+class Mac:
+    """Starts the processes of one job on this Mac, one after the other, in a folder of its own."""
+
+    def __init__(self, args, output, work, job, halt):
+        self.args, self.output, self.job, self.halt = args, output, job, halt
+        self.folder = Path(work) / str(job)
+        self.folder.mkdir()
+        shutil.copyfile(args.probe, self.folder / "matrix12.exe")
+        self.env = {name: value for name, value in os.environ.items() if not name.startswith("BLACK_")}
+        self.env |= SWITCHES | dict(BLACK_GAME_ROOT=str(self.folder))
+        if args.adreno:
+            self.env["BLACK_VULKAN_PROFILE"] = "adreno840"
+
+    def __call__(self, text, seconds):
+        if self.halt.is_set():
+            raise KeyboardInterrupt
+        (self.folder / "cells.txt").write_text(text)
+        path = next(path for i in itertools.count(1) if not (path := self.output / f"run-{self.job}-{i}.log").exists())
+        with open(path, "wb") as log:
+            process = subprocess.Popen([self.args.black, self.folder / "matrix12.exe"], stdin=subprocess.DEVNULL, stdout=log,
+                                       stderr=subprocess.STDOUT, env=self.env, cwd=self.folder)
+            begin = heard = time.monotonic()
+            size, code = 0, None
+            try:
+                while code is None:
+                    if self.halt.is_set():
+                        raise KeyboardInterrupt
+                    time.sleep(.05)
+                    patience = self.args.silence * max(1, os.getloadavg()[0] / os.cpu_count())  # Others work here too.
+                    code, now, grown = process.poll(), time.monotonic(), path.stat().st_size
+                    if grown != size:
+                        size, heard = grown, now
+                    if code is None and (now - heard > patience or now - begin > seconds + patience or size > FLOOD):
+                        code = 124
+            except BaseException:
+                log.flush()
+                self.interrupted = path.read_text(errors="replace")
+                raise
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+        with open(path, "rb") as log:
+            return log.read(FLOOD).decode(errors="replace"), code
+
+
+def is_old(black):
+    """Whether a source changed behind the build, so that nobody waits for a place to build nothing."""
+    sources = itertools.chain(*((ROOT / folder).rglob("*") for folder in ("src", "native")), ROOT.glob("Cargo.*"), [ROOT / "build.rs"])
+    return not black.is_file() or any(path.stat().st_mtime > black.stat().st_mtime for path in sources if path.is_file())
+
+
+def has_code(cell):
+    return (ROOT / f"probes/matrix12/{cell[0].split('/')[0]}.h").is_file()
+
+
+def cell_of(name):
+    """The cell of a line of a result. A batch has the key of its first one."""
+    key = name.split(":")[0]
+    return key if key in KNOWN else re.sub(r"\+(\d+|end)$", "", key)
+
+
+def read(path):
+    """{check: (verdict, who, text)} of a result, and its header."""
+    lines = path.read_text().splitlines()
+    head = dict(pair.split("=", 1) for line in lines if line.startswith("# ") for pair in [line[2:]] if "=" in pair)
+    return {name: rest for name, *rest in (line.split("\t") for line in lines if line and not line.startswith("#"))}, head
+
+
+def compare(old, new):
+    """The checks that are right now, new, and with another verdict. What did not run says nothing."""
+    ran = {name: rest[0] for name, rest in new.items() if rest[0] != "open"}
+    was = {name: rest[0] for name, rest in old.items() if rest[0] != "open"}
+    left = {name.split(":")[0] for name in new}  # A cell that ended a process has its checks in the list now.
+    return ([name for name in was if name not in new and (":" in name or name not in left)], [name for name in ran if name not in old],
+            [name for name in ran if name in was and ran[name] != was[name]])
+
+
+def show_difference(old, new, limit=20):
+    """Prints what differs, the worst first, and tells whether anything does."""
+    some = False
+    for title, names in zip(("right now", "new", "another verdict"), compare(old, new)):
+        some |= bool(names)
+        print(f"{title}: {len(names)}")
+        for name in sorted(names, key=lambda name: judge.VERDICTS.index((new.get(name) or old[name])[0]))[:limit]:
+            detail = new[name][2] if len(new.get(name, ())) > 2 else ""
+            print(" ", " -> ".join(side[name][0] for side in (old, new) if name in side), name, detail[:120])
+        if len(names) > limit:
+            print(f"  and {len(names) - limit} more")
+    return some
+
+
+def table(rows, titles):
+    rows = [titles] + [[str(value or "-") for value in row] for row in rows]
+    wide = [max(len(row[i]) for row in rows) for i in range(len(titles))]
+    for row in rows:
+        print("  ".join(text.ljust(width) if not i else text.rjust(width) for i, (text, width) in enumerate(zip(row, wide))).rstrip())
+
+
+def show(chosen, lines):
+    """How many checks of each group are right, and the verdicts of the others."""
+    groups, families = judge.tables(chosen, lines)
+    used = [verdict for verdict in judge.VERDICTS if any(verdict == one for _, one in groups)]
+    counts = Counter(key.split("/")[0] for key, _, _ in chosen)
+    checks = Counter()
+    for key, steps, _ in chosen:
+        checks[key.split("/")[0]] += len(steps)
+    right = judge.right(chosen, lines)
+    rows = [[name, counts[name], checks[name], right[name], *(groups[name, verdict] for verdict in used)] for name in counts]
+    rows.append(["all", *(sum(row[i] for row in rows) for i in range(1, len(used) + 4))])
+    table(rows, ["group", "cells", "checks", "right", *used])
+    bad = [verdict for verdict in used if verdict not in judge.HARMLESS]
+    total = Counter()
+    for (family, verdict), n in families.items():
+        total[family] += n * (verdict in bad)
+    if +total:
+        print()
+        table([[family, *(families[family, verdict] for verdict in bad)] for family, _ in (+total).most_common(12)], ["family", *bad])
+
+
+def spoiled(chosen, results):
+    """The checks of values that say right although one value of each was made wrong, and those that could not tell."""
+    blind, silent = [], []
+    for key, steps, _ in chosen:
+        for step in steps:
+            runs = results.get(key, {}).get(step)
+            if judge.VALUELESS.match(f"{key}:{step}"):
+                continue
+            if not runs or "hr=" in runs[-1][1]:
+                silent.append(f"{key}:{step}")
+            elif runs[-1][0] == ".":
+                blind.append(f"{key}:{step}")
+    return blind, silent
+
+
+def selection(args, parser):
+    """The answers of a run that goes on, the cells, the name of the choice and the folder."""
+    if args.resume:
+        if args.quick or args.cell or args.spoil:
+            parser.error("--resume goes on with the cells of that run")
+        last = (args.output or max(RESULTS.glob("*"), default=RESULTS, key=lambda path: path.stat().st_mtime)) / "answers.json"
+        if not last.is_file():
+            parser.error("there is no run to go on with")
+        before = json.loads(last.read_text())
+        if before.get("serial") != args.serial:
+            parser.error("--resume needs the same device as the original run")
+        args.adreno = before["adreno"]
+        args.alone, args.spoil = before.get("alone", False), before.get("spoil", 0)
+        before["ends"] = {key: end for key, end in before["ends"].items() if drive.UNTRIED not in end[1]}
+        return before, [KNOWN[key] for key in before["cells"] if key in KNOWN], before["list"], last.parent
+    chosen = [cell for cell in cells.cells if (not args.quick or cells.quick(cell[0])) and
+              (not args.cell or any(fnmatch.fnmatchcase(cell[0], pattern) for pattern in args.cell))]
+    # Some verdicts hang on what Black announces for the format.
+    asked = {cell[0] for cell in chosen} | {f"caps/{form}" for key, steps, fields in chosen for step in steps
+                                            for form, need in [judge.letters(key, step, fields)] if need}
+    chosen = [cell for cell in cells.cells if cell[0] in asked]
+    name = " ".join(["quick"] * args.quick + (args.cell or [])) or "whole"
+    return {}, chosen, name, args.output or RESULTS / time.strftime("%Y%m%d-%H%M%S")
+
+
+def run_all(args, chosen, before, expected, output):
+    """Runs the cells that have no answer yet in several jobs, and puts together what came out."""
+    run = SimpleNamespace(**{part: before.get(part, {}) for part in ("results", "said", "ends")}, odd=[])
+    fatal = {cell_of(line) for line, rest in expected.items() if rest[0] in ("crash", "lost", "time", "stop")}
+    # What a scene needs comes first, and what ended a process the last time comes last.
+    todo = sorted((cell for cell in chosen if cell[0] not in run.results and cell[0] not in run.ends),
+                  key=lambda cell: (cell[0] in fatal, not cells.quick(cell[0])))
+    batches = [todo[i:i + BATCH] for i in range(0, len(todo), BATCH)]
+    jobs = max(1, min(args.jobs, len(batches)))
+    begin, halt = time.monotonic(), threading.Event()
+    parts, broke = [drive.nothing() for _ in range(jobs)], None
+    try:
+        with ExitStack() as stack:
+            if args.serial:
+                import steamroid
+
+                check = stack.enter_context(steamroid.tablet_lock(args.serial))
+                runners = [Tablet(args, output, check)]
+            else:
+                work = stack.enter_context(tempfile.TemporaryDirectory(dir=WORK))
+                runners = [Mac(args, output, work, job, halt) for job in range(jobs)]
+            pool = stack.enter_context(ThreadPoolExecutor(jobs))
+            try:
+                done = [pool.submit(drive.drive, list(itertools.chain(*batches[job::jobs])), runners[job],
+                                    begin + 60 * args.minutes, args.stops, spoil=args.spoil, alone=args.alone, out=parts[job])
+                        for job in range(jobs)]
+                for one in done:
+                    one.result()
+            except BaseException:
+                halt.set()
+                raise
+    except BaseException as error:  # What the jobs have until now is worth to be kept.
+        broke = error
+    head, times = {}, Counter()
+    for part in parts:
+        run.results |= part.results
+        run.said |= part.said
+        run.ends |= part.ends
+        run.odd += part.odd
+        head |= part.head
+        times += part.times
+    run.whys = sorted({part.why for part in parts if part.why})
+    run.broke = broke
+    commit = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=ROOT, text=True, capture_output=True).stdout.strip()
+    return run, dict(commit=commit, adapter=head.get("adapter", "none"), level=head.get("level", "none"), notes=args.notes, spoil=args.spoil, alone=int(args.alone),
+                     cells=len(chosen), checks=sum(len(steps) for _, steps, _ in chosen),
+                     processes=sum(part.processes for part in parts), minutes=f"{(time.monotonic() - begin) / 60:.1f}",
+                     times=" ".join(f"{what}:{n}" for what, n in times.items()))
+
+
+def save(output, chosen, name, args, run, facts, lines):
+    (output / "result.txt").write_text("".join(f"# {what}={value}\n" for what, value in ({"list": name} | facts).items()) +
+                                       "".join("\t".join(line) + "\n" for line in lines))
+    (output / "caps.txt").write_text("".join(f"{key}:{step}\t{runs[-1][1]}\n" for key, steps in sorted(run.results.items())
+                                             for step, runs in steps.items() if runs[-1][0] == "="))
+    (output / "answers.json").write_text(json.dumps(dict(cells=[cell[0] for cell in chosen], list=name, adreno=args.adreno,
+                                                         serial=args.serial, alone=args.alone, spoil=args.spoil,
+                                                         results=run.results, said=run.said, ends=run.ends)))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--cell", nargs="+", metavar="PATTERN", help="only the cells with such a key")
+    parser.add_argument("--serial", help="a reserved tablet, requires --black")
+    parser.add_argument("--minutes", type=float, help="start no process behind this time")
+    parser.add_argument("--stops", type=int, default=40, help="how many processes of a job may end badly")
+    parser.add_argument("--silence", type=float, default=30, metavar="SECONDS", help="how long a process may say nothing")
+    parser.add_argument("--jobs", type=int, default=4, help="processes at once")
+    parser.add_argument("--resume", action="store_true", help="go on with the run in --output, or with the last one")
+    parser.add_argument("--update", action="store_true", help="write what comes out into the expected list")
+    parser.add_argument("--compare", nargs=2, type=Path, metavar=("OLD", "NEW"))
+    parser.add_argument("--list", action="store_true", help="only print the cells and their checks")
+    parser.add_argument("--spoil", type=int, default=0, metavar="N", help="make the Nth value of each check wrong")
+    parser.add_argument("--alone", action="store_true", help="a batch for each cell")
+    parser.add_argument("--adreno", action="store_true", help="with the limits of the tablet's driver")
+    parser.add_argument("--black", type=Path, help="use this binary instead of building target/mac/release/black")
+    parser.add_argument("--probe", type=Path, help="use this matrix12.exe instead of building it")
+    parser.add_argument("--expected", type=Path, help="compare with this list instead of the one in tools/matrix12")
+    parser.add_argument("--output", type=Path, metavar="FOLDER")
+    args = parser.parse_args()
+    if args.compare:
+        sys.exit(show_difference(*(read(path)[0] for path in args.compare), limit=1 << 30))
+
+    before, chosen, name, output = selection(args, parser)
+    without = Counter(cell[0].split("/")[0] for cell in chosen if not has_code(cell))
+    chosen = [cell for cell in chosen if has_code(cell)]
+    if without:
+        print(f"no code in probes/matrix12 yet: {', '.join(f'{group} ({n} cells)' for group, n in without.items())}")
+    if args.list:
+        for key, steps, _ in chosen:
+            print(key, ",".join(steps))
+        return
+    if not chosen:
+        parser.error("no cell with code has such a key")
+    if args.serial:
+        if not args.black or args.adreno or not re.fullmatch(r"[A-Za-z0-9_.:-]+", args.serial):
+            parser.error("--serial needs a valid serial, --black FILE and no --adreno")
+        args.jobs = 1
+    if args.minutes is None:
+        args.minutes = 5 if args.serial else 30
+    if not args.black:
+        args.black = ROOT / "target/mac/release/black"
+        if is_old(args.black):
+            subprocess.run([ROOT / "tools/game", "slot", "--", ROOT / "tools/mac-build"], check=True)
+    args.black = args.black.resolve()
+    args.notes = "all" if b"BLACK_NOTES" in args.black.read_bytes() else "once"
+    if args.notes == "once":
+        print("this Black does not know BLACK_NOTES=all: it gives each reason only once")
+    if not args.probe:
+        subprocess.run([ROOT / "tools/build-probe", "matrix12"], check=True)
+        args.probe = ROOT / "target/matrix12.exe"
+    for folder in WORK, output:
+        folder.mkdir(parents=True, exist_ok=True)
+    if args.serial and not args.expected:
+        args.expected = ROOT / "tools/matrix12/tablet.txt"
+    path = args.expected or ROOT / f"tools/matrix12/mac{'-adreno' * args.adreno}.txt"
+    expected = read(path)[0] if path.is_file() else {}
+
+    run, facts = run_all(args, chosen, before, expected, output)
+    # What Black does not announce hangs on all cells of the format.
+    lines = sorted(line for line in judge.verdicts(chosen, run.results, run.said, run.ends) if name == "whole" or not judge.of_letter(line[0]))
+    save(output, chosen, name, args, run, facts, lines)
+    if run.broke:
+        print(f"{output} has the answers until now, --resume goes on")
+        raise run.broke
+    print(f"{facts['adapter']}, level {facts['level']}, {facts['processes']} processes, {facts['minutes']} minutes")
+    print(output / "result.txt")
+    if run.odd:
+        print(f"the probe said {len(run.odd)} lines that do not fit its list, the first one: {run.odd[0][:200]}")
+    left = sum(cell[0] not in run.results and cell[0] not in run.ends for cell in chosen)
+    if run.odd or any(verdict == "mute" for _, verdict, _, _ in lines):
+        print("incomplete or unreadable answers, see result.txt")
+        sys.exit(3 if left else 1)
+    if args.spoil:
+        blind, others = spoiled(chosen, run.results)
+        print(f"{len(blind)} checks did not see a wrong value, {len(others)} could not tell")
+        for check in blind:
+            print(f"  blind {check}")
+        sys.exit(3 if left else bool(blind))
+    show(chosen, lines)
+    if left:
+        print(f"\nnot finished, {left} cells are open: {'; '.join(run.whys)}. --resume goes on")
+        sys.exit(3)
+
+    # The lines of other cells stay.
+    others = KNOWN.keys() - {cell[0] for cell in chosen}
+    kept = {line: rest for line, rest in expected.items() if cell_of(line) in others or name != "whole" and judge.of_letter(line)}
+    new = {line: rest for line, *rest in lines}
+    if args.update:  # A batch that was too slow, although its cells are not, says something about that hour.
+        keep = {line: rest for line, rest in (kept | new).items() if not (rest[0] == "time" and line not in KNOWN)}
+        path.write_text("".join(f"# {what}={facts[what]}\n" for what in ("commit", "adapter", "level", "notes")) +
+                        "".join(f"{line}\t{rest[0]}\n" for line, rest in sorted(keep.items())))
+        print(f"\n{path} has {len(keep)} lines now")
+        return
+    print(f"\nagainst {path.name}{'' if path.is_file() else ', which does not exist yet'}")
+    sys.exit(show_difference({line: rest for line, rest in expected.items() if line not in kept}, new))
+
+
+if __name__ == "__main__":
+    main()

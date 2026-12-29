@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""Find mip generation compute kernels and verify their RGBA8 output through Black."""
+
+import argparse
+import functools
+import math
+import mmap
+import os
+from pathlib import Path
+import re
+from statistics import median
+import struct
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCAL = ROOT / ".local"
+BASE = {2: (32, 16, 1), 3: (16, 16, 16)}
+
+
+def chunks(data, start):
+    version, size, count = struct.unpack_from("<III", data, start + 20)
+    header = 32 + 4 * count
+    if not (version == 1 and 1 <= count <= 64 and header <= size <= 1 << 20):
+        raise ValueError
+    if start + size > len(data):
+        raise ValueError
+    offsets = struct.unpack_from(f"<{count}I", data, start + 32)
+    parts = {}
+    end = header
+    for offset in sorted(offsets):
+        if offset < end or offset % 4 or offset + 8 > size:
+            raise ValueError
+        tag, length = struct.unpack_from("<4sI", data, start + offset)
+        end = offset + 8 + length
+        if tag in parts or end > size:
+            raise ValueError
+        if tag in (b"RDEF", b"SHEX"):
+            parts[tag] = data[start + offset + 8:start + end]
+    return size, parts
+
+
+def mip_kernel(code, reflection):
+    version, words = struct.unpack_from("<II", code)
+    if version != 0x50050 or words * 4 != len(code):
+        return None
+    group = case = None
+    phases = {}
+    index = 2
+    while index < words:
+        token, = struct.unpack_from("<I", code, 4 * index)
+        length = (token >> 24) & 127
+        if not length or index + length > words:
+            return None
+        opcode = token & 2047
+        if opcode == 155:  # dcl_thread_group
+            if group or length != 4:
+                return None
+            group = struct.unpack_from("<III", code, 4 * (index + 1))
+        elif opcode == 6 and length == 3:  # case
+            case, = struct.unpack_from("<I", code, 4 * (index + 2))
+        elif opcode == 0 and case is not None and length == 10:  # add r, r, immediate4
+            dest, _, _, _, imm = struct.unpack_from("<5I", code, 4 * (index + 1))
+            if imm == 0x4002:
+                add = struct.unpack_from("<4f", code, 4 * (index + 6))
+                phases[case] = tuple(x for i, x in enumerate(add) if dest & (16 << i))
+                case = None
+        elif opcode == 2:  # break
+            case = None
+        index += length
+    dim = {(8, 8, 1): 2, (8, 8, 8): 3}.get(group)
+    buffers, cb, bindings, resources = struct.unpack_from("<4I", reflection)
+    if not dim or buffers != 1 or bindings != 7:
+        return None
+    texture = 4 if dim == 2 else 8
+    expected = {(0, 0, 0, 0, 1), (3, 0, 0, 0, 1), (2, 5, texture, 0, 1)}
+    expected.update((4, 5, texture, i, 1) for i in range(4))
+    for i in range(bindings):
+        _, kind, ret, view, _, slot, count, _ = struct.unpack_from("<8I", reflection, resources + 32 * i)
+        expected.remove((kind, ret, view, slot, count))
+    variables, fields, size = struct.unpack_from("<III", reflection, cb + 4)
+    if variables != 4 or size != 32:
+        return None
+    layout = [struct.unpack_from("<II", reflection, fields + 40 * i + 4) for i in range(4)]
+    if sorted(layout) != [(0, 12), (12, 4), (16, 4), (20, 4)]:
+        return None
+    # The initial sample position is encoded per case. Even axes can sample
+    # either the center or the edge, depending on the compiled kernel.
+    offsets = tuple(phases[k] for k in range(1 << dim))
+    for k, sample in enumerate(offsets):
+        if len(sample) != dim or any(x not in ((0.25,) if k & (1 << i) else (0.0, 0.5))
+                                     for i, x in enumerate(sample)):
+            return None
+    return dim, offsets
+
+
+def scan(data):
+    for match in re.finditer(b"DXBC", data):
+        try:
+            offset = match.start()
+            size, parts = chunks(data, offset)
+            kernel = mip_kernel(parts[b"SHEX"], parts[b"RDEF"])
+        except (KeyError, ValueError, struct.error):
+            continue
+        if kernel:
+            yield offset, size, *kernel
+
+
+def reduce_axis(values, extent, axis, origin):
+    n = extent[axis]
+    stride = math.prod(extent[:axis]) * 4
+    extent[axis] = n // 2
+    if n % 2 == 0 and origin == 0.5:
+        return [(values[i] + values[i + stride]) * 0.5
+                for start in range(0, len(values), stride * 2)
+                for i in range(start, start + stride)]
+    # Odd axes use the mean of two linear samples at quarter-texel offsets.
+    phases = (origin, origin + 0.5) if n % 2 else (origin,)
+    taps = []
+    for i in range(n // 2):
+        weights = {}
+        for phase in phases:
+            p = (i + phase) * n / (n // 2) - 0.5
+            left = math.floor(p)
+            for k, weight in ((left, 1 - (p - left)), (left + 1, p - left)):
+                off = min(n - 1, max(0, k)) * stride
+                weights[off] = weights.get(off, 0) + weight / len(phases)
+        taps.append(list(weights.items()))
+    return [sum(values[i + off] * w for off, w in pair)
+            for start in range(0, len(values), stride * n)
+            for pair in taps for i in range(start, start + stride)]
+
+
+@functools.lru_cache(maxsize=2)
+def reference(dim, offsets):
+    stream = bytearray()
+    pixels = 0
+    for mask in range(1 << dim):
+        extent = [2 * n + ((mask >> i) & 1) if i < dim else 1 for i, n in enumerate(BASE[dim])]
+        w, h, d = extent
+        values = bytearray()
+        for z in range(d):
+            for y in range(h):
+                for x in range(w):
+                    values.extend((3 * x + 4 * (y & 3) + 3 * mask,
+                                   5 * y + 6 * (z & 7) + 5 * mask,
+                                   4 * z + 76 * ((x ^ y ^ z) & 1) + 5 * mask,
+                                   240 - ((5 * x ^ 7 * y ^ 11 * z ^ 11 * mask) & 127)))
+        stream.extend(values)
+        for level in range(4):
+            for axis in range(dim):
+                values = reduce_axis(values, extent, axis, offsets[mask][axis] if level == 0 else 0.5)
+            # Keep full precision between reductions, unlike the quantized UAVs.
+            stream.extend(map(round, values))
+            pixels += math.prod(extent)
+    return stream, pixels
+
+
+def verify_dispatches(output, dim, batch, warmup, single):
+    total = (batch << dim) + warmup
+    records = total if single else (1 << dim) + warmup
+    expected = f"compute11 programs=1 dispatches={total} records={records}"
+    if re.findall(r"^compute11 .*$", output, re.M) != [expected]:
+        raise SystemExit(f"Unexpected D3D11 dispatch counters, expected {expected}\n{output}")
+    print(expected)
+
+
+def verify_frames11(output, folder, payload, batch, levels, single):
+    report = re.findall(r"^display frames=4 fps=[\d.]+ first_us=\d+ readbacks=0 readback_bytes=0$",
+                        output, re.M)
+    if len(report) != 1 or len(list(folder.glob("frame-*.rgba"))) != 4:
+        raise SystemExit(f"Expected four D3D11 frames with no staging reads\n{output}")
+    verify_dispatches(output, 2, batch, 0, single)
+    pos = 0
+    for mask in range(4):
+        pos += (64 + (mask & 1)) * (32 + (mask >> 1)) * 4
+        frame = (folder / f"frame-{mask + 1}.rgba").read_bytes()
+        if len(frame) != 64 * 32 * 4:
+            raise SystemExit("Unexpected mip display extent")
+        for level in range(4):
+            width, height = 32 >> level, 16 >> level
+            for y in range(16):
+                for x in range(32):
+                    src = pos + ((y >> level) * width + (x >> level)) * 4
+                    dst = ((y + (level >> 1) * 16) * 64 + x + (level & 1) * 32) * 4
+                    expect = payload[src:src + 4] if level < levels else bytes(4)
+                    pixel = frame[dst:dst + 4]
+                    if any(abs(a - b) > int(level < levels) for a, b in zip(pixel, expect)):
+                        raise SystemExit(f"mask={mask} level={level} xy=({x},{y}) "
+                                         f"expected={expect.hex()} actual={pixel.hex()}")
+            pos += width * height * 4
+    if pos != len(payload):
+        raise SystemExit("Unexpected reference size")
+    print(f"levels={levels} verified_pixels=8192 {report[0]}")
+
+
+def verify_lab11(output, count, dim, batch, single):
+    # Every parity reads four mips, including cleared levels. Warmup reads only the first mip once.
+    warmup = int(batch > 1)
+    reads = 4 * (1 << dim) + warmup
+    size = 4 * (count + warmup * math.prod(BASE[dim]))
+    expected = f"display frames=0 fps=0.00 first_us=0 readbacks={reads} readback_bytes={size}"
+    if re.findall(r"^display .*$", output, re.M) != [expected]:
+        raise SystemExit(f"Unexpected D3D11 readback counters, expected {expected}\n{output}")
+    verify_dispatches(output, dim, batch, warmup, single)
+    print(f"readback11 images={reads} bytes={size} warmup={warmup} frames=0")
+
+
+def verify_lab12(output, count):
+    w, h, _ = BASE[2]
+    uploads = sum((2 * w + (mask & 1)) * (2 * h + (mask >> 1)) * 4 for mask in range(4))
+    reads = re.findall(r"^readback12 images=(\d+) bytes=(\d+)$", output, re.M)
+    frames = re.findall(r"^display frames=(\d+) fps=[\d.]+ texture_uploads=(\d+) texture_bytes=(\d+)$", output, re.M)
+    if reads != [("16", str(count * 4))] or frames != [("1", "4", str(uploads))]:
+        raise SystemExit(f"Unexpected D3D12 display or readback counters\n{output}")
+    print(f"readback12 images=16 bytes={count * 4} texture_uploads=4 texture_bytes={uploads} frames=1")
+
+
+def verify(job, source, offset, size, dim, offsets, batch, levels=4, lab=None, present=False, single=False):
+    path = ("C:\\" + str(source.relative_to(LOCAL)).replace("/", "\\")).encode("utf-16le")
+    if len(path) > 1022:
+        raise SystemExit("input path exceeds 511 UTF-16 units")
+    payload, count = reference(dim, offsets)
+    with (job / "compute.bin").open("wb") as output:
+        output.write(struct.pack("<Q7I1024s4x", offset, size, dim, *BASE[dim], batch, levels, path))
+        output.write(payload)
+    exe = job / "compute.exe"
+    if lab:
+        flags = ["--readback-only"] if lab == 11 and not present else []
+        env = {"PATH": os.environ["PATH"]}
+        if single:
+            env["BLACK_LAB_SINGLE_DISPATCH"] = "1"
+        if present:
+            env["BLACK_LAB_CAPTURE"] = str(job)
+        result = subprocess.run([ROOT / "tools/mac-lab", "--no-build", *flags, "--game-root", LOCAL, exe],
+                                capture_output=True, text=True, timeout=200, env=env)
+    else:
+        result = subprocess.run([ROOT / "target/mac/release/black", exe], capture_output=True, text=True,
+                                env={"BLACK_GAME_ROOT": str(LOCAL), "BLACK_GAME_EXE": str(exe.relative_to(LOCAL)),
+                                     "BLACK_OFFSCREEN": "1"})
+    match = re.search(r"^returned (0x[0-9a-fA-F]+)$", result.stdout, re.M)
+    status = int(match[1], 16) if match else 0
+    if present:
+        if result.returncode or status != 0xbb110004:
+            raise SystemExit(result.stderr + result.stdout + f"Unexpected presentation status {status:#x}")
+        verify_frames11(result.stdout, job, payload, batch, levels, single)
+        for path in job.glob("frame-*.rgba"):
+            path.unlink()
+        return
+    if result.returncode or status >> 32 != (0xbb000000 | count):
+        print(result.stderr, result.stdout)
+        if status >> 56 == 0xee:
+            mask, level = (status >> 48) & 255, (status >> 40) & 255
+            pixel, c = divmod((status >> 16) & 0xffffff, 4)
+            width, height, _ = BASE[dim]
+            row, x = divmod(pixel, width >> level)
+            z, y = divmod(row, height >> level)
+            raise SystemExit(f"mask={mask} level={level} xyz=({x},{y},{z}) channel={'RGBA'[c]} "
+                             f"expected={(status >> 8) & 255} actual={status & 255}")
+        raise SystemExit(f"compute probe failed (exit {result.returncode}, status {status:#x})")
+    if lab == 11:
+        verify_lab11(result.stdout, count, dim, batch, single)
+    elif lab == 12:
+        verify_lab12(result.stdout, count)
+    elapsed = status & 0xffffffff
+    print(f"dispatches={batch << dim} levels={levels} verified_texels={count} dispatch_readback_us={elapsed}")
+    return elapsed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("files", type=Path, nargs="+")
+    parser.add_argument("--scan", action="store_true", help="only list matching kernels")
+    parser.add_argument("--dimension", type=int, choices=BASE)
+    parser.add_argument("--d3d12", action="store_true", help="execute 2D kernels on Direct3D 12")
+    lab = parser.add_mutually_exclusive_group()
+    lab.add_argument("--lab11", dest="lab", action="store_const", const=11,
+                     help="verify 2D and 3D D3D11 compute readback between processes")
+    lab.add_argument("--lab-present11", action="store_true", help="sample 2D compute results directly on the GPU")
+    parser.add_argument("--single-dispatch", action="store_true", help="send each D3D11 dispatch separately")
+    lab.add_argument("--lab12", dest="lab", action="store_const", const=12,
+                     help="verify 2D D3D12 compute readback between processes")
+    parser.add_argument("--compare-dispatches", type=int, default=0, metavar="N",
+                        help="alternate N runs per mode, including all result and traffic checks")
+    parser.add_argument("--no-build", action="store_true", help="reuse the existing Black binary")
+    parser.add_argument("--batch", type=int, default=1,
+                        help="dispatches per parity (2 to 256 also warm the GPU before timing)")
+    parser.add_argument("--levels", type=int, default=4, choices=range(1, 5),
+                        help="number of output levels, remaining levels must stay clear")
+    args = parser.parse_args()
+    if args.compare_dispatches and (args.compare_dispatches < 1 or args.single_dispatch
+                                    or args.lab != 11 or args.batch < 2):
+        parser.error("--compare-dispatches needs --lab11 and --batch greater than one")
+    if args.lab_present11:
+        if args.dimension == 3:
+            parser.error("D3D11 presentation probe requires the 2D kernel")
+        args.dimension = 2
+        args.lab = 11
+    if args.single_dispatch and args.lab != 11:
+        parser.error("--single-dispatch requires --lab11 or --lab-present11")
+    if args.lab == 11 and args.d3d12:
+        parser.error("--lab11 cannot be used with --d3d12")
+    if args.lab == 12:
+        args.d3d12 = True
+    if args.d3d12:
+        if args.dimension == 3:
+            parser.error("Direct3D 12 compute currently supports Texture2D only")
+        args.dimension = 2
+    if not 1 <= args.batch <= 256:
+        parser.error("--batch must be in 1..256")
+    jobs = []
+    for path in args.files:
+        source = path.resolve(strict=True)
+        if not args.scan and LOCAL not in source.parents:
+            parser.error("put input files under .local/ for execution")
+        with source.open("rb") as f:
+            if not source.stat().st_size:
+                continue
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                for offset, size, dim, offsets in scan(data):
+                    if args.dimension in (None, dim):
+                        print(f"{path} CS={offset:#x} bytes={size} dimension={dim}D", flush=True)
+                        jobs.append((source, offset, size, dim, offsets))
+    if not jobs:
+        raise SystemExit("no compatible compute kernels")
+    if args.scan:
+        return
+    if not args.no_build:
+        subprocess.run([ROOT / "tools/mac-build", *(["--lab"] if args.lab else [])], check=True)
+    with tempfile.TemporaryDirectory(dir=LOCAL, prefix="compute.") as tmp:
+        job = Path(tmp)
+        probe, libs = (("compute12.c", ["-DBLACK_EMBEDDED", "-ld3d12"]) if args.d3d12
+                       else ("embedded_compute.c", ["-ld3d11"]))
+        if args.lab_present11:
+            subprocess.run(["python3", "-I", ROOT / "probes/shaders.py", job / "shaders.h"], check=True)
+            libs.extend(["-DBLACK_PRESENT", "-I", str(job), "-ldxgi", "-luser32"])
+        if args.lab == 12:
+            libs.extend(["-DBLACK_LAB", "-ldxgi", "-luser32"])
+        subprocess.run(["x86_64-w64-mingw32-gcc", "-O2", "-fno-tree-vectorize", "-nostdlib", "-Wall",
+                        "-Wextra", "-Werror", "-Wl,--entry,entry,--no-insert-timestamp", "-o",
+                        job / "compute.exe", ROOT / "probes" / probe, *libs, "-lkernel32"],
+                       check=True)
+        for source, offset, size, dim, offsets in jobs:
+            print(f"dispatch CS={offset:#x} dimension={dim}D", flush=True)
+            inputs = (job, source, offset, size, dim, offsets, args.batch, args.levels, args.lab)
+            if not args.compare_dispatches:
+                verify(*inputs, args.lab_present11, args.single_dispatch)
+                continue
+            results = {True: [], False: []}
+            for i in range(args.compare_dispatches + 1):
+                for single in (results if i % 2 else reversed(results)):
+                    elapsed = verify(*inputs, single=single)
+                    if i:
+                        results[single].append(elapsed)
+            for single, values in results.items():
+                mode = "single" if single else "grouped"
+                print(f"dimension={dim}D mode={mode} samples={len(values)} dispatches={args.batch << dim} "
+                      f"median_us={median(values):.1f} min_us={min(values)} max_us={max(values)}")
+
+
+if __name__ == "__main__":
+    main()

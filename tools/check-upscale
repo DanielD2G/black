@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Verify local x64 swap chains, or validate a raw frame from an Android run.
+
+BLACK_UPSCALE=fsr1-fused uses BLACK_OUTPUT_SIZE or the unscaled desktop mode
+when BLACK_RENDER_SCALE is set. The surface mode passes guest pixels directly
+to Android, so a capture tests the input to SurfaceControl, not the panel.
+"""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = ROOT / "target"
+CASES = {
+    "11": ("vertexid11-lab", "0xd1111000", "64x64", "144x128"),
+    "12": ("displayline12", "0x1d140001", "512x16", "1024x64"),
+}
+BLACK = bytes.fromhex("000000ff")
+MODES = ("bilinear", "fsr1", "fsr1-fused", "surface", "cubic")
+RED, GREEN, BLUE, YELLOW = (bytes.fromhex(c) for c in ("ff0000ff", "00ff00ff", "0000ffff", "ffff00ff"))
+
+
+def reference(api, mode):
+    if mode in ("native", "surface"):
+        if api == "11":
+            return (RED * 32 + GREEN * 32) * 64
+        return (BLUE * 87 + YELLOW * 312 + BLUE * 113) * 16
+    # At 2x, the samples around a vertical step are 1/4 and 3/4 of a
+    # texel across it. EASU has strength 1/4 here (only x has a slope).
+    # RCAS leaves the saturated neighbors unchanged.
+    # Catmull-Rom evaluates the same step to 13/64 and 51/64.
+    low = {"bilinear": 64, "cubic": 52}.get(mode, 35)
+    high = 255 - low
+    if api == "11":
+        edge = bytes([high, low, 0, 255, low, high, 0, 255])
+        return (BLACK * 8 + RED * 63 + edge + GREEN * 63 + BLACK * 8) * 128
+    edge = bytes([low, low, high, 255, high, high, low, 255])
+    row = BLUE * 173 + edge + YELLOW * 622 + edge[4:] + edge[:4] + BLUE * 225
+    band = BLACK * (1024 * 16)
+    return band + row * 32 + band
+
+
+def verify(api, mode, frame):
+    expected = reference(api, mode)
+    if len(frame) != len(expected):
+        raise SystemExit(f"D3D{api} {mode} expected {len(expected)} bytes, got {len(frame)}")
+    for i, (a, b) in enumerate(zip(frame, expected)):
+        if a != b and (b in (0, 255) or abs(a - b) > 1):
+            raise SystemExit(f"D3D{api} {mode} byte {i} expected {b}, got {a}")
+    print(f"D3D{api} {mode} verified_pixels={len(frame)//4}")
+
+
+def run(args, api, mode, size, surface, *, infer=False):
+    name, returned, _, _ = CASES[api]
+    with tempfile.TemporaryDirectory() as directory:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+        env.update(BLACK_UPSCALE=mode, BLACK_OUTPUT_SIZE=size, BLACK_LOAD_STATS="1")
+        if infer:
+            del env["BLACK_OUTPUT_SIZE"]
+            env.update(BLACK_DISPLAY_MODE=size + "@165", BLACK_RENDER_SCALE=".75")
+        command = [args.black, args.probes / f"{name}.exe"]
+        if surface:
+            command = [args.probes / "mac-surface", directory, "1", *command]
+        else:
+            env["BLACK_OFFSCREEN"] = "1"
+            env["BLACK_LAB_CAPTURE"] = directory
+        result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+        if result.returncode or f"returned {returned}" not in result.stdout.splitlines():
+            raise SystemExit(result.stderr + result.stdout + f"{name} expected {returned}")
+        # The D3D11 probe explicitly reads back its own staging texture.
+        if api == "12" and surface and "full_copies=0 submits=1 " not in result.stderr:
+            raise SystemExit(result.stderr + "Unexpected D3D12 frame traffic")
+        pixels = (Path(directory) / "frame-1.rgba").read_bytes()
+        if size == CASES[api][2]:
+            if "Vulkan upscale=" in result.stderr:
+                raise SystemExit("Unexpected scale pass for 1:1 output")
+            verify(api, "native", pixels)
+        else:
+            if mode == "cubic" and "Vulkan cubic unavailable, falling back to bilinear" in result.stderr:
+                print("cubic unavailable, checking bilinear fallback")
+                mode = "bilinear"
+            if f"Vulkan upscale={mode} " not in result.stderr:
+                raise SystemExit(result.stderr + f"{mode} unavailable")
+            if size == CASES[api][3]:
+                verify(api, mode, pixels)
+        passes = re.findall(r"^compat gpu frame=\d+ passes=(\d+)", result.stderr, re.M)
+        # D3D12's synchronous offscreen readback does not report frame stats.
+        if not passes and (surface or api == "11"):
+            raise SystemExit(result.stderr + "Missing GPU counters")
+        return pixels, sum(map(int, passes)) if passes else None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--black", type=Path, default=TARGET / "mac/release/black")
+    parser.add_argument("--probes", type=Path, default=TARGET, help="directory containing PE probes and mac-surface")
+    parser.add_argument("--capture", type=Path, help="Android frame-1.rgba, D3D11 144x128 or D3D12 1024x64")
+    parser.add_argument("--api", choices=CASES)
+    parser.add_argument("--mode", choices=MODES)
+    args = parser.parse_args()
+    if args.capture:
+        if not args.api or not args.mode:
+            parser.error("--capture requires --api and --mode")
+        verify(args.api, args.mode, args.capture.read_bytes())
+        return
+    for api in [args.api] if args.api else CASES:
+        _, _, original, output = CASES[api]
+        for surface in (False, True):
+            print("IOSurface" if surface else "offscreen")
+            for mode in [args.mode] if args.mode else MODES:
+                run(args, api, mode, output, surface)
+            run(args, api, "fsr1-fused", original, surface)
+            if args.mode in (None, "fsr1-fused"):
+                # Odd letterbox offsets and partial workgroups on both axes.
+                reference, base = run(args, api, "fsr1", "435x273", surface)
+                fused, count = run(args, api, "fsr1-fused", "435x273", surface, infer=True)
+                if len(reference) != 435 * 273 * 4 or len(fused) != len(reference):
+                    raise SystemExit("Invalid FSR1 output extent")
+                if (base is not None or count is not None) and (base is None or count != base - 1):
+                    raise SystemExit(f"Invalid fused output or pass count {base} -> {count}")
+                error = max(abs(a - b) for a, b in zip(reference, fused))
+                if error > 1:
+                    raise SystemExit(f"FSR1 channel error {error}")
+                stats = f" passes={base}->{count}" if count is not None else ""
+                print(f"D3D{api} fused verified_pixels={len(fused)//4} max_error={error}{stats}")
+
+
+if __name__ == "__main__":
+    main()

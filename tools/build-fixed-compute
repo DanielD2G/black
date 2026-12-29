@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Build the self-contained Vulkan test for synthetic D3D12 direct heaps."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def generate(source, build, tmp):
+    sp.run(
+        [ROOT / "tools/check-dxil-bindings", source, build, "--guarded", "--emit-fixtures", tmp],
+        check=True,
+    )
+    for case in (
+        "main",
+        "branch",
+        "extent",
+        "group",
+        "sample",
+        "scalar",
+        "pair",
+        "guarded",
+        "conditional",
+    ):
+        name = "cs_" + case
+        row = json.loads((tmp / (name + ".json")).read_text())
+        words = [row["hypothetical_uav_dxgi"], *row["group"]]
+        for link in row["links"]:
+            words.extend(link)
+        (tmp / (name + ".bin")).write_bytes(struct.pack(f"<{len(words)}I", *words))
+        blob = (tmp / (name + ".dxil")).read_bytes()
+        (tmp / (name + ".h")).write_text(
+            f"static const unsigned char {name}66[] = {{" + ",".join(map(str, blob)) + "};\n"
+        )
+        pe(tmp, case, *([] if case == "main" else [case.upper()]))
+    for defect in ("alignment", "offset", "index"):
+        pe(tmp, defect, "HEAP_" + defect.upper())
+    pe(tmp, "sampler-index", "SAMPLE", "BAD_SAMPLER")
+    pe(tmp, "mismatch", "SCALAR_MISMATCH")
+    pe(tmp, "conditional-index", "CONDITIONAL", "BAD_SAMPLER")
+    pe(tmp, "conditional-format", "CONDITIONAL", "SCALAR")
+    pe(tmp, "conditional-root", "CONDITIONAL", "NO_SAMPLER_FLAG")
+
+
+def pe(tmp, name, *macros):
+    sp.run(
+        [
+            "x86_64-w64-mingw32-gcc",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-O2",
+            "-fno-tree-vectorize",
+            "-nostdlib",
+            *(f"-DBLACK_{m}" for m in macros),
+            "-I",
+            tmp,
+            "-Wl,--entry,entry,--no-insert-timestamp",
+            ROOT / "probes/csheap12.c",
+            "-ld3d12",
+            "-o",
+            tmp / (name + ".exe"),
+        ],
+        check=True,
+    )
+
+
+def waves(tmp):
+    for case in ("wave", "wave_heap", "wave_late", "wave_width", "wave_quad", "empty"):
+        name = "cs_" + case
+        source = "csheap.hlsl" if case == "empty" else "wave.hlsl"
+        blob = tmp / (name + ".dxil")
+        sp.run(
+            [
+                os.environ.get("DXC", "dxc"),
+                ROOT / "probes/dxil" / source,
+                "-Fo",
+                blob,
+                "-E",
+                name,
+                "-T",
+                "cs_6_6",
+                "-O3",
+                "-Qstrip_debug",
+                "-Qstrip_reflect",
+            ],
+            check=True,
+        )
+        if case in ("wave", "wave_heap", "empty"):
+            (tmp / (name + ".h")).write_text(
+                f"static const unsigned char {name}66[] = {{"
+                + ",".join(map(str, blob.read_bytes()))
+                + "};\n"
+            )
+    pe(tmp, "wave", "WAVE")
+    pe(tmp, "wave_heap", "WAVE_HEAP")
+    pe(tmp, "wave_index", "WAVE_HEAP", "HEAP_INDEX")
+
+
+def typed_images(tmp):
+    for case in ("cs_typed", "cs_typed_wide", "cs_typed_conflict"):
+        blob = tmp / (case + ".dxil")
+        sp.run(
+            [
+                os.environ.get("DXC", "dxc"),
+                ROOT / "probes/dxil/typed.hlsl",
+                "-Fo",
+                blob,
+                "-E",
+                case,
+                "-T",
+                "cs_6_6",
+                "-HV",
+                "2021",
+                "-O3",
+                "-Qstrip_debug",
+                "-Qstrip_reflect",
+            ],
+            check=True,
+        )
+    data = (tmp / "cs_typed.dxil").read_bytes()
+    (tmp / "cs_typed.h").write_text(
+        "static const unsigned char cs_typed66[] = {" + ",".join(map(str, data)) + "};\n"
+    )
+    pe(tmp, "typed", "TYPED")
+    pe(tmp, "typed_format", "TYPED", "PAIR_MISMATCH")
+    pe(tmp, "typed_index", "TYPED", "HEAP_INDEX")
+
+
+def build_test(target, tmp, out, guarded, wave, typed):
+    env = dict(os.environ, BLACK_FIXED_COMPUTE_DIR=str(tmp))
+    if target == "mac":
+        sdk = Path(env.get("ANDROID_HOME", Path.home() / "Library/Android/sdk"))
+        ndk = Path(env.get("ANDROID_NDK_HOME", sdk / "ndk/27.3.13750724"))
+        env.setdefault("BLACK_MOLTENVK_DIR", str(sdk / "emulator/lib64/vulkan"))
+        env.setdefault(
+            "BLACK_VULKAN_HEADERS",
+            str(ndk / "toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include"),
+        )
+        cmd = ["cargo", "test", "--locked", "--release", "--target-dir", "target/mac"]
+    else:
+        cmd = ["tools/android-build", "--tests"]
+    if guarded:
+        cmd.extend(["--features", "guarded-dxil"])
+    if wave:
+        cmd.extend(["--features", "wave-dxil"])
+    if typed:
+        cmd.extend(["--features", "typed-dxil"])
+    result = sp.run(
+        [*cmd, "--lib", "--no-run", "--message-format=json-render-diagnostics"],
+        cwd=ROOT,
+        env=env,
+        check=True,
+        stdout=sp.PIPE,
+        text=True,
+    )
+    files = [
+        row["executable"]
+        for line in result.stdout.splitlines()
+        if (row := json.loads(line)).get("executable")
+    ]
+    if len(files) != 1:
+        raise RuntimeError("expected exactly one test executable")
+    with Path(files[0]).open("rb") as source, out.open("xb") as dest:
+        shutil.copyfileobj(source, dest)
+    out.chmod(0o700)
+    print(
+        f"{out} --ignored --exact win::d3d12::pipeline::compute::fixed::fixed_compute_pixels --nocapture"
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target", choices=("mac", "android"))
+    parser.add_argument("source", type=Path, help="trusted dxil-spirv source tree")
+    parser.add_argument("build", type=Path, help="matching host CMake build")
+    parser.add_argument("output", type=Path, help="new executable file")
+    parser.add_argument("--guarded-dxil", action="store_true", help="also run the native Rust fallback")
+    parser.add_argument("--wave-dxil", action="store_true", help="also run native subgroup tests")
+    parser.add_argument("--typed-dxil", action="store_true", help="also run native typed image reads")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder).resolve() / "generated"
+        generate(args.source, args.build, tmp)
+        if args.wave_dxil:
+            waves(tmp)
+        if args.typed_dxil:
+            typed_images(tmp)
+        build_test(args.target, tmp, args.output, args.guarded_dxil, args.wave_dxil, args.typed_dxil)
+
+
+if __name__ == "__main__":
+    main()

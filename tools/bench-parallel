@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Compare Black with native ARM64 on this Mac while a second guest thread is alive.
+
+Black drops its single-thread dispatcher once another thread exists, so this is
+closer to a game than bench-core. Takes one or more Black binaries, interleaved.
+The spread column shows how far apart the rounds of the first binary were: treat
+differences below it as noise.
+"""
+import argparse
+from math import exp, log
+import os
+from pathlib import Path
+import re
+from statistics import median
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+FLAGS = ["-O3", "-fno-slp-vectorize", "-ffreestanding", "-ffp-contract=off", "-fno-math-errno",
+         "-Wall", "-Wextra", "-Werror"]
+ROW = re.compile(r"case (\w+) ([0-9a-f]{16}) ([0-9a-f]{16}) ([0-9a-f]{16})")
+
+
+def build(out):
+    out.mkdir(parents=True, exist_ok=True)
+    source, mingw = ROOT / "tools/bench/parallel.c", "x86_64-w64-mingw32-gcc"
+    root = subprocess.check_output([mingw, "-print-sysroot"], text=True).strip()
+    subprocess.run(["clang", *FLAGS, "-target", "x86_64-w64-windows-gnu", "-msse2", "-isystem",
+                    f"{root}/x86_64-w64-mingw32/include", "-c", source, "-o", out / "guest.o"], check=True)
+    subprocess.run([mingw, "-nostdlib", "-Wl,-e,entry", out / "guest.o", "-lkernel32", "-lmsvcrt",
+                    "-o", out / "guest.exe"], check=True)
+    subprocess.run(["clang", *FLAGS, "-arch", "arm64", source, "-o", out / "native"], check=True)
+
+
+def parse(output):
+    rows = {name: (int(ns, 16) / int(count, 16), result) for name, ns, count, result in ROW.findall(output)}
+    if not rows:
+        raise ValueError(f"no results: {output[-800:]}")
+    return rows
+
+
+def run(command):
+    env = {**os.environ, "BLACK_OFFSCREEN": "1", "BLACK_GUEST_DEBUG": "1"}
+    done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=120)
+    return parse(done.stdout + done.stderr)
+
+
+def compare(native, black):
+    """Median ratio per kernel. Both sides must have computed the same results."""
+    rows = {}
+    for name in native[0]:
+        if len({r[name][1] for r in [*native, *black]}) != 1:
+            raise ValueError(f"{name}: Black and native results differ")
+        base = median(r[name][0] for r in native)
+        times = [r[name][0] for r in black]
+        rows[name] = (median(times) / base, max(times) / min(times) - 1)
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("black", nargs="*", default=[str(ROOT / "target/mac/release/black")])
+    args = parser.parse_args()
+    out = ROOT / "target/bench-parallel"
+    build(out)
+    native, black = [], [[] for _ in args.black]
+    for i in range(args.rounds):
+        order = [(native, [out / "native"])] + [(rows, [path, out / "guest.exe"])
+                                                 for rows, path in zip(black, args.black)]
+        for rows, command in order if i % 2 == 0 else reversed(order):
+            rows.append(run(command))
+    results = [compare(native, rows) for rows in black]
+    for name in native[0]:
+        print(f"{name:16}" + "".join(f"{r[name][0]:8.2f}x" for r in results) + f"  spread {results[0][name][1]:5.0%}")
+    print(f"{'geometric mean':16}" + "".join(
+        f"{exp(sum(log(v[0]) for v in r.values()) / len(r)):8.2f}x" for r in results))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, subprocess.SubprocessError, FileNotFoundError) as exc:
+        sys.exit(f"bench-parallel: {exc}")

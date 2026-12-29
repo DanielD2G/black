@@ -1,0 +1,128 @@
+# What level 12_0 obliges for each format, and what the driver of the tablet gives. tools/matrix12/cells.py reads it.
+#
+# Columns: number and name of DXGI, typeless parent (its own number when it has none), what the level obliges, what it
+# leaves open, the format that Black picks in Vulkan, what the driver gives an image of it and a buffer of it.
+#
+# The level, one letter for each row of Microsoft's page "Format support for Direct3D Feature Level 12.0 hardware":
+#   1 2 3 C  texture 1D, 2D, 3D, cube     M  levels                      L  load                S  sample
+#   G  gather                             P  sample with compare         H  gather with compare
+#   T  target                             B  blend                       O  logic operation     D  depth and stencil
+#   U  typed UAV, store                   R  typed UAV, load             A  atomic add and its family
+#   X  atomic exchange                    4 8  samples                   V  resolve             N  load of a sample
+#   b  typed buffer                       v  vertex                      i  index
+# R also comes from the page "Typed unordered access view (UAV) loads".
+#
+# The driver, from the record of tools/vulkan-caps on an Adreno 840 (21 December 2026):
+#   image   S  sampled   L  linear   C  target   B  blend   I  storage   A  its atomics   D  depth
+#           y  only through a conversion of Y'CbCr: 2D, one level, one sample
+#   buffer  u  uniform texel   s  storage texel   a  its atomics   v  vertex
+  1 R32G32B32A32_TYPELESS        1 123CM                 -         R32G32B32A32_SFLOAT                       SLCBI  usv
+  2 R32G32B32A32_FLOAT           1 123CMLSGTBUR4VNbv     8         R32G32B32A32_SFLOAT                       SLCBI  usv
+  3 R32G32B32A32_UINT            1 123CMLTOUR4Nbv        8         R32G32B32A32_UINT                         SCI    usv
+  4 R32G32B32A32_SINT            1 123CMLTUR4Nbv         8         R32G32B32A32_SINT                         SCI    usv
+  5 R32G32B32_TYPELESS           5 123CM                 -         R32G32B32_SFLOAT                          -      uv
+  6 R32G32B32_FLOAT              5 123CMLVNbv            SGTB48    R32G32B32_SFLOAT                          -      uv
+  7 R32G32B32_UINT               5 123CMLONbv            T48       R32G32B32_UINT                            -      uv
+  8 R32G32B32_SINT               5 123CMLNbv             T48       R32G32B32_SINT                            -      uv
+  9 R16G16B16A16_TYPELESS        9 123CM                 -         R16G16B16A16_SFLOAT                       SLCBI  usv
+ 10 R16G16B16A16_FLOAT           9 123CMLSGTBUR48VNbv    -         R16G16B16A16_SFLOAT                       SLCBI  usv
+ 11 R16G16B16A16_UNORM           9 123CMLSGTBU48VNbv     R         R16G16B16A16_UNORM                        SLCBI  usv
+ 12 R16G16B16A16_UINT            9 123CMLTOUR48Nbv       -         R16G16B16A16_UINT                         SCI    usv
+ 13 R16G16B16A16_SNORM           9 123CMLSGTBU48VNbv     R         R16G16B16A16_SNORM                        SLCBI  usv
+ 14 R16G16B16A16_SINT            9 123CMLTUR48Nbv        -         R16G16B16A16_SINT                         SCI    usv
+ 15 R32G32_TYPELESS             15 123CM                 -         R32G32_SFLOAT                             SLCBI  usv
+ 16 R32G32_FLOAT                15 123CMLSGTBU48VNbv     R         R32G32_SFLOAT                             SLCBI  usv
+ 17 R32G32_UINT                 15 123CMLTOU48Nbv        R         R32G32_UINT                               SCI    usv
+ 18 R32G32_SINT                 15 123CMLTU48Nbv         R         R32G32_SINT                               SCI    usv
+ 19 R32G8X24_TYPELESS           19 12CM                  -         D32_SFLOAT_S8_UINT                        SD     -
+ 20 D32_FLOAT_S8X24_UINT        19 12CMD48               -         D32_SFLOAT_S8_UINT                        SD     -
+ 21 R32_FLOAT_X8X24_TYPELESS    19 12CMLSPGHN            -         D32_SFLOAT_S8_UINT                        SD     -
+ 22 X32_TYPELESS_G8X24_UINT     19 12CMLN                -         D32_SFLOAT_S8_UINT                        SD     -
+ 23 R10G10B10A2_TYPELESS        23 123CM                 -         A2B10G10R10_UNORM_PACK32                  SLCBI  usv
+ 24 R10G10B10A2_UNORM           23 123CMLSGTBU48VNbv     R         A2B10G10R10_UNORM_PACK32                  SLCBI  usv
+ 25 R10G10B10A2_UINT            23 123CMLTOU48Nbv        R         A2B10G10R10_UINT_PACK32                   SCI    usv
+ 26 R11G11B10_FLOAT             26 123CMLSGTBU48VNbv     R         B10G11R11_UFLOAT_PACK32                   SLCBI  usv
+ 27 R8G8B8A8_TYPELESS           27 123CM                 -         R8G8B8A8_UNORM                            SLCBI  usv
+ 28 R8G8B8A8_UNORM              27 123CMLSGTBUR48VNbv    -         R8G8B8A8_UNORM                            SLCBI  usv
+ 29 R8G8B8A8_UNORM_SRGB         27 123CMLSGTB48VN        -         R8G8B8A8_SRGB                             SLCB   u
+ 30 R8G8B8A8_UINT               27 123CMLTOUR48Nbv       -         R8G8B8A8_UINT                             SCI    usv
+ 31 R8G8B8A8_SNORM              27 123CMLSGTBU48VNbv     R         R8G8B8A8_SNORM                            SLCBI  usv
+ 32 R8G8B8A8_SINT               27 123CMLTUR48Nbv        -         R8G8B8A8_SINT                             SCI    usv
+ 33 R16G16_TYPELESS             33 123CM                 -         R16G16_SFLOAT                             SLCBI  usv
+ 34 R16G16_FLOAT                33 123CMLSGTBU48VNbv     R         R16G16_SFLOAT                             SLCBI  usv
+ 35 R16G16_UNORM                33 123CMLSGTBU48VNbv     R         R16G16_UNORM                              SLCBI  usv
+ 36 R16G16_UINT                 33 123CMLTOU48Nbv        R         R16G16_UINT                               SCI    usv
+ 37 R16G16_SNORM                33 123CMLSGTBU48VNbv     R         R16G16_SNORM                              SLCBI  usv
+ 38 R16G16_SINT                 33 123CMLTU48Nbv         R         R16G16_SINT                               SCI    usv
+ 39 R32_TYPELESS                39 123CM                 -         R32_SFLOAT                                SLCBIA usav
+ 40 D32_FLOAT                   39 12CMD48               -         D32_SFLOAT                                SLID   -
+ 41 R32_FLOAT                   39 123CMLSPGHTBURX48VNbv -         R32_SFLOAT                                SLCBIA usav
+ 42 R32_UINT                    39 123CMLTOURAX48Nbvi    -         R32_UINT                                  SCIA   usav
+ 43 R32_SINT                    39 123CMLTURAX48Nbv      -         R32_SINT                                  SCIA   usav
+ 44 R24G8_TYPELESS              44 12CM                  -         D24_UNORM_S8_UINT                         SLD    -
+ 45 D24_UNORM_S8_UINT           44 12CMD48               -         D24_UNORM_S8_UINT                         SLD    -
+ 46 R24_UNORM_X8_TYPELESS       44 12CMLSPGHN            -         D24_UNORM_S8_UINT                         SLD    -
+ 47 X24_TYPELESS_G8_UINT        44 12CMLN                -         D24_UNORM_S8_UINT                         SLD    -
+ 48 R8G8_TYPELESS               48 123CM                 -         R8G8_UNORM                                SLCBI  usv
+ 49 R8G8_UNORM                  48 123CMLSGTBU48VNbv     R         R8G8_UNORM                                SLCBI  usv
+ 50 R8G8_UINT                   48 123CMLTOU48Nbv        R         R8G8_UINT                                 SCI    usv
+ 51 R8G8_SNORM                  48 123CMLSGTBU48VNbv     R         R8G8_SNORM                                SLCBI  usv
+ 52 R8G8_SINT                   48 123CMLTU48Nbv         R         R8G8_SINT                                 SCI    usv
+ 53 R16_TYPELESS                53 123CM                 -         R16_SFLOAT                                SLCBI  usv
+ 54 R16_FLOAT                   53 123CMLSGTBUR48VNbv    -         R16_SFLOAT                                SLCBI  usv
+ 55 D16_UNORM                   53 12CMD48               -         D16_UNORM                                 SLID   -
+ 56 R16_UNORM                   53 123CMLSPGHTBU48VNbv   R         R16_UNORM                                 SLCBI  usv
+ 57 R16_UINT                    53 123CMLTOUR48Nbvi      -         R16_UINT                                  SCI    usv
+ 58 R16_SNORM                   53 123CMLSGTBU48VNbv     R         R16_SNORM                                 SLCBI  usv
+ 59 R16_SINT                    53 123CMLTUR48Nbv        -         R16_SINT                                  SCI    usv
+ 60 R8_TYPELESS                 60 123CM                 -         R8_UNORM                                  SLCBI  usv
+ 61 R8_UNORM                    60 123CMLSGTBUR48VNbv    -         R8_UNORM                                  SLCBI  usv
+ 62 R8_UINT                     60 123CMLTOUR48Nbv       -         R8_UINT                                   SCI    usv
+ 63 R8_SNORM                    60 123CMLSGTBU48VNbv     R         R8_SNORM                                  SLCBI  usv
+ 64 R8_SINT                     60 123CMLTUR48Nbv        -         R8_SINT                                   SCI    usv
+ 65 A8_UNORM                    65 123CMLSGTBU48VN       R         R8_UNORM                                  SLCBI  usv
+ 67 R9G9B9E5_SHAREDEXP          67 123CMLSG              -         E5B9G9R9_UFLOAT_PACK32                    SLCB   -
+ 68 R8G8_B8G8_UNORM             68 123CMLSG              -         B8G8R8G8_422_UNORM                        y      -
+ 69 G8R8_G8B8_UNORM             69 123CMLSG              -         G8B8G8R8_422_UNORM                        y      -
+ 70 BC1_TYPELESS                70 23CM                  -         BC1_RGBA_UNORM_BLOCK                      SL     u
+ 71 BC1_UNORM                   70 23CMLSG               -         BC1_RGBA_UNORM_BLOCK                      SL     u
+ 72 BC1_UNORM_SRGB              70 23CMLSG               -         BC1_RGBA_SRGB_BLOCK                       SL     -
+ 73 BC2_TYPELESS                73 23CM                  -         BC2_UNORM_BLOCK                           SL     u
+ 74 BC2_UNORM                   73 23CMLSG               -         BC2_UNORM_BLOCK                           SL     u
+ 75 BC2_UNORM_SRGB              73 23CMLSG               -         BC2_SRGB_BLOCK                            SL     -
+ 76 BC3_TYPELESS                76 23CM                  -         BC3_UNORM_BLOCK                           SL     u
+ 77 BC3_UNORM                   76 23CMLSG               -         BC3_UNORM_BLOCK                           SL     u
+ 78 BC3_UNORM_SRGB              76 23CMLSG               -         BC3_SRGB_BLOCK                            SL     -
+ 79 BC4_TYPELESS                79 23CM                  -         BC4_UNORM_BLOCK                           SL     u
+ 80 BC4_UNORM                   79 23CMLSG               -         BC4_UNORM_BLOCK                           SL     u
+ 81 BC4_SNORM                   79 23CMLSG               -         BC4_SNORM_BLOCK                           SL     u
+ 82 BC5_TYPELESS                82 23CM                  -         BC5_UNORM_BLOCK                           SL     u
+ 83 BC5_UNORM                   82 23CMLSG               -         BC5_UNORM_BLOCK                           SL     u
+ 84 BC5_SNORM                   82 23CMLSG               -         BC5_SNORM_BLOCK                           SL     u
+ 85 B5G6R5_UNORM                85 123CMLSGTB48VN        URbv      R5G6B5_UNORM_PACK16                       SLCB   -
+ 86 B5G5R5A1_UNORM              86 123CMLSGV             TBUR48Nbv A1R5G5B5_UNORM_PACK16                     SLCB   -
+ 87 B8G8R8A8_UNORM              90 123CMLSGTB48VNbv      UR        B8G8R8A8_UNORM                            SLCBI  usv
+ 88 B8G8R8X8_UNORM              92 123CMLSGTB48VNbv      -         B8G8R8A8_UNORM                            SLCBI  usv
+ 89 R10G10B10_XR_BIAS_A2_UNORM  89 2                     -         none                                      -      -
+ 90 B8G8R8A8_TYPELESS           90 123CM                 -         B8G8R8A8_UNORM                            SLCBI  usv
+ 91 B8G8R8A8_UNORM_SRGB         90 123CMLSGTB48VN        -         B8G8R8A8_SRGB                             SLCB   u
+ 92 B8G8R8X8_TYPELESS           92 123CM                 -         B8G8R8A8_UNORM                            SLCBI  usv
+ 93 B8G8R8X8_UNORM_SRGB         92 123CMLSGTB48VN        -         B8G8R8A8_SRGB                             SLCB   u
+ 94 BC6H_TYPELESS               94 23CM                  -         BC6H_UFLOAT_BLOCK                         SL     u
+ 95 BC6H_UF16                   94 23CMLSG               -         BC6H_UFLOAT_BLOCK                         SL     u
+ 96 BC6H_SF16                   94 23CMLSG               -         BC6H_SFLOAT_BLOCK                         SL     u
+ 97 BC7_TYPELESS                97 23CM                  -         BC7_UNORM_BLOCK                           SL     u
+ 98 BC7_UNORM                   97 23CMLSG               -         BC7_UNORM_BLOCK                           SL     u
+ 99 BC7_UNORM_SRGB              97 23CMLSG               -         BC7_SRGB_BLOCK                            SL     -
+100 AYUV                       100 -                     2MLSGTBU  R8G8B8A8_UNORM                            SLCBI  usv
+101 Y410                       101 -                     2LSGU     A2B10G10R10_UNORM_PACK32                  SLCBI  usv
+102 Y416                       102 -                     2MLSGU    R16G16B16A16_UNORM                        SLCBI  usv
+103 NV12                       103 2LSGTBU               -         G8_B8R8_2PLANE_420_UNORM                  SL     -
+104 P010                       104 -                     2LSGTBU   G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 SL     -
+105 P016                       105 -                     2LSGTBU   G16_B16R16_2PLANE_420_UNORM               -      -
+107 YUY2                       107 2LSGU                 -         G8B8G8R8_422_UNORM                        y      -
+108 Y210                       108 -                     2LSGU     G10X6B10X6G10X6R10X6_422_UNORM_4PACK16    -      -
+109 Y216                       109 -                     2LSGU     G16B16G16R16_422_UNORM                    -      -
+115 B4G4R4A4_UNORM             115 123CMLSGV             TBUR48Nbv A4R4G4B4_UNORM_PACK16                     SLCB   -
+130 P208                       130 -                     -         G8_B8R8_2PLANE_422_UNORM                  -      -
+191 A4B4G4R4_UNORM             191 -                     -         R4G4B4A4_UNORM_PACK16                     SLCB   -

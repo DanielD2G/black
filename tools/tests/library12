@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+sdk=${ANDROID_HOME:-"$HOME/Library/Android/sdk"}
+ndk=${ANDROID_NDK_HOME:-"$sdk/ndk/27.3.13750724"}
+mkdir -p target
+# Only the library path and its two Vulkan doubles are reachable.
+clang -std=c11 -Wall -Wextra -Werror -idirafter "${BLACK_VULKAN_HEADERS:-$ndk/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include}" \
+    tools/tests/library12.c -Wl,-dead_strip -o target/library12
+exec target/library12

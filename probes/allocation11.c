@@ -1,0 +1,458 @@
+#ifdef __APPLE__
+#define VK_USE_PLATFORM_METAL_EXT
+#define VK_ENABLE_BETA_EXTENSIONS
+#endif
+#include <stdio.h>
+#include <vulkan/vulkan.h>
+#include <assert.h>
+
+static VkDeviceMemory handles[128];
+static VkDeviceSize sizes[128], bytes, ceiling = UINT64_MAX;
+static unsigned attempts, heaps, heap, binds;
+static int deny_bind, deny_view, deny_sampler;
+static uint32_t real_type;
+static VkResult forced;
+static void probe_props(VkPhysicalDevice p, VkPhysicalDeviceMemoryProperties *out) {
+    vkGetPhysicalDeviceMemoryProperties(p, out);
+    if (heaps) {
+        out->memoryHeapCount = heaps;
+        out->memoryHeaps[0].size = 11784867840ull;
+        out->memoryHeaps[1] = (VkMemoryHeap){4294963200ull, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        out->memoryHeaps[2] = (VkMemoryHeap){14929920ull, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        out->memoryTypeCount = 3;
+        for (uint32_t i = 0; i < 3; i++)
+            out->memoryTypes[i] = (VkMemoryType){VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, (i + 1) % 3};
+    }
+}
+static void image_req(VkDevice d, VkImage image, VkMemoryRequirements *out) {
+    vkGetImageMemoryRequirements(d, image, out);
+    if (heaps) {
+        assert(out->memoryTypeBits & (1u << real_type));
+        out->memoryTypeBits = 1u << ((heap + 2) % 3);
+    }
+}
+static VkResult alloc(VkDevice d, const VkMemoryAllocateInfo *a, const VkAllocationCallbacks *cb,
+                      VkDeviceMemory *out) {
+    VkMemoryAllocateInfo info = *a;
+    if (heaps) {
+        assert((a->memoryTypeIndex + 1) % 3 == heap);
+        info.memoryTypeIndex = real_type;
+    }
+    ++attempts;
+    if (forced)
+        return forced;
+    if (bytes + a->allocationSize > ceiling)
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    VkResult rc = vkAllocateMemory(d, &info, cb, out);
+    if (rc != VK_SUCCESS)
+        return rc;
+    int i = 0;
+    while (i < 128 && handles[i])
+        i++;
+    assert(i < 128);
+    handles[i] = *out;
+    sizes[i] = a->allocationSize;
+    bytes += sizes[i];
+    return rc;
+}
+static void drop(VkDevice d, VkDeviceMemory mem, const VkAllocationCallbacks *cb) {
+    if (mem) {
+        int i = 0;
+        while (i < 128 && handles[i] != mem)
+            i++;
+        assert(i < 128);
+        bytes -= sizes[i];
+        handles[i] = VK_NULL_HANDLE;
+    }
+    vkFreeMemory(d, mem, cb);
+}
+static VkResult probe_bind_image(VkDevice d, VkImage i, VkDeviceMemory m, VkDeviceSize o) {
+    ++binds;
+    return deny_bind ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vkBindImageMemory(d, i, m, o);
+}
+static VkResult probe_view(VkDevice d, const VkImageViewCreateInfo *info, const VkAllocationCallbacks *cb,
+                           VkImageView *out) {
+    return deny_view ? VK_ERROR_OUT_OF_HOST_MEMORY : vkCreateImageView(d, info, cb, out);
+}
+static VkResult probe_sampler(VkDevice d, const VkSamplerCreateInfo *info, const VkAllocationCallbacks *cb,
+                              VkSampler *out) {
+    return deny_sampler ? VK_ERROR_TOO_MANY_OBJECTS : vkCreateSampler(d, info, cb, out);
+}
+#define vkCreateImageView probe_view
+#define vkCreateSampler probe_sampler
+#define vkGetImageMemoryRequirements image_req
+#define vkBindImageMemory probe_bind_image
+#define vkAllocateMemory alloc
+#define vkFreeMemory drop
+#define vkGetPhysicalDeviceMemoryProperties probe_props
+#include "../native/vulkan.c"
+// A host without memory to spare: the first budget is all there is.
+void black_host_memory(uint64_t *total, uint64_t *available) { *total = *available = 0; }
+#define OK(x) assert((x) == VK_SUCCESS)
+static Gpu *open_gpu(void) {
+    Catalog *catalog = NULL;
+    uint32_t count = 0;
+    OK(black_catalog_open(&catalog, &count));
+    assert(count > 0);
+    Gpu *g = NULL;
+    OK(black_gpu_create(&g, catalog, 0, 0));
+    black_catalog_release(catalog);
+    OK(black_gpu_target(g, 8, 8));
+    OK(black_gpu_staging(g));
+    OK(material(g));
+    VkPhysicalDeviceMemoryProperties mp;
+    probe_props(g->physical, &mp);
+    assert(mp.memoryHeapCount == 1);
+    real_type = 0;
+    while (real_type < mp.memoryTypeCount &&
+           !(mp.memoryTypes[real_type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+        ++real_type;
+    assert(real_type < mp.memoryTypeCount);
+    return g;
+}
+static void scenario(int kind, int submit) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    const size_t limit = m->limit;
+    const float color[] = {1.0f, 0.0f, 1.0f, 1.0f};
+    OK(black_gpu_clear(g, color));
+    uint8_t rgba[65536];
+    memset(rgba, 0x82, sizeof(rgba));
+    const Pixels px = {.data = rgba, .size = sizeof(rgba), .pitch = 512};
+    OK(black_gpu_texture(g, 0, 128, 128, 28, 1, 1, 0, 0));
+    OK(black_gpu_texture(g, 1, 128, 128, 28, 1, 1, 0, 0));
+    OK(black_gpu_pixels(g, 0, 0, 1, NULL, &px));
+    OK(black_gpu_pixels(g, 1, 0, 1, NULL, &px));
+    OK(black_gpu_material_release(g, 1));
+    OK(black_gpu_texture(g, 1, 512, 512, 28, 1, 1, 0, 0));
+    OK(black_gpu_material_release(g, 1));
+    assert(m->cache[SAMPLED_TEXTURE].count == 1);
+    Upload *upload = m->uploads;
+    if (submit) {
+        int pending = 0;
+        OK(black_gpu_flush11(g, &pending));
+        assert(pending);
+    }
+    ceiling = bytes;
+    attempts = 0;
+    int rc = kind == 0   ? black_gpu_texture(g, 1, 64, 64, 28, 1, 1, 0, 0)
+             : kind == 1 ? black_gpu_attachment11(g, 1, 64, 64, 28, 1, 0)
+                         : black_gpu_depth11(g, 1, 64, 64, 20, 0x40, 1, 1);
+    char detail[384] = {0};
+    assert(!black_gpu_material_pressure11(g, detail, sizeof(detail)));
+    printf("kind=%d rc=%d attempts=%u real_bytes_before=%llu real_bytes_after=%llu %s\n", kind, rc, attempts,
+           (unsigned long long)ceiling, (unsigned long long)bytes, detail);
+    assert(m->limit == limit && m->retired_count == 1 && m->uploads == upload && upload->cursor == 131072);
+    assert(rc == 0 && attempts == 2 && m->cache[SAMPLED_TEXTURE].count == 0);
+    assert(bytes < ceiling && m->reclaimed11 == 1048576 && m->oom_heap11 == 0 && m->objects[1].view);
+    ceiling = UINT64_MAX;
+    if (submit)
+        OK(black_gpu_resume11(g, 1));
+    OK(black_gpu_stage_buffer(g, 2, sizeof(rgba)));
+    StageCopy copy = {.src = 0, .width = 128, .height = 128, .pitch = 512};
+    OK(black_gpu_stage_copy(g, 2, &copy, NULL));
+    int pending = 0;
+    uint8_t data[65536];
+    OK(black_gpu_stage_read(g, 2, data, sizeof(data), 1, &pending));
+    assert(!pending && !memcmp(rgba, data, sizeof(rgba)));
+    assert(!m->retired_count);
+    attempts = 0;
+    ceiling = bytes;
+    OK(black_gpu_texture(g, 3, 32, 32, 28, 1, 1, 0, 0));
+    assert(attempts == 2 && m->uploads == upload && m->reclaimed11 == 65536);
+    ceiling = UINT64_MAX;
+    printf("preserved=16384px post_fence_reclaimed=%zu\n", m->reclaimed11);
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+static void three_heaps(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    heaps = 3;
+    unsigned hs[6] = {0, 1, 2, 1, 0, 2};
+    VkImage images[6];
+    for (unsigned i = 0; i < 6; i++) {
+        heap = hs[i];
+        OK(black_gpu_texture(g, i, 64 * (i + 1), 64, 28, 1, 1, 0, 0));
+        images[i] = m->objects[i].image;
+        assert(m->objects[i].heap11 == heap);
+    }
+    for (unsigned i = 0; i < 6; i++)
+        OK(black_gpu_material_release(g, i));
+    assert(m->cache[SAMPLED_TEXTURE].count == 6);
+    attempts = binds = 0;
+    heap = 1;
+    ceiling = bytes;
+    OK(black_gpu_texture(g, 0, 8, 8, 28, 1, 1, 0, 0));
+    assert(attempts == 2 && binds == 1 && m->cache[SAMPLED_TEXTURE].count == 4);
+    assert(m->oom_heap11 == 1 && m->reclaimed11 == 6 * 64 * 64 * 4);
+    printf("heaps=3 selected_heap=1 candidates=6 reclaimed=%zu preserved=4\n", m->reclaimed11);
+    for (unsigned i = 0; i < 6; i++) {
+        heap = hs[i];
+        if (heap == 1)
+            continue;
+        OK(black_gpu_texture(g, 1, 64 * (i + 1), 64, 28, 1, 1, 0, 0));
+        assert(m->objects[1].image == images[i] && m->objects[1].heap11 == heap && attempts == 2);
+        OK(black_gpu_material_release(g, 1));
+    }
+    heaps = heap = 0;
+    ceiling = UINT64_MAX;
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+static void negatives(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    forced = -2;
+    attempts = 0;
+    assert(black_gpu_texture(g, 0, 128, 128, 28, 1, 1, 0, 0) == -2);
+    assert(attempts == 1 && !m->objects[0].serial && !m->bytes);
+    forced = 0;
+    OK(black_gpu_texture(g, 0, 128, 128, 28, 1, 1, 0, 0));
+    OK(black_gpu_material_release(g, 0));
+    attempts = 0;
+    forced = VK_ERROR_OUT_OF_HOST_MEMORY;
+    assert(black_gpu_texture(g, 0, 64, 64, 28, 1, 1, 0, 0) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    assert(attempts == 1 && m->cache[SAMPLED_TEXTURE].count == 1 && !m->objects[0].serial);
+    forced = 0;
+    deny_bind = 1;
+    attempts = binds = 0;
+    assert(black_gpu_texture(g, 0, 64, 64, 28, 1, 1, 0, 0) == -2);
+    assert(attempts == 1 && binds == 1 && m->cache[SAMPLED_TEXTURE].count == 1 && !m->objects[0].serial);
+    deny_bind = 0;
+    heaps = 3;
+    heap = 2;
+    forced = -2;
+    attempts = 0;
+    assert(black_gpu_texture(g, 0, 64, 64, 28, 1, 1, 0, 0) == -2);
+    assert(attempts == 1 && m->cache[SAMPLED_TEXTURE].count == 1 && m->oom_heap11 == 2);
+    heaps = 0;
+    heap = 0;
+    attempts = 0;
+    assert(black_gpu_texture(g, 0, 64, 64, 28, 1, 1, 0, 0) == -2);
+    assert(attempts == 2 && !m->cache[SAMPLED_TEXTURE].count && !m->bytes && !m->objects[0].serial);
+    char detail[384] = {0};
+    assert(!black_gpu_material_pressure11(g, detail, sizeof(detail)));
+    assert(strstr(detail, "cause=driver") && strstr(detail, "image_oom_heap=0 reclaimed=65536"));
+    puts(detail);
+    attempts = 0;
+    assert(black_gpu_texture(g, 0, 4096, 4096, 28, 1, 5, 0, 0) == -2);
+    assert(!attempts && m->oom_heap11 == -1 && !m->reclaimed11);
+    forced = 0;
+    OK(black_gpu_texture(g, 0, 64, 64, 28, 1, 1, 0, 0));
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+// Every object takes the number that the previous one failed to get.
+static void abandoned(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    const uint32_t wrap[3] = {1, 1, 1};
+    for (int fail = 1; fail >= 0; --fail) {
+        const size_t used = m->bytes;
+        forced = fail ? VK_ERROR_OUT_OF_DEVICE_MEMORY : 0;
+        assert((black_gpu_uniform(g, 0, 65536) != VK_SUCCESS) == fail);
+        assert((black_gpu_stage_buffer(g, 1 - fail, 1 << 20) != VK_SUCCESS) == fail);
+        assert((black_gpu_structured11(g, fail ? 0 : 2, 1 << 20, 16, 8) != VK_SUCCESS) == fail);
+        forced = 0;
+        deny_view = deny_sampler = fail;
+        assert((black_gpu_sampler(g, fail ? 0 : 3, 0, wrap, 0, 0, 0, 1, 0) != VK_SUCCESS) == fail);
+        assert((black_gpu_texture(g, fail ? 0 : 4, 64, 64, 28, 2, 1, 0, 0) != VK_SUCCESS) == fail);
+        assert((black_gpu_attachment11(g, fail ? 0 : 5, 64, 64, 28, 2, 0) != VK_SUCCESS) == fail);
+        assert(!fail || (!m->objects[0].serial && m->bytes == used));
+        deny_view = deny_sampler = 0;
+    }
+    // Views of one level, of a texture and of a render target.
+    for (uint32_t source = 4; source < 6; ++source) {
+        for (int fail = 1; fail >= 0; --fail) {
+            deny_view = fail;
+            int rc = source == 4 ? black_gpu_mip_view(g, 6, 4, 1, 1, 0, 1, VIEW_2D, 28)
+                                 : black_gpu_attachment_srv11(g, 7, 5, 28, 1, 1);
+            assert((rc != VK_SUCCESS) == fail);
+            assert(!fail || !m->objects[source + 2].serial);
+        }
+    }
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
+static void buffer_pool12(void) {
+    Gpu *g = open_gpu();
+    const unsigned page = 65536;
+    const uint64_t initial = g->allocation_count;
+    g->adapter->max_allocation_size = 4 * page;
+    g->adapter->limits.maxMemoryAllocationCount = initial + 2;
+    Heap12 *h[4], *upload, *readback, *extra;
+    attempts = 0;
+    assert(black_heap_create12(g, DEFAULT12, 5 * page, 0, &extra) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    for (unsigned i = 0; i < 4; ++i)
+        OK(black_heap_create12(g, DEFAULT12, page, 0, &h[i]));
+    OK(black_heap_create12(g, UPLOAD12, page, 0, &upload));
+    OK(black_heap_create12(g, READBACK12, page, 0, &readback));
+    assert(attempts == 2 && g->pool_count12 == 2 && g->pool_bytes12 == 8 * page);
+    Surface12 *image;
+    assert(create_image12(g, 3, 32, 32, 1, 1, 28, 0, 1, &image) == VK_ERROR_TOO_MANY_OBJECTS);
+    const uint32_t value = 0xd312b00f;
+    OK(black_heap_copy12(g, h[1], 16, upload, 8, sizeof(value), &value));
+    OK(black_heap_copy12(g, readback, 0, h[1], 16, sizeof(value), NULL));
+    black_heap_release12(g, h[1]);
+    assert(black_heap_create12(g, DEFAULT12, page, 0, &extra) == VK_ERROR_TOO_MANY_OBJECTS);
+    // An untouched range is reusable before submit. The range read by the
+    // copy stays pinned until its own fence, even without a presentation.
+    black_heap_release12(g, h[2]);
+    OK(black_heap_create12(g, DEFAULT12, page, 0, &h[2]));
+    assert(attempts == 2 && h[2]->offset == 2 * page);
+    OK(black_gpu_submit12(g, 0));
+    OK(submission_status(g, 1));
+    OK(black_heap_create12(g, DEFAULT12, page, 0, &h[1]));
+    assert(g->pending && !g->retired_heaps12 && h[1]->offset == page);
+    OK(black_gpu_complete(g, 1));
+    assert(!memcmp(readback->storage.mapped, &value, sizeof(value)));
+    for (unsigned i = 0; i < 4; ++i)
+        black_heap_release12(g, h[i]);
+    black_heap_release12(g, upload);
+    black_heap_release12(g, readback);
+    assert(g->allocation_count == initial && !g->pool_bytes12 && !g->pool_count12);
+    // A full-size block can fail while its first buffer still fits.
+    ceiling = bytes + page;
+    OK(black_heap_create12(g, DEFAULT12, page, 0, &extra));
+    assert(g->pool_bytes12 == page);
+    black_heap_release12(g, extra);
+    ceiling = UINT64_MAX;
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
+// Check both ends of the Adreno/host intersection without allocating a giant
+// resource or passing an intentionally invalid shader to the Vulkan driver.
+static void adreno_profile(void) {
+    assert(black_adreno_profile());
+    Gpu *g = open_gpu();
+    Adapter *a = g->adapter;
+    assert(a->max_allocation_size && a->max_allocation_size <= (1ull << 30));
+    assert(a->info.shared + a->info.dedicated <= 11763838976ull);
+    assert(a->limits.maxImageDimension3D <= 2048 && a->limits.minStorageBufferOffsetAlignment >= 64);
+    assert(a->limits.maxComputeSharedMemorySize <= 32768);
+    assert(!(a->limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_8_BIT));
+    VkImageFormatProperties props;
+    OK(black_image_properties(g->physical, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+       VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &props));
+    assert(props.maxArrayLayers <= 2048 && !(props.sampleCounts & VK_SAMPLE_COUNT_8_BIT));
+    VkFormatProperties rgb = black_adreno_format(VK_FORMAT_R32G32B32_SFLOAT);
+    assert(!rgb.optimalTilingFeatures && (rgb.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT));
+    assert(!black_adreno_format(VK_FORMAT_R10X6_UNORM_PACK16).optimalTilingFeatures);
+
+    // Host limits may be lower. Isolate just the measured profile for these
+    // boundary tests, then restore the actual adapter before teardown.
+    VkPhysicalDeviceLimits saved = a->limits;
+    a->limits.maxComputeSharedMemorySize = 65536;
+    a->limits.maxComputeWorkGroupInvocations = 2048;
+    a->limits.maxComputeWorkGroupSize[0] = 2048;
+    a->limits.maxComputeWorkGroupSize[1] = 2;
+    a->limits.maxTessellationPatchSize = 64;
+    a->limits.maxDescriptorSetSampledImages = UINT32_MAX;
+    a->limits.maxPerStageDescriptorSampledImages = 32;
+    a->limits.maxPerStageResources = 64;
+    black_profile_limits(&a->limits);
+    assert(a->limits.maxTessellationPatchSize == 32);
+    assert(a->limits.maxDescriptorSetSampledImages == 16777216);
+    assert(a->limits.maxPerStageDescriptorSampledImages == 32);
+    assert(a->limits.maxComputeWorkGroupSize[1] == 2);
+    TileLayout targets;
+    VkRenderPass pass;
+    Graphics12 patch = {.count = 1, .formats = {28}, .samples = 1, .points = 33};
+    assert(create_targets12(g, &patch, &targets, &pass) == VK_ERROR_FEATURE_NOT_PRESENT);
+    uint32_t local[] = {0x07230203, 0, 0, 2, 0, 6 << 16 | 16, 1, 17, 512, 1, 1};
+    assert(compute_local_size(g, local, sizeof(local)));
+    local[9] = 2;
+    assert(compute_local_size(g, local, sizeof(local)));
+    local[8] = 513;
+    assert(!compute_local_size(g, local, sizeof(local)));
+    local[8] = 1;
+    local[9] = 3;
+    assert(!compute_local_size(g, local, sizeof(local)));
+
+    // Workgroup pointer to an array of uint32, one variable per allocation.
+    uint32_t shared[] = {0x07230203, 0, 0, 7, 0,
+        4 << 16 | 21, 1, 32, 0, 4 << 16 | 43, 1, 2, 4096,
+        4 << 16 | 28, 3, 1, 2, 4 << 16 | 32, 4, 4, 3,
+        4 << 16 | 59, 4, 5, 4, 4 << 16 | 59, 4, 6, 4};
+    VkShaderModuleCreateInfo info = {.codeSize = sizeof(shared), .pCode = shared};
+    assert(black_profile_shader(&a->limits, &info, g->preserve32));
+    ++shared[12];
+    assert(!black_profile_shader(&a->limits, &info, g->preserve32));
+    shared[12] = UINT32_MAX;
+    assert(!black_profile_shader(&a->limits, &info, g->preserve32));
+    uint32_t modes[] = {0x07230203, 0, 0, 2, 0, 4 << 16 | 16, 1, 4460, 32};
+    info.codeSize = sizeof(modes);
+    info.pCode = modes;
+    assert(black_profile_shader(&a->limits, &info, g->preserve32));
+    modes[7] = 4459;
+    assert(!black_profile_shader(&a->limits, &info, g->preserve32));
+    modes[7] = 35;
+    assert(!black_profile_shader(&a->limits, &info, g->preserve32));
+    modes[8] = 64;
+    assert(black_profile_shader(&a->limits, &info, g->preserve32));
+    a->limits.maxFragmentInputComponents = 112;
+    uint32_t varying[] = {0x07230203, 0, 0, 4, 0, 5 << 16 | 15, 4, 1, 0, 3,
+        4 << 16 | 71, 3, 30, 27, 4 << 16 | 59, 2, 3, 1};
+    info.codeSize = sizeof(varying);
+    info.pCode = varying;
+    assert(black_profile_shader(&a->limits, &info, g->preserve32));
+    ++varying[13];
+    assert(!black_profile_shader(&a->limits, &info, g->preserve32));
+    Layout12 *p = calloc(1, sizeof(*p) + 2 * sizeof(Slot12));
+    assert(p);
+    uint32_t capacity[] = {16, 16};
+    p->capacity = capacity;
+    p->count = 2;
+    p->slots[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    p->slots[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+    assert(descriptors_fit12(g, p, 0));
+    ++capacity[1];
+    assert(!descriptors_fit12(g, p, 0));
+    p->slots[1].stage = 1;
+    assert(descriptors_fit12(g, p, 0));
+    a->limits.maxDescriptorSetSampledImages = 32;
+    assert(!descriptors_fit12(g, p, 0));
+
+    // The layout reserves a large, partially bound array of pixel SRVs.
+    // Its unused entries are not output resources for this draw.
+    VkPhysicalDeviceDescriptorIndexingProperties indexed = g->indexed_limits12;
+    g->indexed_limits12.maxDescriptorSetUpdateAfterBindStorageBuffers = 65536;
+    g->indexed_limits12.maxPerStageDescriptorUpdateAfterBindStorageBuffers = 65536;
+    g->indexed_limits12.maxPerStageUpdateAfterBindResources = 65536;
+    a->limits.maxFragmentCombinedOutputResources = 8;
+    p->count = 1;
+    p->slots[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    p->slots[0].count = UINT32_MAX;
+    capacity[0] = 65536;
+    assert(descriptors_fit12(g, p, 1) && !p->outputs);
+    // A pipeline adds its colors to these.
+    p->slots[0].count = capacity[0] = 8;
+    assert(descriptors_fit12(g, p, 1) && p->outputs == 8);
+    p->slots[0].count = ++capacity[0];
+    assert(!descriptors_fit12(g, p, 1));
+    g->indexed_limits12 = indexed;
+    free(p);
+    a->limits = saved;
+    black_gpu_destroy(g);
+    assert(!bytes);
+    puts("Adreno profile: formats, heaps, patch, local size, shared storage and bindings OK");
+}
+
+int main(void) {
+    if (black_adreno_profile()) {
+        adreno_profile();
+        return 0;
+    }
+    buffer_pool12();
+    printf("sizeof(Resource)=%zu sizeof(Material)=%zu\n", sizeof(Resource), sizeof(struct Material));
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 2; j++)
+            scenario(i, j);
+    negatives();
+    abandoned();
+    three_heaps();
+    return 0;
+}

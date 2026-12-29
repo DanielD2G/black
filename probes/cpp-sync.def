@@ -1,0 +1,12 @@
+LIBRARY msvcp140.dll
+EXPORTS
+_Mtx_init_in_situ
+_Mtx_lock
+_Mtx_unlock
+_Mtx_destroy_in_situ
+_Cnd_init_in_situ
+_Cnd_wait
+_Cnd_timedwait
+_Cnd_signal
+_Cnd_destroy_in_situ
+__crtInitOnceExecuteOnce

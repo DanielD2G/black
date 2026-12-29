@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+out=target/lab-gate
+mkdir -p "$out"
+javac --release 11 -d "$out" android/lab/LabGate.java probes/LabGateTest.java
+java -cp "$out" com.danielg.droiddeck.black.LabGateTest
+cargo test --release --locked --features lab --lib -- wire::tests lab12::tests

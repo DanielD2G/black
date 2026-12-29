@@ -1,0 +1,4 @@
+LIBRARY kernel32.dll
+EXPORTS
+    BlackMissingProcedure
+    BlackMissingOrdinal @61337 NONAME

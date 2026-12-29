@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Inventory instruction emission or query API sets with Black's test binary."""
+
+import argparse
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+root = pathlib.Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--api-sets", action="store_true", help="read one contract per line from stdin")
+args = parser.parse_args()
+build = subprocess.check_output([
+    "cargo", "rustc", "--offline", "--locked", "--lib", "--profile", "test",
+    "--features", "iced-x86/op_code_info", "--message-format=json-render-diagnostics",
+    "--", "--cfg", "black_inventory",
+], cwd=root, text=True)
+binary, = [item["executable"] for item in map(json.loads, build.splitlines())
+           if item.get("executable") and item["target"]["name"] == "black"]
+with tempfile.TemporaryDirectory() as directory:
+    path = pathlib.Path(directory) / "inventory.tsv"
+    test, key = "arm::coverage::inventory::", "BLACK_CPU_INVENTORY"
+    if args.api_sets:
+        test, key = "win::counted::tests::inventory_contracts", "BLACK_CONTRACT_INVENTORY"
+        path.write_bytes(sys.stdin.buffer.read())
+    subprocess.run([binary, test],
+                   env={**os.environ, key: str(path)},
+                   stdout=sys.stderr, check=True)
+    sys.stdout.buffer.write(path.read_bytes())

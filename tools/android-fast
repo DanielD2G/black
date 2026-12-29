@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Build Black for Android as fast as possible, to test a change.
+
+Run tools/android-fast. The last line of its output is the path of the stripped
+binary. It has the features of BLACK_TEST_DISPLAY=1 tools/android-build but uses
+the iterate profile. Measure frame rates with the release build.
+
+A checkout that never built this way takes the compiled dependencies of another
+worktree, as a copy-on-write clone. BLACK_BUILD_SEED=0 turns that off.
+"""
+import contextlib
+import fcntl
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+TRIPLE = "aarch64-linux-android"
+# Cargo keeps the build scripts and macros of the host apart from the target.
+PARTS = (Path(TRIPLE) / "iterate", Path("iterate"))
+
+
+@contextlib.contextmanager
+def idle(lab):
+    """Hold Cargo's locks of a build directory, or yield False if it is in use."""
+    with contextlib.ExitStack() as files:
+        free = True
+        for part in PARTS:
+            for path in (lab / part).glob(".cargo*lock"):
+                file = files.enter_context(path.open("r+"))
+                try:
+                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    free = False
+        yield free
+
+
+def donors():
+    listing = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=ROOT,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+    found = []
+    for line in listing.splitlines():
+        if line.startswith("worktree "):
+            lab = Path(line.removeprefix("worktree ")) / "target/lab"
+            binary = lab / PARTS[0] / "black"
+            if lab != ROOT / "target/lab" and binary.is_file() and (lab / PARTS[1]).is_dir():
+                found.append((binary.stat().st_mtime, lab))
+    return [lab for _, lab in sorted(found, reverse=True)]
+
+
+def forget_black(directory):
+    """Keep only the dependencies and the native objects of a clone.
+
+    Cargo trusts dates: sources older than the donor's build would pass for the
+    ones it compiled. The incremental cache only serves the path it was made in.
+    """
+    for path in directory.glob(".fingerprint/black-*"):
+        shutil.rmtree(path)
+    shutil.rmtree(directory / "incremental", ignore_errors=True)
+    for name in ("black", "black-stripped"):
+        (directory / name).unlink(missing_ok=True)
+
+
+def seed():
+    """Take the dependencies from the worktree that built most recently."""
+    lab = ROOT / "target/lab"
+    if (platform.system() != "Darwin" or os.environ.get("BLACK_BUILD_SEED") == "0"
+            or any((lab / part).exists() for part in PARTS)):
+        return
+    for donor in donors():
+        with idle(donor) as free:
+            if not free:
+                continue
+            copies = [(donor / part, lab / part, lab / part.with_name(f".seed-{os.getpid()}"))
+                      for part in PARTS]
+            try:
+                for source, _, temporary in copies:
+                    temporary.parent.mkdir(parents=True, exist_ok=True)
+                    # -c clones blocks on APFS, so the copy takes no space.
+                    subprocess.run(["cp", "-cpR", source, temporary], check=True)
+                    forget_black(temporary)
+                for _, target, temporary in copies:
+                    temporary.rename(target)
+            except (subprocess.CalledProcessError, OSError):
+                for _, _, temporary in copies:
+                    shutil.rmtree(temporary, ignore_errors=True)
+                continue
+            print(f"Started from {donor}", file=sys.stderr)
+            return
+
+
+def main():
+    if len(sys.argv) > 1:
+        raise SystemExit(__doc__)
+    start = time.monotonic()
+    env = dict(os.environ, BLACK_TEST_DISPLAY="1")
+    if "ANDROID_NDK_HOME" not in env:
+        sdk = env.setdefault("ANDROID_HOME", str(Path.home() / "Library/Android/sdk"))
+        env["ANDROID_NDK_HOME"] = f"{sdk}/ndk/27.3.13750724"
+    seed()
+    subprocess.run([ROOT / "tools/android-build", "--iterate"], env=env, stdout=sys.stderr, check=True)
+    binary = ROOT / "target/lab" / PARTS[0] / "black"
+    stripped = binary.with_name("black-stripped")
+    if not stripped.exists() or stripped.stat().st_mtime_ns <= binary.stat().st_mtime_ns:
+        host = {"Darwin": "darwin-x86_64"}.get(platform.system(), "linux-x86_64")
+        strip = Path(env["ANDROID_NDK_HOME"]) / "toolchains/llvm/prebuilt" / host / "bin/llvm-strip"
+        temporary = binary.with_name(f".black-stripped-{os.getpid()}")
+        subprocess.run([strip, "-o", temporary, binary], check=True)
+        temporary.replace(stripped)
+    print(f"Built in {time.monotonic() - start:.1f} s", file=sys.stderr)
+    print(stripped)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(error.returncode)

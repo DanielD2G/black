@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Compare Black with a locally built dxil-spirv library. Does not execute shaders."""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import os
+from pathlib import Path
+import platform
+import runpy
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+CHECK = runpy.run_path(str(ROOT / "tools/check-staged"))
+METADATA = runpy.run_path(str(ROOT / "tools/steam-test"))["diagnostic_key12"]
+
+
+def validate_reference(exe, validator, blob):
+    result = subprocess.run([exe], input=blob, capture_output=True, timeout=15)
+    if result.returncode == 3:
+        return False
+    if result.returncode or not result.stdout.startswith(b"\x03\x02\x23\x07"):
+        raise ValueError(f"Reference compiler failed with status {result.returncode}")
+    subprocess.run([validator, "--target-env", "vulkan1.3", "-"], input=result.stdout,
+                   check=True, timeout=15)
+    return True
+
+
+def black_result(files, mode):
+    result = subprocess.run([ROOT / "tools/check-embedded-shaders", mode, *files],
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+    return CHECK["capture_results"](result, files, "D3D12", "shader")
+
+
+def compare(files, exe, validator, experimental=False):
+    black, rejected = black_result(files, "--shader12")
+    if experimental:
+        candidate, reasons = black_result(files, "--experimental12")
+
+    def run(path):
+        blob = path.read_bytes()
+        if hashlib.sha256(blob).hexdigest() != path.stem:
+            raise ValueError("Capture changed during comparison")
+        stage, flags = METADATA(blob)
+        ok = validate_reference(exe, validator, blob)
+        return path.name, stage, flags, ok
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        rows = list(pool.map(run, files))
+    reference = {name for name, _, _, ok in rows if ok}
+    for name, stage, flags, ok in rows:
+        extra = f" experimental={int(name in candidate)}" if experimental else ""
+        print(f"{name} stage={stage} flags={flags:#x} black={int(name in black)} reference={int(ok)}{extra}")
+    if experimental:
+        print(f"experimental={len(candidate)} gained={len(candidate - black)} lost={len(black - candidate)}")
+        for name in sorted(black - candidate):
+            print(f"lost {name} {reasons[name]}")
+        rejected = reasons
+    groups = Counter(reason for name, reason in rejected.items() if name in reference)
+    for reason, count in sorted(groups.items(), key=lambda group: (-group[1], group[0])):
+        print(f"reference_valid_rejections={count} {reason}")
+    print(f"captures={len(rows)} black={len(black)} reference={len(reference)} "
+          f"both={len(black & reference)} black_only={len(black - reference)} "
+          f"reference_only={len(reference - black)} neither={len(rows) - len(black | reference)}")
+    if experimental and black - candidate:
+        raise SystemExit("Experimental DXIL compiler lost previously validated modules")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path, help="trusted dxil-spirv source tree")
+    parser.add_argument("build", type=Path, help="matching CMake build with dxil-spirv-c-shared")
+    parser.add_argument("--captures", type=Path, default=ROOT / ".local/diagnostics12")
+    parser.add_argument("--experimental", action="store_true",
+                        help="also validate Black's optional DXIL features and fail on regression")
+    args = parser.parse_args()
+    ndk = os.environ.get("ANDROID_NDK_HOME")
+    if not ndk:
+        ndk = Path(os.environ["ANDROID_HOME"]) / "ndk/27.3.13750724"
+    host = {"Darwin": "darwin-x86_64", "Linux": "linux-x86_64"}[platform.system()]
+    validator = Path(ndk) / "shader-tools" / host / "spirv-val"
+    files = list(CHECK["captures"](args.captures.absolute(), ".dxil"))
+    if not files or len(files) > 768 or any(p.stat().st_size > 256 << 10 for p in files):
+        parser.error("expected 1 to 768 DXIL diagnostics of at most 256 KiB each")
+    build = args.build.resolve(strict=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "reference"
+        subprocess.run(["cc", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                        "-I", args.source.resolve(strict=True), ROOT / "probes/reference_dxil.c",
+                        "-L", build, "-Xlinker", "-rpath", "-Xlinker", build,
+                        "-ldxil-spirv-c-shared", "-o", exe], check=True)
+        compare(files, exe, validator, args.experimental)
+
+
+if __name__ == "__main__":
+    main()

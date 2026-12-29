@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Read BLACK_TIMELINE12. Times are ms relative to shown, except the raw start_us.
+Empty measures only retire-all to next logged submit (default merged local queue).
+Event phases are inferred only for isolated wait-event -> mark/watch -> arrived
+with a matching sleep/woke on the registering thread. They overlap queue work.
+"""
+import argparse
+from collections import Counter, defaultdict
+from typing import NamedTuple
+import sys
+
+
+class Event(NamedTuple):
+    us: int
+    thread: str
+    op: str
+    key: str
+    value: int
+
+
+def read(lines):
+    groups = defaultdict(list)
+    for line in lines:
+        fields = line.partition('compat tl12 frame=')[2].split()
+        if len(fields) == 6:
+            frame, time, thread, op, key, value = fields
+            groups[frame].append(Event(int(time[3:]), thread, op, key, int(value)))
+    for frame, entries in groups.items():
+        start = None
+        seen = set()
+        for i, e in enumerate(entries):
+            if e.op == 'shown':
+                if start is not None and e.us > entries[start].us and e.us not in seen:
+                    seen.add(e.us)
+                    yield frame, entries[start:i+1]
+                start = i
+
+
+def phases(events):
+    # A list can straddle a retirement or continue across a cut.
+    empty = running = False
+    stage = 'producer'
+    last = events[0].us
+    totals = Counter()
+    for e in events:
+        if empty:
+            totals[stage] += e.us - last
+        last = e.us
+        if e.op == 'list':
+            running = True
+            stage = 'list'
+        elif e.op == 'listed':
+            running = False
+            stage = 'submit'
+        elif e.op == 'execute' and stage == 'producer':
+            stage = 'queue'
+        elif e.op == 'retire-all' and not empty:
+            empty = True
+            stage = 'list' if running else 'producer'
+        elif e.op in ('submit', 'submit-frame'):
+            empty = False
+    return totals
+
+
+def report(events, detail):
+    start = events[0].us
+    counts = Counter(e.op for e in events)
+    gaps = phases(events)
+    print(f'start_us={start} shown={(events[-1].us-start)/1000:.3f} '
+          f'empty={sum(gaps.values())/1000:.3f}', *(f'{k}={gaps[k]/1000:.3f}' for k in
+          ('producer', 'queue', 'list', 'submit')))
+    print(*(f'{k}={counts[k]}' for k in ('execute', 'list', 'feed', 'submit', 'retire',
+          'enough', 'full', 'contended', 'given', 'release', 'wait-event')))
+    queues, signals, done, reaches = {}, {}, {}, {}
+    cpu_signals = {}
+    pending = []
+    phases_ms = Counter()
+    waits = Counter()
+    since = None
+    for e in events:
+        us, thread, op, key, value = e
+        at = (us - start) / 1000
+        pair = (key, value)
+        if op in ('signal-on', 'queue-wait'):
+            queues[thread] = key
+        if op == 'signal':
+            signals[pair] = f'{thread} {queues.get(thread, "?")}'
+        # taken() records the value (RDX) on successful reclamation, or
+        # the object (RCX) on contention. No complete CPU signal pair exists.
+        if op == 'd3d12.dll!FenceSignal':
+            cpu_signals[int(key, 16)] = thread
+        if op == 'queue-for' and detail:
+            source = signals.get(pair, cpu_signals.get(value, '?') + ' CPU?')
+            print(f' {at:8.3f} {thread} {queues.get(thread, "?")} waits {key}:{value} '
+                  f'from {source}')
+        if op == 'signalled':
+            done[pair] = (thread, at)
+        if op == 'reach':
+            reaches[pair] = at
+        if op == 'retire-all' and since is None:
+            since = at
+            calls = Counter()
+        if since is not None:
+            calls[op] += 1
+            if op in ('submit', 'submit-frame'):
+                if detail:
+                    print(f' {at:8.3f} gap={at-since:.3f} after {since:.3f} '
+                          f'names={calls["d3d12.dll!SetName"]} releases={calls["release"]}')
+                since = None
+        if op == 'wait-event':
+            pending.append(e)
+        elif pending:
+            if (op == 'sleep' and thread == pending[0].thread) or op in ('mark', 'watch', 'arrived'):
+                pending.append(e)
+            if op == 'woke' and thread == pending[0].thread:
+                seq, pending = pending, []
+                steps = {s.op: s for s in seq}
+                mark = steps.get('mark') or steps.get('watch')
+                if (len(steps) != 4 or len(seq) != 4 or not mark or 'arrived' not in steps
+                        or 'sleep' not in steps or steps['sleep'].key != key):
+                    continue
+                w = seq[0]
+                fence = w.key, w.value
+                arrived = steps['arrived'].us
+                times = {'to-mark': mark.us-w.us, 'device': arrived-mark.us, 'wake': us-arrived}
+                phases_ms.update(times)
+                waits[thread] += 1
+                if detail:
+                    producer, when = done.get(fence, ('?', '?'))
+                    print(f' {at:8.3f} {thread} {key} {w.key}:{w.value} from {signals.get(fence, "?")} '
+                          f'signalled={producer}@{when} reach={reaches.get(fence, "?")}',
+                          *(f'{k}={v/1000:.3f}' for k, v in times.items()))
+    print(f'paired={sum(waits.values())}', *(f'{k}={v/1000:.3f}' for k, v in phases_ms.items()),
+          *(f'{k}={v}' for k, v in sorted(waits.items())))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('log', type=argparse.FileType(), nargs='?', default=sys.stdin)
+    parser.add_argument('--detail', action='store_true')
+    args = parser.parse_args()
+    for group, events in read(args.log):
+        print(f'frame={group}', end=' ')
+        report(events, args.detail)

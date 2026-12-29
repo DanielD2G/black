@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Print an inclusive range of BLACK_GPU_STATS reports in GPU order as TSV.
+
+The frame numbers here are gpu_batch numbers, not Presents. Use --stage
+42.3=lighting to label work from the gap preceding pass 3 of report 42.
+Times are additive. Gap and tail ns exclude the operations printed separately.
+By default operations shorter than 100 us are missing and their time remains
+in the gap. The log combines all tail counters per report (shown on the last
+tail), even though the time of each tail can be recovered separately.
+"""
+import argparse
+from collections import defaultdict
+import csv
+import sys
+
+
+def reports(log, first, last):
+    data = defaultdict(lambda: defaultdict(list))
+    tags = ("gpu_batch", "gpu_time", "gpu_pass", "gpu_gap", "gpu_op", "gpu_skipped")
+    for line in log:
+        if not line.startswith("compat gpu_"):
+            continue
+        _, tag, *fields = line.split()
+        if tag not in tags:
+            continue
+        f = int(fields[0].split("=")[1])
+        if first <= f <= last:
+            data[f][tag].append(dict(item.split("=", 1) for item in fields))
+            if tag == "gpu_op":
+                data[f][tag][-1]["batch"] = len(data[f]["gpu_batch"])
+    for frame in range(first, last + 1):
+        yield frame, data[frame]
+
+
+def timeline(frame, data):
+    batches, passes = data["gpu_batch"], data["gpu_pass"]
+    gaps = {int(g["pass"]): g for g in data["gpu_gap"]}
+    info = data["gpu_time"]
+    if (len(info) != 1 or info[0]["valid"] != "1" or int(info[0]["dropped"])
+            or len(batches) != int(info[0]["submits"]) or len(passes) != int(info[0]["passes"])
+            or set(gaps) != set(range(len(passes) + 1))
+            or sum(int(b["busy_ns"]) for b in batches) != int(info[0]["gpu_ns"])):
+        raise SystemExit(f"Incomplete GPU timing report {frame}")
+    ops = defaultdict(list)
+    # gpu_op is emitted at retirement, immediately after its gpu_batch.
+    for op in data["gpu_op"]:
+        ops[op["batch"], int(op["pass"])].append(op)
+
+    def interval(submit, index, ns, counters, kind):
+        nonlocal tails
+        dispatches = 0
+        for o in ops.pop((submit, index), []):
+            ns -= int(o["gpu_ns"])
+            dispatches += o["kind"] in ("dispatch", "indirect")
+            yield dict(o, submit=submit, ns=o["gpu_ns"])
+        if kind == "tail":
+            tails += dispatches
+            dispatches = tails
+        row = dict(counters, kind=kind, ns=ns, submit=submit)
+        if counters:
+            row["missing"] = int(counters["dispatches"]) - dispatches
+        yield row
+
+    index, tails, tail_ns = 1, 0, 0
+    for submit, batch in enumerate(batches, 1):
+        yield dict(kind="idle", submit=submit, ns=batch["idle_ns"])
+        left = int(batch["busy_ns"])
+        while index <= len(passes) and int(passes[index - 1]["submit"]) == submit:
+            p, gap = passes[index - 1], gaps[index]
+            if int(p["pass"]) != index:
+                raise SystemExit(f"Out of order pass in report {frame}")
+            yield from interval(submit, index, int(gap["gap_ns"]), gap, "gap")
+            yield dict(p, kind="pass", ns=p["gpu_ns"], pso=p["pso_first"])
+            left -= int(gap["gap_ns"]) + int(p["gpu_ns"])
+            index += 1
+        tail_ns += left
+        counters = gaps[0] if submit == len(batches) else {}
+        yield from interval(submit, index, left, counters, "tail")
+    if ops or index != len(passes) + 1 or abs(tail_ns - int(gaps[0]["gap_ns"])) > 2 * len(gaps) + len(batches):
+        raise SystemExit(f"Unmatched GPU work in report {frame}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=argparse.FileType("r"))
+    parser.add_argument("first", type=int)
+    parser.add_argument("last", type=int)
+    parser.add_argument("--stage", action="append", default=[], metavar="FRAME[.PASS]=LABEL")
+    args = parser.parse_args()
+    stages = dict(s.split("=", 1) for s in args.stage)
+    fields = ("stage frame submit pass kind ns pso pso_last psos target width height formats "
+              "loads clears dont_care stores resolves depth_load draws vertices fast reopens "
+              "x y z barriers all images layouts src dst copies dispatches missing").split()
+    out = csv.DictWriter(sys.stdout, fields, delimiter="\t", extrasaction="ignore", lineterminator="\n")
+    out.writeheader()
+    stage = ""
+    for f, data in reports(args.log, args.first, args.last):
+        for lost in data["gpu_skipped"]:
+            print(f"GPU report {f} submit {lost['submit']} is missing {lost['marks']} operation timestamps",
+                  file=sys.stderr)
+        stage = stages.get(str(f), stage)
+        for row in timeline(f, data):
+            if row.get("pass"):
+                stage = stages.get(f"{f}.{row['pass']}", stage)
+            out.writerow(dict(row, frame=f, stage=stage))
+
+
+if __name__ == "__main__":
+    main()

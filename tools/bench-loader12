@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Time a loading screen of Direct3D 12 in Black on this Mac, from probes/loader12.c.
+
+One thread creates resources, asks about them, fills them and releases them, while
+six others make short calls that need the dispatcher. Takes one or more Black
+binaries, interleaved. Each round runs once for the time and once for the turns of
+the world lock, because counting them costs some. NAME=VALUE before a binary sets a
+switch for it, for example BLACK_DIRECTORY12=0,target/mac/release/black.
+"""
+import argparse
+import os
+from pathlib import Path
+import re
+from statistics import median
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+ROUNDS = 4000
+
+
+def run(label, stats):
+    *switches, black = label.split(",")
+    env = {**os.environ, **dict(s.split("=", 1) for s in switches), "BLACK_OFFSCREEN": "1"}
+    if stats:
+        env["BLACK_LOAD_STATS"] = "1"
+    done = subprocess.run([black, ROOT / "target/loader12-time.exe"], env=env, capture_output=True, text=True,
+                          timeout=180)
+    output = done.stdout + done.stderr
+    result = re.search(r"^returned 0x([0-9a-f]+)$", output, re.M)
+    if not result or int(result[1], 16) < 1 << 32:
+        raise ValueError(f"{label}: {output[-800:]}")
+    value = int(result[1], 16)
+    turns = dict((name, int(n)) for n, name in
+                 re.findall(r"^compat world_import .* acquisitions=(\d+) name=d3d12\.dll!(\w+)$", output, re.M))
+    return value & 0xffffffff, value >> 32, turns
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("binaries", nargs="+")
+    parser.add_argument("--rounds", type=int, default=5)
+    args = parser.parse_args()
+    subprocess.run([ROOT / "tools/build-probe", "loader12-time"], check=True)
+    times = {b: [] for b in args.binaries}
+    turns = {}
+    for _ in range(args.rounds):
+        for black in args.binaries:
+            times[black].append(run(black, False)[:2])
+            turns[black] = run(black, True)[2]
+    for black in args.binaries:
+        ns, others = zip(*times[black])
+        print(f"{black}\n  us per resource {median(ns) / 1000:.1f} (from {min(ns) / 1000:.1f} to {max(ns) / 1000:.1f}), "
+              f"calls of the others per ms {median(others) / 1000:.0f}, turns per resource "
+              f"{sum(turns[black].values()) / ROUNDS:.2f}")
+        rows = sorted(turns[black].items(), key=lambda row: -row[1])
+        print("  " + " ".join(f"{name}={n / ROUNDS:.2f}" for name, n in rows if n * 100 >= ROUNDS))
+
+
+if __name__ == "__main__":
+    main()

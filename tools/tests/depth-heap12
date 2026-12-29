@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+sdk=${ANDROID_HOME:-"$HOME/Library/Android/sdk"}
+ndk=${ANDROID_NDK_HOME:-"$sdk/ndk/27.3.13750724"}
+lib=${BLACK_MOLTENVK_DIR:-"$sdk/emulator/lib64/vulkan"}
+mkdir -p target
+clang -std=c11 -Wall -Wextra -Werror -idirafter "${BLACK_VULKAN_HEADERS:-$ndk/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include}" \
+    tools/tests/depth_heap12.c -framework IOSurface -L"$lib" -lMoltenVK -Wl,-rpath,"$lib" -o target/depth-heap12
+BLACK_CHECK_IMAGES12=1 BLACK_GPU_STATS=1 BLACK_LOAD_STATS=1 BLACK_LOCAL_GPU=0 exec target/depth-heap12

@@ -1,0 +1,931 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Black Profiler</title>
+<style>
+:root {
+  color-scheme:dark;
+  --bg:#0e1013; --panel:#15181d; --raised:#1c2027; --line:#2a3038; --line2:#353d49;
+  --text:#f0f3f7; --dim:#a2adbc; --muted:#818da0; --green:#5ee2ba; --orange:#ffa377;
+  --blue:#7dbaff; --violet:#bb9aff; --red:#ff8994; --mono:ui-monospace,"SFMono-Regular",Consolas,monospace;
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  font-variant-numeric:tabular-nums;
+}
+* { box-sizing:border-box }
+body { margin:0; background:var(--bg); color:var(--text) }
+button,input,select { font:inherit; color:inherit; font-size:13px }
+button,select,input[type=search] { background:var(--raised); border:1px solid var(--line2); border-radius:6px; min-height:32px; padding:5px 10px }
+button,select { cursor:pointer }
+button { display:inline-flex; align-items:center; justify-content:center; gap:7px; text-align:left; white-space:nowrap; font-weight:500 }
+button:hover:not(:disabled),select:hover { background:#292f38; border-color:#485261 }
+button:disabled { opacity:.42; cursor:default }
+:focus-visible { outline:2px solid var(--green); outline-offset:2px }
+input::placeholder { color:var(--muted) }
+button.primary { background:var(--green); color:#0e2823; border-color:transparent; font-weight:650 }
+button.primary:hover:not(:disabled) { background:#87f3d1 }
+button.ghost { border-color:transparent; background:none; color:var(--dim) }
+button.icon { width:32px; padding:0 }
+button.active,.tabs button[aria-pressed=true] { color:var(--text); background:var(--line); border-color:var(--line) }
+svg { height:16px; width:16px; flex-shrink:0; stroke-width:1.7; fill:none; stroke:currentColor; stroke-linejoin:round; stroke-linecap:round }
+[hidden] { display:none!important }
+::selection { background:#386456; color:white }
+h1,h2,h3,p,dl,dd { margin:0 }
+h1 { font-size:17px; letter-spacing:-.45px; font-weight:650 }
+h2 { font-size:15px; letter-spacing:-.2px; font-weight:620 }
+h3 { font-size:13px; font-weight:620 }
+strong,b { font-weight:620 }
+small,.small { font-size:12px; color:var(--dim) }
+code,.mono,.num { font:12px/1.5 var(--mono) }
+code { overflow-wrap:anywhere }
+.num { white-space:nowrap }
+.dim { color:var(--dim) }
+.green { color:var(--green) }
+.orange { color:var(--orange) }
+.blue { color:var(--blue) }
+.muted { color:var(--muted) }
+.row,.between,.blockhead,.bar,.tabs { display:flex; align-items:center; min-width:0; gap:9px }
+.between,.blockhead { justify-content:space-between }
+.wrap,.blockhead { flex-wrap:wrap }
+.grow { flex:1; min-width:0 }
+.clip { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; min-width:0 }
+.wraptext { overflow-wrap:anywhere }
+.shell { margin:auto; max-width:1760px; padding:0 26px }
+header { border-bottom:1px solid var(--line); background:#111418 }
+.bar { min-height:62px; gap:24px }
+.wordmark { display:flex; align-items:center; gap:7px; font-size:16px; white-space:nowrap; letter-spacing:-.5px; margin-right:6px }
+.wordmark svg { stroke:var(--green); width:26px; height:26px; stroke-width:2.5 }
+.wordmark b { font-weight:760 }
+.wordmark span { color:var(--dim); margin-left:-3px }
+#run { font-weight:500; font-size:13px; border-left:1px solid var(--line2); padding-left:18px }
+#run small { margin-left:8px }
+#nav { display:flex; gap:22px; margin-right:auto; align-self:stretch }
+#nav button { font-size:14px; border:0; padding:0 2px; border-radius:0; background:none; color:var(--dim); border-bottom:2px solid transparent }
+#nav button:hover { color:var(--text); background:none }
+#nav button[aria-current] { color:var(--green); border-bottom-color:var(--green) }
+#app { margin-top:20px; margin-bottom:38px }
+#notice { background:#382a22; padding:10px 16px; margin-top:12px; border:1px solid #6a4936; border-radius:6px; color:#ffccac; overflow-wrap:anywhere }
+#landing { display:grid; justify-items:center; gap:15px; text-align:center; width:min(560px,100%); margin:96px auto 0; padding:55px 30px; border:1px dashed var(--line2); border-radius:12px }
+#landing svg { width:46px; height:46px; color:var(--green) }
+#landing h1 { font-size:22px }
+#landing p { color:var(--dim); max-width:390px }
+#landing button { padding:9px 22px }
+body.drag { outline:2px dashed var(--green); outline-offset:-4px }
+.panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; min-width:0 }
+.pad { padding:17px 19px }
+.head { padding:14px 17px; border-bottom:1px solid var(--line) }
+.note { padding:12px 16px; color:var(--dim); font-size:13px; line-height:1.55; border-left:2px solid var(--line2); background:var(--raised); overflow-wrap:anywhere }
+.note.warn { border-color:var(--orange) }
+.metrics { display:flex; flex-wrap:wrap; gap:14px 0; padding:16px 0 }
+.metric { padding:0 20px; border-left:1px solid var(--line); flex:1 0 auto }
+.metric:first-child { border-left:0 }
+.metric .value { font-size:24px; font-weight:620; line-height:1.35; letter-spacing:-.7px; white-space:nowrap }
+.metric small { display:block; font-size:12px; margin-bottom:3px }
+.unit { font-size:.58em; color:var(--dim); font-weight:470; margin-left:3px; letter-spacing:0 }
+.grid { display:grid; gap:14px; min-width:0; align-items:start }
+.two { grid-template-columns:repeat(2,minmax(0,1fr)) }
+.inspector { grid-template-columns:minmax(290px,24%) minmax(0,1fr) }
+.details { grid-template-columns:minmax(0,1.15fr) minmax(270px,1fr) }
+.stack { display:grid; align-content:start; min-width:0; grid-template-columns:100%; gap:14px }
+.badge { display:inline-flex; align-items:center; padding:2px 7px; gap:4px; border-radius:4px; font-size:12px; background:var(--raised); font-weight:500 }
+.badge.green { background:#1c3731 }
+.badge.orange { background:#382a23 }
+.tabs { gap:3px; flex-wrap:wrap }
+.tabs button { font-size:12px; padding:3px 8px; min-height:29px; color:var(--dim); background:none; border:1px solid transparent }
+.dot { display:inline-block; background:var(--key); width:8px; height:8px; border-radius:2px; flex-shrink:0 }
+.timeline { padding:13px 17px 10px }
+#plot { display:block; width:100%; height:183px; touch-action:pan-y; cursor:crosshair; margin-top:4px; border-radius:4px }
+#tip { position:fixed; z-index:5; border-radius:6px; padding:7px 10px; background:#0c1015; color:var(--text); border:1px solid #4a5361; font-size:12px; box-shadow:0 4px 14px #0005; pointer-events:none; max-width:calc(100vw - 16px); overflow-wrap:anywhere; white-space:pre-line }
+.zoom button { font-size:12px; min-height:28px }
+.zoom { gap:4px }
+.tracks { display:flex; overflow:hidden; height:11px; border-radius:3px; background:var(--line) }
+.tracks div { background:var(--key) }
+.stage { display:grid; grid-template-columns:10px 1fr auto; gap:7px; font-size:13px; align-items:center }
+.stage .num { font-size:13px }
+.spanbar { position:relative; height:12px; min-width:148px; border-left:1px solid var(--line2); border-right:1px solid var(--line2); background:repeating-linear-gradient(to right,transparent 0,transparent calc(25% - 1px),var(--line) calc(25% - 1px),var(--line) 25%) }
+.spanbar i { position:absolute; top:2px; height:8px; border-radius:2px; background:var(--green); left:var(--left); width:max(2px,var(--size)) }
+.spanbar i.sample { top:0; height:12px; background:var(--violet) }
+.spaninfo { min-width:160px; max-width:460px; text-align:left; white-space:normal; overflow-wrap:anywhere }
+#frameList { overflow:auto; max-height:480px; overscroll-behavior:contain }
+.frame { display:grid; width:100%; padding:9px 14px; border-radius:0; border:0; background:none; border-left:2px solid transparent; grid-template-columns:56px 1fr 75px; color:var(--dim); align-items:center }
+.frame span { overflow:hidden; text-overflow:ellipsis }
+.frame span:last-child { text-align:right }
+.frame[aria-current] { background:#19332e; border-left-color:var(--green); color:var(--text) }
+.frame:focus-visible,.flame:focus-visible { outline-offset:-2px }
+.frame-labels { display:grid; grid-template-columns:56px 1fr 75px; gap:7px; font-size:11px; color:var(--dim); padding:7px 14px 7px 16px; border-bottom:1px solid var(--line) }
+.frame-labels span:last-child { text-align:right }
+.pager { padding:8px 13px; border-top:1px solid var(--line); font-size:12px; color:var(--dim) }
+.title-ms { font-size:21px; font-weight:630; letter-spacing:-.55px }
+.chain { padding:0; margin:0; list-style:none }
+.chain li { position:relative; display:grid; grid-template-columns:13px 1fr; gap:10px; padding:0 0 14px }
+.chain li:before { content:""; border-left:1px solid #435364; position:absolute; top:10px; bottom:-10px; left:5px }
+.chain li:last-child { padding-bottom:0 }
+.chain li:last-child:before { content:none }
+.chain .mark { width:11px; height:11px; margin-top:5px; border:2px solid var(--blue); border-radius:50%; position:relative; background:var(--panel) }
+.chain li:first-child .mark { background:var(--green); border-color:var(--green) }
+.chain li:last-child .mark { border-color:var(--violet) }
+.pathitem { font-size:13px; overflow-wrap:anywhere }
+.pathitem small { display:block; margin-top:2px }
+dl { display:grid; grid-template-columns:auto minmax(0,1fr); gap:8px 14px; font-size:13px }
+dt { color:var(--dim) }
+dd { text-align:right; overflow-wrap:anywhere }
+.scroll { overflow:auto; max-height:470px }
+table { border-collapse:separate; border-spacing:0; width:100%; font-size:13px }
+th,td { padding:9px 13px; border-bottom:1px solid var(--line); vertical-align:middle; text-align:right; white-space:nowrap }
+th { background:var(--raised); color:var(--dim); font-weight:500; font-size:12px; position:sticky; top:0; z-index:1 }
+th:first-child,td:first-child { text-align:left }
+td:first-child { white-space:normal; min-width:140px; overflow-wrap:anywhere }
+tr:last-child td { border-bottom:0 }
+td .num { font-size:12px }
+tr.highlight td { background:#19332e }
+tbody tr:hover td { background-color:#242a32 }
+th button { border:0; background:none; padding:0; min-height:18px; font-size:12px }
+th button:hover:not(:disabled) { color:var(--green); background:none }
+.tablebar { position:relative; min-width:75px; display:inline-block; padding:1px 5px; isolation:isolate }
+.tablebar:before { content:""; z-index:-1; position:absolute; top:0; bottom:0; right:0; width:var(--width); border-radius:2px; background:#285147 }
+.search { max-width:100%; width:245px }
+#flame { height:215px; overflow:auto; padding:8px 12px }
+.flame-row { position:relative; height:23px }
+.flame { display:block; text-overflow:ellipsis; overflow:hidden; position:absolute; min-height:21px; height:21px; padding:1px 0; text-indent:5px; border:0; border-radius:2px; font:11px/1.4 var(--mono); color:#091621; background:var(--color) }
+.flame:hover:not(:disabled) { background:#eee }
+.flame-path { display:flex; gap:3px; overflow:auto; max-width:100% }
+.flame-path button { max-width:300px; overflow:hidden; justify-content:start; flex-shrink:0; font-size:12px; padding:4px 8px }
+#thread { max-width:min(100%,344px) }
+.empty { color:var(--dim); padding:25px 16px; font-size:13px }
+.sub { border:1px solid var(--line); border-radius:7px; padding:13px; min-width:0 }
+.rule { border-top:1px solid var(--line); padding-top:14px }
+.tight { gap:9px }
+@media(min-width:1450px){#plot{height:220px}.inspector{grid-template-columns:310px minmax(0,1fr)}}
+@media(max-width:1150px){.details{grid-template-columns:minmax(0,1fr)}.bar{gap:15px}.shell{padding:0 16px}.two.cpu{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:900px){#run{display:none}.bar{justify-content:space-between}.wordmark{margin:0}.metric{padding:0 12px;flex-basis:100px}.metric .value{font-size:21px}.inspector{grid-template-columns:248px minmax(0,1fr)}.frame,.frame-labels{grid-template-columns:50px 1fr 68px}.shell{padding:0 12px}.pad{padding:14px}.head{padding:12px}.wide{display:none}}
+@media(max-width:760px){
+  .two,.inspector{grid-template-columns:minmax(0,1fr)}
+  #frameList{max-height:161px}
+  .bar{flex-wrap:wrap;gap:6px 14px;padding:10px 0 0;min-height:56px}
+  #nav{order:3;width:100%;height:40px;gap:24px}
+  #app{margin-top:12px}.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:12px 0}.metric:nth-child(4){border-left:0}
+  .metric .value{white-space:normal;overflow-wrap:anywhere}.timeline{padding:10px}.frame,.frame-labels{grid-template-columns:72px 1fr 84px}
+  .metric small{font-size:11px}.metric .value{font-size:19px}.grid,.stack{gap:10px}#plot{height:153px}
+  .head .tabs{width:100%;gap:1px}.tabs button{padding:4px 7px}
+  .compact-label{display:none}.bar button svg{height:17px;width:17px}.bar button{padding:5px 8px}.bar nav button{padding:0}
+}
+@media(max-width:395px){.metric{padding:0 8px}.metric .value{font-size:17px}.shell{padding:0 8px}.pad{padding:12px}.sub{padding:10px}.wordmark{font-size:15px}.head{gap:6px}.tabs button{font-size:11px}}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<header><div class="shell">
+  <div class="bar">
+    <div class="wordmark">
+      <svg viewBox="0 0 27 27" aria-hidden="true"><path d="M2 14h5l3-10 5 19 3-13 2 4h5"/></svg>
+      <b>Black</b><span>Profiler</span>
+    </div>
+    <nav id="nav" aria-label="Secciones del informe"></nav>
+    <div id="run" class="clip" hidden></div>
+    <div class="row">
+      <button id="open" title="Abrir una sesión JSON" aria-label="Abrir sesión">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V5h7l2 3h8v3M3 19l3-8h16l-3 8Z"/></svg>
+        <span class="compact-label">Abrir</span>
+      </button>
+      <button id="save" class="primary" disabled title="Guardar sesión JSON" aria-label="Guardar sesión JSON">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
+        <span class="compact-label">Exportar JSON</span>
+      </button>
+      <input hidden type="file" id="file" accept=".json,application/json">
+    </div>
+  </div>
+</div></header>
+<main class="shell">
+  <div id="notice" hidden role="alert"></div>
+  <div id="app"></div>
+</main>
+<div id="tip" hidden></div>
+<script type="application/json" id="session">__BLACK_DATA__</script>
+<script>
+(() => {
+'use strict';
+const $ = id => document.getElementById(id);
+const app = $('app');
+const h = s => String(s ?? '').replace(/[&<>"']/g, c =>
+  ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+const num = Number.isFinite;
+const rows = a => Array.isArray(a) ? a.filter(x => x && typeof x === 'object') : [];
+const text = (x, fallback='—') => (typeof x === 'string' && x || num(x)) ? h(x) : fallback;
+const formats = [0,1,2,3].map(d=>new Intl.NumberFormat('es-ES',{minimumFractionDigits:d,maximumFractionDigits:d}));
+const fmt = (v,d=2) => num(v) ? formats[d].format(v) : '—';
+const count = v => fmt(v,0);
+const quantity = (n,name) => num(n)?count(n)+' '+name+(n===1?'':'s'):'';
+const tick = v => fmt(v,v%1===0?0:Number.isInteger(v*10)?1:Number.isInteger(v*100)?2:3);
+const unit = (x,u,d=2) => num(x) ? fmt(x,d)+' '+u : '—';
+const ms = x => unit(x,'ms');
+const pct = x => unit(x,'%',1);
+const signed = (x,d=2) => num(x) ? (x>0?'+':'')+fmt(x,d) : '—';
+const clamp = (v,lo,hi) => Math.max(lo,Math.min(v,hi));
+const button = (action, label, attr='') => '<button data-act="'+action+'" '+attr+'>'+label+'</button>';
+const icon = (action, label, path, disabled=false) => button(action,
+  '<svg aria-hidden="true" viewBox="0 0 20 20"><path d="'+path+'"/></svg>',
+  'class="icon" aria-label="'+h(label)+'" title="'+h(label)+'"'+(disabled?' disabled':''));
+const empty = t => '<p class="empty">'+h(t)+'</p>';
+const note = (t,warn=false) => '<p class="note'+(warn?' warn':'')+'">'+h(t)+'</p>';
+const dot = c => '<i class="dot" style="--key:'+c+'"></i>';
+const dl = fields => '<dl>'+fields.map(([k,v])=>'<dt>'+h(k)+'</dt><dd>'+v+'</dd>').join('')+'</dl>';
+const table = (heads,body) => '<div class="scroll"><table><thead><tr>'+
+  heads.map(v=>'<th scope="col">'+v+'</th>').join('')+'</tr></thead><tbody>'+body+'</tbody></table></div>';
+const tr = (cells,highlight=false) => '<tr'+(highlight?' class="highlight"':'')+'>'+
+  cells.map(v=>'<td>'+v+'</td>').join('')+'</tr>';
+const tabs = (action, choices, active) => '<div class="tabs">'+choices.map(([k,v])=>
+  button(action, h(v),'data-key="'+k+'" aria-pressed="'+(active===k)+'"')).join('')+'</div>';
+const metrics = items => '<section class="panel metrics">'+items.filter(Boolean).map(([name,v,s='',color=''])=>
+  '<div class="metric"><small>'+h(name)+'</small><div class="value '+color+'">'+h(v)+
+  (s && v!=='—'?'<span class="unit">'+h(s)+'</span>':'')+'</div></div>').join('')+'</section>';
+const panel = (name,html,extra='') => '<section class="panel"><div class="blockhead head"><h2>'+h(name)+'</h2>'+
+  extra+'</div>'+html+'</section>';
+const help = message => { $('notice').textContent = message; $('notice').hidden = !message; };
+const stages = [
+  ['before','Antes de grabar','#ff9e73'], ['recording','Grabación','#edc665'],
+  ['driver','Cola del controlador','#bc9af8'], ['submit','Envío a Vulkan','#79a5f6'],
+  ['after','Tras el envío','#68d4e9'], ['gpu','Trabajo de GPU','#59dcb5']
+];
+const labels = {complete:'Completa',partial:'Parcial',unknown:'Sin atribuir'};
+const sources = {display:'Pantalla',host:'Aplicación'};
+const coverage = f => Object.hasOwn(labels,f?.coverage) ? labels[f.coverage] : labels.unknown;
+const source = f => Object.hasOwn(sources,f?.source) ? sources[f.source] : 'Sin origen';
+const measured = f => stages.some(([k])=>num(f.stages?.[k]) && f.stages[k]>0);
+const routeBatch = f => f.lead_batch ?? f.chain_batch;
+const turnCount = l => count(l.turn_count ?? l.turns?.length);
+const frameLimit = 80;
+let session, rawSession, summary, frames, threshold, indexFor, slow, layers, stackList, state;
+let cpuTable, flameRoot, flameTrail, observer;
+const isSlow = f => typeof f.slow === 'boolean' ? f.slow : f.ms>threshold;
+const when = f => num(f.start_ns) && num(frames[0].start_ns)
+  ? unit((f.start_ns-frames[0].start_ns)/1e9,'s',3) : '—';
+const relative = (f,at) => num(at) && num(f.start_ns) ? signed((at-f.start_ns)/1e6,3)+' ms' : '—';
+function landing() {
+  app.innerHTML = '<div id="landing"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-12 2 3h3"/></svg>'+
+    '<h1>Abrir una sesión de Black</h1><p>Arrastra un informe JSON o selecciónalo en tu equipo. Los datos se procesan en este dispositivo.</p>'+
+    button('open','Elegir archivo','class="primary"')+'</div>';
+}
+function load(input, original) {
+  if (!input || !['black-prof/1','black-prof/2'].includes(input.schema))
+    throw Error('Elige una sesión JSON de Black Profiler en formato black-prof/1 o black-prof/2.');
+  const legacy = input.schema==='black-prof/1';
+  if ((legacy && !input.sampler) || (!legacy && !input.capture && !input.summary && !Array.isArray(input.frames)))
+    throw Error('El archivo no contiene una sesión reconocible.');
+  const captured = legacy ? [] : rows(input.frames).filter(f=>num(f.id)&&num(f.ms)&&f.ms>=0);
+  const info = legacy ? input : input.summary || {};
+  const stacks = rows(input.stacks).filter(x=>Array.isArray(x)&&typeof x[0]==='string'&&num(x[1])&&x[1]>0);
+  const haveCPU = !!(info.sampler || stacks.length || rows(input.activity).length || rows(info.threads).length);
+  const tabs = [...(captured.length?[['frames','Cuadros']]:[]), ...(haveCPU?[['cpu','CPU']]:[]), ['meta','Sesión']];
+  session=input; rawSession=original; summary=info; frames=captured; stackList=stacks;
+  threshold = num(input.threshold_ms) ? input.threshold_ms : null;
+  if (!num(threshold)) threshold = 45;
+  indexFor = new Map(frames.map((f,i)=>[f.id,i]));
+  slow = frames.map((_,i)=>i).filter(i=>isSlow(frames[i]));
+  const peak = frames.reduce((i,f,j)=>f.ms>frames[i].ms?j:i,0);
+  layers = tabs;
+  state = { tab:tabs[0][0],selected:peak,slowOnly:slow.length>0,sort:'longest',view:'route',
+    lo:0,hi:frames.length,page:0,table:'host_functions',query:'',sortBy:null,asc:false };
+  flameRoot=null; flameTrail=[];
+  const run=info.run || input.run || {};
+  const name=run.label || run.id || input.label || 'Sesión local';
+  document.title='Black Profiler · '+String(name);
+  $('run').hidden=false;
+  $('run').innerHTML=text(name)+'<small>'+text(run.os,'')+'</small>';
+  $('run').title=String(name);
+  $('save').disabled=false;
+  help('');
+  render();
+}
+function render() {
+  if (observer) observer.disconnect();
+  drag=null;
+  $('tip').hidden=true;
+  $('nav').innerHTML=layers.map(([k,v])=>button('tab',v,'data-key="'+k+'"'+
+    (state.tab===k?' aria-current="page"':''))).join('');
+  app.innerHTML='<div class="stack" id="page"></div>';
+  if (state.tab==='frames') framePage();
+  if (state.tab==='cpu') cpuPage();
+  if (state.tab==='meta') metaPage();
+}
+
+function framePage() {
+  const all=frames.map(f=>f.ms).sort((a,b)=>a-b);
+  const p99=all[Math.ceil(all.length*.99)-1];
+  const mean=all.reduce((s,v)=>s+v,0)/all.length;
+  const origins=[...new Set(frames.map(source))].join(' / ');
+  const quality=slow.filter(i=>frames[i].coverage==='complete').length;
+  const lost=session.capture?.dropped;
+  const partial=lost>0 || session.capture?.complete===false;
+  const warning=rowsOrStrings(session.warnings).length;
+  $('page').innerHTML=metrics([
+    ['Intervalos',count(frames.length)],['FPS de la muestra',mean>0?fmt(1000/mean,1):'—'],
+    ['P99',fmt(p99),'ms'],['Peor intervalo',fmt(all.at(-1)),'ms'],
+    ['Tirones > '+tick(threshold)+' ms',count(slow.length),'',slow.length?'orange':''],
+    slow.length && ['Rutas completas',count(quality)+' / '+count(slow.length),'',quality===slow.length?'green':'']
+  ])+
+    '<section class="panel timeline"><div class="blockhead"><div class="row wrap"><h2>Tiempo por cuadro · ms</h2>'+
+    '<span class="badge">'+h(origins)+'</span>'+
+    (session.capture?.flight?'<span class="badge">Circular'+(num(session.capture.windows)?' · '+quantity(session.capture.windows,'ventana'):'')+'</span>':'')+
+    ((warning||partial)?button('tab',(partial?'Captura parcial':'Avisos')+' ↗','class="ghost" data-key="meta"'):'')+'</div>'+
+    '<div class="row zoom"><span class="small" id="range"></span>'+
+    icon('out','Alejar','M4 10h12')+icon('in','Acercar','M4 10h12M10 4v12')+button('reset','Todo')+'</div></div>'+
+    '<canvas id="plot" aria-label="Intervalos de presentación en milisegundos. Usa las flechas para cambiar de cuadro." tabindex="0"></canvas>'+
+    '<div class="between small wrap"><span class="row wrap">'+dot('var(--green)')+'Dentro del umbral '+dot('var(--orange)')+
+    'Tirón '+dot('var(--text)')+'Selección</span><span class="wide">Arrastra para ampliar · ← → cuadro · Mayús + ← → tirón</span></div>'+
+    (session.capture?.flight?'<small>Solo se muestran los intervalos guardados. Se omiten los períodos sin datos y los FPS pueden estar sesgados.</small>':'')+'</section>'+
+    '<div class="grid inspector"><aside class="panel"><div class="head stack tight"><div class="blockhead">'+
+    '<div id="filter"></div><select id="sort" aria-label="Orden de los cuadros"><option value="longest">Duración</option>'+
+    '<option value="time">Tiempo</option></select></div></div><div class="frame-labels"><span>Cuadro</span><span>Inicio</span><span>Duración</span></div>'+
+    '<div id="frameList"></div><div id="pager" class="between pager"></div></aside><section id="selected" class="panel"></section></div>';
+  $('sort').value=state.sort;
+  $('sort').onchange=e=>{state.sort=e.target.value; sortFrames();};
+  sortFrames();
+  detail();
+  initPlot();
+}
+function rowsOrStrings(a) {
+  return Array.isArray(a) ? a.filter(v=>typeof v==='string'&&v) : [];
+}
+function sortFrames() {
+  state.order=state.slowOnly ? slow.slice() : frames.map((_,i)=>i);
+  if (state.sort==='longest') state.order.sort((a,b)=>frames[b].ms-frames[a].ms);
+  state.rank=new Map(state.order.map((i,r)=>[i,r]));
+  showList(true);
+}
+function showList(reveal) {
+  const {order,rank,selected}=state;
+  if (reveal) state.page=Math.floor((rank.get(selected)||0)/frameLimit);
+  const start=state.page*frameLimit;
+  const slice=order.slice(start,start+frameLimit);
+  $('filter').innerHTML=tabs('filter',[['slow','Tirones'],['all','Todos']],state.slowOnly?'slow':'all');
+  $('frameList').innerHTML=slice.map(i=>{
+    const f=frames[i];
+    return button('pick','<span class="num">#'+text(f.id)+'</span><span class="num">'+when(f)+'</span>'+
+      '<span class="num '+(isSlow(f)?'orange':'')+'">'+ms(f.ms)+'</span>',
+      'class="frame" data-index="'+i+'" title="#'+text(f.id)+' · '+when(f)+' · '+ms(f.ms)+'"'+(selected===i?' aria-current="true"':''));
+  }).join('') || empty('Ningún intervalo supera el umbral.');
+  $('pager').innerHTML='<span>'+count(slice.length?start+1:0)+'–'+count(start+slice.length)+' de '+count(order.length)+'</span>'+
+    '<div class="row">'+icon('prev-page','Página anterior','m12 5-5 5 5 5',start===0)+
+    icon('next-page','Página siguiente','m8 5 5 5-5 5',start+frameLimit>=order.length)+'</div>';
+  const list=$('frameList'), item=list.querySelector('[aria-current]');
+  if (!reveal) list.scrollTop=0;
+  if (item && reveal) {
+    const row=item.getBoundingClientRect(), box=list.getBoundingClientRect();
+    if (row.top<box.top || row.bottom>box.bottom) list.scrollTop+=row.top-box.top-(box.height-row.height)/2;
+  }
+}
+function pick(i) {
+  if (!frames[i]) return;
+  state.selected=i;
+  if (state.slowOnly && !isSlow(frames[i])) {state.slowOnly=false;sortFrames();}
+  else showList(true);
+  if (i<state.lo || i>=state.hi) zoom(state.hi-state.lo,i);
+  else drawPlot();
+  detail();
+}
+function step(delta,onlySlow) {
+  if (!onlySlow) return pick(state.selected+delta);
+  const i=delta>0?slow.find(j=>j>state.selected):slow.findLast(j=>j<state.selected);
+  if (i!==undefined) pick(i);
+}
+function zoom(size,at) {
+  const n=clamp(Math.round(size),Math.min(8,frames.length),frames.length);
+  state.lo=clamp(Math.round(at-n/2),0,frames.length-n);
+  state.hi=state.lo+n;
+  drawPlot();
+}
+
+// When several frames fall on the same pixel, keep the longest interval reachable.
+let bins=[],drag=null;
+const axisLeft=38;
+function drawPlot() {
+  const canvas=$('plot');
+  if (!canvas) return;
+  const {lo,hi,selected}=state;
+  $('range').textContent=count(hi-lo)+' de '+count(frames.length);
+  const toolbar=$('range').parentElement;
+  toolbar.querySelector('[data-act=in]').disabled=hi-lo<=8;
+  toolbar.querySelector('[data-act=out]').disabled=toolbar.querySelector('[data-act=reset]').disabled=hi-lo>=frames.length;
+  const dpr=window.devicePixelRatio||1, width=canvas.clientWidth, height=canvas.clientHeight;
+  if (width<96) return;
+  canvas.width=Math.floor(width*dpr);
+  canvas.height=Math.floor(height*dpr);
+  const ctx=canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.scale(dpr,dpr);
+  const bottom=height-24, top=14, right=width-9, w=right-axisLeft;
+  let peak=0;
+  const n=hi-lo;
+  bins=Array(Math.min(Math.floor(w),n)).fill(-1);
+  for(let i=lo;i<hi;i++){
+    const k=Math.floor((i-lo)*bins.length/n);
+    if(bins[k]<0 || frames[bins[k]].ms<frames[i].ms) bins[k]=i;
+    peak=Math.max(peak,frames[i].ms);
+  }
+  const upper=Math.max(peak,threshold,.001);
+  const step=10**Math.floor(Math.log10(upper/3));
+  const max=Math.ceil(upper*1.03/step)*step;
+  const y=v=>bottom-v/max*(bottom-top);
+  const x=i=>axisLeft+((i-lo+.5)/n)*w;
+  ctx.font='11px -apple-system, sans-serif';
+  ctx.textAlign='right';
+  ctx.fillStyle='#9faabc';
+  for(let j=0;j<=4;j++){
+    const v=max*j/4, yPos=y(v);
+    ctx.fillRect(axisLeft,yPos,w,.16);
+    if (Math.abs(yPos-y(threshold))>12) ctx.fillText(tick(v),axisLeft-6,yPos+3);
+  }
+  const marks=Math.min(n-1,Math.max(2,Math.floor(w/115)));
+  for(let j=0;j<=marks;j++){
+    const pos=marks?j/marks:.5, i=lo+Math.round((n-1)*pos);
+    ctx.textAlign=j===0?'left':j===marks?'right':'center';
+    ctx.fillText(when(frames[i]),axisLeft+w*pos,bottom+17);
+  }
+  const column=w/bins.length;
+  bins.forEach((i,j)=>{
+    const f=frames[i];
+    ctx.fillStyle=isSlow(f)?'#ffa377':'#46bc9d';
+    const bx=axisLeft+column*j;
+    ctx.fillRect(bx,y(f.ms),Math.max(1,column-(column>=4?1:0)),Math.max(1,bottom-y(f.ms)));
+  });
+  ctx.fillStyle='#ffbd93';
+  ctx.textAlign='right';
+  ctx.fillText(tick(threshold),axisLeft-6,y(threshold)+3);
+  ctx.strokeStyle='#ffbd93';ctx.setLineDash([3,4]);ctx.beginPath();
+  ctx.moveTo(axisLeft,y(threshold));ctx.lineTo(right,y(threshold));ctx.stroke();
+  if (selected>=lo && selected<hi) {
+    ctx.fillStyle='#f7fbff';
+    ctx.fillRect(x(selected)-.75,top-5,1.5,bottom-top+5);
+    ctx.beginPath();ctx.arc(x(selected),y(frames[selected].ms),4,0,2*Math.PI);ctx.fill();
+  }
+  if (drag && drag.moved) {
+    ctx.fillStyle='#ffffff24';
+    ctx.fillRect(Math.min(drag.start,drag.end),top,Math.abs(drag.end-drag.start),bottom-top);
+  }
+}
+function initPlot() {
+  const canvas=$('plot');
+  const px=e=>clamp(e.clientX-canvas.getBoundingClientRect().left,axisLeft,canvas.clientWidth-9);
+  const index=e=>bins[clamp(Math.floor((px(e)-axisLeft)/(canvas.clientWidth-axisLeft-9)*bins.length),0,bins.length-1)];
+  canvas.onpointerdown=e=>{
+    if (e.button!==0) return;
+    drag={start:px(e),i:index(e)};
+    canvas.setPointerCapture(e.pointerId);
+  };
+  canvas.onpointermove=e=>{
+    if (drag && Math.abs(px(e)-drag.start)>4) {
+      drag.end=px(e); drag.moved=true; $('tip').hidden=true; drawPlot();return;
+    }
+    const f=frames[index(e)];
+    if (!f) return;
+    const tip=$('tip');
+    tip.textContent='#'+f.id+'  ·  '+when(f)+'\n'+ms(f.ms)+'  ·  '+coverage(f);
+    tip.hidden=false;
+    tip.style.left=clamp(e.clientX+12,8,innerWidth-tip.offsetWidth-8)+'px';
+    tip.style.top=Math.max(8,e.clientY-tip.offsetHeight-9)+'px';
+  };
+  canvas.onpointerup=e=>{
+    if (!drag) return;
+    const end=index(e), {i,moved}=drag;
+    drag=null; $('tip').hidden=true;
+    if (!moved) pick(end);
+    else {
+      zoom(Math.abs(i-end)+1,(i+end+1)/2);
+      if(state.selected<state.lo||state.selected>=state.hi) {
+        let peak=state.lo;
+        for(let j=state.lo+1;j<state.hi;j++) if(frames[j].ms>frames[peak].ms) peak=j;
+        pick(peak);
+      }
+    }
+  };
+  canvas.onpointerleave=()=>{$('tip').hidden=true;};
+  canvas.onpointercancel=()=>{drag=null;$('tip').hidden=true;drawPlot();};
+  if (window.ResizeObserver) {
+    observer=new ResizeObserver(drawPlot);observer.observe(canvas);
+  }
+  drawPlot();
+}
+
+const beforeParts=[
+  ['until_close','Hasta el cierre'],['closed','Cierre → llamada'],['entry','Llamada → entrega'],
+  ['queue','En cola'],['consumer','Consumo → apertura'],['opening','Abriendo lote'],['unknown','Sin atribuir']
+];
+function phaseView(f) {
+  const values=stages.filter(([key])=>num(f.stages?.[key])&&f.stages[key]>=0);
+  const total=values.reduce((s,[k])=>s+f.stages[k],0);
+  if (!values.length || total===0) return '<small>Sin tramos de GPU calibrados en este intervalo.</small>';
+  const parts=beforeParts.filter(([k])=>num(f.before_parts?.[k]) && f.before_parts[k]>0);
+  const share=Math.max(total,f.ms||0);
+  return '<div class="tracks">'+values.map(([k,v,c])=>
+    '<div style="--key:'+c+';width:'+100*f.stages[k]/share+'%" title="'+v+' · '+ms(f.stages[k])+'"></div>').join('')+'</div>'+
+    values.map(([k,v,c])=>'<div class="stage">'+dot(c)+'<span>'+v+'</span><span class="num">'+ms(f.stages[k])+'</span></div>').join('')+
+    (f.ms-total>.1?'<small>'+ms(f.ms-total)+' sin cubrir por estos tramos.</small>':'')+
+    (parts.length?'<h3 class="rule">Dentro de la espera previa</h3>'+dl(parts.map(([k,v])=>[v,ms(f.before_parts[k])])):'');
+}
+function viewRoute(f) {
+  const chain=rows(f.chain).slice().reverse();
+  const batch=routeBatch(f);
+  const lead=rows(f.lots).find(l=>l.id===batch);
+  const origin=lead ? '<div class="sub stack tight"><h3>Lote #'+text(lead.id)+'</h3>'+dl([
+    ['Lista', '<code>'+text(lead.list_id)+'</code>'], ['Llamada',text(lead.call_id)],
+    ['Token de apertura',text(lead.token)], ['Token de envío',text(lead.submit_token)],
+    ['Turnos adicionales',turnCount(lead)],
+    ['Hilo de entrega',text(lead.producer_tid)], ['Hilo de aviso',text(lead.waker_tid)],
+    ['Hilo de grabación',text(lead.consumer_tid)], ['Hilo del juego',text(lead.guest_tid)],
+    ['Punto de llamada','<code>'+text(lead.site)+'</code>'],
+    ['Desviación de reloj',unit(lead.deviation_ns,'ns',0)]
+  ])+(lead.waker_tid && lead.producer_tid && lead.waker_tid!==lead.producer_tid?
+    '<small>Hilos distintos para la entrega y el aviso.</small>':'')+'</div>' : '';
+  return '<div class="grid details"><div class="stack"><div><h3>Ruta inversa'+(num(batch)?' · Lote #'+text(batch):'')+'</h3>'+
+    '<small>Tiempo relativo al inicio del intervalo</small></div>'+
+    (chain.length?'<ol class="chain">'+chain.map(e=>
+      '<li><span class="mark"></span><div class="pathitem"><div class="between wrap"><b>'+text(e.name)+'</b>'+
+      '<span class="num" title="'+text(e.at_ns)+' ns">'+relative(f,e.at_ns)+'</span></div>'+
+      ((num(e.tid)||num(e.id))?'<small class="mono blue">'+
+        [num(e.tid)?'TID '+text(e.tid):'',num(e.id)?'ID '+text(e.id):''].filter(Boolean).join(' · ')+'</small>':'')+
+      (e.detail?'<small>'+text(e.detail)+'</small>':'')+'</div></li>').join('')+'</ol>':
+      '<small>Sin cadena de entrega enlazada para este cuadro.</small>')+'</div>'+
+    '<div class="stack"><div class="sub stack tight"><h3>Tiempo del intervalo</h3>'+phaseView(f)+'</div>'+origin+'</div></div>';
+}
+function viewControl(f) {
+  const i=indexFor.get(f.control), control=frames[i];
+  if (!control) return empty(isSlow(f)?'No se encontró un cuadro normal comparable con los datos disponibles.':
+    'Selecciona un tirón para examinar su control automático.');
+  const fields=[
+    ['Duración',f.ms,control.ms,2], ['Dibujos',f.draws,control.draws,0], ['Despachos',f.dispatches,control.dispatches,0],
+    ['Lotes',f.batches,control.batches,0],
+    ...stages.map(([k,v])=>[v,measured(f)?f.stages?.[k]:null,measured(control)?control.stages?.[k]:null,2]),
+    ['Sin cubrir',f.unknown_ms,control.unknown_ms,2],
+    ...beforeParts.map(([k,v])=>['↳ '+v,measured(f)?f.before_parts?.[k]:null,measured(control)?control.before_parts?.[k]:null,2])
+  ];
+  return '<div class="stack"><div class="blockhead"><div><h3>Control automático · #'+text(control.id)+'</h3>'+
+    '<small>'+when(control)+' · '+source(control)+' · Ruta '+coverage(control).toLowerCase()+'</small></div>'+
+    button('pick','Ver control ↗','data-index="'+i+'" data-back="'+state.selected+'"')+'</div>'+
+    table(['Medida','Tirón','Control','Diferencia'],fields.filter(([,a,b])=>num(a)||num(b)).map(([name,a,b,d])=>{
+      const u=d?' ms':'';
+      return tr([h(name),unit(a,u,d),unit(b,u,d),num(a)&&num(b)?
+        '<span class="'+(d&&a>b?'orange':d&&a<b?'green':'')+'">'+signed(a-b,d)+u+'</span>':'—']);
+    }).join(''))+'<small>La diferencia se calcula restando el control al tirón. Los renglones con ↳ desglosan el tiempo previo al inicio de la grabación.</small></div>';
+}
+function turnsFor(lot) {
+  if (Array.isArray(lot.turns)) return lot.turns;
+  const result=[], data=lot.turn_rows || [];
+  for(let i=0;i+13<data.length;i+=14) {
+    const [start,stop,id,tid,token,kind,phase,list,close,call,guest,site,producer,creation]=data.slice(i,i+14);
+    const queued=lot.queued_ns||lot.submit_event_ns;
+    if (start>queued) continue;
+    const end=stop>=start?Math.min(stop,queued):null;
+    result.push({start_ns:start,end_ns:end,ms:end?(end-start)/1e6:null,id,tid,token:token||null,kind:kind||null,
+      phase,list_id:list?'0x'+list.toString(16):null,creation_id:creation||null,close_id:close||null,
+      call_id:call||null,guest_tid:guest||null,site:site?'0x'+site.toString(16):null,producer_tid:producer||null});
+  }
+  return result;
+}
+function viewLots(f) {
+  const lots=rows(f.lots).slice().sort((a,b)=>(b.idle_ms||0)-(a.idle_ms||0));
+  if (!lots.length) return empty('Sin lotes individuales guardados para este intervalo.');
+  const calibrated=l=>num(l.gpu_start_ns)||measured(l);
+  const turns=lots.flatMap(l=>turnsFor(l).map(t=>tr(['#'+text(l.id),text(t.id),text(t.token),
+    relative(f,t.start_ns),relative(f,t.end_ns),unit(t.ms,'ms',3),text(t.tid),text(t.producer_tid),
+    '<code>'+text(t.list_id)+'</code>',text(t.creation_id),text(t.close_id),text(t.call_id),text(t.guest_tid),
+    '<code>'+text(t.site)+'</code>',text(t.phase),text(t.kind)],l.id===routeBatch(f))));
+  return '<div class="stack"><div><h3>Lotes ordenados por tiempo de GPU ociosa</h3>'+
+    '<small>Los tramos se recortan al intervalo. Las marcas se miden desde el inicio del cuadro y los hilos se identifican por su TID.</small></div>'+
+    table(['Lote','GPU ociosa','GPU activa','Apertura','En cola del controlador','Entrega','Aviso','Grabación','Envío','Ruta'],
+      lots.map(l=>tr(['#'+text(l.id),calibrated(l)?ms(l.idle_ms):'—',calibrated(l)?ms(l.stages?.gpu):'—',
+        relative(f,l.begin_ns),relative(f,l.queued_ns),text(l.producer_tid),text(l.waker_tid),
+        text(l.consumer_tid),text(l.submit_tid),coverage(l)],l.id===routeBatch(f))).join(''))+
+    '<h3>Tramos por lote</h3>'+
+    table(['Lote',...stages.map(([,v])=>h(v)),'Desviación del reloj'],
+      lots.map(l=>tr(['#'+text(l.id),...stages.map(([k])=>calibrated(l)?ms(l.stages?.[k]):'—'),
+        unit(l.deviation_ns,'ns',0)],l.id===routeBatch(f))).join(''))+
+    '<h3>Marcas de entrega</h3>'+
+    table(['Lote','Cierre','Llamada','Encolado','Publicación','Aviso','Despertar','Primer consumo','Restauración','Intento de apertura'],
+      lots.map(l=>tr(['#'+text(l.id),...[l.close_ns,l.call_ns,l.enqueue_ns,l.published_ns,l.ready_ns,
+        l.wake_ns,l.first_ns,l.restored_ns,l.attempt_ns].map(t=>relative(f,t))],l.id===routeBatch(f))).join(''))+
+    '<h3>Identidad de la lista</h3>'+
+    table(['Lote','Lista','Creación','Cierre','Llamada','Token de apertura','Token de envío','Turnos extra','Intentos','Hilo de llamada','Hilo del juego','Punto de llamada'],
+      lots.map(l=>tr(['#'+text(l.id),'<code>'+text(l.list_id)+'</code>',text(l.creation_id),text(l.close_id),text(l.call_id),
+        text(l.token),text(l.submit_token),turnCount(l),text(l.attempts),
+        text(l.caller_tid),text(l.guest_tid),'<code>'+text(l.site)+'</code>'],l.id===routeBatch(f))).join(''))+
+    (turns.length?'<div><h3>Turnos adicionales en lotes abiertos</h3>'+
+      '<small>Pueden anidarse. El fin se limita al envío del lote y las duraciones no se suman.</small></div>'+
+      table(['Lote','ID','Token','Inicio','Fin','Duración','TID','Entrega','Lista','Creación','Cierre','Llamada','Hilo del juego','Punto de llamada','Fase','Tipo'],turns.join('')):'')+
+    '</div>';
+}
+function viewBrief(f) {
+  const workers=rows(f.brief);
+  if(!workers.length) return '';
+  const phases=['Espera de World','Paso de la VM','Ejecución traducida','Trabajo del sistema','Aparcado','Suspendido'];
+  const costs=['Caché sin acierto','Caché con acierto','Cola sin resultado','Cola con resultado','Registro','Publicación','Instalación','Resto del paso'];
+  const body=[];
+  for(const w of workers) {
+    const add=(name,n,count)=>body.push(tr([text(w.tid),text(w.guest),text(name),text(count),unit(n/1e6,'ms',3)]));
+    phases.forEach((name,i)=>{
+      if(w.phases_count[i]) add(name,w.phases_ns[i],w.phases_count[i]);
+      if(i===1) costs.forEach((cost,j)=>{
+        if(w.step_ns[j] || w.step_count[j]) add('↳ '+cost,w.step_ns[j],w.step_count[j]);
+      });
+      if(i===2 && w.polling_ns) add('↳ Pausas WFE',w.polling_ns);
+    });
+  }
+  return '<h3>Fases de menos de 50 µs</h3><small>Solo grupos completos dentro del cuadro. Las filas con ↳ ya están incluidas en su fase. Los hilos pueden solaparse.</small>'+
+    table(['TID','Hilo del juego','Fase','Veces','Tiempo'],body.join(''));
+}
+function viewSpans(f) {
+  const spans=rows(f.spans);
+  const brief=viewBrief(f);
+  if(!spans.length) return brief || empty('Sin eventos de actividad detallados en este intervalo.');
+  function spanBar(s) {
+    if(!num(f.start_ns)||!num(s.at_ns)||!num(s.ms)||f.ms<=0) return '—';
+    const offset=(s.at_ns-f.start_ns)/1e6;
+    const left=clamp(100*offset/f.ms,0,100), end=clamp(100*(offset+s.ms)/f.ms,left,100);
+    return '<div class="spanbar"><i class="'+(s.ms===0?'sample':'')+'" style="--left:'+left+'%;--size:'+(end-left)+'%"></i></div>';
+  }
+  return '<div class="stack tight"><small>Selección de eventos recortados al intervalo. Los tiempos pueden solaparse entre hilos.</small>'+
+    '<div class="row wrap small">'+dot('var(--green)')+'Actividad '+dot('var(--violet)')+'Muestra puntual</div>'+
+    table(['Actividad','TID','0 – '+ms(f.ms),'Inicio','Duración','Detalle','ID'],spans.map(s=>tr([text(s.name),text(s.tid),
+      spanBar(s),relative(f,s.at_ns),s.ms===0?'—':unit(s.ms,'ms',3),'<div class="spaninfo">'+text(s.detail)+'</div>',text(s.id)])).join(''))+brief+'</div>';
+}
+function detail() {
+  const i=state.selected, f=frames[i], linked=f.coverage==='complete';
+  const views = {'route':viewRoute,'control':viewControl,'lots':viewLots,'spans':viewSpans};
+  const tabsHere=[['route','Ruta'],['control',indexFor.has(f.control)?'Control #'+f.control:'Control'],['lots','Lotes'],['spans','Actividad']];
+  const sub=[source(f),when(f),num(f.api)?'D3D'+f.api:'',quantity(f.draws,'dibujo'),
+    quantity(f.dispatches,'despacho'),quantity(f.batches,'lote')].filter(Boolean);
+  const back=frames[state.back];
+  const reason=(back && f.id===back.control?'<div>'+button('return','← Volver al tirón #'+text(back.id))+'</div>':'')+
+    (f.reason?note(f.reason,!linked):'');
+  $('selected').innerHTML='<div class="head stack tight"><div class="blockhead"><div><div class="row wrap"><h1>Cuadro #'+text(f.id)+'</h1>'+
+    '<span class="badge '+(linked?'green':'orange')+'">'+(linked?'Ruta completa':coverage(f))+'</span></div>'+
+    '<small>'+sub.join(' · ')+'</small></div><div class="row"><span class="title-ms '+(isSlow(f)?'orange':'green')+'">'+ms(f.ms)+'</span>'+
+    icon('prev','Cuadro anterior','m12 5-5 5 5 5',i===0)+icon('next','Cuadro siguiente','m8 5 5 5-5 5',i===frames.length-1)+'</div></div>'+
+    tabs('detail',tabsHere,state.view)+'</div><div class="pad stack">'+reason+views[state.view](f)+'</div>';
+}
+
+const cpuNames = [
+  ['host_functions','Nativas'],['guest_functions','Traducidas'],['host_inclusive','Inclusivas']
+];
+function cpuPage() {
+  const s=summary.sampler || {};
+  const tabsHere=cpuNames.filter(([k])=>rows(summary[k]).length);
+  if(!tabsHere.some(([k])=>k===state.table) && tabsHere.length) state.table=tabsHere[0][0];
+  const threads=rows(summary.threads), owners=rows(summary.owners), parts=rows(summary.layers);
+  const activity=rows(session.activity).slice().sort((a,b)=>b.ms-a.ms);
+  function pctbar(p) {
+    return '<span class="tablebar" style="--width:'+clamp(num(p)?p:0,0,100)+'%">'+pct(p)+'</span>';
+  }
+  const head=num(s.samples) ? metrics([
+    ['Muestras',count(s.samples)],['Duración',fmt(s.wall_s),'s'],['CPU acumulada',fmt(s.cpu_s),'s'],
+    ['Núcleos ocupados',fmt(s.cores_busy)],['Muestreo real',fmt(s.rate_hz,1),'Hz'],
+    ['Descartadas',count(s.dropped),'',s.dropped?'orange':'']
+  ]) : '';
+  const owned=owners.length?owners:parts.map(p=>({name:p.name,pct:p.self_pct,ms:p.self_ms}));
+  const cost=owned.length ? panel(owners.length?'CPU por responsable':'CPU por componente',
+    table(['Componente','CPU estimada','Muestras'],owned.map(p=>tr([text(p.name),ms(p.ms),pctbar(p.pct)])).join(''))):'';
+  const byThread=threads.length ? panel('Hilos',table(['Nombre','TID','Juego','CPU','Muestras','Proporción'],
+    threads.map(t=>tr([text(t.name),text(t.tid),t.guest_tid?text(t.guest_tid):'—',ms(t.cpu_ms),count(t.samples),
+      pctbar(t.cpu_pct)])).join('')),summary.truncated?.threads>0?'<small>'+count(summary.truncated.threads)+' omitidos</small>':''):'';
+  const sections=[
+    head,
+    (s.dropped>0||s.clean_end===false)?note('Muestreo incompleto. Consulta la cobertura en Sesión.',true):'',
+    num(s.samples)&&!s.samples?note('No se recibieron muestras de CPU en esta ventana.'):'',
+    cost||byThread?'<div class="grid '+(cost&&byThread?'two cpu':'')+'">'+cost+byThread+'</div>':'',
+    activity.length?panel('Actividad registrada',table(['Operación','Eventos','Duración acumulada','Máximo'],
+      activity.map(v=>tr([text(v.name),count(v.count),ms(v.ms),ms(v.max_ms)])).join('')),
+      '<small>Los tiempos de los distintos hilos pueden solaparse.</small>'):'',
+    stackList.length?panel('Pilas de llamadas','<div id="flame-nav" class="head"></div><div id="flame"></div>',
+      '<select id="thread" aria-label="Hilo de las pilas"></select>'):'',
+    tabsHere.length?panel('Funciones','<div class="blockhead head"><div id="cpu-tabs"></div>'+
+      '<input type="search" class="search" id="search" placeholder="Buscar función o módulo" aria-label="Buscar función o módulo"></div>'+
+      '<div id="functions"></div>','<small>Estimación basada en muestras de CPU</small>'):'',
+    num(s.samples)?'<small>Los tiempos de CPU se acumulan entre hilos. Las esperas no generan muestras de CPU.</small>':''
+  ];
+  $('page').innerHTML=sections.join('');
+  if(tabsHere.length) {
+    $('search').value=state.query;
+    $('search').oninput=e=>{state.query=e.target.value; functions();};
+    functions();
+  }
+  if(stackList.length) flames();
+}
+function functions() {
+  const area=$('functions');
+  const choices=cpuNames.filter(([key])=>rows(summary[key]).length);
+  $('cpu-tabs').innerHTML=tabs('function-type',choices,state.table);
+  const translated=state.table==='guest_functions', inclusive=state.table==='host_inclusive';
+  const columns=[['name','Función'],translated?['hot_block','Bloque más activo']:['module','Módulo'],
+    ['self_pct','Propio %'],translated?['tier2_pct','Nivel 2 %']:['total_pct','Inclusivo %']];
+  if (!inclusive) columns.push(['self_ms','Propio ms'],['samples','Muestras']);
+  const q=state.query.trim().toLowerCase();
+  const matches=rows(summary[state.table]).filter(r=>[r.name,r.module,r.hot_block].some(v=>String(v||'').toLowerCase().includes(q)));
+  if(state.sortBy) matches.sort((a,b)=>{
+    const x=a[state.sortBy],y=b[state.sortBy];
+    return (state.asc?1:-1)*(num(x)&&num(y)?x-y:String(x??'').localeCompare(String(y??'')));
+  });
+  const head=columns.map(([key,label])=>button('sort',h(label)+(key===state.sortBy?(state.asc?' ↑':' ↓'):''),'data-key="'+key+'"'));
+  const omitted=summary.truncated?.[state.table];
+  area.innerHTML=(matches.length?table(head,matches.map(r=>tr(columns.map(([key])=>{
+    if(key==='name'||key==='module'||key==='hot_block') return '<code>'+text(r[key])+'</code>';
+    if(key==='samples') return count(r[key]);
+    return fmt(r[key],key==='self_ms'?1:2);
+  }))).join('')):empty('Ninguna coincidencia.'))+
+    '<div class="pager">'+count(matches.length)+' resultados en el informe'+(omitted?' · '+count(omitted)+' funciones omitidas al generarlo':'')+'</div>';
+}
+
+// Build a prefix tree lazily. Each width is relative to the current branch.
+function flames() {
+  if(!flameRoot){
+    const node=(name)=>({name,n:0,children:new Map()});
+    flameRoot=node('Todas las pilas');
+    for(const [path,n] of stackList) {
+      let branch=flameRoot;
+      branch.n+=n;
+      for(const name of path.split(';')) {
+        if (!branch.children.has(name)) branch.children.set(name,node(name));
+        branch=branch.children.get(name);
+        branch.n+=n;
+      }
+    }
+  }
+  const roots=Array.from(flameRoot.children.values()).sort((a,b)=>b.n-a.n);
+  const thread=$('thread');
+  if (!thread.options.length) {
+    thread.innerHTML='<option value="-1">Todos los hilos</option>'+roots.map((b,i)=>
+      '<option value="'+i+'">'+h(b.name)+' · '+count(b.n)+'</option>').join('');
+    thread.onchange=()=>{flameTrail=thread.value==='-1'?[]:[roots[Number(thread.value)]];flames();};
+  }
+  thread.value=String(roots.indexOf(flameTrail[0]));
+  const root=flameTrail.at(-1)||flameRoot;
+  $('flame-nav').innerHTML='<div class="flame-path">'+[flameRoot,...flameTrail].map((b,i)=>
+    button('level','<span class="clip">'+h(b.name)+'</span>','data-index="'+i+'" title="'+h(b.name)+'"')).join('')+
+    '</div><small>'+count(root.n)+' de '+count(flameRoot.n)+' muestras en las pilas incluidas · Selecciona una función para ampliar su rama</small>';
+  const lines=[], palette=['#66c8b5','#84b9f1','#aa9deb','#f0b782','#89c9e6','#a6d8ae'];
+  cpuTable=[];
+  function visit(b,x,depth,path) {
+    for(const child of Array.from(b.children.values()).sort((a,b)=>b.n-a.n)) {
+      const w=100*child.n/root.n;
+      if(w>.23 && depth<128) {
+        const route=path.concat(child);
+        const id=cpuTable.push(route)-1;
+        const label=child.name+' · '+count(child.n)+' · '+pct(w);
+        const key=Array.from(child.name).reduce((acc,c)=>acc+c.charCodeAt(0),depth)%palette.length;
+        const attr='data-index="'+id+'" title="'+h(label)+'" class="flame" style="left:'+x+'%;width:calc('+w+'% - 1px);--color:'+palette[key]+'"';
+        (lines[depth]??=[]).push(button('zoom-stack',h(child.name),attr));
+        visit(child,x,depth+1,route);
+      }
+      x+=w;
+    }
+  }
+  visit(root,0,0,[]);
+  $('flame').innerHTML=lines.length?lines.map(l=>'<div class="flame-row">'+l.join('')+'</div>').join(''):
+    empty('No hay más muestras visibles en esta rama.');
+  $('flame').scrollTop=0;
+}
+
+function metaPage() {
+  const run=summary.run||session.run||{}, c=session.capture, s=summary.sampler;
+  const fps=summary.frames, gpu=summary.gpu, overhead=s?.overhead;
+  const warnings=[...rowsOrStrings(session.warnings),...rowsOrStrings(summary.notes)];
+  const flag=v=>v===true?'Sí':v===false?'<span class="orange">No</span>':'—';
+  function info(title,fields) {
+    const values=fields.filter(v=>v && v[1]!=='—');
+    return values.length?panel(title,'<div class="pad">'+dl(values)+'</div>'):'';
+  }
+  const blocks=[
+    info('Ejecución',[
+      ['Nombre',text(run.label||session.label)],['ID',text(run.id)],['Sistema',text(run.os)],
+      ['Binario',text(run.binary)],['Revisión',text(run.commit)],['Formato',text(session.schema)],
+      ['Inicio',ms(summary.startup?.ready_ms)],['Tiempo total',ms(summary.startup?.elapsed_ms)]
+    ]),
+    c && info('Registro de eventos',[
+      ['Modo',typeof c.flight==='boolean'?(c.flight?'Circular':'Continuo'):'—'],
+      ['Eventos producidos',count(c.total)],['Guardados',count(c.events)],['Perdidos',count(c.dropped)],
+      ['Ventanas',count(c.windows)],['Captura completa',flag(c.complete)],
+      c.flight && ['Antes del tirón',ms(c.before_ms)],c.flight && ['Después del tirón',ms(c.after_ms)],
+      c.flight && ['Historial recortado',count(c.clipped)],
+      ['Inicio monotónico (ns)',text(c.start_ns)],
+      num(c.start_ns)&&num(c.end_ns)&&['Duración total',unit((c.end_ns-c.start_ns)/1e9,'s')],
+      ['Umbral de tirón',ms(session.threshold_ms)],
+      frames.length && ['Intervalos en pantalla',count(frames.filter(f=>f.source==='display').length)],
+      frames.length && ['Solo aplicación',count(frames.filter(f=>f.source==='host').length)],
+      frames.length && ['Rutas completas',count(frames.filter(f=>f.coverage==='complete').length)],
+      slow.length && ['Tirones con control',count(slow.filter(i=>indexFor.has(frames[i].control)).length)+' / '+count(slow.length)]
+    ]),
+    s && info('Muestreo de CPU',[
+      ['Cierre limpio',flag(s.clean_end)],['Ventanas',count(s.windows)],['Duración',unit(s.wall_s,'s')],
+      ['CPU de usuario',unit(s.user_s,'s')],['CPU de sistema',unit(s.sys_s,'s')],
+      ['Frecuencia solicitada',unit(s.hz,'Hz',0)],['Frecuencia efectiva',unit(s.rate_hz,'Hz',1)],
+      ['Muestras',count(s.samples)],['Descartadas',count(s.dropped)],['Coste del muestreo',pct(overhead?.pct_of_cpu)],
+      ['Por muestra',unit(overhead?.handler_us_per_sample,'µs')],['Muestreador',ms(overhead?.handler_ms)],['Escritor',ms(overhead?.writer_ms)]
+    ]),
+    fps && info('Resumen de cuadros',[
+      ['API',text(fps.api)],['Cuadros',count(fps.frames)],['Ventanas omitidas',count(fps.skipped_windows)],
+      ['FPS',fmt(fps.fps)],['Duración media',ms(fps.frame_ms_mean)],['Dibujos por cuadro',fmt(fps.draws_per_frame,1)],
+      ['Present · P50',ms(fps.present_ms?.p50)],['Present · P95',ms(fps.present_ms?.p95)],
+      ['Present · P99',ms(fps.present_ms?.p99)],['Present · máximo',ms(fps.present_ms?.max)],
+      ['Bloques compilados',count(fps.compiled_blocks)]
+    ]),
+    gpu && info('Tiempo de GPU',[
+      ['Cuadros',count(gpu.frames)],['Mediana',ms(gpu.gpu_ms?.p50)],['P95',ms(gpu.gpu_ms?.p95)],['Máximo',ms(gpu.gpu_ms?.max)]
+    ])
+  ].filter(Boolean);
+  const passes=rows(gpu?.passes);
+  $('page').innerHTML=[
+    c && (c.dropped>0 || c.complete===false)?note('Captura parcial. Pueden faltar eventos entre los pasos enlazados.',true):'',
+    s && (s.dropped>0 || s.clean_end===false)?note('Muestreo de CPU incompleto. Las proporciones reflejan las muestras conservadas.',true):'',
+    !frames.length?note('Esta sesión no contiene intervalos individuales para la línea de tiempo.'):'',
+    '<div class="grid two">'+blocks.join('')+'</div>',
+    passes.length?panel('Pasadas de GPU',table(['Pasada','Mediana','Cuadros'],
+      passes.map(p=>tr([text(p.pass),ms(p.median_ms),count(p.frames)])).join(''))):'',
+    warnings.length?panel('Observaciones','<div class="pad stack tight">'+warnings.map(w=>note(w,true)).join('')+'</div>'):''
+  ].join('');
+}
+
+document.addEventListener('click',e=>{
+  const button=e.target.closest('button[data-act]');
+  if (!button || button.disabled) return;
+  const {act,key,index}=button.dataset;
+  if (act==='open') return $('file').click();
+  if (!state) return;
+  const size=state.hi-state.lo;
+  switch(act) {
+    case 'tab': state.tab=key; render(); break;
+    case 'in': zoom(size/2,state.selected); break;
+    case 'out': zoom(size*2,state.selected); break;
+    case 'reset': zoom(frames.length,state.selected); break;
+    case 'filter':
+      state.slowOnly=key==='slow';
+      if (state.slowOnly && slow.length && !isSlow(frames[state.selected])) {
+        const nearest=slow.reduce((a,b)=>Math.abs(a-state.selected)<=Math.abs(b-state.selected)?a:b);
+        sortFrames();
+        pick(nearest);
+      } else sortFrames();
+      break;
+    case 'prev-page': state.page--; showList(false); break;
+    case 'next-page': state.page++; showList(false); break;
+    case 'pick':
+      state.back=button.dataset.back;
+      if (state.view==='control' && !isSlow(frames[Number(index)])) state.view='route';
+      pick(Number(index)); break;
+    case 'return': state.view='control'; pick(Number(state.back)); state.back=null; break;
+    case 'prev': step(-1,false); break;
+    case 'next': step(1,false); break;
+    case 'detail': state.view=key; detail(); break;
+    case 'function-type': state.table=key; state.sortBy=null; functions(); break;
+    case 'sort':
+      state.asc=state.sortBy===key?!state.asc:['name','module','hot_block'].includes(key);
+      state.sortBy=key; functions(); break;
+    case 'zoom-stack': flameTrail=flameTrail.concat(cpuTable[Number(index)]); flames(); break;
+    case 'level': flameTrail=flameTrail.slice(0,Number(index)); flames(); break;
+  }
+});
+document.addEventListener('keydown',e=>{
+  if (state?.tab!=='frames' || e.altKey || e.ctrlKey || e.metaKey || e.target.matches('input,select,textarea')) return;
+  switch (e.key) {
+    case 'ArrowLeft': case 'ArrowRight': step(e.key==='ArrowLeft'?-1:1,e.shiftKey); break;
+    case '+': zoom((state.hi-state.lo)/2,state.selected); break;
+    case '-': zoom((state.hi-state.lo)*2,state.selected); break;
+    case 'Escape': zoom(frames.length,state.selected); break;
+    default: return;
+  }
+  e.preventDefault();
+});
+if (!window.ResizeObserver) window.addEventListener('resize',()=>{if (state?.tab==='frames') drawPlot();});
+function parse(raw) {
+  let data;
+  try { data=JSON.parse(raw); }
+  catch { help('No se pudo leer el JSON. Comprueba que el archivo esté completo.'); return; }
+  try { load(data,raw); }
+  catch (err) { help(err.message); }
+}
+async function readFile(file) {
+  if (!file) return;
+  try { parse(await file.text()); }
+  catch { help('No se pudo abrir el archivo seleccionado.'); }
+}
+$('open').onclick=()=>$('file').click();
+$('file').onchange=e=>{readFile(e.target.files[0]);e.target.value='';};
+document.addEventListener('dragover',e=>{e.preventDefault();document.body.classList.add('drag');});
+document.addEventListener('dragleave',e=>{if(!e.relatedTarget) document.body.classList.remove('drag');});
+document.addEventListener('drop',e=>{
+  e.preventDefault(); document.body.classList.remove('drag'); readFile(e.dataTransfer.files[0]);
+});
+$('save').onclick=()=>{
+  if(!session) return;
+  const link=document.createElement('a');
+  // Keep 64-bit timestamps and IDs byte-for-byte even when JS numbers would round them.
+  link.href=URL.createObjectURL(new Blob([rawSession||JSON.stringify(session)],{type:'application/json'}));
+  link.download='black-prof-'+String(summary.run?.id||session.label||'sesion').replace(/[^a-zA-Z0-9_-]/g,'-').slice(0,80)+'.json';
+  document.body.appendChild(link);link.click();link.remove();
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+};
+const raw=$('session').textContent.trim();
+landing();
+if (raw && raw[0]!=='_') parse(raw);
+})();
+</script>
+</body>
+</html>

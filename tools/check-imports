@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Audit PE64 imports against the loader. No guest code is executed."""
+import argparse
+from collections import Counter, defaultdict
+import json
+import os
+import re
+from functools import cache
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+from inventory_wine import MODULE, declaration, scope_for
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+# Follow Wine aliases, explicit forwards and -import dependencies to a C
+# definition. A .spec is still useful when the implementation is generated,
+# written in assembly, or supplied by an external provider.
+DEFINITION = re.compile(
+    r"^[A-Za-z_][\w \t*]*?\b(\w+)\s*\([^;{}()]*\)\s*\{", re.M
+)
+
+
+@cache
+def definitions(directory):
+    names = {}
+    make = (directory / "Makefile.in").read_text().replace("\\\n", " ")
+    sources = sorted(directory.glob("*.c"))
+    parent = re.search(r"^PARENTSRC\s*=\s*\.\./([\w.-]+)\s*$", make, re.M)
+    shared = re.search(r"^SOURCES\s*=\s*(.*)$", make, re.M)
+    if parent and shared:
+        for name in shared[1].split():
+            if re.fullmatch(r"[\w.-]+\.c", name) and not (directory / name).exists():
+                source = directory.parent / parent[1] / name
+                if source.is_file():
+                    sources.append(source)
+    for source in sources:
+        data = source.read_text(errors="replace")
+        start, line = 0, 1
+        for match in DEFINITION.finditer(data):
+            line += data.count("\n", start, match.start())
+            start = match.start()
+            names[match[1]] = f"dlls/{source.parent.name}/{source.name}:{line}"
+    return names
+
+
+def implementation(exports, key):
+    seen = set()
+    while key in exports and key not in seen:
+        seen.add(key)
+        _, directory, target, imports = exports[key]
+        if not target:
+            return "-"
+        if "." in target:
+            module, symbol = target.split(".", 1)
+            key = (module.lower() + ".dll", symbol)
+        elif imports:
+            key = next(((dll, target) for dll in imports if (dll, target) in exports), None)
+        else:
+            return definitions(directory).get(target, "-")
+    return "-"
+
+
+def wine_exports(root):
+    exports, contracts = {}, {}
+    for spec in sorted(root.glob("dlls/*/*.spec")):
+        make = spec.with_name("Makefile.in").read_text()
+        match = MODULE.search(make)
+        if not match:
+            continue
+        dll = match[1].lower()
+        imports = re.search(r"^IMPORTS\s*=\s*(.*)$", make, re.M)
+        deps = [item.lower() + ".dll" for item in imports[1].split()] if imports else []
+        for number, raw in enumerate(spec.read_text().splitlines(), 1):
+            line = raw.partition("#")[0].strip()
+            if not line or line.startswith(";"):
+                continue
+            reference = f"{spec.relative_to(root)}:{number}"
+            if line.startswith("apiset "):
+                contract, _, host = line[7:].partition("=")
+                contracts[contract.strip().lower() + ".dll"] = host.strip().lower()
+                continue
+            ordinal, kind, flags, name, forward = declaration(line)
+            if scope_for(dll, make, flags, kind, False) not in ("x64", "wine_stub"):
+                continue
+            target = forward or line.partition(")")[2].strip() or name
+            entry = (reference, spec.parent, "" if kind == "stub" else target,
+                     deps if "-import" in flags else [])
+            if ordinal:
+                exports[dll, "#" + ordinal] = entry
+            if "-noname" not in flags and name != "@":
+                exports[dll, name] = entry
+    return exports, contracts
+
+
+def build():
+    env = os.environ.copy()
+    env.setdefault("CARGO_BUILD_JOBS", "4")
+    if sys.platform == "darwin":
+        sdk = Path(env.get("ANDROID_HOME", Path.home() / "Library/Android/sdk"))
+        ndk = Path(env.get("ANDROID_NDK_HOME", sdk / "ndk/27.3.13750724"))
+        env.setdefault("BLACK_MOLTENVK_DIR", str(sdk / "emulator/lib64/vulkan"))
+        env.setdefault("BLACK_VULKAN_HEADERS", str(ndk / "toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include"))
+    subprocess.run(["cargo", "build", "--locked", "--profile", "iterate", "--example",
+                    "check-imports", "--features", "import-audit"], cwd=ROOT, env=env, check=True)
+    return ROOT / env.get("CARGO_TARGET_DIR", "target") / "iterate/examples/check-imports"
+
+
+def module_name(request):
+    dll = request.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+    return dll if "." in dll else dll + ".dll"
+
+
+def symbol_name(name):
+    dll, sep, op = name.partition("!")
+    if not sep or not dll or not op or any(c in name for c in "\r\n\t\0"):
+        raise ValueError(f"expected DLL!symbol, got {name!r}")
+    return f"{module_name(dll)}!{op}"
+
+
+# A full BLACK_LOG trace records the handle and the symbol on separate lines.
+# The shorter diagnostic records the pair even when tracing is disabled.
+MODULE_LINE = re.compile(r'\b(module|lookup) ("(?:[^"\\]|\\.)*") (?:handle|module)=(0x[\da-fA-F]+)')
+MISSING_LINE = re.compile(r"compat missing import (\S+!\S+) .*?source=(GetProcAddress|IAT)\b")
+
+
+def trace_requests(path):
+    modules = {}
+    skipped = 0
+    requests = set()
+    with path.open(errors="replace") as log:
+        for line in log:
+            if match := MISSING_LINE.search(line):
+                mode = "iat" if match[2] == "IAT" else "lookup"
+                requests.add((mode, symbol_name(match[1])))
+            elif match := MODULE_LINE.search(line):
+                value = json.loads(match[2])
+                handle = int(match[3], 16)
+                if match[1] == "module":
+                    if handle:
+                        modules[handle] = module_name(value)
+                elif handle in modules:
+                    requests.add(("lookup", symbol_name(f"{modules[handle]}!{value}")))
+                else:
+                    skipped += 1
+    if skipped:
+        print(f"{path}: skipped {skipped} lookups without a module name", file=sys.stderr)
+    if not requests:
+        raise ValueError(f"{path}: no named imports in trace")
+    return requests
+
+
+def audit(binary, paths, exports, requests, crt):
+    # The supplied DLLs constitute a single app directory. The real loader
+    # refuses symlinks and multi-linked files, so make private ephemeral copies.
+    cycles = ROOT / ".local/cycles"
+    cycles.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cycles) as tmp:
+        directory = Path(tmp).resolve()
+        exe = "inspect.exe"
+        (directory / exe).touch()
+        for path in paths:
+            if path.suffix.lower() == ".dll":
+                dest = directory / path.name.lower()
+                if dest.exists():
+                    raise ValueError(f"duplicate DLL: {path.name}")
+                shutil.copyfile(path, dest)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+        env.update(BLACK_GAME_ROOT=str(directory), BLACK_GAME_EXE=exe)
+        if crt == "0":
+            env["BLACK_NATIVE_CRT"] = crt
+        symbols = "".join(f"{dll}!{op}\n" for dll, op in exports if not op.startswith("#"))
+        symbols += "".join(f"{mode}\t{name}\n" for mode, name in sorted(requests))
+        result = subprocess.run([binary, *paths], input=symbols, text=True, stdout=subprocess.PIPE,
+                                env=env, check=True)
+        lines = result.stdout.splitlines()
+        if not lines or lines[0] != "audit\t2":
+            raise ValueError("incompatible check-imports binary, rebuild without --binary")
+        return lines[1:]
+
+
+def report(lines, paths, exports, contracts, missing_only):
+    totals = Counter()
+    unique = set()
+    grouped = defaultdict(list)
+    for line in lines:
+        if line.startswith("file\t"):
+            path = paths[int(line.split("\t")[1])]
+            continue
+        mode, result, host, name, site = line.split("\t")
+        if mode == "library":
+            # Attempts to load optional providers are independent of the
+            # import table and never count as required symbols.
+            dll = module_name(name)
+            totals["library"] += 1
+            if result == "missing":
+                totals["library_missing"] += 1
+                unique.add(("library", dll))
+            elif missing_only:
+                continue
+            grouped[dll].append(f"  library {result} api={host} request={json.dumps(name)} "
+                                f"file={path.name} call_rva={site}")
+            continue
+        dll, op = name.split("!", 1)
+        group = mode.partition("-")[0]
+        totals[group] += 1
+        totals[result] += 1
+        missing = result in ("missing", "stub")
+        if missing:
+            totals[group + "_missing"] += 1
+            unique.add((group, name))
+        if missing_only and not missing:
+            continue
+        key = next(((owner, op) for owner in (dll, host, contracts.get(dll))
+                    if (owner, op) in exports), None)
+        wine = exports[key][0] if key else "-"
+        source = implementation(exports, key)
+        grouped[dll].append(f"  {mode} {result} {name} host={host} file={path.name} "
+                            f"call_rva={site} wine={wine} c={source}")
+    for dll, rows in sorted(grouped.items()):
+        print(f"dll={dll} rows={len(rows)}")
+        print("\n".join(sorted(rows)))
+    print(f"total library calls={totals['library']} missing={totals['library_missing']} "
+          f"unique_missing={sum(mode == 'library' for mode, _ in unique)}")
+    for group in ["static", "delay", "iat", "required", "lookup", "high", "possible"]:
+        print(f"total {group} imports={totals[group]} missing={totals[group + '_missing']} "
+              f"unique_missing={sum(mode == group for mode, _ in unique)}")
+    print(f"resolved fast={totals['builtin-fast']} sdk_fallback={totals['sdk-fallback']} "
+          f"session_required={totals['session']}")
+    return int(any(totals[g + "_missing"] for g in ("static", "delay", "iat", "required", "high")))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+        epilog="Supply all DLL dependencies as arguments. Exit 1 for static, delay, IAT, required "
+               "or high-confidence gaps, 2 for errors. Observed GetProcAddress probes may be optional. "
+               "Use --require for known dependencies.")
+    parser.add_argument("paths", nargs="+", type=Path, metavar="PE")
+    parser.add_argument("--wine", type=Path, default=ROOT / ".local/ref/wine", help="Wine source tree")
+    parser.add_argument("--binary", type=Path, help="reuse a prebuilt check-imports example")
+    parser.add_argument("--static-only", action="store_true",
+                        help="skip Wine string heuristics, still check delay imports and explicit requests")
+    parser.add_argument("--trace", action="append", default=[], type=Path, metavar="LOG",
+                        help="replay named lookups and missing imports against the first PE (repeatable)")
+    parser.add_argument("--require", action="append", default=[], metavar="DLL!SYMBOL",
+                        help="require a public export through GetProcAddress (repeatable)")
+    parser.add_argument("--missing-only", action="store_true", help="only print gaps")
+    args = parser.parse_args()
+    requests = {("required", symbol_name(name)) for name in args.require}
+    for path in args.trace:
+        requests.update(trace_requests(path))
+    exports, contracts = wine_exports(args.wine)
+    if not exports and not args.static_only:
+        parser.error("Wine specs unavailable. Pass --wine DIR or --static-only")
+    if not args.trace:
+        print("No trace supplied. Runtime-generated names need --trace LOG or --require DLL!SYMBOL.",
+              file=sys.stderr)
+    start = time.monotonic()
+    binary = args.binary or build()
+    compiled = time.monotonic()
+    print(f"build_s={compiled-start:.3f}", file=sys.stderr)
+    code = 0
+    for crt in ("default", "0"):
+        start = time.monotonic()
+        lines = audit(binary, args.paths, {} if args.static_only else exports, requests, crt)
+        print(f"BLACK_NATIVE_CRT={crt} audit_s={time.monotonic()-start:.3f}", file=sys.stderr)
+        print(f"BLACK_NATIVE_CRT={crt} traces={len(args.trace)}")
+        code |= report(lines, args.paths, exports, contracts, args.missing_only)
+    return code
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(error, file=sys.stderr)
+        sys.exit(2)

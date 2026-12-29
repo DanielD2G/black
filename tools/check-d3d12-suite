@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Run the Direct3D 12 tests of vkd3d-proton under Black and look for regressions.
+
+  tools/check-d3d12-suite               every test, against the expected results
+  tools/check-d3d12-suite NAME...       only these tests, and print their logs
+  tools/check-d3d12-suite --update      write the results as the expected ones
+
+The first run downloads the tests and builds them. They are LGPL and stay in
+.local/vkd3d-suite, outside of the repository. Build Black first with
+tools/mac-build, or name another program with BLACK_BIN. It needs mingw-w64,
+glslang and ninja (Homebrew has all three).
+
+Switches of Black go in BLACK_TEST_SWITCHES, as with tools/mac-probes:
+BLACK_TEST_SWITCHES="BLACK_DRIVER12=1" tools/check-d3d12-suite
+
+The result is about correctness on this Mac. It says nothing about speed, and
+Metal lacks features that an Adreno has: see the notes in the expected list.
+"""
+import argparse
+import concurrent.futures
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCAL = ROOT / ".local" / "vkd3d-suite"
+SOURCE, BUILD, PROGRAM = LOCAL / "source", LOCAL / "build", LOCAL / "d3d12.exe"
+EXPECTED = ROOT / "tools" / "d3d12-suite" / "expected.txt"
+SHIM = ROOT / "tools" / "d3d12-suite" / "shim.c"
+URL = "https://github.com/HansKristian-Work/vkd3d-proton"
+TAG, COMMIT = "v3.2", "16ff748bd71a8662ac993fdf66f79370357608c4"
+SUBMODULES = {
+    ".": ["khronos/SPIRV-Headers", "khronos/Vulkan-Headers", "subprojects/dxil-spirv"],
+    "subprojects/dxil-spirv": ["third_party/spirv-headers", "subprojects/dxbc-spirv"],
+    "subprojects/dxil-spirv/subprojects/dxbc-spirv": ["submodules/spirv_headers"],
+}
+MARKER = b"@@BLACK_TEST@@"
+MARKER_SPACE = 128
+SECONDS = 40
+# The Mac announces an older shader model, which would skip the only test with
+# packed products, and Metal has them without calling them fast.
+SPECIAL = {"test_shader_sm64_packed": {"BLACK_EXPERIMENTAL_SM66": "1", "BLACK_EXPERIMENTAL_D3D12": "1", "BLACK_DOT12": "2"}}
+STATES = ("pass", "fail", "stop", "crash", "time", "skip")
+
+
+def run(*command, cwd=None):
+    subprocess.run([str(c) for c in command], cwd=cwd, check=True)
+
+
+def fetch():
+    if not SOURCE.exists():
+        LOCAL.mkdir(parents=True, exist_ok=True)
+        part = LOCAL / "source.part"
+        shutil.rmtree(part, ignore_errors=True)
+        run("git", "-c", "advice.detachedHead=false", "clone", "-q", "--depth", "1", "--branch", TAG, URL, part)
+        for folder, modules in SUBMODULES.items():
+            run("git", "submodule", "update", "-q", "--init", "--depth", "1", *modules, cwd=part / folder)
+        part.rename(SOURCE)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=SOURCE, text=True).strip()
+    if head != COMMIT:
+        sys.exit(f"{SOURCE} is at {head}, not at {COMMIT} ({TAG})")
+
+
+def build():
+    if PROGRAM.exists() and PROGRAM.stat().st_mtime > SHIM.stat().st_mtime:
+        return
+    fetch()
+    meson = LOCAL / "python" / "bin" / "meson"
+    if not meson.exists():
+        run(sys.executable, "-m", "venv", LOCAL / "python")
+        run(LOCAL / "python" / "bin" / "pip", "install", "-q", "meson==1.10.0")
+    if not (BUILD / "build.ninja").exists():
+        run(meson, "setup", "--cross-file", "build-win64.txt", "--buildtype", "release",
+            "-Denable_tests=true", BUILD, cwd=SOURCE)
+    target = "tests/d3d12.exe"
+    run("ninja", "-j", os.environ.get("CARGO_BUILD_JOBS", "3"), target, cwd=BUILD)
+    # The same link again, with an entry point that needs no C runtime setup.
+    shim = LOCAL / "shim.o"
+    run("x86_64-w64-mingw32-gcc", "-O2", "-c", SHIM, "-o", shim)
+    commands = subprocess.check_output(["ninja", "-t", "commands", "-s", target], cwd=BUILD, text=True)
+    link = commands.strip().splitlines()[-1]
+    linked = PROGRAM.with_suffix(".part")
+    link, n = re.subn(rf"-o {re.escape(target)}",
+                      f"-o '{linked}' '{shim}' -Wl,--allow-multiple-definition -Wl,-e,black_entry", link, count=1)
+    if n != 1:
+        sys.exit(f"unexpected link command: {link[:200]}")
+    subprocess.run(link, shell=True, cwd=BUILD, check=True)
+    linked.rename(PROGRAM)
+
+
+def names():
+    text = (SOURCE / "tests" / "d3d12_tests.h").read_text()
+    return re.findall(r"^decl_test\((\w+)\);", text, re.M)
+
+
+def state(log):
+    done = re.search(r"(\d+) tests executed \((\d+) failures, \d+ successful todo, (\d+) skipped", log)
+    if done:
+        checks, failures, skipped = map(int, done.groups())
+        return "fail" if failures else "skip" if skipped or not checks else "pass"
+    if "stopped:" in log:
+        return "stop"
+    return "time" if log.endswith("RC=timeout\n") else "crash"
+
+
+def execute(black, program, name, logs):
+    at = program.index(MARKER)
+    label = name.encode().ljust(MARKER_SPACE, b"\0")
+    with tempfile.TemporaryDirectory(dir=LOCAL) as folder:
+        Path(folder, "d3d12.exe").write_bytes(program[:at] + label + program[at + MARKER_SPACE:])
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_") or k == "BLACK_LOG"}
+        env |= {"TMPDIR": folder, "BLACK_GUEST_DEBUG": "1", "BLACK_OFFSCREEN": "1", "BLACK_LOCAL_GPU": "0",
+                "BLACK_MAX_BLOCKS": "1000000000000", "BLACK_AOT": "0"} | SPECIAL.get(name, {})
+        env.update(switch.split("=", 1) for switch in os.environ.get("BLACK_TEST_SWITCHES", "").split())
+        with open(logs / f"{name}.log", "wb") as log:
+            try:
+                code = subprocess.run([black, "d3d12.exe"], cwd=folder, env=env, stdin=subprocess.DEVNULL,
+                                      stdout=log, stderr=subprocess.STDOUT, timeout=SECONDS).returncode
+            except subprocess.TimeoutExpired:
+                code = "timeout"
+            log.write(f"\nRC={code}\n".encode())
+    return state((logs / f"{name}.log").read_text(errors="replace"))
+
+
+def expected():
+    if not EXPECTED.exists():
+        return {}
+    lines = (line.split("#")[0].split() for line in EXPECTED.read_text().splitlines())
+    return {name: value for name, value in filter(None, lines)}
+
+
+def update(results):
+    head = [line for line in EXPECTED.read_text().splitlines() if line.startswith("#")] if EXPECTED.exists() else []
+    EXPECTED.write_text("\n".join(head + [f"{name} {results[name]}" for name in sorted(results)]) + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("tests", nargs="*", metavar="NAME", help="with or without test_ in front")
+    parser.add_argument("--update", action="store_true", help="write the expected results")
+    parser.add_argument("--jobs", type=int, default=5)
+    args = parser.parse_args()
+    black = Path(os.environ.get("BLACK_BIN", ROOT / "target" / "mac" / "release" / "black")).resolve()
+    if not black.exists():
+        sys.exit(f"{black} does not exist: run tools/mac-build")
+    build()
+    every = names()
+    wanted = [n if n.startswith("test_") else f"test_{n}" for n in args.tests] or every
+    if unknown := sorted(set(wanted) - set(every)):
+        sys.exit(f"unknown tests: {' '.join(unknown)}")
+    program = PROGRAM.read_bytes()
+    logs = LOCAL / "logs"
+    logs.mkdir(exist_ok=True)
+    started = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        results = dict(zip(wanted, pool.map(lambda n: execute(black, program, n, logs), wanted)))
+    before = expected()
+    # A busy machine can push a test over its time. Those get a second chance alone.
+    worse = [n for n in wanted if before.get(n) == "pass" != results[n]]
+    for name in worse:
+        results[name] = execute(black, program, name, logs)
+    if args.tests:
+        for name in wanted:
+            print((logs / f"{name}.log").read_text(errors="replace"))
+    totals = {s: list(results.values()).count(s) for s in STATES}
+    print(f"{len(results)} tests in {time.monotonic() - started:.0f} s:", *(f"{s}={n}" for s, n in totals.items()))
+    lost = [n for n in worse if results[n] != "pass"]
+    for name in wanted:
+        was = before.get(name)
+        if was != results[name]:
+            print(f"{'LOST' if name in lost else 'changed'} {name}: {was} -> {results[name]}")
+    print(f"logs: {logs}")
+    if args.update:
+        update(before | results)
+        return 0
+    return 1 if lost else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Validate synthetic SM 6.6 quad exchanges and optionally run the x64 D3D12 probes."""
+
+import argparse
+import os
+from pathlib import Path
+import runpy
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+CASES = {"quad": (8, 8), "rectangle": (6, 4), "linear": (8, 1), "masked": (8, 8)}
+
+
+def validate(tmp):
+    extra = ["incomplete", "late", "gather_offset", "exit_phi"]
+    for name in [*CASES, "mixed", "excess", "divergent", *extra]:
+        masked = name == "masked" or name in extra
+        entry = "cs_masked" if masked else f"cs_{name}"
+        source = "masked.hlsl" if masked else "quad.hlsl"
+        sp.run([
+            os.environ.get("DXC", "dxc"), ROOT / "probes/dxil" / source,
+            "-Fo", tmp / f"cs_{name}.dxil", "-E", entry, "-T", "cs_6_6",
+            *([f"-D{name.upper()}=1"] if name in extra else []),
+            "-O3", "-HV", "2021", "-Qstrip_debug", "-Qstrip_reflect",
+        ], check=True)
+    sp.run([
+        "rustc", "--edition=2024", "--cfg", 'feature="guarded-dxil"',
+        "--cfg", 'feature="ssbo-dxil"', "--cfg", 'feature="wave-dxil"',
+        ROOT / "probes/quad_dxil.rs", "-o", tmp / "probe",
+    ], check=True)
+    sp.run([tmp / "probe", tmp], check=True)
+    for name in CASES:
+        sp.run([
+            os.environ.get("SPIRV_VAL", "spirv-val"), "--target-env", "vulkan1.0", tmp / f"{name}.spv"
+        ], check=True)
+    print("SPIR-V validated for four quad kernels and nine rejected inputs")
+
+
+def windows(tmp, black, output):
+    pe = runpy.run_path(str(ROOT / "tools/build-fixed-compute"))["pe"]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+    env.update(BLACK_OFFSCREEN="1", BLACK_LOG="1")
+    for name, (x, y) in CASES.items():
+        blob = (tmp / f"cs_{name}.dxil").read_bytes()
+        case_type = "masked" if name == "masked" else "quad"
+        (tmp / f"cs_{case_type}.h").write_text(
+            f"static const unsigned char cs_{case_type}66[] = {{" + ",".join(map(str, blob)) + "};\n"
+        )
+        cases = {"": "returned 0xc5662800"}
+        if name == "quad" and black:
+            cases.update({
+                "BAD_TEXTURE": "stopped: D3D12 direct descriptor index out of range",
+                "BAD_SAMPLER": "stopped: D3D12 direct descriptor index out of range",
+                "HEAP_ALIGNMENT": "stopped: invalid D3D12 heap index offset",
+            })
+        if name == "masked" and black:
+            cases["BAD_TEXTURE"] = "stopped: D3D12 direct descriptor index out of range"
+        for defect, expected in cases.items():
+            case = f"{name}_{defect}" if defect else name
+            pe(tmp, case, case_type.upper(), f"QUAD_X={x}", f"QUAD_Y={y}", *([defect] if defect else []))
+            exe = tmp / f"{case}.exe"
+            if output:
+                with (output / exe.name).open("xb") as f:
+                    f.write(exe.read_bytes())
+                continue
+            run = sp.run(
+                [black.resolve(), exe], env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, timeout=30
+            )
+            if run.returncode != int(bool(defect)) or expected not in run.stdout.splitlines():
+                raise SystemExit(f"{case} expected {expected}\n{run.stdout[-1000:]}")
+            print(f"{case} {expected}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--black", type=Path, help="test Black with guarded-dxil,wave-dxil,ssbo-dxil")
+    mode.add_argument("--pe-out", type=Path, help="new directory for the four positive probes")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder).resolve()
+        validate(tmp)
+        if args.pe_out:
+            args.pe_out.mkdir()
+        if args.pe_out or args.black:
+            windows(tmp, args.black, args.pe_out)

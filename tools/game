@@ -1,0 +1,1594 @@
+#!/usr/bin/env python3
+"""Bring a game into Black: its card, what it lacks, and whether the next step may be taken.
+
+  tools/game card DIR [--name NAME] [--app ID] [--exe FILE]   read the game's files without running it
+  tools/game audit NAME                                       ask the loader for every import
+  tools/game shaders NAME [--check]                           take the compiled shaders out of the files
+  tools/game coverage NAME                                    count the instructions Black does not emit
+  tools/game gaps NAME LOG... --where mac|emulator|device     add what a run lacked to the list
+  tools/game visit NAME [--label TEXT] -- COMMAND...          launch on the device when the gate allows, and keep the log
+  tools/game gap NAME close|waive|device|note|open|add KEY    decide what happens to an entry
+  tools/game level NAME N FILE... [--note TEXT]               record the proof of a level
+  tools/game gate NAME device|done                            exit 0 when that step may be taken
+  tools/game status [NAME]                                    where each game stands and what comes next
+  tools/game folder NAME                                      print the folder of the game's record
+  tools/game slot COMMAND...                                  run a heavy build, three at most on this machine
+
+Everything is kept in .local/games/NAME of the main checkout, whatever worktree this runs from. GAME_HOME names
+another folder in its place, for tests.
+
+Exit codes: card gives 0 ready, 3 needs a subsystem, 4 blocked. gate gives 0 may go, 1 not yet. The others give 0
+when they did their work, whatever they found, and 1 when they could not do it.
+"""
+import argparse
+import base64
+import binascii
+from collections import Counter
+import contextlib
+import fcntl
+import fnmatch
+import functools
+import hashlib
+import json
+import mmap
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+READY, SUBSYSTEM, BLOCKED = 0, 3, 4
+LEVELS = {1: "starts", 2: "picture", 3: "playable", 4: "correct", 5: "measured"}
+SLOTS = 3
+LAUNCHES = 3                                 # of one plan on the device
+
+# What a folder says about the game. Each entry is a name and the files that tell.
+ENGINES = [
+    ("Unity, IL2CPP", ["GameAssembly.dll"]), ("Unity, Mono", ["UnityPlayer.dll"]),
+    ("Unreal", ["*-Win64-Shipping.exe", "*-WinGDK-Shipping.exe"]), ("HashLink", ["libhl.dll", "*.hdll"]),
+    ("Godot", ["*.pck"]), ("GameMaker", ["data.win"]), ("FNA or XNA", ["FNA.dll", "Microsoft.Xna.Framework*.dll"]),
+    ("Ren'Py", ["renpy"]), ("Source", ["hl2.exe", "engine.dll"]), ("Chromium", ["libcef.dll", "nw.dll"]),
+    ("RPG Maker", ["RGSS*.dll", "www"]), ("Love", ["love.dll"]),
+]
+# Black cannot run these, and nothing here may try to get around them.
+GUARDS = [
+    ("EasyAntiCheat", ["EasyAntiCheat*", "*_EAC.exe", "start_protected_game.exe"]),
+    ("BattlEye", ["BattlEye", "BEService*.exe", "*_BE.exe"]), ("GameGuard", ["GameGuard.des", "GameGuard"]),
+    ("XIGNCODE", ["*.xem", "xigncode"]), ("Vanguard", ["vgc.exe", "vgk.sys"]), ("PunkBuster", ["PnkBstr*.exe", "pbsvc.exe"]),
+]
+PROTECTORS = {".vmp0": "VMProtect", ".vmp1": "VMProtect", ".themida": "Themida", ".winlice": "WinLicense"}
+GRAPHICS = {"d3d12.dll": "d3d12", "d3d11.dll": "d3d11", "d3d10.dll": "d3d10", "d3d10_1.dll": "d3d10", "d3d9.dll": "d3d9",
+            "d3d8.dll": "d3d8", "ddraw.dll": "ddraw", "opengl32.dll": "opengl", "vulkan-1.dll": "vulkan"}
+# Files of Microsoft's that the app gives the game from a folder of its own.
+RUNTIME = re.compile(r"(vcruntime|msvcp|msvcr|concrt|vcomp|vccorlib|mfc)\d|^ucrtbase|^api-ms-win-crt-", re.I)
+APIS = [name.encode() for name in GRAPHICS]
+STRINGS = re.compile(b"(?i)" + b"|".join(re.escape(n) for name in APIS for n in (name, name.decode().encode("utf-16-le"))))
+STEAM = re.compile(rb"(?<![A-Za-z0-9_])(?:Steam[A-Z][A-Za-z]{2,30}\d{3}|STEAM[A-Z_]{3,48}\d{3})(?![A-Za-z0-9_])")
+CONTAINERS = {b"UnityFS\0": "Unity bundle", b"PSAR": "PSARC archive", b"PAK\0": "pak archive", b"PK\x03\x04": "zip archive",
+              b"DSAR": "DSAR archive", b"KARC": "archive", b"\x28\xb5\x2f\xfd": "zstd stream"}
+CHUNKS = {b"RDEF", b"ISGN", b"OSGN", b"SHDR", b"SHEX", b"STAT", b"DXIL", b"ILDB", b"HASH", b"PSV0", b"ISG1", b"OSG1",
+          b"PCSG", b"PSG1", b"SFI0", b"RTS0", b"SPDB", b"IFCE", b"Aon9", b"PRIV", b"ILDN", b"VERS", b"SRCI", b"OSG5"}
+
+
+def fail(text):
+    sys.exit(f"tools/game: {text}")
+
+
+def home():
+    """The private folder of the main checkout, shared by its worktrees."""
+    if folder := os.environ.get("GAME_HOME"):
+        return Path(folder)
+    common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT,
+                            text=True, capture_output=True, check=True).stdout.strip()
+    return Path(common).parent / ".local/games"
+
+
+def slug(name):
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or fail("the name needs a letter or a digit")
+
+
+def deaf(stream):
+    """The reader of this stream left, as with `| head`. What is written to it from now on goes nowhere."""
+    os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+
+
+def writing(command):
+    """One writer of a game's record at a time: two would read the same list, and the second would erase what the first added."""
+    def alone(args):
+        name = slug(getattr(args, "name", None) or args.dir.resolve().name)
+        (home() / ".locks").mkdir(parents=True, exist_ok=True)
+        with open(home() / ".locks" / name, "a") as held:
+            try:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                try:
+                    print(f"tools/game: another command is writing the record of {name}, waiting", file=sys.stderr, flush=True)
+                except BrokenPipeError:
+                    deaf(sys.stderr)                # the command goes on: it may be a launch to record
+                fcntl.flock(held, fcntl.LOCK_EX)
+            return command(args)
+    return alone
+
+
+@contextlib.contextmanager
+def turn(name, what):
+    """Holds the game for a launch or for a new card, one at a time.
+
+    A launch is of the files its card read, from the question whether it may go to the record of what it showed. Two
+    launches that asked together would both be the first of the plan, and a card made meanwhile would take the launch
+    for one of its own files.
+    """
+    (home() / ".locks").mkdir(parents=True, exist_ok=True)
+    with open(home() / ".locks" / f"{name}.visit", "a+") as held:
+        for wait in (0, 0.1, 0.2):                  # a gate or a status that looks lets go at once
+            time.sleep(wait)
+            try:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                pass
+        else:
+            held.seek(0)
+            fail(f"{held.readline().strip() or 'a launch'} of {name} is running. One at a time: wait for it to end")
+        held.truncate(0)
+        held.write(what)
+        held.flush()
+        yield
+
+
+def busy(name):
+    """What holds the game now, a launch or a new card. Nothing when it is free."""
+    path = home() / ".locks" / f"{name}.visit"
+    if path.is_file():
+        with open(path) as held:
+            try:
+                fcntl.flock(held, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                return held.readline().strip() or "a launch"
+    return None
+
+
+def steady(name, look):
+    """What `look` answers of a record that nobody wrote while it looked. It is given who holds the game.
+
+    An answer that began while a launch ran and ended after it would speak of the record as it was before the launch,
+    and one that read half of what another command was writing would speak of no record at all. The record and who
+    holds the game are noted before the look and after it, and the look is made again when the two differ.
+    """
+    def moment():
+        files = [home() / name / file for file in ("card.json", "gaps.json", "runs.json", "levels.json", "plan.md")]
+        return [(file.name, at.st_ino, at.st_mtime_ns, at.st_size) for file in files if file.is_file() for at in [file.stat()]], busy(name)
+    while True:
+        before = moment()
+        answer = look(before[1])
+        if moment() == before:
+            return answer
+
+
+class Game:
+    def __init__(self, name, new=False):
+        self.name = slug(name)
+        self.folder = home() / self.name
+        if not new and not (self.folder / "card.json").is_file():
+            known = sorted(p.parent.name for p in home().glob("*/card.json"))
+            fail(f"no card for {self.name}. Known: {', '.join(known) or 'none'}. Start with tools/game card DIR")
+        self.card = self.read("card.json", {})
+        self.gaps = {gap["key"]: gap for gap in self.read("gaps.json", [])}
+        self.runs = self.read("runs.json", [])
+        self.levels = self.read("levels.json", {})
+        self.notes = {}
+
+    def read(self, name, default):
+        path = self.folder / name
+        return json.loads(path.read_text()) if path.is_file() else default
+
+    def write(self):
+        self.folder.mkdir(parents=True, exist_ok=True)
+        for name, value in (("card.json", self.card), ("gaps.json", list(self.gaps.values())),
+                            ("runs.json", self.runs), ("levels.json", self.levels)):
+            path = self.folder / name
+            fresh = path.with_suffix(f".{os.getpid()}.tmp")
+            fresh.write_text(json.dumps(value, indent=1) + "\n")
+            fresh.replace(path)
+        (self.folder / "STATUS.md").write_text(status(self))
+
+    def run(self, where, label, **more):
+        number = len(self.runs) + 1
+        self.runs.append({"run": number, "where": where, "label": label, "time": time.strftime("%Y-%m-%d %H:%M"),
+                          "tree": tree(), **more})
+        return number
+
+    def gap(self, key, kind, text, run, where, **more):
+        """Add or refresh an entry. Returns "new", "again" or "back" for one that had been set aside."""
+        old = self.gaps.get(key)
+        if not old:
+            self.gaps[key] = {"key": key, "kind": kind, "text": text, "state": "open", "first": run, "last": run,
+                              "where": where, "seen": 1, **more}
+            if key in self.notes:
+                self.gaps[key]["note"] = self.notes[key]
+            return "new"
+        old.update(last=run, seen=old["seen"] + 1, **more)
+        # A fix that did not hold, a waiver made from the files that a run contradicts, a question that the device
+        # answered. A waiver made after a run had asked for it (the entry holds what Black answered) knew of the run.
+        if (old["state"] == "closed" or old["state"] == "waived" and where != "files" and "answer" not in old
+                or old["state"] == "device" and where == "device"):
+            old.update(was=f"{old['state']}: {old.pop('why', '')}", state="open")
+            return "back"
+        return "again"
+
+    def open(self):
+        return [gap for gap in self.gaps.values() if gap["state"] == "open"]
+
+    def forget(self, kind, also=lambda gap: True):
+        """Drop what a reading of the files found and nobody decided, before the same reading is made again."""
+        for key in [k for k, gap in self.gaps.items() if gap["kind"] == kind and gap["where"] == "files"
+                    and gap["state"] == "open" and "answer" not in gap and also(gap)]:
+            if note := self.gaps.pop(key).get("note"):
+                self.notes[key] = note                               # what someone found out comes back with the entry
+
+    def since(self):
+        """The runs made after the card first read the files as they are now. Earlier ones speak of other files."""
+        start = None
+        for run in self.runs:
+            if run["where"] == "files" and run["label"] == "card":       # a run elsewhere may carry any label
+                start = (start or run["run"]) if run.get("digest") == self.card["digest"] else None
+        return [run for run in self.runs if run["run"] > (start or 0)]
+
+    def launches(self):
+        """The launches on the device that entered the program, of the files as they are now."""
+        return [run for run in self.since() if run["where"] == "device" and run.get("entered")]
+
+
+def tree():
+    out = subprocess.run(["git", "describe", "--always", "--dirty=+"], cwd=ROOT, text=True, capture_output=True).stdout
+    return out.strip() or "unknown"
+
+
+# ---- card
+
+def pe(path):
+    """Header, sections and imports of a Windows program, whatever its file name. None for anything else."""
+    try:
+        with open(path, "rb") as file:
+            if file.read(2) != b"MZ" or path.stat().st_size < 0x100:
+                return None
+            data = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
+    except (OSError, ValueError):
+        return None
+    with contextlib.closing(data):
+        try:
+            return parse(data)
+        except (struct.error, ValueError, IndexError):
+            return None
+
+
+def parse(data):
+    start, = struct.unpack_from("<I", data, 0x3c)
+    if data[start:start + 4] != b"PE\0\0":
+        return None
+    machine, count, _, _, _, size, flags = struct.unpack_from("<HHIIIHH", data, start + 4)
+    optional = start + 24
+    magic, = struct.unpack_from("<H", data, optional)
+    if magic not in (0x10b, 0x20b):
+        return None
+    wide = magic == 0x20b
+    base, = struct.unpack_from("<Q" if wide else "<I", data, optional + (24 if wide else 28))
+    tables = optional + (112 if wide else 96)
+    number, = struct.unpack_from("<I", data, tables - 4)
+    folders = [struct.unpack_from("<II", data, tables + 8 * i) for i in range(min(number, 16))] + [(0, 0)] * 16
+    sections = []
+    for i in range(count):
+        name, vsize, address, rsize, offset = struct.unpack_from("<8sIIII", data, optional + size + 40 * i)
+        sections.append((name.rstrip(b"\0").decode("latin-1"), address, max(vsize, rsize), offset))
+
+    def at(rva):
+        for _, address, length, offset in sections:
+            if address <= rva < address + length:
+                return rva - address + offset
+        raise ValueError("address outside the file")
+
+    def text(rva):
+        offset = at(rva)
+        end = data.find(b"\0", offset, offset + 512)
+        if end < 0:
+            raise ValueError("unterminated name")
+        return data[offset:end].decode("latin-1")
+
+    def names(rva):
+        found, offset, step = [], at(rva), 8 if wide else 4
+        while len(found) < 20000:
+            value, = struct.unpack_from("<Q" if wide else "<I", data, offset)
+            if not value:
+                break
+            found.append(f"#{value & 0xffff}" if value >> (step * 8 - 1) else text((value & 0x7fffffff) + 2))
+            offset += step
+        return found
+
+    imports, delayed, readable = {}, {}, True
+    try:
+        offset = at(folders[1][0]) if folders[1][0] else None
+        while offset is not None:
+            lookup, _, _, name, first = struct.unpack_from("<IIIII", data, offset)
+            if not name and not first:
+                break
+            imports.setdefault(text(name).lower(), []).extend(names(lookup or first))
+            offset += 20
+        offset = at(folders[13][0]) if folders[13][0] else None
+        while offset is not None:
+            kind, name, _, _, lookup = struct.unpack_from("<IIIII", data, offset)
+            if not name:
+                break
+            back = 0 if kind & 1 else base
+            delayed.setdefault(text(name - back).lower(), []).extend(names(lookup - back) if lookup else [])
+            offset += 32
+    except (struct.error, ValueError, IndexError):
+        readable = False
+    return {
+        "machine": {0x14c: "x86", 0x8664: "x86-64", 0xaa64: "arm64"}.get(machine, hex(machine)),
+        "library": bool(flags & 0x2000), "managed": bool(folders[14][0]), "readable": readable,
+        "sections": [name for name, *_ in sections], "imports": imports, "delayed": delayed,
+        "strings": sorted({m[0].replace(b"\0", b"").decode().lower() for m in STRINGS.finditer(data)}),
+        "steam": sorted({m[0].decode() for m in STEAM.finditer(data)}),
+    }
+
+
+@functools.lru_cache(maxsize=None)
+def mentioned():
+    """Every word of Black's code, and every number it gives a function as "#N". What is not here cannot be there."""
+    words = set()
+    for folder in ("src", "native", "build", "android"):
+        for path in (ROOT / folder).rglob("*"):
+            # Code only: a table of signatures kept as text names functions that nothing implements.
+            if path.suffix in (".rs", ".c", ".h", ".cpp", ".hpp", ".def") and path.is_file():
+                words.update(re.findall(r'[A-Za-z_?@][\w?@$]{2,}|(?<=")#\d+(?=")', path.read_text(errors="replace")))
+    return words
+
+
+def able():
+    """What this checkout of Black can run, read from the checkout itself."""
+    return {"x86-64": True, "x86": (ROOT / "src/wow.rs").is_file(), "d3d11": (ROOT / "src/win/d3d11.rs").is_file(),
+            "d3d12": (ROOT / "src/win/d3d12.rs").is_file() or (ROOT / "src/win/d3d12").is_dir()}
+
+
+@functools.lru_cache(maxsize=None)
+def content(path, size, changed):
+    """The mark of a file's bytes. Asked again only when its size or its time of change differ."""
+    mark = hashlib.sha256()
+    with open(path, "rb") as file:
+        while block := file.read(1 << 22):
+            mark.update(block)
+    return mark.hexdigest()
+
+
+def digest(folder, main, modules):
+    """What tells one build of the game from another: the program players start, the bytes of each program and
+    library, and which ones there are."""
+    mark = hashlib.sha256(f"starts {main}\n".encode())
+    for name in sorted(modules):
+        about = (folder / name).stat()
+        mark.update(f"{name} {content(folder / name, about.st_size, about.st_mtime_ns)}\n".encode())
+    # A library that was not there when the card was made changes what the game loads.
+    for path in sorted(p for p in folder.rglob("*") if p.suffix.lower() in (".exe", ".dll") and p.is_file()):
+        mark.update(f"{path.relative_to(folder)}\n".encode())
+    return mark.hexdigest()[:16]
+
+
+def current(card_):
+    """The digest of the files where the card found them. None when they are not all there."""
+    try:
+        return digest(Path(card_["folder"]), card_["main"], card_["modules"])
+    except OSError:
+        return None
+
+
+def owners(name):
+    """Branches and worktrees that already carry the game's name: someone may be at work on it."""
+    marks = {name, name.replace("-", "")} | {word for word in name.split("-")[:1] if len(word) >= 5}
+
+    def git(*command):
+        return subprocess.run(["git", *command], cwd=ROOT, text=True, capture_output=True).stdout
+
+    mine = git("branch", "--show-current").strip()
+    found = [f"branch {branch}" for branch in git("for-each-ref", "--format=%(refname:short)", "refs/heads").split()
+             if branch != mine and any(mark in branch.lower() for mark in marks)]
+    return found + [f"worktree {line[9:]}" for line in git("worktree", "list", "--porcelain").splitlines()
+                    if line.startswith("worktree ") and Path(line[9:]) != ROOT
+                    and any(mark in Path(line[9:]).name.lower() for mark in marks)]
+
+
+def amount(size):
+    return f"{size >> 20} MB" if size >= 1 << 20 else f"{max(size >> 10, 1)} KB"
+
+
+def matches(names, patterns):
+    return sorted({name for name in names for pattern in patterns if fnmatch.fnmatch(name.lower(), pattern.lower())})
+
+
+@writing
+def card(args):
+    with turn(slug(getattr(args, "name", None) or args.dir.resolve().name), "a new card"):
+        return survey(args)
+
+
+def survey(args):
+    folder = args.dir.resolve()
+    if not folder.is_dir():
+        fail(f"{folder} is not a folder")
+    files = sorted(p for p in folder.rglob("*") if p.is_file() and not p.is_symlink())
+    if not files:
+        fail(f"{folder} is empty")
+    print(f"tools/game: reading {len(files)} files of {folder}", file=sys.stderr, flush=True)
+    modules, big, names = {}, [], {p.name for p in files} | {p.name for p in folder.rglob("*") if p.is_dir()}
+    for path in files:
+        size = path.stat().st_size
+        if found := pe(path):
+            modules[str(path.relative_to(folder))] = {"size": size, **found}
+        elif size >= 64 << 20:
+            with open(path, "rb") as file:
+                head = file.read(8)
+            kind = next((label for magic, label in CONTAINERS.items() if head.startswith(magic)), "unknown")
+            big.append({"file": str(path.relative_to(folder)), "size": size, "kind": kind})
+    if not modules:
+        fail(f"no Windows program in {folder}")
+    helper = re.compile(r"crash|report|launcher|setup|unins|redist|handler|vc_redist|dxsetup|helper|server", re.I)
+    programs = {name: m for name, m in modules.items() if not m["library"] and Path(name).suffix.lower() == ".exe"}
+    if not programs:
+        fail(f"no program (.exe) among the Windows files of {folder}: the card needs the one players start")
+    local = {Path(name).name.lower() for name in modules}
+    titles = [re.sub(r"[^a-z0-9]", "", t.lower()) for t in (args.name or "", folder.name)]
+
+    def weight(name):
+        """How much a program looks like the one players start. Steam's launch option is what decides."""
+        module, stem = modules[name], re.sub(r"[^a-z0-9]", "", Path(name).stem.lower())
+        used = [*module["imports"], *module["delayed"]]
+        score = 3 * bool(module["strings"] or any(d in GRAPHICS or d == "dxgi.dll" for d in used))
+        score += 2 * any(d.startswith("steam_api") for d in used) + any(d in local for d in used)
+        score += 2 * any(len(os.path.commonprefix([stem, title])) >= min(4, len(stem)) for title in titles if title)
+        score += 5 * ((folder / name).with_name(Path(name).stem + "_Data").is_dir() or stem.endswith("shipping"))
+        score -= 6 * bool(helper.search(Path(name).name)) + 3 * module["managed"] + name.count("/")
+        return score, -len(name)
+
+    ranked = sorted(programs, key=weight, reverse=True)
+    if args.exe and args.exe not in programs:
+        fail(f"{args.exe} is not one of the programs: {', '.join(ranked)}")
+    # The program someone named is named once, as the Steam app is: the next card of the same files, made by someone who
+    # does not know that the guess was wrong, is the card of the same game.
+    said = args.exe or Game(getattr(args, "name", None) or folder.name, new=True).card.get("exe")
+    said = said if said in programs else None
+    main = said or ranked[0]
+    rivals = [name for name in ranked if name != main and weight(name)[0] >= weight(main)[0] - 2][:4] if not said else []
+    wanted = Counter()                       # system file -> functions the game's files import from it
+    for module in modules.values():
+        for table in (module["imports"], module["delayed"]):
+            for dll, symbols in table.items():
+                if dll not in local:
+                    wanted[dll] += len(symbols)
+    words, unnamed, numbered = mentioned(), {}, {}
+    for name, module in modules.items():
+        for table in (module["imports"], module["delayed"]):
+            for dll, symbols in table.items():
+                if dll in local or RUNTIME.search(dll):
+                    continue
+                for symbol in symbols:
+                    if symbol not in words:
+                        (numbered if symbol.startswith("#") else unnamed).setdefault(f"{dll}!{symbol}", []).append(name)
+    here = modules[main]
+
+    def apis(module):
+        return {GRAPHICS[d] for d in [*module["imports"], *module["delayed"], *module["strings"]] if d in GRAPHICS}
+
+    # A crash reporter that names Direct3D 11 says nothing about what the game draws with, so helpers do not count.
+    imported, spoken = apis(here), {}
+    for name, module in modules.items():
+        if name != main and not helper.search(Path(name).name):
+            for api in apis(module) - imported:
+                spoken.setdefault(api, set()).add(Path(name).name)
+    can, needs, blocked = able(), [], []
+    if not can.get(here["machine"]):
+        needs.append(f"{here['machine']} programs" if here["machine"] != "x86" else "32-bit programs")
+    if here["managed"]:
+        needs.append("a .NET runtime")
+    # What the program imports is what it draws with. Only when it imports none do its libraries speak for it.
+    graphics = imported or set(spoken)
+    if graphics and not any(can.get(api) for api in graphics):
+        needs.append("graphics through " + " or ".join(sorted(graphics)))
+    guards = {label: matches(names, patterns) for label, patterns in GUARDS}
+    blocked += [f"{label} ({', '.join(found[:3])})" for label, found in guards.items() if found]
+    protectors = sorted({PROTECTORS[s] for s in here["sections"] if s in PROTECTORS})
+    wrapped = ".bind" in here["sections"]
+    if not here["readable"]:
+        protectors.append("an import table that cannot be read")
+    verdict = "blocked" if blocked else "needs a subsystem" if needs else "ready"
+    mark = digest(folder, main, modules)
+    game = Game(args.name or folder.name, new=True)
+    if args.app and game.card.get("app") and str(game.card["app"]) != str(args.app):
+        fail(f"{game.name} is the card of app {game.card['app']}. Another game needs another --name")
+    changed = game.card.get("digest") not in (None, mark)
+    compiler = sorted({d for m in modules.values() for d in [*m["imports"], *m["delayed"]] if d.startswith("d3dcompiler")}
+                      | {name for name in local if name.startswith("d3dcompiler")})
+    own = sorted({s for name, m in modules.items() for s in m["steam"] if not Path(name).name.lower().startswith("steam_api")})
+    steam = own or sorted({s for m in modules.values() for s in m["steam"]})
+    game.card = {
+        "name": game.name, "app": args.app or game.card.get("app"), "folder": str(folder), "main": main, "exe": said,
+        "size": here["size"], "digest": mark, "machine": here["machine"], "verdict": verdict, "needs": needs,
+        "blocked": blocked, "protectors": protectors, "wrapped": wrapped, "tree": tree(), "time": time.strftime("%Y-%m-%d %H:%M"),
+        "engine": next((label for label, patterns in ENGINES if matches(names, patterns)), "its own or unknown"),
+        "graphics": {"imported": sorted(imported), "named": {api: sorted(spoken[api])[:4] for api in sorted(spoken)}},
+        "rivals": rivals, "others": [name for name in ranked if name != main][:12], "compiler": compiler,
+        "steam": {"library": matches(names, ["steam_api*.dll"]), "interfaces": steam, "own": bool(own)},
+        "runtime": sorted(d for d in wanted if RUNTIME.search(d)),
+        "shipped": sorted(name for name in local if RUNTIME.search(name)),
+        "system": dict(sorted(wanted.items())), "unnamed": dict(sorted(unnamed.items())),
+        "numbered": dict(sorted(Counter(symbol.split("!")[0] for symbol in numbered).items())), "containers": big,
+        "owners": owners(game.name),
+        "modules": {name: {key: m[key] for key in ("size", "machine", "library", "managed", "readable")}
+                    | {"imports": {d: len(s) for d, s in m["imports"].items()},
+                       "delayed": {d: len(s) for d, s in m["delayed"].items()}} for name, m in modules.items()},
+    }
+    run = game.run("files", "card", digest=mark)
+    game.forget("name")                                              # a new reading replaces the old one
+    odd = [name for name, m in modules.items() if m["machine"] != here["machine"] and not helper.search(name)]
+    by = Counter()
+    if here["machine"] != "x86-64":
+        # The loader's own audit reads 64-bit programs only, so the names are all there is. One entry for each file
+        # that imports the function, as the audit makes them, so that they are decided by file too.
+        for symbol, users in [*unnamed.items(), *numbered.items()]:
+            for user in sorted({Path(user).name for user in users}):
+                game.gap(f"import {user} > {symbol}", "name", f"{user} imports {symbol}, " + (
+                    "a number that Black's code never names" if "!#" in symbol else "which Black's code never names"), run, "files")
+                by[user] += 1
+    game.write()
+    (game.folder / "card.md").write_text(page(game.card, odd))
+    print((game.folder / "card.md").read_text())
+    if by:
+        print("entries by file: " + ", ".join(f"{count} {name}" for name, count in by.most_common()))
+    if changed:
+        print("note: the game's files are not the ones of the last card. Runs and levels on record are of the older build.")
+    print(f"card: {game.folder / 'card.md'}")
+    return {"ready": READY, "needs a subsystem": SUBSYSTEM, "blocked": BLOCKED}[verdict]
+
+
+def page(card, odd):
+    m, lines = card["modules"], []
+    add = lines.append
+    add(f"# {card['name']}\n")
+    add(f"Verdict: **{card['verdict']}**" + (f": Black lacks {'; '.join(card['needs'])}" if card["needs"] else "")
+        + (f": {'; '.join(card['blocked'])}" if card["blocked"] else ""))
+    if card.get("owners"):
+        add(f"\n**Someone may have this game already**: {', '.join(card['owners'])} carry its name. One agent owns a game: "
+            "find who works there, and its thread, before you start.")
+    add(f"\nRead on {card['time']} with Black {card['tree']}, from `{card['folder']}`.\n")
+    add("## Seen in the files\n")
+    add(f"- Program: `{card['main']}`, {card['machine']}, {amount(card['size'])}. App id: {card['app'] or 'not given'}.")
+    if card["rivals"]:
+        add(f"  - A guess. It could also be {', '.join(f'`{r}`' for r in card['rivals'])}: the first lines of a log of "
+            "the app name the program Steam starts. Pass it with `--exe` if it is another.")
+    if card["others"]:
+        add(f"- Other programs in the folder: {', '.join(f'`{name}`' for name in card['others'])}. Leave them there: "
+            "the game may start them, and the audit reads them.")
+    add(f"- Engine: {card['engine']}.")
+    g = card["graphics"]
+    add(f"- Graphics: the program asks for {', '.join(g['imported']) or 'none by name'}; its libraries also for "
+        + (", ".join(f"{api} ({', '.join(files)})" for api, files in g["named"].items()) or "none")
+        + "." + (" Unity chooses when it starts, Direct3D 11 unless told otherwise." if card["engine"].startswith("Unity") else ""))
+    if card["compiler"]:
+        add(f"- Microsoft's shader compiler ({', '.join(card['compiler'])}) is in the folder or imported: the game may "
+            "compile shaders from text while it runs, and then its files hold few or none of them.")
+    s = card["steam"]
+    add(f"- Steam: {', '.join(s['library']) or 'no library'}; {len(s['interfaces'])} interface names in "
+        + ("the game's own files, listed in `card.json`." if s["own"] else "Steam's library, which holds every one of its version."))
+    files = [d for d in card["runtime"] if not d.startswith("api-ms-")]
+    add(f"- Microsoft's C and C++ files: the folder has {', '.join(card['shipped']) or 'none'}; from outside it "
+        f"expects {', '.join(files) or 'none'}" + (", and the universal C runtime." if len(files) < len(card["runtime"]) else "."))
+    if card["wrapped"]:
+        add("- The program is inside Steam's wrapper, which unwraps it when Steam answers. It needs the Steam session, so "
+            "a run on the Mac ends at the first request to Steam.")
+    if card["protectors"]:
+        add(f"- Protection seen in the program: {', '.join(card['protectors'])}. It may refuse to run; never try to remove it.")
+    if odd:
+        add(f"- Not {card['machine']} like the program: {', '.join(odd[:8])}.")
+    other = [name for name in m if Path(name).suffix.lower() not in (".exe", ".dll")]
+    if other:
+        add(f"- Programs under another file name, which `tools/check-imports` skips: {', '.join(other[:12])}.")
+    add(f"- {len(m)} programs and libraries; they import {sum(card['system'].values())} functions from "
+        f"{len(card['system'])} files of Windows.")
+    names = card["unnamed"]
+    add(f"- Functions that Black's code never names: {len(names)}"
+        + (". The loader may still lack others: `tools/game audit` asks it." if card["machine"] != "x86" else
+           ", kept as one entry for each file that imports one, because the loader's audit reads 64-bit programs only."))
+    by = Counter(symbol.split("!")[0] for symbol in names)
+    for dll, count in by.most_common(8):
+        sample = [s.split("!")[1] for s in names if s.startswith(dll + "!")][:5]
+        add(f"  - {dll}: {count} ({', '.join(sample)}{'...' if count > 5 else ''})")
+    if card["numbered"]:
+        add("- Functions imported by a number that Black's code never names: "
+            + ", ".join(f"{count} of {dll}" for dll, count in card["numbered"].items()) + ".")
+    if card["containers"]:
+        add("- Large files, where shaders and data may be packed:")
+        kinds = Counter(c["kind"] for c in card["containers"])
+        for kind, count in kinds.most_common():
+            size = sum(c["size"] for c in card["containers"] if c["kind"] == kind)
+            first = next(c["file"] for c in card["containers"] if c["kind"] == kind)
+            add(f"  - {count} of kind {kind}, {size >> 20} MB, such as `{first}`")
+    add("\n## Not visible in files\n")
+    add("- Which methods of Direct3D and of Steam it calls, with which formats and in which order.")
+    add("- Functions it asks for by a name built while running, and libraries it loads on demand.")
+    add("- Whether it makes code while it runs (a script engine, a just-in-time compiler), which the translator pays for during play.")
+    add("- Whether a call that Black accepts gives the right answer, and whether the picture is right.")
+    add("- What the driver of the device does with the result. Only a run on the device shows that.")
+    return "\n".join(lines) + "\n"
+
+
+# ---- audit
+
+def nearest(card_):
+    """One file per name, as in a folder of Windows: the one beside the program wins, then the nearest. And the rest."""
+    folder, chosen, left = Path(card_["folder"]), {}, []
+    beside = (folder / card_["main"]).parent
+    for name in sorted((n for n, m in card_["modules"].items() if m["machine"] == "x86-64" and not m["managed"]),
+                       key=lambda n: ((folder / n).parent != beside, n.count("/"), n)):
+        if chosen.setdefault(Path(name).name.lower(), folder / name) != folder / name:
+            left.append(name)
+    return chosen, left
+
+
+ROW = re.compile(r"^  (static|delay|iat|required|lookup|high)\S* (missing|stub) (.+?) host=\S+ file=(.*?) call_rva=")
+LOADS = re.compile(r'^  library missing api=\S+ request="(.*?)" file=(.*?) call_rva=')
+# What an audit without Wine's lists finds again. The rest needs them, so a weaker audit must not erase it.
+PLAIN = {"static", "delay"}
+
+
+@writing
+def audit(args):
+    game = Game(args.name)
+    card_, folder = game.card, Path(game.card["folder"])
+    if card_["machine"] != "x86-64":
+        print(f"{game.name} is {card_['machine']}: tools/check-imports reads 64-bit programs only. "
+              "Its card already holds the names Black's code lacks, as entries by file; decide each with tools/game gap.")
+        game.run("files", "audit not possible", note=card_["machine"])
+        game.write()
+        return 0
+    beside, chosen, left = (folder / card_["main"]).parent, *nearest(card_)
+    paths = sorted(chosen.values(), key=lambda p: p != folder / card_["main"])
+    seen = set(chosen)
+    extra = args.runtime or home().parent / "vcredist"
+    if extra.is_dir():
+        paths += [p for p in sorted(extra.glob("*.dll")) if p.name.lower() in card_["runtime"] and p.name.lower() not in seen]
+    absent = [d for d in card_["runtime"] if not d.startswith(("api-ms-", "ucrtbase")) and d not in {p.name.lower() for p in paths}]
+    if absent:
+        print(f"WARNING: {', '.join(absent)} are not in the game's folder nor in {extra}, so every import from them will "
+              "show as missing here. If the app gives them to the game, pass their folder with --runtime. If it does not, "
+              "the game will not find them either and the entries are real.")
+    if left:
+        print(f"left out, because a file of the same name is nearer to the program: {', '.join(left[:8])}"
+              + (f" and {len(left) - 8} more" if len(left) > 8 else ""))
+    managed = sorted(name for name, m in card_["modules"].items() if m["machine"] == "x86-64" and m["managed"])
+    if managed:
+        print(f"left out, .NET code that the loader does not read: {', '.join(managed[:8])}"
+              + (f" and {len(managed) - 8} more" if len(managed) > 8 else ""))
+    far = sorted(d for d in card_["modules"][card_["main"]]["imports"] if d in chosen and chosen[d].parent != beside)
+    if far:
+        print(f"WARNING: the program imports {', '.join(far)}, found in another folder than its own. Windows does not "
+              "look there by itself: an import that resolves here may not resolve when the game runs.")
+    wine = args.wine or next((p for p in (ROOT / ".local/ref/wine", home().parent / "ref/wine") if p.is_dir()), None)
+    command = [str(ROOT / "tools/check-imports"), "--missing-only"]
+    command += ["--wine", str(wine)] if wine else ["--static-only"]
+    if args.binary:
+        command += ["--binary", str(args.binary)]
+    print(f"tools/game: asking the loader about {len(paths)} files", file=sys.stderr, flush=True)
+    with building("check-imports"):
+        done = subprocess.run([*command, *map(str, paths)], cwd=ROOT, text=True, capture_output=True)
+    if done.returncode not in (0, 1):
+        fail(f"tools/check-imports stopped:\n{done.stderr[-2000:]}")
+    run = game.run("files", "audit", wine=bool(wine))
+    out = game.folder / "runs" / f"{run:03}-audit"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "imports.txt").write_text(done.stdout)
+    # The loader is asked twice, with and without the C runtime of its own. The first answer is the one the app uses.
+    first = done.stdout.split("\nBLACK_NATIVE_CRT=0")[0].splitlines()
+    rows = [found.groups() for line in first if (found := ROW.match(line))]
+    rows += [("library", "missing", found[1].lower(), found[2]) for line in first if (found := LOADS.match(line))]
+    told = {mode: int(count) for line in first
+            if (found := re.match(r"total (\w+) (?:imports|calls)=\d+ missing=(\d+)", line)) for mode, count in [found.groups()]}
+    # The tool counts a stub as missing, and prints every total, the last of them `possible`, when it reaches the end.
+    if set(told) < {"library", "static", "delay", "iat", "required", "lookup", "high", "possible"} or any(
+            count != sum(row[0] == mode for row in rows) for mode, count in told.items() if mode != "possible"):
+        fail(f"the output of tools/check-imports is cut, or not what this reads. The list stays as it was. See {out / 'imports.txt'}")
+    again, before = PLAIN if not wine else PLAIN | {"iat", "required", "lookup", "high", "library"}, set(game.gaps)
+    game.forget("import", lambda gap: gap.get("mode", "static") in again)    # a new reading replaces what it can read again
+    counts = Counter()
+    for mode, _, symbol, file in rows:
+        text = (f"{file} holds the name {symbol} as text beside a lookup; the library is a guess from Wine's lists" if mode == "high"
+                else f"{file} asks Windows to load {symbol}" if mode == "library" else f"{file} imports {symbol} ({mode})")
+        was = game.gap(f"import {file} > {symbol}", "import", text, run, "files", mode=mode)
+        counts[was if was != "new" or f"import {file} > {symbol}" not in before else "again"] += 1
+    game.write()
+    live = [gap for gap in game.open() if gap["kind"] == "import" and " > " in gap["key"]]
+    files = Counter(gap["key"].split(" > ")[0][7:] for gap in live)
+    guesses = Counter(gap["key"].split(" > ")[0][7:] for gap in live if gap.get("mode") == "high")
+    print(f"audit of {len(paths)} files{'' if wine else ', without the names Wine knows'}: {counts['new']} new entries, "
+          f"{counts['back']} that had been closed. Open by file:")
+    for file, count in files.most_common():
+        print(f"  {count:4}  {file}" + (f"   ({guesses[file]} of them names found as text, library guessed)" if guesses[file] else "")
+              + ("   <- the program itself" if file == Path(card_["main"]).name else ""))
+    print(f"full output: {out / 'imports.txt'}\ndecide a whole file at once: tools/game gap {game.name} waive "
+          "'import FILE > *' --why REASON")
+    return 0
+
+
+# ---- instructions
+
+def trouble(text):
+    """Why a tool of Black's stopped, from what it printed: the words of the panic when there is one."""
+    lines = text.strip().splitlines() or ["no output"]
+    at = next((number for number, line in enumerate(lines) if "panicked at " in line), None)
+    return (lines[at + 1] if at is not None and at + 1 < len(lines) else lines[-1]).strip()[:200]
+
+
+@writing
+def coverage(args):
+    game = Game(args.name)
+    card_ = game.card
+    if args.none or card_["machine"] != "x86-64":
+        why = args.none or f"the program is {card_['machine']} and tools/check-coverage reads 64-bit programs only"
+        game.run("files", "no coverage", note=why)
+        game.write()
+        print(f"recorded: the instructions were not counted, because {why}")
+        return 0
+    run = game.run("files", "coverage")
+    out = game.folder / "runs" / f"{run:03}-coverage"
+    out.mkdir(parents=True, exist_ok=True)
+    lines = []
+    with building("check-coverage"):
+        # One file at a time: a library the tool cannot read must not lose the others.
+        for path in sorted(nearest(card_)[0].values(), key=lambda p: -p.stat().st_size):
+            if RUNTIME.search(path.name) or path.stat().st_size < 64 << 10:
+                continue
+            done = subprocess.run([str(ROOT / "tools/check-coverage"), str(path)], cwd=ROOT, text=True, capture_output=True)
+            found = re.search(r"(?m)^.*emit=(\d+)/(\d+) .*gaps=\[(.*)\]", done.stdout)
+            if not found and "could not compile" in done.stderr:
+                # The next file would wait for the same build and fail the same way.
+                fail("tools/check-coverage could not build Black's tests in this checkout, so nothing was recorded:\n"
+                     + "\n".join(done.stderr.strip().splitlines()[-12:]))
+            if not found:
+                lines.append(f"{path.name}: not read ({trouble(done.stderr)})")
+                continue
+            share = 100 * int(found[1]) / max(int(found[2]), 1)
+            lines.append(f"{path.name}: {share:.2f} % of {found[2]} instructions emitted; missing {found[3] or 'none'}")
+    (out / "coverage.txt").write_text("".join(line + "\n" for line in lines))
+    if not any("instructions emitted" in line for line in lines):
+        fail("tools/check-coverage read none of the files, so nothing was recorded:\n" + "\n".join(lines[:6]))
+    unread = [line.split(": not read")[0] for line in lines if ": not read (" in line]
+    game.runs[-1]["unread"] = unread
+    game.write()
+    print("\n".join(lines))
+    if unread:
+        print(f"NOT READ: {', '.join(unread)}. The count says nothing about them. Say so in notes.md, and to the user if "
+              "one of them is the program or the engine.")
+    print(f"kept in {out / 'coverage.txt'}. The tool makes no entry by itself: a game that works still shows a few rare "
+          "instructions.\nAdd what stands out: tools/game gap NAME add 'instruction NAME' --kind instruction --where files --why \"N uses in FILE\"")
+    return 0
+
+
+# ---- shaders
+
+# A container written as base64 text, as some engines keep their cache of compiled shaders.
+TEXT = re.compile(rb"RFhCQ[A-Za-z0-9+/]{40,}")
+
+
+STAGES = {"0": "PS", "1": "VS", "5": "CS"}
+
+
+def cause(flag, error, stage=None):
+    """One name for a rejection, the same from the files and from a run on the device."""
+    text = (error.splitlines() or [""])[0]
+    # The checker of the files puts the stage and the version before the translator's words. The device gives the
+    # stage apart, as a number, and the words alone. Both keep 120 characters of them.
+    if found := re.match(r"([A-Z]S) 0x[0-9a-f]+ (.*)", text):
+        stage, text = found.groups()
+    return plain(f"{flag} {STAGES.get(stage, stage) or ''} {text[:120]}")
+
+
+def taken(out):
+    return [path for kind in ("dxbc", "dxil") if (out / kind).is_dir() for path in sorted((out / kind).glob(f"*.{kind}"))]
+
+
+@writing
+def shaders(args):
+    game = Game(args.name)
+    out = game.folder / "shaders"
+    if not args.check:
+        source = (args.source or Path(game.card["folder"])).resolve()
+        if not source.is_dir():
+            fail(f"{source} is not a folder")
+        found, packed, kept = Counter(), Counter(), {path.stem for path in taken(out)}
+
+        def keep(blob, parts, how):
+            kind = "dxil" if b"DXIL" in parts else "dxbc"
+            name = hashlib.sha1(blob).hexdigest()[:16]
+            if name not in kept:
+                kept.add(name)
+                (out / kind).mkdir(parents=True, exist_ok=True)
+                (out / kind / f"{name}.{kind}").write_bytes(blob)
+                found[kind] += 1
+                found[how] += 1
+            else:
+                found["again"] += 1
+
+        for path in sorted(p for p in source.rglob("*") if p.is_file() and p.stat().st_size >= 32):
+            if path.stat().st_size >= 256 << 20:
+                print(f"reading {path.relative_to(source)}, {amount(path.stat().st_size)}", flush=True)
+            with open(path, "rb") as file, contextlib.closing(mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)) as data:
+                packed[next((label for magic, label in CONTAINERS.items() if data[:8].startswith(magic)), "")] += 1
+                at = data.find(b"DXBC")
+                while at >= 0:
+                    if blob := container(data, at):
+                        keep(*blob, "plain")
+                    at = data.find(b"DXBC", at + 4)
+                for match in TEXT.finditer(data):
+                    text = match[0][:len(match[0]) - (len(match[0]) % 4 == 1)]
+                    try:
+                        raw = base64.b64decode(text + b"=" * (-len(text) % 4))
+                    except binascii.Error:
+                        continue
+                    if blob := container(raw, 0):
+                        keep(*blob, "text")
+        packed.pop("", None)
+        if source == Path(game.card["folder"]).resolve() and (packed or (out / "packed.txt").is_file()):
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "packed.txt").write_text(", ".join(f"{count} {label}" for label, count in packed.most_common()) + "\n")
+        print(f"{found['dxbc']} DXBC and {found['dxil']} DXIL shaders taken from {source} into {out}"
+              + (f", {found['text']} of them written as base64 text" if found["text"] else "")
+              + (f". {found['again']} more were there already or came twice" if found["again"] else ""))
+        if packed:
+            print("packed files seen, whose shaders this cannot reach until they are unpacked: "
+                  + ", ".join(f"{count} {label}" for label, count in packed.most_common()))
+        if taken(out):
+            print(f"next: tools/game shaders {game.name} --check")
+        else:
+            game.run("files", "no shaders", note=f"none in {source}")
+            game.write()
+            print("none: they are inside packed files, or the game compiles them from text when it runs (the card says "
+                  "whether it has Microsoft's compiler). Recorded. A launch on the device with BLACK_TEST_SHADER_BATCH=1 "
+                  "brings back the ones Black rejects.")
+        return 0
+    results, lines = {}, []
+    env = {"ANDROID_HOME": str(Path.home() / "Library/Android/sdk"), **os.environ}
+    for kind, flag in (("dxbc", "--shader11"), ("dxil", "--shader12")):
+        files = [path for path in taken(out) if path.suffix == f".{kind}"]
+        large = [path for path in files if path.stat().st_size > 1 << 20]
+        files = [path for path in files if path not in large]
+        asked = game.card["graphics"]["imported"]
+        if kind == "dxbc" and "d3d12" in asked and "d3d11" not in asked:
+            flag = "--shader12"
+        errors = Counter()
+        for start in range(0, len(files), 3000):
+            batch = files[start:start + 3000]
+            print(f"tools/game: checking {len(batch)} {kind.upper()} shaders, {start} of {len(files)} done", file=sys.stderr, flush=True)
+            with building("check-embedded-shaders"):
+                done = subprocess.run([str(ROOT / "tools/check-embedded-shaders"), flag, *map(str, batch)], cwd=ROOT, env=env,
+                                      text=True, capture_output=True)
+            rejected = re.findall(r'(?m)^shader \d+ rejected: (.*) "([^"]*)"$', done.stderr)
+            told = re.search(r"shaders validated=(\d+)/(\d+)", done.stdout)
+            # A checker that stops half way has said nothing about the rest, which must not count as passed.
+            if not told or int(told[2]) != len(batch) or int(told[2]) - int(told[1]) != len(rejected):
+                fail(f"tools/check-embedded-shaders {flag} did not reach the end of {len(batch)} shaders. Nothing was "
+                     f"recorded:\n{done.stderr[-1500:]}")
+            for error, name in rejected:
+                errors[cause(flag[2:], error)] += 1
+                lines.append(f"{cause(flag[2:], error)}\t{kind}/{name}\t{error[:300]}")
+        if files:
+            results[kind] = (flag[2:], len(files), errors, len(large))
+    if not results:
+        fail(f"no shaders in {out}. Take them out first: tools/game shaders {game.name}")
+    run = game.run("files", "shaders", count=len(taken(out)))
+    folder = game.folder / "runs" / f"{run:03}-shaders"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "rejected.txt").write_text("".join(line + "\n" for line in sorted(lines)))
+    # Both formats go through the same translator when the program asks for Direct3D 12 alone, so the causes are
+    # counted by translator: replacing them format by format would erase what the first format found.
+    causes, sent = Counter(), Counter()
+    for kind, (flag, count, errors, large) in results.items():
+        causes.update(errors)
+        sent[flag] += count
+        print(f"{flag}, {kind.upper()}: {count - sum(errors.values())}/{count} pass"
+              + (f"; {large} over 1 MiB were left out, which the checker does not take" if large else ""))
+    game.forget("shader", lambda gap: gap["key"].split(" ")[1] in sent)       # a new reading replaces the old one
+    for error, times in causes.items():
+        text = f"{times} of {sent[error.split(' ')[0]]} shaders: {error}"
+        game.gap(f"shader {error}", "shader", text, run, "files", count=times)
+        game.gaps[f"shader {error}"].update(text=text, count=times)
+    for error, times in causes.most_common():
+        print(f"  {times:5}  {error}")
+    game.write()
+    if lines:
+        print(f"the shaders of each cause: {folder / 'rejected.txt'}\n"
+              "A shader shows only the first thing that stops it. After a fix, check again: some will move to another cause.")
+    return 0
+
+
+def container(data, at):
+    """The bytes of a DXBC container that starts here and the names of its parts, or None."""
+    if at + 32 > len(data) or data[at:at + 4] != b"DXBC":
+        return None
+    version, size, count = struct.unpack_from("<III", data, at + 20)
+    if version != 1 or not 32 + 4 * count <= size <= 64 << 20 or not 0 < count <= 64 or at + size > len(data):
+        return None
+    parts = set()
+    for offset in struct.unpack_from(f"<{count}I", data, at + 32):
+        if offset + 8 > size or data[at + offset:at + offset + 4] not in CHUNKS:
+            return None
+        parts.add(data[at + offset:at + offset + 4])
+    return (bytes(data[at:at + size]), parts) if parts & {b"SHDR", b"SHEX", b"DXIL"} else None
+
+
+# ---- what a run lacked
+
+# What Black prints when it lacks something, and what it told the program then:
+#   asked  the program asked whether it exists and Black said no
+#   error  Black refused the call with an error
+#   zero   Black answered zero, or success, in place of what it lacks, and went on
+#   note   Black wrote it down for a later check; the log does not say what the program was told
+#   end    the run ended there
+LINES = [
+    ("import", re.compile(r"compat missing import (.+?) tid=.*?source=(\w+)"),
+     lambda m: (m[1], "asked" if m[2] == "GetProcAddress" else "error" if " answer=" in m[0] else "zero")),
+    ("library", re.compile(r"compat missing DLL (.+?) flags="), lambda m: (m[1], "asked")),
+    ("steam", re.compile(r"Steam gap: (?:unsupported )?(.+)"), lambda m: (m[1], "zero")),
+    ("d3d11", re.compile(r"compat D3D11 skipped (\w+): (.+)"),
+     lambda m: (f"{m[1]}: {m[2]}", "error" if m[1].startswith("Create") else "zero")),
+    ("shader", re.compile(r"compat shader11 batch rejected stage=(\w+) .*?reason=(.+)"),
+     lambda m: (cause("shader11", m[2], m[1]), "error")),
+    ("shader", re.compile(r"compat shader12 diagnostic stage=(\w+) mask=(\S+)"),
+     lambda m: (f"shader12 diagnostic, stage {m[1]}, mask {m[2]}", "note")),
+    # A call that has a way to tell a failure has its code in the line.
+    ("skipped", re.compile(r"compat survey skipped (.+?): (.+)"),
+     lambda m: (f"{m[1]}: {m[2]}", "error" if " code=" in m[1] else "zero")),
+    ("refused", re.compile(r"compat survey refused (.+?): (.+)"), lambda m: (f"{m[1]}: {m[2]}", "error")),
+    # With BLACK_LOG set, the creations Black refused with an error code. QueryInterface is left out: programs
+    # that work ask for interfaces that are not there.
+    ("refused", re.compile(r"compat (?:D3D12|DXGI) ((?:Create|Map|Resize)\w* status=0x[89c][0-9a-f]{7})\b"), lambda m: (m[1], "error")),
+    # The words of the program about its own end, whatever words they are.
+    ("stopped", re.compile(r"compat (uncaught .+|C\+\+ exception (?:type|what)=.+)"), lambda m: (m[1], "note")),
+    ("stopped", re.compile(r"compat (static library .+ refused to start) "), lambda m: (m[1], "end")),
+    # Whatever else Black says it refused: a pipeline, a heap, a view, an interface.
+    ("refused", re.compile(r"compat (.*?\b(?:rejected|unsupported|unavailable|exhausted|failed|missing|null)\b.*)"),
+     lambda m: (fields(m[1]), "error" if re.search(r"\b(?:rejected|unsupported|failed)\b", m[1]) else "note")),
+    ("stopped", re.compile(r"^(?:stopped|Error): ?(.+)"), lambda m: (m[1], "end")),
+    ("panic", re.compile(r"panicked at (.+)"), lambda m: (m[1], "end")),
+    ("linker", re.compile(r"CANNOT LINK EXECUTABLE.*?: (.+)"), lambda m: (m[1], "end")),
+]
+END = re.compile(r"^(stopped: .*|Error: .*|returned 0x[0-9a-f]+)$")
+EXACT = ("import", "library", "shader")
+
+
+def fields(text):
+    """A refusal without the values that change from one call to the next."""
+    text = re.sub(r"\[[^\]]*\]|\{[^}]*\}", "#", text)
+    return re.sub(r"\b(?!(?:code|status|result|format|iid|dim|kind)=)(\w+)=\S+", r"\1", text)
+
+
+def plain(text):
+    """The same failure with other addresses, sizes or objects is one entry."""
+    # Error codes of Windows (0x8....... and 0xc.......) say what failed, so they stay.
+    return re.sub(r"\s+", " ", re.sub(r"0x(?![c8][0-9a-f]{7}\b)[0-9a-fA-F]+|\b\d{4,}\b|\[[^\]]{0,80}\]", "#", text)).strip()[:160]
+
+
+def read(log):
+    """What a log lacked, in the order it first appeared; how it ended; its last lines; whether Black entered the program."""
+    found, end, tail, program, loaded, entered = {}, None, [], None, False, False
+    with open(log, errors="replace") as lines:
+        for number, line in enumerate(lines, 1):
+            line = line.rstrip("\n")
+            if line.strip():
+                tail = (tail + [line[:4000]])[-12:]
+            before = loaded
+            if not loaded:
+                loaded = line.startswith("entry=0x")
+                if program is None and line[-4:].lower() == ".exe" and line[:1] not in (" ", ""):
+                    program = line                                   # Black names the program before it loads it
+            hit = None
+            if program and line.startswith(program + ": "):
+                hit = ("stopped", line[len(program) + 2:], "end")   # how the Mac build reports the error that ended a run
+            else:
+                for kind, pattern, shape in LINES:
+                    if match := pattern.search(line):
+                        hit = (kind, *shape(match))
+                        break
+            if END.match(line) or hit and hit[2] == "end":
+                end = line[:300]
+            elif before and line.strip() and end is None:
+                # Black prints `entry=` before it checks its own switches, and a wrapper may print after Black gave up.
+                entered = True
+            if hit:
+                kind, what, answer = hit
+                key = f"{kind} {what if kind in EXACT else plain(what)}"
+                # One entry for the calls that differ in a number only, and each different line kept: the numbers are
+                # the members of the family.
+                lines = found.setdefault(key, (kind, line.strip()[:300], number, answer, {}))[4]
+                if len(lines) < 32:
+                    lines.setdefault(line.strip()[:300], number)
+    for key, (kind, text, number, answer, lines) in found.items():
+        # A strict run stops at the import it lacks: the program was told nothing, true or false.
+        if kind == "import" and answer != "asked" and end and f"{key} from " in end:
+            found[key] = (kind, text, number, "end", lines)
+    return found, end, tail, entered
+
+
+def ending(path, size=4000):
+    """The last characters of a file, however large it is."""
+    with open(path, "rb") as file:
+        file.seek(max(path.stat().st_size - size, 0))
+        return file.read().decode(errors="replace")
+
+
+@writing
+def gaps(args):
+    game = Game(args.name)
+    if args.none:
+        if args.logs:
+            fail("--none says that no run was possible, so it takes no log")
+        if args.where == "device":
+            fail("--none is for the Mac and the emulator. A game that cannot reach the device stays at the level it has: "
+                 "write why in notes.md")
+        game.run(args.where, args.label or "no run", none=args.none)
+        game.write()
+        print(f"recorded: no run on {args.where}, because {args.none}")
+        return 0
+    if not args.logs or [path for path in args.logs if not path.is_file()]:
+        fail("give the logs of the run as files that exist, or --none REASON when it cannot run there")
+    stamp = re.match(r"(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)", args.logs[0].name)        # the app names a log by its start
+    when = "{}-{}-{} {}:{}".format(*stamp.groups()) if stamp else time.strftime(
+        "%Y-%m-%d %H:%M", time.localtime(min(p.stat().st_mtime for p in args.logs)))
+    # tools/steam-test ends with a line that names the binary. Without it, or on the Mac, the checkout is the guess.
+    told = [found[1] for path in args.logs
+            if (found := re.search(r"(?m)^steamroid black=(.+?) fps=", ending(path))) and found[1] != "None"]
+    own = getattr(args, "visit", False)                              # a launch of this checkout, made through the tool
+    # A file is the log of one run. Its time is part of the mark: two runs that a timeout cut may print the same.
+    marks = [f"{content(path, path.stat().st_size, path.stat().st_mtime_ns)} {path.stat().st_mtime_ns}" for path in args.logs]
+    again = [run["run"] for run in game.runs if set(marks) & set(run.get("marks", []))]     # of other files of the game too
+    loose = [path.name for path in args.logs if path.resolve().parent == (game.folder / "runs").resolve()]
+    if not own and loose and not again:
+        fail(f"{loose[0]} is in the record's folder and on no run: the log of a launch that was cut short, or that never "
+             "entered the program. Copy it out of there and bring the copy in")
+    if not own and (again or any((game.folder / "runs").resolve() in path.resolve().parents for path in args.logs)):
+        fail("this log is on record already" + (f", as run {again[0]}" if again else ", in the record's own folder")
+             + ". A run that finds nothing new is another run, made after the last fix")
+    if args.where == "device" and not (args.black or told or own):
+        fail("say which Black ran on the device: --black TEXT, with the commit and whether it was fast or release. "
+             "For a log that nobody can place any more, --black unknown")
+    run = game.run(args.where, args.label or "", logs=[str(p.resolve()) for p in args.logs])
+    game.runs[-1].update(time=when, tree=args.black or (told[0] if told else tree()))
+    out = game.folder / "runs" / f"{run:03}-{args.where}"
+    out.mkdir(parents=True, exist_ok=True)
+    game.runs[-1]["marks"] = marks
+    # A launch keeps the plan it was let in with: the file may have changed while the command ran.
+    plan = args.plan if own else planned(game)
+    if args.where == "device" and plan:
+        (out / "plan.md").write_bytes(plan)                         # the plan is spent: the next visit needs its own
+        game.runs[-1]["plan"] = hashlib.sha256(plan).hexdigest()[:16]
+    if own:
+        game.runs[-1].update(gate=True, logs=[str(out / path.name) for path in args.logs])
+    rows, ends, tails, order, entered, slipped, checked = [], [], [], [], True, [], any(r["label"] == "shaders" for r in game.runs)
+    for log in args.logs:
+        found, end, tail, inside = read(log)
+        entered &= inside
+        ends.append(end or "no closing line: it was closed from outside, it hung, or the log is cut")
+        tails.append(tail)
+        (out / f"{log.name}.end.txt").write_text("\n".join(tail) + "\n")
+        if own:
+            shutil.move(log, out / log.name)                         # the only copy, whatever its size
+        elif log.stat().st_size <= 64 << 20 and log.resolve() != (out / log.name).resolve():
+            shutil.copyfile(log, out / log.name)
+        for key, (kind, text, number, answer, lines) in found.items():
+            if key in order:
+                continue
+            order.append(key)
+            # The loader's audit and the card hold a function under each file that imports it. A run that asks for
+            # it answers their question, so it joins those entries instead of making another.
+            name = key.split(" ", 1)[1].lower()
+            known = [k for k in game.gaps if kind in ("import", "library") and k.lower().endswith(" > " + name)]
+            before = {game.gaps[k]["state"] for k in known}
+            was = "again"
+            for target in known or [key]:
+                # A waiver knew of another answer. The end of a strict run is the same as what an import answers in
+                # another run: Black lacked it when called.
+                knew = game.gaps.get(target, {}).get("answer", answer)
+                if knew != answer and {knew, answer} not in ({"zero", "end"}, {"error", "end"}):
+                    del game.gaps[target]["answer"]
+                was = max(was, game.gap(target, game.gaps[target]["kind"] if known else kind, text, run, args.where),
+                          key=["again", "new", "back"].index)
+                game.gaps[target]["answer"] = answer
+            rows.append((was, game.gaps[(known or [key])[0]], number, log.name, len(known), key, lines))
+            # What the steps before the device could have shown: an entry closed or waived by mistake, an import of
+            # the table that the audit did not list, a shader when the files had shaders to check.
+            if was == "back" and before & {"closed", "waived"} or was == "new" and (
+                    kind == "import" and answer != "asked" or kind == "shader" and checked):
+                slipped.append(key)
+    # How a run ended is not something Black lacked, and the count of a game takes each thing once over its visits.
+    met = [row[5] for row in rows if row[1]["kind"] not in ("stopped", "panic", "linker")]
+    game.runs[-1].update(end=ends, first=order[0] if order else None, new=sum(r[0] == "new" for r in rows), entered=entered)
+    if args.where == "device":
+        game.runs[-1].update(met=met, slipped=slipped)
+    game.write()
+    live = [row for row in rows if row[1]["state"] == "open"]
+    (out / "gaps.txt").write_text("".join(f"{r[3]}:{number} {line}\n" for r in rows for line, number in r[6].items()))
+    print(f"run {run} on {args.where}: {len(rows)} entries, {sum(r[0] == 'new' for r in rows)} new, "
+          f"{sum(r[0] == 'back' for r in rows)} that had been closed, waived or left for the device")
+    for was, gap, number, name, joined, _, lines in live:
+        print(f"  {gap['answer']:5}  {was:5}  {gap['key']}   ({name}:{number})"
+              + (f"   and {joined - 1} more files that import it" if joined > 1 else "")
+              + (f"   {len(lines)} different lines, see gaps.txt" if len(lines) > 1 else ""))
+    if any(row[1]["answer"] in ("zero", "error", "note") for row in live):
+        print("asked: the program asked whether it exists and Black said no, which a program can handle.\n"
+              "error: Black refused the call with an error, which is true, and the program may handle it or stop.\n"
+              "zero:  Black answered zero or success in place of what it lacks and went on, so the program was told "
+              "something false.\n       Neither the first nor the last of them is the cause by its place. Find the game's own "
+              "words in the last lines and match them to an entry.\n"
+              "note:  Black wrote it down for a later check. The log does not say what the program was told.")
+    for name, end, tail in zip(args.logs, ends, tails):
+        print(f"end of {name.name}: {end}")
+        if not live or end.startswith("no closing line"):
+            print("".join(f"    | {line[:200]}\n" for line in tail[-6:]), end="")
+    if not entered:
+        print("Black did not enter the program in every log (no `entry=` line). This is on record, but it does not count "
+              "as a run without the device: fix the command, or record why it cannot run with --none REASON.")
+    print(f"recorded as run {run}. The logs, their last lines and the list: {out}")
+    return 0
+
+
+def visit(args):
+    """A launch on the device: allowed by the gate, kept whole, and read at once."""
+    command = args.command
+    if not command:
+        fail("give the command that launches, after --: tools/game visit NAME -- tools/steam-test \"$ADB_SERIAL\" APP --fast")
+    name = Game(args.name).name
+    with turn(name, "a launch"):
+        def look(_):
+            game = Game(name)
+            # The gate opens a visit. Its next launches need only the card and the files to stand, so that it can look
+            # again with entries still open. The plan is read once, here: the launch is of this one, whatever the file
+            # says when the command ends.
+            plan = planned(game)
+            _, launched, under_way = visited(game, plan)
+            if launched >= LAUNCHES:
+                return game, plan, launched, [f"this plan had its {LAUNCHES} launches. Release the device, work on "
+                                              "what they showed, and write the next plan"]
+            return game, plan, launched, standing(game) if under_way else reasons(game, "device", plan)
+        game, plan, launched, why = steady(name, look)
+        if why:
+            print(f"{game.name}: no launch yet")
+            for line in why:
+                print(f"  - {line}")
+            return 1
+        log = game.folder / "runs" / (time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}-visit.log")
+        log.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        except OSError as error:
+            fail(f"the launch could not start: {error}")
+        with open(log, "w", buffering=1) as kept, child:
+            for line in child.stdout:
+                kept.write(line)
+                try:
+                    print(line, end="", flush=True)
+                except BrokenPipeError:
+                    deaf(sys.stdout)                # the launch goes on, and so do its log and its record
+        print(f"\nthe command ended with {child.returncode}. Launch {launched + 1} of {LAUNCHES} of this plan.")
+        if not read(log)[3]:
+            print(f"Black did not enter the program, so this is not counted as a launch. The output is in {log}")
+            return 1
+        # The run's folder takes the log itself, which has no other home.
+        return gaps(argparse.Namespace(name=name, logs=[log], where="device", label=args.label, none=None, black=args.black,
+                                       visit=True, plan=plan))
+
+
+@writing
+def gap(args):
+    game = Game(args.name)
+    if args.action == "add":
+        if not args.kind or not args.why:
+            fail("add needs --kind and --why, the text of the entry")
+        game.gap(args.key, args.kind, args.why, len(game.runs), args.where or "mac")
+        game.write()
+        print(f"added: {args.key}")
+        return 0
+    # The key as it is first: one with brackets would mean something else as a pattern.
+    chosen = [game.gaps[args.key]] if args.key in game.gaps else [g for g in game.gaps.values() if fnmatch.fnmatchcase(g["key"], args.key)]
+    if not chosen:
+        fail(f"no entry matches {args.key!r}. See tools/game status {game.name} --all")
+    if args.action != "open" and not args.why:
+        fail("--why is required: the commit and the test for close, the reason for waive, the question for device, "
+             "what you learned for note")
+    if args.action in ("close", "waive", "device"):
+        # A reason is true of one file's imports or of one entry. The same words over many are not a decision.
+        apart = {(entry["kind"], entry["key"].split(" > ")[0] if " > " in entry["key"] else entry["key"]) for entry in chosen}
+        if len(apart) > 1:
+            fail(f"{args.key!r} covers {len(apart)} files or entries, such as {', '.join(sorted(key for _, key in apart)[:3])}. "
+                 f"Give each its own reason: one file's imports ('import FILE > *') or one entry at a time")
+    if args.action == "note":
+        for entry in chosen:
+            entry["note"] = args.why
+        game.write()
+        print(f"{len(chosen)} entries carry the note. Their state did not change")
+        return 0
+    state = {"close": "closed", "waive": "waived", "device": "device", "open": "open"}[args.action]
+    for entry in chosen:
+        entry.update(state=state, why=args.why or "", tree=tree())
+    game.write()
+    print(f"{len(chosen)} entries now {state}")
+    return 0
+
+
+@writing
+def level(args):
+    game = Game(args.name)
+    if args.level not in LEVELS:
+        fail(f"levels are {', '.join(f'{n} {name}' for n, name in LEVELS.items())}")
+    if not game.launches():
+        fail("a level is proven on the device, and no launch there that entered the program is on record for the game's "
+             f"files as they are: tools/game visit {game.name} -- COMMAND, or tools/game gaps {game.name} LOG --where device")
+    bad = [str(p) for p in args.proof if not p.is_file() or not p.stat().st_size]
+    if bad or not args.proof:
+        fail(f"a level needs its proof as files that exist and are not empty: {', '.join(bad) or 'none given'}")
+    frames = [int(found[1]) for path in args.proof if path.stat().st_size < 256 << 20
+              for found in re.finditer(rb"(?m)^steamroid black=.* frames=(\d+) ", path.read_bytes())]
+    if args.level == 1 and frames and not max(frames):
+        fail("the launch of this log put no frame on screen (frames=0), so the game does not start yet")
+    marks = [hashlib.sha256(path.read_bytes()).hexdigest() for path in args.proof]
+    other = {mark: n for n, proof in game.levels.items() if n != str(args.level) for mark in proof.get("marks", [])}
+    if all(mark in other for mark in marks):
+        fail(f"every file given is already the proof of level {other[marks[0]]}. A level is reached when something of "
+             "its own shows it")
+    kept = game.folder / "proof" / str(args.level)
+    fresh = kept.with_name(f"{args.level}.new")
+    shutil.rmtree(fresh, ignore_errors=True)
+    fresh.mkdir(parents=True)
+    names = []
+    for number, path in enumerate(args.proof, 1):                    # numbered: two files may share a name
+        shutil.copyfile(path, fresh / f"{number:02}-{path.name}")
+        names.append(str(kept / f"{number:02}-{path.name}"))
+    shutil.rmtree(kept, ignore_errors=True)
+    fresh.rename(kept)
+    game.levels[str(args.level)] = {"proof": names, "marks": marks, "note": args.note or "", "tree": args.black or tree(),
+                                    "digest": game.card["digest"], "run": game.launches()[-1]["run"],
+                                    "time": time.strftime("%Y-%m-%d %H:%M")}
+    game.write()
+    print(f"{game.name} level {args.level} ({LEVELS[args.level]}) recorded with {len(names)} files")
+    return 0
+
+
+# ---- gates and status
+
+def written(path):
+    """The lines of a note that say something."""
+    return [line for line in path.read_text(errors="replace").splitlines() if line.strip()] if path.is_file() else []
+
+
+def standing(game):
+    """Why the card allows no launch at all: its verdict, or files that are not the ones it read. Empty when it does."""
+    card_ = game.card
+    if card_["verdict"] != "ready":
+        return [f"the card says {card_['verdict']}: {'; '.join(card_['needs'] + card_['blocked'])}. "
+                "That is a job of its own, to agree with the user, not a step of this game. " + (
+                    "Nothing else comes before it" if card_["blocked"] else "Until then only the reading that does not "
+                    f"depend on it goes on: tools/game shaders {game.name}, then --check")]
+    now = current(card_)
+    if now is None:
+        return [f"the game's files are not all in {card_['folder']} any more, so nothing says the card is still theirs: "
+                "put them back, or run tools/game card where they are"]
+    if now != card_["digest"]:
+        return ["the game's files changed since the card was made: run tools/game card again"]
+    return []
+
+
+def planned(game):
+    """The plan as it is written now. Empty when there is none."""
+    plan = game.folder / "plan.md"
+    return plan.read_bytes() if plan.is_file() else b""
+
+
+def visited(game, plan):
+    """The plan's mark, the launches it had through `visit`, and whether its visit is still under way.
+
+    A visit is the launches of one plan on the files the card read. It is under way while the last run on the device is
+    one of them. A log brought in with `gaps` ends it, and so do a launch of another plan and a card of other files.
+    """
+    mark = hashlib.sha256(plan).hexdigest()[:16] if plan else None
+    visits = [run for run in game.since() if run["where"] == "device"]
+    mine = [run for run in visits if mark and run.get("plan") == mark]
+    launched = sum(bool(run.get("gate")) for run in mine)
+    return mark, launched, bool(mine) and mine[-1] is visits[-1] and launched == len(mine)
+
+
+def reasons(game, step, launch=None):
+    """Why the step may not be taken yet. Empty when it may. A launch that asks for itself gives the plan it read."""
+    card_, why = game.card, standing(game)
+    if card_["verdict"] != "ready":
+        return why
+    # What was read or run of other files of the game says nothing of these: only what came after their card counts.
+    fresh = game.since()
+    files = [run for run in fresh if run["where"] == "files"]
+    if card_["machine"] == "x86-64" and not any(run["label"] == "audit" for run in files):
+        why.append(f"the loader was not asked about these files yet: tools/game audit {game.name}")
+    if not any(run["label"] in ("coverage", "no coverage") for run in files):
+        why.append(f"the instructions were not counted yet: tools/game coverage {game.name}")
+    have, checks = len(taken(game.folder / "shaders")), [run for run in files if run["label"] == "shaders"]
+    if have and not checks:
+        why.append(f"{have} shaders were taken out and not checked: tools/game shaders {game.name} --check")
+    elif have and have > checks[-1].get("count", have):
+        why.append(f"{have - checks[-1]['count']} shaders were taken out after the last check: tools/game shaders {game.name} --check")
+    elif not have and not any(run["label"] == "no shaders" for run in files):
+        why.append(f"nobody looked for the shaders yet: tools/game shaders {game.name}")
+    waiting = game.open()
+    if waiting:
+        kinds = Counter(gap["kind"] for gap in waiting)
+        noted = sum(bool(gap.get("note")) for gap in waiting)
+        why.append(f"{len(waiting)} entries are still open ({', '.join(f'{n} {k}' for k, n in kinds.most_common())}"
+                   + (f"; {noted} of them carry a note, which explains and does not decide" if noted else "")
+                   + "): fix and close, waive, or mark for the device, each one")
+    local = [run for run in fresh if run["where"] in ("mac", "emulator") and (run.get("none") or run.get("entered", True))]
+    if not local:
+        why.append("no run of these files without the device yet: run it on the Mac or the emulator and pass the log to "
+                   "tools/game gaps, or record why it cannot with --none")
+    elif step == "device" and local[-1].get("new"):
+        why.append(f"the last run without the device, run {local[-1]['run']}, still found {local[-1]['new']} new entries: "
+                   "run again after dealing with them, until a run finds nothing new")
+    if step == "device":
+        # A plan opens one visit, whatever came after it: a plan put back is not a new one.
+        visits = [run for run in game.runs if run["where"] == "device"]
+        plan, text = game.folder / "plan.md", planned(game) if launch is None else launch
+        mark, launched, under_way = visited(game, text)
+        if len([line for line in text.decode(errors="replace").splitlines() if line.strip()]) < 3:
+            why.append(f"no plan for the visit: write {plan} (the binary, the questions, what to bring back)")
+        elif under_way and launched < LAUNCHES:
+            why.append(f"{plan} is the plan of the visit under way, which has {LAUNCHES - launched} of its {LAUNCHES} "
+                       "launches left through tools/game visit. Another visit needs questions of its own")
+        elif any(run.get("plan") == mark for run in visits):
+            which = "the last visit" if visits[-1].get("plan") == mark else "an earlier visit"
+            why.append(f"{plan} is the plan of {which}: write the questions of this one. What the visit answered "
+                       "goes in notes.md")
+        # The next plan may have been written before the visit was over. The launches that are left are not lost.
+        recent = [run for run in game.since() if run["where"] == "device"]
+        if why and recent and recent[-1].get("gate") and recent[-1].get("plan") not in (None, mark):
+            theirs = [run for run in recent if run.get("plan") == recent[-1]["plan"]]
+            if len(theirs) < LAUNCHES and all(run.get("gate") for run in theirs):
+                kept = game.folder / "runs" / f"{recent[-1]['run']:03}-device" / "plan.md"
+                why.append(f"the visit under way is of another plan, which has {LAUNCHES - len(theirs)} of its {LAUNCHES} "
+                           f"launches left: to use them, put {kept} back as {plan}")
+    else:
+        if not game.launches():
+            why.append("no launch on the device that entered the program is on record for these files: "
+                       f"tools/game visit {game.name} -- COMMAND")
+        for n, name in LEVELS.items():
+            proof = game.levels.get(str(n))
+            if not proof:
+                why.append(f"level {n} ({name}) has no proof: tools/game level {game.name} {n} FILE...")
+            elif any(not Path(path).is_file() or not Path(path).stat().st_size for path in proof["proof"]):
+                why.append(f"the proof of level {n} ({name}) is gone or empty: record it again")
+            elif proof.get("digest") != card_["digest"]:
+                why.append(f"level {n} ({name}) was proven with other files of the game than the card's: prove it again")
+        left = [gap["key"] for gap in game.gaps.values() if gap["state"] == "device"]
+        if left:
+            why.append(f"{len(left)} entries still wait for the device, such as {left[0]}")
+        if len(written(game.folder / "others.md")) < 3:
+            why.append(f"no record that the other games still work: write {game.folder / 'others.md'} (the binary, each "
+                       "game, the capture you opened)")
+    return why
+
+
+def gate(args):
+    def look(held):
+        game = Game(args.name)
+        return game, ([f"{held} of {game.name} is running: wait for it to end"] if held else []) + reasons(game, args.step)
+    game, why = steady(slug(args.name), look)
+    if not why:
+        print(f"{game.name}: {args.step} may go ahead")
+        return 0
+    print(f"{game.name}: not yet for {args.step}")
+    for line in why:
+        print(f"  - {line}")
+    return 1
+
+
+def status(game, held=None):
+    """The record as a report. The one kept in the folder is of the record at rest; `held` says who holds the game now."""
+    card_, states = game.card, Counter(gap["state"] for gap in game.gaps.values())
+    reached = next((n - 1 for n in LEVELS if game.levels.get(str(n), {}).get("digest") != card_["digest"]), len(LEVELS))
+    visits = [run for run in game.runs if run["where"] == "device"]
+    sent = [gap for gap in game.gaps.values() if gap["state"] == "device"]
+    local = [run for run in game.runs if run["where"] in ("mac", "emulator") and not run.get("none")]
+    seen = len({key for run in visits for key in run.get("met", [])})
+    escaped = len({key for run in visits for key in run.get("slipped", [])})
+    lines = [f"# {game.name}: level {reached} ({LEVELS.get(reached, 'not started')})", "",
+             f"- Card: {card_['verdict']}, {card_['machine']}, {card_['engine']}, "
+             f"{', '.join([*card_['graphics']['imported'], *card_['graphics']['named']]) or 'no graphics seen'}",
+             f"- Entries: {states['open']} open, {states['device']} for the device"
+             + (f" ({sum(gap['where'] == 'files' for gap in sent)} of them found in the files)" if sent else "")
+             + f", {states['closed']} closed, {states['waived']} waived",
+             f"- Runs: {len(local)} without the device, {len(visits)} on it with {sum(len(run.get('logs', [])) for run in visits)} launches",
+             f"- Met on the device: {seen} things Black lacked, {escaped} of which the files or the Mac could have shown"]
+    causes = [gap for gap in game.gaps.values() if gap["kind"] == "shader" and gap.get("count")]
+    if causes:
+        left = sum(gap["count"] for gap in causes if gap["state"] != "closed")
+        lines.insert(4, f"- Shaders: {left} of the ones in the files are still rejected, in {sum(g['state'] != 'closed' for g in causes)} causes")
+    if packed := "".join(written(game.folder / "shaders/packed.txt")):
+        lines.insert(4, f"- Packed in the game's folder, where this tool finds no shader: {packed}. Only what was unpacked "
+                        "and read with --from was checked")
+    if seen >= 5 and escaped * 5 > seen:
+        lines.append("  - More than one in five escaped: improve the steps before the device, not the visits")
+    proven = [n for n in sorted(game.levels) if game.levels[n].get("digest") == card_["digest"]]
+    if proven:
+        lines.append("- Proven: " + ", ".join(f"{n} {LEVELS[int(n)]} with Black {game.levels[n]['tree']}" for n in proven)
+                     + ". The level is the highest with none missing below it")
+    if len(proven) < len(game.levels):
+        lines.append(f"- {len(game.levels) - len(proven)} levels were proven with other files of the game than the card's, "
+                     "and count for nothing now")
+    step = "done" if visits and not game.open() and reached >= 2 else "device"
+    why = ([f"{held} of {game.name} is running: wait for it to end"] if held else []) + reasons(game, step)
+    lines += ["", f"## Next: {'nothing stops ' + step if not why else 'before ' + step}", *[f"- {line}" for line in why], ""]
+    return "\n".join(lines)
+
+
+def show(args):
+    if not args.name:
+        cards = sorted(home().glob("*/card.json"))
+        for path in cards:
+            print(status(Game(path.parent.name)).splitlines()[0][2:])
+        if not cards:
+            print(f"no games yet in {home()}")
+        return 0
+    def look(held):
+        game = Game(args.name)
+        return game, status(game, held)
+    game, report = steady(slug(args.name), look)
+    print(report)
+    listed = sorted(game.gaps.values() if args.all else game.open(), key=lambda g: (g["state"], g["kind"], g["key"]))
+    # A file with many imports left is one decision more often than many: one line, until --all asks for each.
+    many = Counter((g["state"], g["key"].split(" > ")[0]) for g in listed if " > " in g["key"])
+    told = set()
+    for entry in listed:
+        group = (entry["state"], entry["key"].split(" > ")[0])
+        if not args.all and many[group] > 12:
+            if group not in told:
+                print(f"{entry['state']:7}       {group[1]} > *   ({many[group]} entries; --all lists each)")
+                told.add(group)
+            continue
+        print(f"{entry['state']:7} {entry.get('answer', ''):5} {entry['key']}" + (f"   [{entry['why']}]" if entry.get("why") else "")
+              + (f"   [was {entry['was']}]" if entry.get("was") else "") + (f"   [note: {entry['note']}]" if entry.get("note") else ""))
+    print(f"\nfolder: {game.folder}")
+    return 0
+
+
+def folder(args):
+    print(home() / slug(args.name))
+    return 0
+
+
+# ---- builds
+
+@contextlib.contextmanager
+def building(what):
+    """One of the three places for heavy builds on this machine, held until the block ends."""
+    folder = home() / ".slots"
+    folder.mkdir(parents=True, exist_ok=True)
+    held, told = None, False
+    while held is None:
+        for number in range(SLOTS):
+            handle = open(folder / str(number), "a")
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = handle
+                break
+            except OSError:
+                handle.close()
+        else:
+            if not told:
+                print(f"tools/game: {SLOTS} heavy builds already run on this machine, waiting", file=sys.stderr)
+                told = True
+            time.sleep(5)
+    held.truncate(0)
+    held.write(f"{os.getpid()} {what[:200]}\n")
+    held.flush()
+    try:
+        yield
+    finally:
+        held.close()
+
+
+def slot(args):
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        fail("give the command to run")
+    with building(" ".join(command)):
+        return subprocess.run(command).returncode
+
+
+def main(argv=None):
+    argv, command = list(sys.argv[1:] if argv is None else argv), []
+    if argv[:1] == ["visit"] and "--" in argv:
+        # What follows -- is the launch, whole: an option there is the command's, and one before it is this tool's.
+        argv, command = argv[:argv.index("--")], argv[argv.index("--") + 1:]
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="verb", required=True)
+    p = sub.add_parser("card", help="read the game's files without running it")
+    p.add_argument("dir", type=Path, help="the game's folder, or a copy of its programs")
+    p.add_argument("--name", help="short name of the game; the folder's by default")
+    p.add_argument("--app", help="Steam's app id")
+    p.add_argument("--exe", help="the program players start, when the guess is wrong. The next cards keep it")
+    p.set_defaults(run=card)
+    p = sub.add_parser("audit", help="ask the loader for every import of the 64-bit programs")
+    p.add_argument("name")
+    p.add_argument("--wine", type=Path, help="Wine's sources, for names built while running; .local/ref/wine by default")
+    p.add_argument("--binary", type=Path, help="a check-imports already built, see tools/check-imports")
+    p.add_argument("--runtime", type=Path, help="Microsoft's C++ files; .local/vcredist of the main checkout by default")
+    p.set_defaults(run=audit)
+    p = sub.add_parser("coverage", help="count the instructions Black does not emit, file by file")
+    p.add_argument("name")
+    p.add_argument("--none", metavar="REASON", help="record why they cannot be counted")
+    p.set_defaults(run=coverage)
+    p = sub.add_parser("shaders", help="take the compiled shaders out of the files, or check the ones taken")
+    p.add_argument("name")
+    p.add_argument("--from", dest="source", type=Path, help="another folder to read, such as unpacked data")
+    p.add_argument("--check", action="store_true", help="pass them through Black's translator")
+    p.set_defaults(run=shaders)
+    p = sub.add_parser("gaps", help="add what a run lacked to the list")
+    p.add_argument("name")
+    p.add_argument("logs", nargs="*", type=Path, metavar="LOG")
+    p.add_argument("--where", required=True, choices=["mac", "emulator", "device"])
+    p.add_argument("--label", help="a few words about the run")
+    p.add_argument("--black", metavar="TEXT", help="the Black that ran: the `black` field of play.sh, or a commit")
+    p.add_argument("--none", metavar="REASON", help="record that no run is possible there")
+    p.set_defaults(run=gaps)
+    p = sub.add_parser("visit", help="launch on the device when the gate allows, keep the log and read it")
+    p.add_argument("name")
+    p.add_argument("--label", help="a few words about the launch")
+    p.add_argument("--black", metavar="TEXT", help="the Black that runs: a commit, and fast or release")
+    p.set_defaults(run=visit, command=command)
+    p = sub.add_parser("gap", help="decide what happens to entries")
+    p.add_argument("name")
+    p.add_argument("action", choices=["close", "waive", "device", "note", "open", "add"])
+    p.add_argument("key", help="an entry, or a pattern with * for several")
+    p.add_argument("--why", help="commit and test, reason, question, or for note what you learned")
+    p.add_argument("--kind", help="for add: shader, instruction, picture, sound, input, save...")
+    p.add_argument("--where", choices=["files", "mac", "emulator", "device"], help="for add: where it was found")
+    p.set_defaults(run=gap)
+    p = sub.add_parser("level", help="record the proof of a level")
+    p.add_argument("name")
+    p.add_argument("level", type=int)
+    p.add_argument("proof", nargs="*", type=Path, metavar="FILE")
+    p.add_argument("--note")
+    p.add_argument("--black", metavar="TEXT", help="the Black that ran, when it is not this checkout")
+    p.set_defaults(run=level)
+    p = sub.add_parser("gate", help="exit 0 when the step may be taken")
+    p.add_argument("name")
+    p.add_argument("step", choices=["device", "done"])
+    p.set_defaults(run=gate)
+    p = sub.add_parser("status", help="where each game stands and what comes next")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--all", action="store_true", help="list every entry on its own line, the decided ones too")
+    p.set_defaults(run=show)
+    p = sub.add_parser("folder", help="print the folder of a game's record, also before it has a card")
+    p.add_argument("name")
+    p.set_defaults(run=folder)
+    p = sub.add_parser("slot", help="run a heavy build in one of three places")
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    p.set_defaults(run=slot)
+    args, rest = parser.parse_known_args(argv)
+    # An older argparse stops taking a list of files at the first option, and leaves the files after it here.
+    files = {"gaps": "logs", "level": "proof"}.get(args.verb)
+    if files and rest and not any(name.startswith("-") for name in rest):
+        getattr(args, files).extend(map(Path, rest))
+    elif rest and args.verb == "visit":
+        fail("the command of a visit comes after --: tools/game visit NAME [--label TEXT] -- COMMAND")
+    elif rest:
+        parser.error(f"unrecognized arguments: {' '.join(rest)}")
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

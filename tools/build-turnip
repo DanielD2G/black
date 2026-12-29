@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Build Mesa's Turnip for Android arm64, to measure Black against Qualcomm's driver.
+
+  tools/build-turnip [--mesa DIR] [--rev COMMIT] [--ndk DIR] [--jobs N]
+
+It is a bench, Black does not ship it. The result stays out of Git:
+
+  target/turnip/libvulkan_freedreno.so   the stripped driver, for --driver
+  target/turnip/NOTICE                   where it comes from, with its licences
+
+The source is a commit of a local Mesa tree, copied and never changed. The
+default is the tree that DroidDeck builds, so that both programs can be measured
+with the same driver. SERIES lists what that tree adds to Mesa, and the build
+stops if the commits are not those. --rev base is Mesa without any of them, and
+--rev BRANCH --any builds another tree.
+
+Meson and its Python modules go to a virtual environment in target/turnip. ir3
+needs bison 3.8, which macOS does not have: $BISON, the one in PATH or one that
+runs in a container, in that order."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import textwrap
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "target/turnip"
+BASE = "34f66dd5a0da928427228f93a0c83e8d87718b98"
+TOOLS = ["meson==1.10.0", "mako", "pyyaml", "packaging", "ply"]
+API = 34
+
+# Every commit over BASE, oldest first, with the patches that it holds in the
+# order of their application. The names of the first one are those of the table
+# "Patches applied" of its release, only the ones marked for Linux: DroidDeck
+# runs that driver, not the one built for Android. "a850:" and the like name the
+# only GPU that a patch changes, so they do nothing on an Adreno 840.
+SERIES = [
+    ("0a16172d25a88332ba52260a5b1d596feb550840", "DD-Turnip 1.5.0, series for Linux (Droid-Deck/Drivers-CI)", """
+        fix_a8xx_dev_info            a810, a829: no GMEM, and the property that says so
+        apply_a8xx_gpus              a810, a829, a845, a850: chip numbers
+        apply_a8xx_cat4_rpt          a845, a850: no repeat of category 4
+        apply_a850_tex_query_half    a850: texture queries with a 16 bit result
+        apply_a850_mova_delay        a850: six delay slots before mova
+        apply_a850_dpacc_delay       a850: six delay slots after dp2acc and dp4acc
+        apply_a850_cs_linear_subgroups  a850: linear order of the invocations
+        apply_a850_single_sample_interp a850: interpolateAtSample with one sample
+        apply_a7xx_gen1_quirks       a720, a725, a730: no early preamble
+        a8xx_resolve_cr_cntl         RB_RESOLVE_CR_CNTL = 1, as Qualcomm's driver
+        a8xx_sp_hysteresis           hysteresis of VS and PS, as Qualcomm's driver
+        a8xx_lrz_color_mask          GRAS_LRZ_COLOR_COMP_MASK from the write masks
+        autotune_bandwidth           GMEM or sysmem: bandwidth factor 10, not 11
+        linux_kgsl_wsi               device numbers of KGSL, for presentation
+        linux/0001                   VK_EXT_mesh_shader with compute
+        linux/0002                   subgroups of half a wave
+        linux/0003                   cube map directions that would hang
+        linux/0004                   invalidation of bindless descriptors
+        linux/0005                   command streams through a KGSL virtual alias
+        lrz/0001                     LRZ controls after the flush at the end of a pass
+        linux/0006                   subgroupShuffle with an equal index as a broadcast
+        nir/0001                     32 bit wrap of storage buffer offsets
+        tu/0001                      flush before a suspended render pass chain
+        linux_gralloc_exports        images shared with DroidDeck's compositor
+        tu_serialized_retained_nir   header of tu/0002
+        tu/0002                      serialized NIR in pipeline libraries
+        tu/0003                      release of oversized command streams
+        tu/0004                      descriptor sets to hardware slots
+        linux/0007                   acquire fence for DroidDeck's compositor
+        linux/0008                   VK_KHR_display on KGSL
+        apply_a850_draw_params       a850: base vertex and instance from registers
+        tu/0005                      two bit alpha of A2B10G10R10
+        tu/0006                      a memory type that is only DEVICE_LOCAL
+        apply_a830_indexed_draw_split   a830: split of long indexed draws"""),
+    ("60a058dc1f86150f631b2fee97673e63ab0a4c2b", "DroidDeck, square-params set (tools/experiments/vkd3d-turnip)", """
+        ir3-strided.patch            byte offsets of scalar loads inside loops
+        ir3-hoist.patch              more reads in the preamble
+        turnip-linux.patch           parameters of small direct draws inline
+        ir3-square.patch             products of a value by itself
+        turnip-indirect-params.patch parameters of indirect dispatches"""),
+    ("b5354e6192eb1634ce4711072b60b2f6a6910839", "DroidDeck", """
+        LRZ kept across read-only fragment exclusions, and depth state in traces"""),
+]
+
+OPTIONS = [
+    "--buildtype=release", "-Db_ndebug=true", "-Dplatforms=android", f"-Dplatform-sdk-version={API}",
+    "-Dandroid-stub=true", "-Dandroid-libbacktrace=disabled", "-Dvulkan-drivers=freedreno",
+    "-Dfreedreno-kmds=kgsl", "-Dgallium-drivers=", "-Dopengl=false", "-Dgles1=disabled", "-Dgles2=disabled",
+    "-Degl=disabled", "-Dgbm=disabled", "-Dglx=disabled", "-Dllvm=disabled", "-Dvulkan-layers=", "-Dtools=",
+    "-Dvideo-codecs=", "-Dbuild-tests=false", "-Dlibunwind=disabled", "-Dvalgrind=disabled",
+    "-Dzstd=disabled", "-Ddefault_library=static",
+    # Strict hides VK_KHR_map_memory2, and without it upload heaps are copied.
+    "-Dandroid-strict=false",
+]
+
+
+def run(*args, **more):
+    return subprocess.run([str(a) for a in args], check=True, **more)
+
+
+def git(mesa, *args):
+    return run("git", "-C", mesa, *args, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+
+def beside():
+    """The tree of DroidDeck, beside the repository even from one of its worktrees."""
+    common = Path(git(ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    return common.parent.parent / "DroidDeck-Performance/mesa"
+
+
+def choose(mesa, rev, loose):
+    """The commit to build and what it adds to Mesa. An unknown one is an error."""
+    commit = git(mesa, "rev-parse", (BASE if rev == "base" else rev or SERIES[-1][0]) + "^{commit}")
+    over = git(mesa, "rev-list", "--reverse", f"{BASE}..{commit}").split()
+    known = [name for name, _, _ in SERIES]
+    if over != known[:len(over)] and not loose:
+        sys.exit(f"{commit} is not Mesa {BASE[:10]} with the known patches, --any builds it")
+    lines = [f"Mesa {git(mesa, 'show', commit + ':VERSION')} at {BASE}", ""]
+    for one in over:
+        title, patches = next(((t, p) for n, t, p in SERIES if n == one), (git(mesa, "log", "-1", "--format=%s", one), ""))
+        lines += [f"{one[:10]} {title}", textwrap.indent(textwrap.dedent(patches).strip("\n"), "    "), ""]
+    return commit, "\n".join(lines)
+
+
+def copy(mesa, commit, source):
+    """The files of the commit, without the history. A stamp says that they are all there."""
+    stamp = source / ".black-commit"
+    if stamp.exists() and stamp.read_text() == commit:
+        return
+    shutil.rmtree(source, ignore_errors=True)
+    source.mkdir(parents=True)
+    with subprocess.Popen(["git", "-C", str(mesa), "archive", commit], stdout=subprocess.PIPE) as pack:
+        run("tar", "-x", "-C", source, stdin=pack.stdout)
+    if pack.returncode:
+        sys.exit("could not copy the source")
+    stamp.write_text(commit)
+
+
+def bison(folder):
+    """One of 3.8 or later. ir3 asks for its counterexamples."""
+    for name in filter(None, (os.environ.get("BISON"), shutil.which("bison"))):
+        said = run(name, "--version", stdout=subprocess.PIPE, text=True).stdout
+        if tuple(map(int, re.search(r"(\d+)\.(\d+)", said).groups())) >= (3, 8):
+            return name
+    run("docker", "build", "-q", "-t", "black-bison", "-", input=b"FROM alpine\nRUN apk add --no-cache bison m4\n",
+        stdout=subprocess.DEVNULL)
+    script = folder / "bison"
+    script.write_text(f"""#!/bin/sh
+exec docker run --rm -u "$(id -u):$(id -g)" -v '{OUT}:{OUT}' -w "$PWD" black-bison bison "$@"
+""")
+    script.chmod(0o755)
+    return str(script)
+
+
+def cross_file(ndk, parser):
+    host = {"darwin": "darwin-x86_64", "linux": "linux-x86_64"}[sys.platform]
+    tools = ndk / "toolchains/llvm/prebuilt" / host / "bin"
+    clang = tools / f"aarch64-linux-android{API}-clang"
+    if not clang.exists():
+        sys.exit(f"missing {clang}")
+    quiet = "'-fno-unwind-tables', '-fno-asynchronous-unwind-tables'"
+    text = f"""[binaries]
+c = ['{clang}']
+cpp = ['{clang}++', '-fno-exceptions', {quiet}, '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
+ar = '{tools}/llvm-ar'
+strip = '{tools}/llvm-strip'
+c_ld = 'lld'
+cpp_ld = 'lld'
+bison = '{parser}'
+pkg-config = 'false'
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'armv8'
+endian = 'little'
+"""
+    path = OUT / "android.ini"
+    if not path.exists() or path.read_text() != text:
+        path.write_text(text)
+    return path, tools
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--mesa", type=Path, default=beside())
+    p.add_argument("--rev", help="commit to build, base for Mesa without patches")
+    p.add_argument("--any", action="store_true", help="accept commits that SERIES does not list")
+    p.add_argument("--ndk", type=Path)
+    p.add_argument("--jobs", type=int, default=5)
+    p.add_argument("--list", action="store_true", help="print the patches and stop")
+    a = p.parse_args()
+    commit, text = choose(a.mesa, a.rev, a.any)
+    print(text, flush=True)
+    if a.list:
+        return
+    sdk = Path(os.environ.get("ANDROID_HOME", Path.home() / "Library/Android/sdk"))
+    ndk = (a.ndk or Path(os.environ.get("ANDROID_NDK_HOME", sdk / "ndk/27.3.13750724"))).resolve()
+    OUT.mkdir(parents=True, exist_ok=True)
+    source, build, venv = OUT / "mesa", OUT / "build", OUT / "venv"
+    copy(a.mesa, commit, source)
+    if not (venv / "bin/meson").exists():
+        run(sys.executable, "-m", "venv", venv)
+        run(venv / "bin/pip", "install", "-q", "--disable-pip-version-check", *TOOLS)
+    cross, tools = cross_file(ndk, bison(OUT))
+    # The driver says its commit, because the source has no history.
+    env = dict(os.environ, PATH=f"{venv}/bin:{os.environ['PATH']}", MESA_GIT_SHA1_OVERRIDE=commit)
+    wanted = "\n".join([commit, cross.read_text(), *OPTIONS])
+    config = OUT / ".options"
+    if not (build / "build.ninja").exists() or not config.exists() or config.read_text() != wanted:
+        shutil.rmtree(build, ignore_errors=True)
+        run("meson", "setup", build, source, "--cross-file", cross, *OPTIONS, env=env)
+        config.write_text(wanted)
+    name = "libvulkan_freedreno.so"
+    run("ninja", "-C", build, f"-j{a.jobs}", f"src/freedreno/vulkan/{name}", env=env)
+    run(tools / "llvm-strip", "-o", OUT / name, build / "src/freedreno/vulkan" / name)
+    digest = hashlib.sha256((OUT / name).read_bytes()).hexdigest()
+    licences = [(source / "licenses" / x).read_text() for x in ("MIT",)]
+    (OUT / "NOTICE").write_text(f"""Turnip, the Vulkan driver of Mesa for Adreno, built by tools/build-turnip as a
+measuring bench. It is not part of Black and Black does not distribute it.
+
+{text}
+NDK {ndk.name}, API {API}, {" ".join(OPTIONS)}
+{name} sha256 {digest}
+
+Mesa is under the MIT licence, with the exceptions that its files name. The
+patches of DD-Turnip are under the GNU General Public License version 3, and so
+is this file once they are applied. Its texts are in mesa/licenses and at
+https://github.com/Droid-Deck/Drivers-CI
+
+{"".join(licences)}""")
+    print(f"{OUT / name} {(OUT / name).stat().st_size >> 10} KB sha256 {digest[:16]}")
+
+
+if __name__ == "__main__":
+    main()

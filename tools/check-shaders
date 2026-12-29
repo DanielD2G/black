@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+ndk=${ANDROID_NDK_HOME:-"${ANDROID_HOME:?Set ANDROID_HOME or ANDROID_NDK_HOME}/ndk/27.3.13750724"}
+case $(uname) in
+    Darwin) host=darwin-x86_64 ;;
+    Linux) host=linux-x86_64 ;;
+    *) echo 'Unsupported NDK host' >&2; exit 1 ;;
+esac
+validator="$ndk/shader-tools/$host/spirv-val"
+dir=target/shader-probe
+mkdir -p "$dir"
+python3 -I probes/shaders.py "$dir/shaders.h" "$dir"
+python3 -I probes/dxil/generate.py "$dir/dxil"
+rustc --edition=2024 -O -C overflow-checks=yes -D warnings probes/validate_shaders.rs -o "$dir/check"
+cd "$dir"
+./check "$validator"

@@ -1,0 +1,12 @@
+LIBRARY baselib.dll
+EXPORTS
+    Baselib_Thread_GetCurrentThreadId
+    Baselib_Thread_YieldExecution
+    Baselib_SystemSemaphore_Create
+    Baselib_SystemSemaphore_CreateInplace
+    Baselib_SystemSemaphore_Acquire
+    Baselib_SystemSemaphore_TryAcquire
+    Baselib_SystemSemaphore_TryTimedAcquire
+    Baselib_SystemSemaphore_Release
+    Baselib_SystemSemaphore_Free
+    Baselib_SystemSemaphore_FreeInplace

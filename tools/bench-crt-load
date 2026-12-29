@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Compare independent CRT switches against one verified PE and a read-only mount."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+from statistics import median
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+PARSE = {
+    "strpbrk",
+    "strspn",
+    "strcspn",
+    "strtod",
+    "strtol",
+    "atof",
+    "__stdio_common_vsscanf",
+    "qsort",
+    "bsearch",
+}
+STDIO = {"fread", "fgets", "fseek", "ftell", "feof"}
+MODES = {"control": (0, 0), "parse": (1, 0), "stdio": (0, 1), "both": (1, 1)}
+
+
+def run(binary, exe, switches, warmup):
+    parse, stdio = switches
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+    env.update(
+        BLACK_GAME_ROOT=str(exe.parent),
+        BLACK_GAME_EXE=exe.name,
+        BLACK_FAST_PARSE=str(parse),
+        BLACK_FAST_STDIO=str(stdio),
+        BLACK_TIER2="0",
+        BLACK_AOT="0",
+    )
+    if warmup:
+        env["BLACK_LOAD_STATS"] = "1"
+    start = time.monotonic_ns()
+    p = subprocess.run(
+        [binary, exe],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=env,
+        timeout=30,
+    )
+    elapsed = (time.monotonic_ns() - start) // 1000
+    if p.returncode or not re.search(r"^returned 0x43525431$", p.stdout, re.M):
+        raise RuntimeError(p.stdout[-1200:])
+    if warmup:
+        fast = set(
+            re.findall(r"compat import_calls0 .*?fast=[1-9]\d* .*?!([\w]+)", p.stdout)
+        )
+        expected = (PARSE if parse else set()) | (STDIO if stdio else set())
+        if fast & (PARSE | STDIO) != expected:
+            raise RuntimeError(f"unexpected CRT routes {fast ^ expected}")
+    match = re.search(r"elapsed_us=(\d+) host_dispatches=(\d+)", p.stdout)
+    if not match:
+        raise RuntimeError("missing runtime counters")
+    runtime, calls = map(int, match.groups())
+    return dict(
+        runtime_us=runtime, outside_runtime_us=elapsed - runtime, host_dispatches=calls
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--black", type=Path, default=ROOT / "target/mac/release/black")
+    parser.add_argument("--pairs", type=int, default=9)
+    opt = parser.parse_args()
+    if opt.pairs < 1:
+        parser.error("--pairs must be positive")
+    with tempfile.TemporaryDirectory() as temp:
+        directory = Path(temp)
+        exe = directory / "reader.exe"
+        (directory / "stream.bin").write_bytes(b"MZfirst line\r\nsecond\nend")
+        start = time.monotonic_ns()
+        subprocess.run(
+            [
+                "x86_64-w64-mingw32-gcc",
+                "-O2",
+                "-nostdlib",
+                "-fno-builtin",
+                "-DMOUNTED",
+                "-DROUNDS=4096",
+                "-Wl,--entry,entry,--no-insert-timestamp",
+                "-o",
+                exe,
+                ROOT / "probes/fast-crt-load.c",
+                "-lucrt",
+            ],
+            check=True,
+        )
+        result = dict(
+            pe_build_us=(time.monotonic_ns() - start) // 1000,
+            sha256=hashlib.sha256(exe.read_bytes()).hexdigest(),
+            pairs=opt.pairs,
+            result="0x43525431",
+        )
+        runs = {name: [] for name in MODES}
+        for i in range(opt.pairs + 1):
+            for name in reversed(MODES) if i % 2 else MODES:
+                row = run(opt.black.resolve(), exe, MODES[name], i == 0)
+                if i:
+                    runs[name].append(row)
+        result["medians"] = {
+            name: {key: median(row[key] for row in rows) for key in rows[0]}
+            for name, rows in runs.items()
+        }
+        result["samples"] = runs
+        print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

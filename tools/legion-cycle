@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Run Black sequentially against installed games on one reserved device, through Steamroid. docs/steamroid.md"""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+import black_bench as bench
+import steamroid
+
+ROOT = Path(__file__).resolve().parents[1]
+# The names play.sh knows. The private copy of the executable, for tools/check-coverage, is .local/NAME.exe.
+GAMES = {"castle": "castlevania", "ghost": "ghost", "hades": "hades"}
+
+
+def processor_limit(value):
+    return bool(re.fullmatch(r"[1-9][0-9]?", value)) and int(value) <= 64
+
+
+def environment():
+    env = os.environ.copy()
+    env.setdefault("BLACK_TEST_TRACE", "1")
+    processors = env.get("BLACK_PROCESSORS")
+    if processors is not None and not processor_limit(processors):
+        raise ValueError("invalid BLACK_PROCESSORS")
+    return env
+
+
+def translation_metrics(output):
+    metrics = []
+    blocks = re.search(r"^elapsed_us=\d+ host_dispatches=\d+ compiled_blocks=([0-9]{1,20})\b", output, re.M)
+    if blocks:
+        metrics.append(f"compiled={blocks[1]}")
+    cache = re.search(
+        r"^profile cache compiled=\d+ evictions=\d+ recompiled=([0-9]{1,20}) changed=\d+ "
+        r"sites=\d+ dropped=([0-9]{1,20})(?: active_bytes=([0-9]{1,20}))?$", output, re.M)
+    if cache:
+        metrics.append(f"recompiled_min={cache[1]}")
+        if cache[3]:
+            metrics.append(f"jit_active_bytes={cache[3]}")
+    for api in ("d3d11", "d3d12"):
+        counts = re.findall(rf"^compat present {api} count=([1-9][0-9]{{0,19}})$", output, re.M)
+        if counts:
+            metrics.append(f"{api}_presents_min={max(map(int, counts))}")
+    samples = re.findall(
+        r"^compat load ms=[0-9]{1,20} blocks=[0-9]{1,20} interval=[0-9]{1,20} "
+        r"active=[0-9]{1,2} top=[0-9,=]{1,100} switches=([0-9]{1,20}) "
+        r"reads=([0-9]{1,20}) bytes=([0-9]{1,20})$", output, re.M)
+    if samples:
+        for key, column in zip(("switches", "reads", "read_bytes"), zip(*samples)):
+            metrics.append(f"{key}={sum(map(int, column))}")
+    runtime = re.findall(
+        r"^compat load_runtime blocks=[0-9]{1,20} wall_us=([0-9]{1,20}) cpu_us=(-1|[0-9]{1,20}) "
+        r"sleep_us=([0-9]{1,20}) host=([0-9]{1,20}) imports=([0-9]{1,20}) "
+        r"flushes=([0-9]{1,20}) full=([0-9]{1,20})$", output, re.M)
+    if runtime:
+        keys = ("wall_us", "cpu_us", "sleep_us", "host", "imports", "flushes", "full_flushes")
+        for key, column in zip(keys, zip(*runtime)):
+            if "-1" not in column:
+                metrics.append(f"{key}={sum(map(int, column))}")
+    frames = re.findall(
+        r"^compat load_present11 blocks=[0-9]{1,20} present11=([0-9]{1,20}) publish11_us=([0-9]{1,20})$",
+        output, re.M)
+    if frames:
+        for key, column in zip(("present11", "publish11_us"), zip(*frames)):
+            metrics.append(f"{key}={sum(map(int, column))}")
+    windows = re.findall(
+        r"^compat load_schedule blocks=[0-9]{1,20} dispatch=([0-9]{1,20}) pause=([0-9]{1,20}) "
+        r"yield=([0-9]{1,20}) wait=([0-9]{1,20}) exit=([0-9]{1,20}) lt64=([0-9]{1,20}) "
+        r"present12=([0-9]{1,20}) publish_us=([0-9]{1,20})$", output, re.M)
+    if windows:
+        keys = ("dispatch", "pause", "yield", "wait", "exit", "lt64", "present12", "publish_us")
+        for key, column in zip(keys, zip(*windows)):
+            total = sum(map(int, column))
+            if total:
+                metrics.append(f"{key}={total}")
+    metrics.extend(bench.process_metrics(output))
+    return "".join(f"{metric} " for metric in metrics)
+
+
+def summary(name, output, total_ms):
+    elapsed = re.search(r"^elapsed_us=(\d+)\b", output, re.M)
+    steps = re.search(r"^phase=.*?\btranslated_instructions=(\d+)\b", output, re.M)
+    lines = output.splitlines()
+    faults = {line for line in lines if line.startswith(
+        ("compat pso12-v1 ", "compat pso12-v2 ", "compat pso12-v3 ", "compat pso12-v4 ")
+    )}
+    stop = next((line for line in reversed(lines) if line.startswith(("stopped:", "returned "))), "unknown")
+    rejections = [line[7:] for line in lines if line.startswith(
+        ("compat CreateGraphicsPipelineState rejected: ", "compat CreateComputePipelineState rejected: ")
+    )]
+    if rejections:
+        stop += " | " + rejections[-1][:300]
+    if stop.startswith("stopped: memory access "):
+        places = ("compat fault site=", "compat uncaught site=")
+        site = next((line[7:] for line in reversed(lines) if line.startswith(places)), None)
+        if site:
+            stop += " | " + site[:180]
+    if stop.startswith("stopped: guest exception 0xe06d7363 "):
+        for pattern in (
+            r"compat C\+\+ exception type=\.[A-Za-z0-9_?$@.]{1,126}",
+            r"compat D3D12 (?:QueryInterface|GetDevice) iid_le=[0-9a-f]{32} status=0x[0-9a-f]{1,8}",
+        ):
+            field = next((line[7:] for line in reversed(lines) if re.fullmatch(pattern, line)), None)
+            if field:
+                stop += " | " + field
+    elapsed_ms = f"{int(elapsed[1]) / 1000:.3f}" if elapsed else "unknown"
+    overhead = f"{total_ms - int(elapsed[1]) / 1000:.3f}" if elapsed else "unknown"
+    instructions = steps[1] if steps else "unknown"
+    stop = "".join(c for c in stop if c.isprintable())
+    return (f"{name} total_ms={total_ms:.3f} {translation_metrics(output)}launcher_ms={overhead} black_ms={elapsed_ms} instructions={instructions} "
+            f"pso12_unique={len(faults)} {stop}", bool(faults))
+
+
+def coverage_hint(name, output):
+    # Other threads write between the lines of the report.
+    output = "".join(line + "\n" for line in output.splitlines() if line.startswith(("phase=", "compat ", "stopped:")))
+    match = re.search(r"^phase=entry ip=(0x[0-9a-f]{1,16}) translated_instructions=[0-9]+ [^\n]*\n"
+                      r"((?:compat [^\n]*\n){0,16})stopped: unsupported: ", output, re.M)
+    module = (re.search(r"^compat instruction site=([A-Za-z0-9_][A-Za-z0-9_.-]{0,74}\.[Dd][Ll][Ll])"
+                        r"\+(0x[0-9a-f]{1,8})(?: function=0x[0-9a-f]{1,8})?$", match[2], re.M)
+              if match else None)
+    if not match:
+        match = re.search(r"^stopped: import [a-zA-Z0-9_@?.$#!-]{1,150} from (0x[0-9a-f]{1,16})$", output, re.M)
+    if not match or name not in GAMES:
+        return None
+    path = Path(".local") / (module[1] if module else f"{name}.exe")
+    try:
+        with (ROOT / path).open("rb") as f:
+            dos = f.read(64)
+            if len(dos) != 64 or dos[:2] != b"MZ":
+                return None
+            f.seek(int.from_bytes(dos[60:64], "little"))
+            pe = f.read(84)
+    except OSError:
+        return None
+    if len(pe) != 84 or pe[:6] != b"PE\0\0\x64\x86" or pe[24:26] != b"\x0b\x02":
+        return None
+    base = int.from_bytes(pe[48:56], "little")
+    size = int.from_bytes(pe[80:84], "little")
+    site = base + int(module[2], 16) if module else int(match[1], 16)
+    if base <= site < base + size <= 1 << 64:
+        return f"tools/check-coverage {path} --at {site:#x}"
+    return None
+
+
+def game(serial, name, env, log, extra="", recording=None, options=()):
+    launch = dict(env, BLACK_GAME_ARGS=extra)
+    command = [str(ROOT / "tools/steam-test"), serial, GAMES.get(name, name), "--locked", *options]
+    if recording is not None:
+        command.append("--bench")
+        if recording != bench.PROPOSAL:
+            command.extend(["--recording", str(recording)])
+    print(f"[Black] {name}", flush=True)
+    print(f"--- {name} ---", file=log, flush=True)
+    if "BLACK_PROCESSORS" in launch:
+        print(f"processor_limit={launch['BLACK_PROCESSORS']}", file=log, flush=True)
+    before = time.monotonic()
+    # A session of its own: Ctrl-C reaches steam-test once, and it closes the game before it ends.
+    with subprocess.Popen(command, env=launch, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          errors="replace", start_new_session=True) as child:
+        interrupted = False
+        while True:
+            try:
+                stdout, stderr = child.communicate()
+                break
+            except KeyboardInterrupt:
+                if not interrupted:
+                    interrupted = True
+                    print("Waiting for steam-test to close the game", file=sys.stderr, flush=True)
+                    child.send_signal(signal.SIGINT)
+    total_ms = (time.monotonic() - before) * 1000
+    print(stdout.rstrip(), file=log)
+    if stderr:
+        print(stderr.rstrip(), file=log)
+    report, replay = summary(name, stdout, total_ms)
+    lines = stdout.rstrip().splitlines()
+    if screen := next((line for line in reversed(lines) if line.startswith("steamroid black=")), None):
+        report += " | " + screen[len("steamroid "):]
+    print(report, file=log, flush=True)
+    print(report, flush=True)
+    if replay:
+        print(f"tools/check-pipeline12 {shlex.quote(log.name)}", flush=True)
+    if hint := coverage_hint(name, stdout):
+        print(hint, flush=True)
+    for line in lines:
+        if (re.fullmatch(r"tools/check-embedded-shaders --pair12 \.local/shader-pairs/[0-9a-f]{64}\.pair", line)
+                or re.fullmatch(r"tools/check-embedded-shaders --shader11 \.local/shaders11/[0-9a-f]{64}\.dxbc", line)
+                or re.fullmatch(r"trace saved \.local/perf/[0-9a-f]{16}\.trace", line)
+                or re.fullmatch(r"(?:perf|dumps) saved \.local/(?:perf|dumps)/[a-z0-9_.-]+", line)):
+            print(line, flush=True)
+    if interrupted:
+        raise KeyboardInterrupt
+    code = child.returncode
+    if code not in (0, 1) or not lines or lines[-1] != f"exit={code}":
+        reason = stderr.strip().splitlines()[-1][:300] if stderr.strip() else "no result"
+        raise RuntimeError(f"{name} did not run: {reason}")
+    if recording is not None and code == 0:
+        measurement = next((line for line in lines if line.startswith("bench startup_ms=")), None)
+        if not measurement:
+            raise RuntimeError("missing benchmark summary")
+        print(measurement, flush=True)
+    return code
+
+
+def preflight(serial, probes, check, log):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_")}
+    for command, args in (("android-unit", []), ("android-probes", ["--reuse-pe", *probes])):
+        check()
+        start = time.monotonic()
+        result = subprocess.run([str(ROOT / "tools" / command), serial, *args], env=env,
+                                stdout=log, stderr=subprocess.STDOUT)
+        detail = f"{command}_ms={(time.monotonic()-start)*1000:.3f} exit={result.returncode}"
+        print(detail, file=log, flush=True)
+        print(f"[Black] {detail}", flush=True)
+        if result.returncode:
+            raise RuntimeError(f"{command} failed before the games")
+    check()
+
+
+def cycle(serial, games, log, probes=None, profile=False, game_args=None, seconds=40, processors=None,
+          recording=None, fast=False, strict=False):
+    if not 1 <= seconds <= 1800:
+        raise ValueError("seconds must be between 1 and 1800")
+    env = environment()
+    if recording is not None:
+        events = bench.read(recording)
+        if seconds * 1000 <= events[-1].ms:
+            raise ValueError("timeout must exceed the replay duration")
+        env.update(BLACK_TEST_TRACE="0", BLACK_TEST_SHADER_BATCH="0", BLACK_TEST_SHADER_PAIR="0")
+        origin = "proposed" if recording == bench.PROPOSAL else "local"
+        detail = f"bench_source={origin} sha256={bench.digest(events)} duration_ms={events[-1].ms} route_ms=45000 scene_unverified=1"
+        print(detail, file=log, flush=True)
+        print(f"[Black] {detail}", flush=True)
+    if profile:
+        env["BLACK_PROFILE"] = "1"
+    options = ["--seconds", str(seconds)] + ["--fast"] * fast + ["--strict"] * strict
+    start = time.monotonic()
+    # Before taking the device. play.sh finds the binary already built.
+    build = subprocess.run([str(ROOT / "tools" / ("android-fast" if fast else "android-build"))],
+                           env=dict(env, BLACK_TEST_DISPLAY="1"), stdout=log, stderr=subprocess.STDOUT)
+    print(f"build_ms={(time.monotonic()-start)*1000:.3f}", file=log, flush=True)
+    if build.returncode:
+        raise RuntimeError("Android build failed")
+    status = 0
+    with steamroid.tablet_lock(serial) as check:
+        if probes is not None:
+            preflight(serial, probes, check, log)
+        for name in games:
+            check()
+            game_env = env
+            if processors and name in processors:
+                game_env = dict(env, BLACK_PROCESSORS=processors[name])
+            status = max(status, game(serial, name, game_env, log, (game_args or {}).get(name, ""), recording, options))
+    print(f"cycle_ms={(time.monotonic()-start)*1000:.3f}", file=log, flush=True)
+    return status
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "Reserve the device first. DROIDDECK_PACKAGE chooses the application and STEAMROID its checkout. "
+        "Exit 0 when every game kept running, 1 if one stopped by itself, 2 for a failed test."
+    ))
+    parser.add_argument("serial", metavar="SERIAL")
+    parser.add_argument("games", nargs="+", metavar="GAME",
+                        help=f"{', '.join(GAMES)}, a Steam app id or part of an installed name")
+    parser.add_argument("--preflight", metavar="NAMES",
+                        help="run Android unit tests and prebuilt probes first (comma-separated names or all)")
+    parser.add_argument("--seconds", type=int, help="play time after the first frame (1–1800, default 40 or 600 with --bench)")
+    parser.add_argument("--strict", action="store_true", help="stop each game at the first thing Black does not support")
+    parser.add_argument("--fast", action="store_true", help="use the quick build, which is not for measurements")
+    parser.add_argument("--bench", action="store_true", help="Hades II proposed pad sequence, 45 s route, on an empty profile")
+    parser.add_argument("--recording", type=Path, help="private replacement replay for --bench (ms phase buttons lx ly)")
+    parser.add_argument("--profile", action="store_true", help="collect host dispatch counters in game logs")
+    parser.add_argument("--game-args", metavar="GAME=ARGS", action="append", default=[],
+                        help="append temporary guest arguments for a selected game in Black")
+    parser.add_argument("--processors", metavar="GAME=LIMIT", action="append", default=[],
+                        help="limit the processors reported to one guest, from 1 to 64")
+    args = parser.parse_args(argv)
+    if any(name.startswith("-") or not name.isprintable() or "=" in name for name in args.games):
+        parser.error("invalid game")
+    if args.bench and (args.games != ["hades"] or args.game_args not in ([], ["hades=/MSAA=false"])):
+        parser.error("--bench accepts only hades and optional --game-args hades=/MSAA=false")
+    if args.recording and not args.bench:
+        parser.error("--recording requires --bench")
+    recording = (args.recording or bench.PROPOSAL).resolve() if args.bench else None
+    if args.seconds is None:
+        args.seconds = 600 if args.bench else 40
+    processors = {}
+    for item in args.processors:
+        name, _, limit = item.partition("=")
+        if name not in args.games or name in processors or not processor_limit(limit):
+            parser.error("expected one GAME=LIMIT per selected game, from 1 to 64")
+        processors[name] = limit
+    game_args = {}
+    for item in args.game_args:
+        name, _, tail = item.partition("=")
+        if name not in args.games or name in game_args or not tail or not tail.isprintable():
+            parser.error("expected one GAME=ARGS per selected game")
+        game_args[name] = tail
+    probes = None
+    if args.preflight is not None:
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*(?:,[a-zA-Z0-9_][a-zA-Z0-9_-]*)*", args.preflight):
+            parser.error("invalid preflight names")
+        probes = [] if args.preflight == "all" else args.preflight.split(",")
+    if not re.fullmatch(r"[-a-zA-Z0-9_.:\[\]%]+", args.serial):
+        parser.error("SERIAL must identify a device")
+    try:
+        local = ROOT / ".local"
+        local.mkdir(mode=0o700, exist_ok=True)
+        logs = local.resolve() / "cycles"
+        logs.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=logs, delete=False,
+                                         prefix=time.strftime("%Y%m%d-%H%M%S-"), suffix=".log") as log:
+            print(f"[Black] log={log.name}", flush=True)
+            return cycle(args.serial, args.games, log, probes, args.profile, game_args, args.seconds, processors,
+                         recording, args.fast, args.strict)
+    except KeyboardInterrupt:
+        return 130
+    except subprocess.TimeoutExpired:
+        print("The device did not answer in time", file=sys.stderr)
+    except (OSError, KeyError, RuntimeError, ValueError) as exc:
+        print(f"Cycle stopped. {exc}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,75 @@
+#!/bin/sh
+# Makes the program code that Black brings along, src/win/guest/*.bin and
+# src/wow/msvcrt/msvcrt.bin. The files are in the repository, so only a change
+# of their source needs this and mingw.
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p target/guest
+for source in src/win/guest/*.c; do
+    name=$(basename "$source" .c)
+    # One section that runs at any address: no data, no calls, no unwinding.
+    x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-ident -fno-tree-vectorize \
+        -fno-asynchronous-unwind-tables -fno-stack-protector -fno-toplevel-reorder -mno-stack-arg-probe \
+        -fno-jump-tables -c -o "target/guest/$name.o" "$source"
+    if x86_64-w64-mingw32-objdump -r "target/guest/$name.o" | grep -q IMAGE_REL; then
+        echo "$source needs relocations" >&2
+        exit 1
+    fi
+    x86_64-w64-mingw32-objcopy -O binary -j .text "target/guest/$name.o" "src/win/guest/$name.bin"
+    x86_64-w64-mingw32-objdump -t "target/guest/$name.o" | grep -w entry
+    wc -c "src/win/guest/$name.bin"
+done
+
+# The runtime library of a 32-bit program. It asks Black for what it does not
+# do itself, by the names of the contracts, see load_imports in src/pe.rs.
+runtime=src/wow/msvcrt
+out=target/guest/msvcrt
+mkdir -p "$out"
+rm -f "$out"/*
+i686-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-ident -msse2 -mfpmath=sse \
+    -fno-tree-loop-distribute-patterns -fno-asynchronous-unwind-tables -fno-stack-protector -fno-jump-tables \
+    -fno-omit-frame-pointer -c -o "$out/msvcrt.o" "$runtime/msvcrt.c"
+part() {
+    name=$1
+    { echo "LIBRARY black-crt-$1-l1-1-0.dll"; echo EXPORTS; shift; printf "%s\n" "$@"; } > "$out/$name.def"
+    i686-w64-mingw32-dlltool -d "$out/$name.def" -l "$out/$name.lib"
+}
+part heap malloc realloc free _msize _set_new_mode
+part runtime abort _errno strerror signal
+part string iswalpha iswupper iswlower iswdigit iswxdigit iswspace iswpunct iswalnum iswgraph iswprint iswcntrl iswctype
+part time _time64 _localtime64 _gmtime64 _mktime64 _mkgmtime64
+part filesystem _stat32 _wstat32 _fstat32 _stat32i64 _wstat32i64 _fstat32i64
+part locale __initialize_lconv_for_unsigned_char ___lc_codepage_func ___lc_locale_name_func
+part math sin cos tan asin acos atan sinh cosh tanh exp log log10 atan2 pow fmod log1p
+part stdio _set_fmode __acrt_iob_func __stdio_common_vsprintf __stdio_common_vsprintf_s __stdio_common_vsnprintf_s \
+    __stdio_common_vswprintf __stdio_common_vswprintf_s __stdio_common_vfprintf __stdio_common_vfwprintf \
+    __stdio_common_vsscanf __stdio_common_vswscanf clearerr fclose feof ferror fflush fgetc fgetpos fgets fputc \
+    fputs fread freopen fseek fsetpos ftell fwrite rewind setvbuf ungetc _fileno fgetwc fputwc ungetwc _fseeki64 \
+    _ftelli64 fopen _wfopen _fsopen _wfsopen _fdopen _wfdopen tmpfile fopen_s _wfopen_s tmpfile_s _wfreopen \
+    _open _wopen _sopen _wsopen _sopen_s _wsopen_s
+i686-w64-mingw32-gcc -shared -s -nostdlib -nostartfiles -Wl,--entry,_DllMain@12 -Wl,--no-insert-timestamp \
+    -Wl,--image-base,0x6ff00000 -Wl,--file-alignment,512 -Wl,--enable-stdcall-fixup -o "$out/msvcrt.dll" \
+    "$out/msvcrt.o" "$runtime/msvcrt.def" "$out"/*.lib -lkernel32 -lgcc
+cp "$out/msvcrt.dll" "$runtime/msvcrt.bin"
+wc -c "$runtime/msvcrt.bin"
+
+# The exception stubs carry unwind data. Keep file offsets equal to RVAs.
+seh=src/win/guest/seh.bin
+x86_64-w64-mingw32-gcc -nostdlib -s -Wl,--entry,search,--no-insert-timestamp,--file-alignment,4096,--disable-reloc-section \
+    -o "$seh" src/win/guest/seh.S
+python3 - "$seh" <<'PY'
+import struct, sys
+image = open(sys.argv[1], 'rb').read()
+def word(offset):
+    return struct.unpack_from('<I', image, offset)[0]
+pe = word(60)
+optional = pe + 24
+assert word(optional + 32) == word(optional + 36) == 4096
+assert word(optional + 56) == len(image)
+assert word(optional + 152) == 0  # no relocations
+imports = word(optional + 120)
+assert not imports or not any(image[imports:imports + 20])
+for i in range(struct.unpack_from('<H', image, pe + 6)[0]):
+    section = optional + 240 + i * 40
+    assert word(section + 12) == word(section + 20)
+PY

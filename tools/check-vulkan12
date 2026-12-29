@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+if [ "$#" -gt 1 ]; then echo "usage: tools/check-vulkan12 [LOG]" >&2; exit 2; fi
+if [ "$#" = 1 ]; then export BLACK_REPLAY_PSO="$1"; fi
+mkdir -p .local/cycles
+tools/check-embedded-shaders --shader12
+tools/check-embedded-shaders --pair12
+temp=$(mktemp -d "$PWD/.local/cycles/vulkan12.XXXXXXXX")
+trap 'rm -f "$temp/vs.hlsl" "$temp/vs.dxil" "$temp/vs.dxil.ll"; rmdir "$temp"' EXIT
+export BLACK_REPLAY_DIR="$temp"
+sdk=${ANDROID_HOME:-"$HOME/Library/Android/sdk"}
+ndk=${ANDROID_NDK_HOME:-"$sdk/ndk/27.3.13750724"}
+export BLACK_MOLTENVK_DIR=${BLACK_MOLTENVK_DIR:-"$sdk/emulator/lib64/vulkan"}
+export BLACK_VULKAN_HEADERS=${BLACK_VULKAN_HEADERS:-"$ndk/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include"}
+export BLACK_TESS_DIR="$PWD/target/tessellation"
+cargo test --locked --profile iterate --target-dir target/mac --lib pipeline::replay::captured_pipelines -- --ignored --nocapture

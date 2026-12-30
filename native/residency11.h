@@ -68,7 +68,7 @@ static int pack_level11(Gpu *g, const Resource *r, const Spill11 *s, uint32_t la
                 .imageOffset = {0, (int32_t)y, (int32_t)z}, .imageExtent = {w, height, depth}};
             CHECK(read_band11(g, r, s, &part));
             size_t bytes = row * blocks(height, dim) * depth;
-            if (!pack_blocks11(dst, end, s->buffer.mapped, bytes, r->block_bytes))
+            if (!pack_content11(dst, end, s->buffer.mapped, bytes, r->block_bytes, 1))
                 return VK_INCOMPLETE;
         }
     }

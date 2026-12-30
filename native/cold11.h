@@ -31,11 +31,20 @@ static int pack_runs11(uint8_t **dst, uint8_t *end, const uint8_t *data, size_t 
     while (data < limit) {
         const uint8_t *run = data;
         data += block;
-        while (data < limit && same_block11(run, data, block))
+        while (data < limit && same_block11(run, data, block)) {
             data += block;
+            // A long flat background is common around a small edit.
+            // Compare many adjacent blocks at a time for long runs.
+            if ((size_t)(data - run) == 16 * block)
+                while ((size_t)(limit - data) >= 1024 && !memcmp(data - block, data, 1024))
+                    data += 1024;
+        }
         int repeat = (size_t)(data - run) >= 3 * block;
-        if (!repeat && data < limit)
+        if (!repeat && data < limit) {
+            if (sizeof(uint32_t) + (size_t)(data - literal) > (size_t)(end - *dst))
+                return 0;
             continue;
+        }
         size_t span = (repeat ? run : data) - literal;
         if (span) {
             uint32_t count = (uint32_t)(span / block);
@@ -106,13 +115,23 @@ static int pack_chunks11(uint8_t **dst, uint8_t *end, const uint8_t *data, size_
 // Keep flat regions in a single run. Use a small independent dictionary
 // to catch repeated rows and patterns in the other regions. Neither path
 // reads outside the source mip or writes beyond the total savings target.
-static int pack_blocks11(uint8_t **dst, uint8_t *end, const uint8_t *data, size_t size, size_t block) {
+static int pack_content11(uint8_t **dst, uint8_t *end, const uint8_t *data, size_t size, size_t block,
+                          int snapshot) {
     if (!packable_block11(block) || size % block || size / block > 0x3fffffff)
         return 0;
     if (size < MIN_DICTIONARY11)
         return pack_runs11(dst, end, data, size, block);
     if (!memcmp(data, data + block, size - block))
         return pack_repeat11(dst, end, data, size, block);
+    // Try a bounded run stream when an edge is flat. This can encode the
+    // entire mip, including an isolated edit, in just a handful of packets.
+    if (snapshot && (!memcmp(data, data + block, 32) || !memcmp(data + size - 32 - block, data + size - 32, 32))) {
+        uint8_t *cursor = *dst;
+        if (pack_runs11(&cursor, end - cursor > 128 ? cursor + 128 : end, data, size, block)) {
+            *dst = cursor;
+            return 1;
+        }
+    }
     uint8_t *planes = block == 4 ? malloc(size < HISTORY11 ? size : HISTORY11) : NULL;
     uint8_t *start = *dst;
     int ok = pack_chunks11(dst, end, data, size, block, planes);
@@ -127,6 +146,10 @@ static int pack_blocks11(uint8_t **dst, uint8_t *end, const uint8_t *data, size_
         return 1;
     }
     return ok;
+}
+
+static int pack_blocks11(uint8_t **dst, uint8_t *end, const uint8_t *data, size_t size, size_t block) {
+    return pack_content11(dst, end, data, size, block, 0);
 }
 
 // Transfer space can run out in the middle of a packet. Keep the input

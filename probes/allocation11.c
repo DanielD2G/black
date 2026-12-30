@@ -252,6 +252,20 @@ static void cold_packets(void) {
     size_t size = HISTORY11 * 3 + 240;
     uint8_t *src = malloc(size), *out = malloc(size), *buf = malloc(size + 1);
     assert(src && out && buf);
+    // An isolated edit on a flat clear must not cost one packet per
+    // dictionary window. Exercise both edges and a dictionary boundary.
+    for (size_t block = 1; block <= 16; block *= 2) {
+        size_t offsets[] = {0, HISTORY11 - block, HISTORY11, size - block};
+        for (unsigned i = 0; i < 4; ++i) {
+            memset(src, 87, size);
+            src[offsets[i]] = 33;
+            uint8_t *dst = buf;
+            assert(pack_content11(&dst, buf + 3 * (4 + block), src, size, block, 1));
+            PackedRead11 read = {.src = buf, .length = dst - buf};
+            assert(unpack_blocks11(&read, out, size, block));
+            assert(!read.length && !read.left && !read.scratch && !memcmp(src, out, size));
+        }
+    }
     memset(src, 87, HISTORY11);
     for (size_t i = HISTORY11; i < size; ++i)
         src[i] = i < 2 * HISTORY11 ? (uint8_t)(i % 233) : noise_byte11(i);

@@ -1664,6 +1664,120 @@ static void age_images(Gpu *g) {
     }
 }
 
+// Replace only the middle level of a cold texture. Cover a combined
+// upload packet and the separate per-level snapshots of a render target.
+static void cold_overwrite(unsigned mode) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    size_t prior = m->bytes = 1536u << 20;
+    m->limit = prior + (32u << 20);
+    enum { side = 512, size = side * side * 4, mid = size / 4, total = size + mid + mid / 4 };
+    uint8_t *data = malloc(total), *out = malloc(size);
+    assert(data && out);
+    Pixels px[3];
+    size_t pos = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        size_t n = size >> (2 * i);
+        px[i] = (Pixels){.data = data + pos, .size = n, .pitch = (side * 4) >> i};
+        for (size_t j = 0; j < n; ++j)
+            data[pos + j] = (uint8_t)(37 * i + j % 197);
+        pos += n;
+    }
+    if (mode == 3)
+        OK(black_gpu_attachment11(g, 0, side, side, 28, 3, 0));
+    else
+        OK(black_gpu_texture(g, 0, side, side, 28, 3, 1, 0, 0));
+    OK(black_gpu_pixels(g, 0, 0, 3, NULL, px));
+    if (mode == 3) {
+        age_images(g);
+        OK(relieve_images11(g, 1, UINT32_MAX));
+        assert(m->evictions11 == 1);
+    }
+    Resource *r = &m->objects[0];
+    assert(r->packed11);
+    uint64_t generation = r->serial;
+    if (!mode) {
+        // Replacing the entire packet can remain cold even with no space
+        // for a device allocation.
+        data[32] ^= 0x25;
+        ceiling = bytes;
+        OK(black_gpu_pixels(g, 0, 0, 3, NULL, px));
+        ceiling = UINT64_MAX;
+        assert(r->packed11 && !r->memory && !m->uploads && m->overwritten11 == total);
+    }
+    for (size_t j = 0; j < mid; ++j)
+        data[size + j] = j % 4 == 1 || j % 4 == 3 ? 255 : 0;
+    const float green[] = {0, 1, 0, 1};
+    const uint32_t box[] = {0, 0, side / 2, side / 2};
+    if (mode == 2) {
+        OK(black_gpu_texture(g, 1, side / 2, side / 2, 28, 1, 1, 0, 0));
+        OK(black_gpu_pixels(g, 1, 0, 1, NULL, px + 1));
+    } else {
+        OK(black_gpu_stage_buffer(g, 1, mid));
+        memcpy(m->objects[1].uniform.mapped, data + size, mid);
+        m->objects[1].initialized = 1;
+    }
+    PackedLayer11 *old = r->packed11;
+    size_t before = m->bytes;
+    if (mode == 3)
+        assert(black_gpu_clear_target11(g, 0, 28, 3, green) == VK_ERROR_INITIALIZATION_FAILED);
+    else {
+        Pixels invalid = px[1];
+        --invalid.size;
+        assert(black_gpu_pixels(g, 0, 1, 1, box, &invalid) == VK_ERROR_INITIALIZATION_FAILED);
+    }
+    assert(m->bytes == before && r->packed11 == old);
+    // Simulate failure after writing both neighboring levels, while the
+    // replacement still owns commands and no retirement slots exist.
+    if (mode == 0) {
+        Restore11 tx;
+        OK(begin_restore11(g, 0, &tx, 1, 1));
+        assert(in_flight(g, r->referenced) && !m->retired_capacity && tx.omitted == mid);
+        assert(finish_restore11(g, 0, &tx, VK_ERROR_OUT_OF_DEVICE_MEMORY) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        assert(r->packed11 == old && r->serial == generation && !m->retired_count && !g->pending);
+        ResourceCache *pool = &m->cache[SAMPLED_TEXTURE];
+        while (pool->count)
+            destroy_resource(g, &pool->objects[--pool->count]);
+        before = m->bytes;
+    }
+    for (int fail = 1; fail >= 0; --fail) {
+        deny_bind = fail;
+        int rc;
+        if (mode == 3)
+            rc = black_gpu_clear_target11(g, 0, 28, 1, green);
+        else if (mode == 2) {
+            TextureCopy copy = {.src = 1, .dst = 0, .dst_mip = 1, .levels = 1, .layers = 1,
+                                .width = side / 2, .height = side / 2, .dst_width = side / 2,
+                                .dst_height = side / 2};
+            rc = black_gpu_copy_texture11(g, &copy);
+        } else if (mode == 1) {
+            StageCopy copy = {.src = 1, .level = 1, .width = side / 2, .height = side / 2,
+                              .pitch = side * 2};
+            rc = black_gpu_stage_upload11(g, 0, &copy);
+        } else
+            rc = black_gpu_pixels(g, 0, 1, 1, box, px + 1);
+        assert(rc == (fail ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS));
+        assert(!m->pin_count11 && r->serial == generation);
+        if (fail)
+            assert(r->packed11 == old && !r->memory && m->bytes == before);
+    }
+    assert(m->overwritten11 == mid + (mode ? 0 : total) && !r->packed11 && r->memory);
+    OK(black_gpu_stage_buffer(g, 2, size));
+    for (unsigned i = 0; i < 3; ++i) {
+        StageCopy read = {.src = 0, .level = i, .width = side >> i, .height = side >> i, .pitch = px[i].pitch};
+        int pending;
+        OK(black_gpu_stage_copy(g, 2, &read, NULL));
+        OK(black_gpu_stage_read(g, 2, out, size, 1, &pending));
+        assert(!pending && !memcmp(out, px[i].data, px[i].size));
+    }
+    m->bytes -= prior;
+    free(out);
+    free(data);
+    black_gpu_destroy(g);
+    assert(!bytes);
+    printf("replacement mode=%u: full level, adjacent levels, rejected input and retry OK\n", mode);
+}
+
 // A budget denial can be resolved by paging out a completed target. Neither
 // an old descriptor nor memory left over from a failed restore may be used.
 static void residency_target(int storage) {
@@ -1923,6 +2037,8 @@ int main(void) {
     cold_copy(0);
     cold_copy(1);
     cold_read_hazard();
+    for (unsigned mode = 0; mode < 4; ++mode)
+        cold_overwrite(mode);
     transfer_chain(28);
     transfer_chain(77);
     volume_bands(96u << 10, 1);

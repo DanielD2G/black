@@ -2020,9 +2020,7 @@ static int clear_selected11(Gpu *g, const float *color) {
     return begin_draw(g, &value);
 }
 
-int black_gpu_clear_target11(Gpu *g, uint32_t id, uint32_t format, uint32_t mip, const float *color) {
-    if (!g || !color || format == UINT32_MAX || (id == UINT32_MAX && !g->current->image))
-        return VK_ERROR_INITIALIZATION_FAILED;
+static int clear_target_ready11(Gpu *g, uint32_t id, uint32_t format, uint32_t mip, const float *color) {
     if (g->colors11.count && id != UINT32_MAX) {
         int rc = clear_mrt11(g, id, format, mip, color);
         if (rc != VK_NOT_READY) return rc;
@@ -2057,6 +2055,23 @@ int black_gpu_clear_target11(Gpu *g, uint32_t id, uint32_t format, uint32_t mip,
         g->draw_depth12 = depth12;
     }
     return rc;
+}
+
+int black_gpu_clear_target11(Gpu *g, uint32_t id, uint32_t format, uint32_t mip, const float *color) {
+    if (!g || !color || format == UINT32_MAX || (id == UINT32_MAX && !g->current->image))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (g->material && id < g->material->count && g->material->objects[id].packed11) {
+        VkFormat vk;
+        CHECK(attachment_format11(g, id, format, &vk));
+        if (mip >= g->material->objects[id].levels)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        Restore11 t;
+        int rc = begin_restore11(g, id, &t, mip, 1);
+        if (!rc)
+            rc = clear_target_ready11(g, id, format, mip, color);
+        return finish_restore11(g, id, &t, rc);
+    }
+    return clear_target_ready11(g, id, format, mip, color);
 }
 
 int black_gpu_clear(Gpu *g, const float *color) {

@@ -135,7 +135,7 @@ struct Material {
     int oom_heap11;
     size_t reclaimed11;
     uint64_t reused_images11, reused_bytes11;
-    uint64_t evictions11, evicted_bytes11, restores11, stage_bytes11, packed_reads11;
+    uint64_t evictions11, evicted_bytes11, restores11, stage_bytes11, packed_reads11, overwritten11;
     PackedLayer11 *packed_index11[PACKED_SLOTS11]; // Weak references, never retain an unused upload.
     size_t packed_shared11;
     const uint32_t *pins11; // Inputs of a multi-resource operation being restored together.
@@ -356,10 +356,11 @@ static void trace_images11(const struct Material *m) {
     fprintf(stderr, "compat live_images sampled=%zu targets=%zu storage=%zu depth=%zu staging=%zu"
                     " packed=%zu/%u unbound=%zu/%u pending_views=%u reused=%" PRIu64 "/%" PRIu64
                     " saved=%" PRIu64 " evicted=%" PRIu64 " restored=%" PRIu64
-                    " stage_upload=%" PRIu64 " packed_shared=%zu packed_reads=%" PRIu64 "\n",
+                    " stage_upload=%" PRIu64 " packed_shared=%zu packed_reads=%" PRIu64
+                    " overwritten=%" PRIu64 "\n",
             sampled, targets, storage, depth, staging, packed, packed_count, pending, pending_count, aliases,
             m->reused_bytes11, m->reused_images11, m->evicted_bytes11, m->evictions11, m->restores11,
-            m->stage_bytes11, m->packed_shared11, m->packed_reads11);
+            m->stage_bytes11, m->packed_shared11, m->packed_reads11, m->overwritten11);
 }
 
 // The initial budget only makes stale upload pages and cached objects go first. Windows keeps
@@ -1655,6 +1656,9 @@ static void record_pixels11(Gpu *g, Resource *r, uint32_t layer, uint32_t first,
 static int pixels_from11(Gpu *g, uint32_t id, uint32_t base, uint32_t count, const uint32_t *box,
                          const Pixels *src, PackedRead11 *packed, enum UploadBand11 band, Resource *stage);
 
+static int replace_pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
+                            const Pixels *src, Resource *stage);
+
 static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
                     const uint32_t *box, const Pixels *src, PackedRead11 *packed, enum UploadBand11 band) {
     return pixels_from11(g, id, base, count, box, src, packed, band, NULL);
@@ -1676,13 +1680,14 @@ static int pixels_from11(Gpu *g, uint32_t id, uint32_t base, uint32_t count, con
     if (count > r->levels - first)
         return VK_ERROR_INITIALIZATION_FAILED;
     // UpdateSubresource may spell out the full rectangle of a single mip.
-    // Keep only consecutive, complete subresources. Restore before edits,
-    // overwrites or holes so normal upload masks and barriers still apply.
-    if (box && band == INITIAL_UPLOAD11 && !box[0] && !box[1] &&
+    // Preserve the contents of partial rectangles. For a full replacement
+    // validate every source byte before opening a new backing.
+    if (box && (band == INITIAL_UPLOAD11 || stage) && !box[0] && !box[1] &&
         box[2] == mip_size(r->width, first) && box[3] == mip_size(r->height, first))
         box = NULL;
-    if (r->packed11 && (r->examined11 || band != INITIAL_UPLOAD11 || box ||
-                        base != r->packed11->base + r->packed11->count))
+    int edit = r->packed11 && (r->examined11 || band != INITIAL_UPLOAD11 || box ||
+                               base != r->packed11->base + r->packed11->count);
+    if (edit && box)
         CHECK(restore_texture11(g, id));
     uint32_t mask = ((1u << count) - 1) << first;
     uint32_t written_mask = r->packed11 ? 0 : uploaded_mask(r, layer) & mask;
@@ -1726,6 +1731,8 @@ static int pixels_from11(Gpu *g, uint32_t id, uint32_t base, uint32_t count, con
             .imageExtent = {w, h, depth}};
         bytes += (size_t)row * rows;
     }
+    if (edit && !box && src)
+        return replace_pixels11(g, id, base, count, src, stage);
     // A full 4096² RGBA chain is larger than a single 64 MiB host buffer.
     if (bytes > (64u << 20) && count > 1) {
         CHECK(pixels11(g, id, base, 1, NULL, src, packed, NORMAL_UPLOAD11));
@@ -1910,47 +1917,128 @@ static int bind_pending11(Gpu *g, uint32_t id) {
 int black_gpu_attachment11(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uint32_t format,
                            uint32_t levels, uint32_t storage);
 
-// Recreate through the normal allocation and transfer paths. Keep the
-// charged host copy until both operations succeed, so a failed bind,
-// readback, or update can be retried without losing the original texels.
-static int restore_texture11(Gpu *g, uint32_t id) {
+static size_t packed_span11(const Resource *r, uint32_t base, uint32_t count) {
+    size_t bytes = 0;
+    uint32_t dim = sample_formats[r->key.format].block.dim;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t level = (base + i) % r->levels;
+        bytes += (size_t)r->block_bytes * blocks(mip_size(r->width, level), dim) *
+                 blocks(mip_size(r->height, level), dim) * mip_size(r->key.depth, level);
+    }
+    return bytes;
+}
+
+// Keep the charged host snapshot until the operation that replaces it
+// succeeds. Only a caller writing complete subresources may omit their
+// prior contents. Preserve every other level, including in a shared packet.
+typedef struct {
+    Resource saved;
+    size_t omitted;
+} Restore11;
+
+static int begin_restore11(Gpu *g, uint32_t id, Restore11 *t, uint32_t base, uint32_t count) {
     Resource *r = &g->material->objects[id];
-    if (r->pending_image11)
-        return bind_pending11(g, id);
-    if (!r->packed11)
-        return VK_SUCCESS;
-    Resource saved = *r;
+    *t = (Restore11){.saved = *r};
     ResourceKey key = r->key;
     *r = (Resource){0};
     int rc = key.attachment
                  ? black_gpu_attachment11(g, id, key.width, key.height, key.attachment, key.levels, key.storage)
                  : create_texture11(g, id, key.width, key.height, key.depth, key.format, key.levels,
                                     key.layers, key.cube, key.storage, 0);
-    for (const PackedLayer11 *p = saved.packed11; p && rc == VK_SUCCESS; p = p->previous) {
+    if (rc != VK_SUCCESS)
+        return rc;
+    // Existing views and deferred clears name the logical generation.
+    r->serial = t->saved.serial;
+    for (const PackedLayer11 *p = t->saved.packed11; p && !rc; p = p->previous) {
+        uint32_t end = p->base + p->count;
+        uint32_t first = base > p->base ? base : p->base;
+        uint32_t last = base + count < end ? base + count : end;
         PackedRead11 packed = {.src = p->data, .length = p->length};
-        rc = pixels11(g, id, p->base, p->count, NULL, NULL, &packed, NORMAL_UPLOAD11);
+        if (first >= last) {
+            rc = pixels11(g, id, p->base, p->count, NULL, NULL, &packed, NORMAL_UPLOAD11);
+        } else {
+            size_t skipped = packed_span11(&t->saved, first, last - first);
+            t->omitted += skipped;
+            if (first == p->base && last == end)
+                continue;
+            if (first > p->base)
+                rc = pixels11(g, id, p->base, first - p->base, NULL, NULL, &packed, NORMAL_UPLOAD11);
+            if (!rc && !unpack_blocks11(&packed, NULL, skipped, r->block_bytes))
+                rc = VK_ERROR_INITIALIZATION_FAILED;
+            if (!rc && last < end)
+                rc = pixels11(g, id, last, end - last, NULL, NULL, &packed, NORMAL_UPLOAD11);
+        }
         free(packed.scratch);
-        if (rc == VK_SUCCESS && (packed.left || packed.length))
+        if (!rc && (packed.left || packed.length))
             rc = VK_ERROR_INITIALIZATION_FAILED;
     }
+    return rc;
+}
+
+// A failed replacement may have recorded transfers for adjacent levels.
+// If retiring them would itself need another allocation, finish the
+// transfers first. Never drop the last valid snapshot for lack of a slot.
+static int rollback_texture11(Gpu *g, uint32_t id) {
+    struct Material *m = g->material;
+    uint64_t batch = m->objects[id].referenced;
+    if (in_flight(g, batch) && (is_held12(g, batch) || m->retired_count == m->retired_capacity)) {
+        while (is_held12(g, batch))
+            CHECK(black_gpu_prior12(g, 1));
+        if (in_flight(g, batch)) {
+            if (g->recording) {
+                int target = 1;
+#ifdef BLACK_DISPLAY
+                target = !g->current->foreign;
+#endif
+                CHECK(black_gpu_submit12(g, target));
+            }
+            CHECK(black_gpu_complete(g, 1));
+        }
+    }
+    return black_gpu_material_release(g, id);
+}
+
+static int finish_restore11(Gpu *g, uint32_t id, Restore11 *t, int rc) {
+    Resource *r = &g->material->objects[id];
     if (rc == VK_SUCCESS) {
-        // Rebuilding the backing does not replace the logical texture.
-        // Aliases created before its first use still name this generation.
-        r->serial = saved.serial;
-        if (saved.examined11)
+        if (t->saved.examined11)
             ++g->material->restores11;
-        destroy_resource(g, &saved);
+        g->material->overwritten11 += t->omitted;
+        destroy_resource(g, &t->saved);
     } else {
         if (r->serial) {
-            int release = black_gpu_material_release(g, id);
+            int release = rollback_texture11(g, id);
             if (release != VK_SUCCESS) {
-                destroy_resource(g, &saved);
+                destroy_resource(g, &t->saved);
                 return release;
             }
         }
-        *r = saved;
+        *r = t->saved;
     }
     return rc;
+}
+
+static int restore_texture11(Gpu *g, uint32_t id) {
+    Resource *r = &g->material->objects[id];
+    if (r->pending_image11)
+        return bind_pending11(g, id);
+    if (!r->packed11)
+        return VK_SUCCESS;
+    Restore11 t;
+    int rc = begin_restore11(g, id, &t, 0, 0);
+    return finish_restore11(g, id, &t, rc);
+}
+
+static int replace_pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
+                            const Pixels *src, Resource *stage) {
+    Restore11 t;
+    int rc = begin_restore11(g, id, &t, base, count);
+    if (!rc) {
+        int whole = !base && count == t.saved.levels && t.saved.key.layers == 1;
+        enum UploadBand11 band = !stage && whole && !t.saved.examined11 ? INITIAL_UPLOAD11 : NORMAL_UPLOAD11;
+        rc = pixels_from11(g, id, base, count, NULL, src, NULL, band, stage);
+    }
+    return finish_restore11(g, id, &t, rc);
 }
 
 // A later bind may need to make space. Protect both ends of a copy, all
@@ -2221,6 +2309,8 @@ int black_gpu_mips11(Gpu *g, uint32_t id) {
     return VK_SUCCESS;
 }
 
+static int copy_texture_ready11(Gpu *g, const TextureCopy *c);
+
 int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
     struct Material *m = g->material;
     if (!m || !c || !c->width || !c->height || !c->layers || !c->levels || c->levels > TEXTURE_LEVELS11 ||
@@ -2237,7 +2327,32 @@ int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
         return VK_ERROR_INITIALIZATION_FAILED;
     if (copy_packed11(g, c, src, dst))
         return VK_SUCCESS;
+    // A region can cover whole destination mips without covering the
+    // source. Elide only contiguous ranges of complete subresources.
+    if (dst && dst != src && dst->packed11 && !c->dx && !c->dy &&
+        c->width == c->dst_width && c->height == c->dst_height &&
+        c->width == mip_size(dst->width, c->dst_mip) && c->height == mip_size(dst->height, c->dst_mip) &&
+        (c->layers == 1 || c->levels == dst->levels)) {
+        Restore11 t;
+        uint32_t ids[] = {c->src, c->dst};
+        m->pins11 = ids;
+        m->pin_count11 = 2;
+        int rc = begin_restore11(g, c->dst, &t, c->dst_layer * dst->levels + c->dst_mip,
+                                 c->levels * c->layers);
+        m->pins11 = NULL;
+        m->pin_count11 = 0;
+        if (!rc)
+            rc = copy_texture_ready11(g, c);
+        return finish_restore11(g, c->dst, &t, rc);
+    }
+    return copy_texture_ready11(g, c);
+}
+
+static int copy_texture_ready11(Gpu *g, const TextureCopy *c) {
+    struct Material *m = g->material;
     CHECK(restore_group11(g, (uint32_t[]){c->src, c->dst}, 2));
+    Resource *src = c->src == UINT32_MAX ? NULL : &m->objects[c->src];
+    Resource *dst = c->dst == UINT32_MAX ? NULL : &m->objects[c->dst];
     uint32_t depth = 1;
     if ((src && src->key.depth) || (dst && dst->key.depth)) {
         if (!src || !dst || !src->key.depth || !dst->key.depth || c->sx || c->sy || c->dx || c->dy ||
@@ -2388,11 +2503,7 @@ static int read_packed11(Gpu *g, const Resource *src, Resource *dst, const Stage
     size_t row = (size_t)blocks(c->width, dim) * block;
     size_t rows = (size_t)blocks(c->height, dim) * depth;
     size_t skip = (c->y / dim) * pitch + (c->x / dim) * block;
-    for (uint32_t i = p->base; i < c->level; ++i) {
-        uint32_t level = i % src->levels;
-        skip += block * blocks(mip_size(src->width, level), dim) *
-                blocks(mip_size(src->height, level), dim) * mip_size(src->key.depth, level);
-    }
+    skip += packed_span11(src, p->base, c->level - p->base);
     PackedRead11 read = {.src = p->data, .length = p->length};
     // Get any scratch space before changing the destination. Small mips
     // and single run packets never need a dictionary.

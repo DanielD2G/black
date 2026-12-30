@@ -187,12 +187,19 @@ static int uniform12(Gpu *g, uint32_t slot, const void *data, uint32_t bytes, ui
     return VK_SUCCESS;
 }
 
+// A small view can evict a much larger copy from the address table. Keep
+// the last large views in the batch as well. Their IDs name immutable slices
+// until the batch ends, and the stamp still has to match the current list.
+enum { LARGE_RAW12 = 32, LARGE_BYTES12 = 64 << 10 };
+
 struct Raw12 {
     uint64_t batch;
     uint32_t pages[UNIFORM_PAGES12], cursor[UNIFORM_PAGES12];
     uint32_t previous[MAX_BINDINGS], recent[256];
     uint32_t views[MAX_RESOURCES], used;
     Source12 sources[SOURCES12];
+    Source12 large[LARGE_RAW12];
+    uint32_t next, count;
 };
 
 static int same_raw12(const struct Material *m, uint32_t handle, const void *data, uint32_t bytes) {
@@ -276,6 +283,7 @@ static int raw12(Gpu *g, uint32_t slot, const void *data, uint32_t bytes, uint64
     if (a->batch != g->batch) {
         a->batch = g->batch;
         a->used = 0;
+        a->next = a->count = 0;
         memset(a->cursor, 0, sizeof(a->cursor));
         memset(a->previous, 0, sizeof(a->previous));
         memset(a->recent, 0, sizeof(a->recent));
@@ -286,9 +294,25 @@ static int raw12(Gpu *g, uint32_t slot, const void *data, uint32_t bytes, uint64
         *id = from->id;
         return VK_SUCCESS;
     }
+    if (stamp && bytes >= LARGE_BYTES12) {
+        for (uint32_t i = 0; i < a->count; ++i) {
+            if (copied12(&a->large[i], data, bytes, stamp)) {
+                *from = a->large[i];
+                *id = from->id;
+                return VK_SUCCESS;
+            }
+        }
+    }
     CHECK(intern_raw12(g, slot, data, bytes, id));
-    if (stamp)
+    if (stamp) {
         *from = (Source12){data, stamp, bytes, *id, 0};
+        if (bytes >= LARGE_BYTES12) {
+            a->large[a->next] = *from;
+            a->next = (a->next + 1) % LARGE_RAW12;
+            if (a->count < LARGE_RAW12)
+                ++a->count;
+        }
+    }
     return VK_SUCCESS;
 }
 

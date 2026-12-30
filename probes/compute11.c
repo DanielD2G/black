@@ -118,7 +118,7 @@ static UINT run(ID3D11Device *dev, ID3D11DeviceContext *ctx, int volume) {
 }
 
 // A shader reads zeros from a texture that nobody wrote.
-static UINT unwritten(ID3D11Device *dev, ID3D11DeviceContext *ctx, const void *code, SIZE_T bytes) {
+static UINT unwritten(ID3D11Device *dev, ID3D11DeviceContext *ctx, const void *code, SIZE_T bytes, UINT slot) {
     D3D11_TEXTURE2D_DESC desc = {32, 32, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
                                  D3D11_BIND_SHADER_RESOURCE, 0, 0};
     static const float scale[] = {1 / 32.f, 1 / 32.f, 0, 0};
@@ -143,12 +143,14 @@ static UINT unwritten(ID3D11Device *dev, ID3D11DeviceContext *ctx, const void *c
     ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &view, NULL);
     ID3D11DeviceContext_CSSetShader(ctx, fill, NULL, 0);
     ID3D11DeviceContext_Dispatch(ctx, 4, 4, 1);
+    ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &no_view, NULL);
+    ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, slot, 1, &view, NULL);
     ID3D11DeviceContext_CSSetShader(ctx, copy, NULL, 0);
     ID3D11DeviceContext_CSSetShaderResources(ctx, 0, 1, &source);
     ID3D11DeviceContext_Dispatch(ctx, 2, 4, 1);
     ID3D11DeviceContext_CSSetShaderResources(ctx, 0, 1, &no_source);
     ID3D11DeviceContext_CSSetConstantBuffers(ctx, 0, 1, &no_constants);
-    ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &no_view, NULL);
+    ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, slot, 1, &no_view, NULL);
     ID3D11DeviceContext_CSSetShader(ctx, NULL, NULL, 0);
     ID3D11DeviceContext_CopyResource(ctx, stage, out);
     D3D11_MAPPED_SUBRESOURCE map;
@@ -188,12 +190,15 @@ uint64_t entry(void) {
         UINT half = run(dev, ctx, HALF_VOLUME);
         if (half) return 48 + half;
     }
-    UINT error = unwritten(dev, ctx, filter_cs, sizeof(filter_cs));
+    UINT error = unwritten(dev, ctx, filter_cs, sizeof(filter_cs), 0);
     if (error)
         return error + 32;
-    error = unwritten(dev, ctx, unorm_cs, sizeof(unorm_cs));
+    error = unwritten(dev, ctx, unorm_cs, sizeof(unorm_cs), 0);
     if (error)
         return error + 64;
+    error = unwritten(dev, ctx, high_cs, sizeof(high_cs), 63);
+    if (error)
+        return error + 80;
     ID3D11DeviceContext_Release(ctx);
     ID3D11Device_Release(dev);
     return 0x4d00;

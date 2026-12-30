@@ -1450,7 +1450,7 @@ fn check_compute() {
             (0x0400009b, 2, 1024),
             (0x11f000, 2, 6),
             (0x11f000, 3, 8193),
-            (0x11e000, 1, 8),
+            (0x11e000, 1, 64),
             (0x11e0f2, 1, 1),
             (0x11f006, 1, 1),
             (0x010018be, 0, 0x010008be),
@@ -1517,6 +1517,8 @@ fn check_compute() {
                 .all(|b| b.number < base || b.vectors == 0)
         );
     }
+    let high = kernel("high_cs");
+    assert!(high.bindings.iter().any(|b| b.number == base + 63));
     assert_eq!(images(&integers.words), [0, 0]);
     assert_eq!(images(&kernel("tile_cs").words), [4, 4]);
     assert!(compile_compute(&fs::read("vs12.dxbc").unwrap()).is_err());

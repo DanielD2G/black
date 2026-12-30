@@ -30,7 +30,7 @@ impl Builder {
         } else {
             return Err("invalid DXBC atomic target".into());
         };
-        if slot >= 8 || self.pixel && slot == 0 {
+        if slot as usize >= CS_UAVS || self.pixel && !(1..=7).contains(&slot) {
             return Err("invalid DXBC structured buffer slot".into());
         }
         let number = STAGE_SLOTS + slot + if self.pixel { STAGE_SLOTS } else { 0 };

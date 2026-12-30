@@ -1,4 +1,5 @@
 pub(crate) const STAGE_SLOTS: u32 = 160;
+pub(crate) const CS_UAVS: usize = 64;
 pub(crate) const SAMPLER_BASE: u32 = 128;
 pub(crate) const BUFFER_BASE: u32 = 144;
 

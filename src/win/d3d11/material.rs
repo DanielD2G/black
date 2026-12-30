@@ -1,4 +1,4 @@
-use super::dxbc::{BUFFER_BASE, Binding, SAMPLER_BASE, STAGE_SLOTS};
+use super::dxbc::{BUFFER_BASE, Binding, CS_UAVS, SAMPLER_BASE, STAGE_SLOTS};
 use super::*;
 use crate::hash::Numbers;
 use std::fmt::Write as _;
@@ -29,7 +29,6 @@ fn graphics_slot(index: usize) -> bool {
 const UAV_OFFSET: usize = CS_OFFSET + STAGE_SLOTS as usize;
 // The D3D11.1 context tracks all compute slots even when the current
 // shader only addresses a subset. An inactive slot can still alias an SRV.
-const CS_UAVS: usize = 64;
 const OM_OFFSET: usize = UAV_OFFSET + CS_UAVS;
 const SLOT_COUNT: usize = OM_OFFSET + 8;
 

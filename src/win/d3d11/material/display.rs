@@ -960,12 +960,12 @@ mod receiver {
             if ids.len() != bindings.len() || ids.is_empty() || ids.len() > 64 {
                 return Err("invalid D3D11 display compute binding count".into());
             }
-            let mut seen = [0u64; 3];
+            let mut seen = [0u64; (STAGE_SLOTS as usize + CS_UAVS).div_ceil(64)];
             // SRVs and UAVs can arrive in either order. Keep outputs at the end.
             let mut ranges = [(0u32, 0u16); 64];
             let (mut reads, mut outputs) = (0, ranges.len());
             for (&id, b) in ids.iter().zip(bindings) {
-                if b.number >= STAGE_SLOTS + 8 {
+                if b.number >= STAGE_SLOTS + CS_UAVS as u32 {
                     return Err("invalid D3D11 display compute slot".into());
                 }
                 let bits = &mut seen[b.number as usize / 64];

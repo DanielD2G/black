@@ -36,12 +36,12 @@ struct Kernel {
     threads: [u32; 3],
     label: u32,
     entry: Vec<u32>,
-    storage: [Image; 8],
+    storage: [Image; CS_UAVS],
     /// Types of the images without a format: component and depth, type and pointer.
     images: Vec<((u32, bool), u32, u32)>,
     formatless: bool,
     /// The unordered slots with a typed load.
-    loaded: u8,
+    loaded: u64,
     shared: [Shared; 64],
     local_index: u32,
     shared_bytes: u32,
@@ -760,7 +760,7 @@ impl Kernel {
             threads: [0; 3],
             label: LABEL,
             entry: vec![5, MAIN, 0x6e69616d, 0],
-            storage: [Image::default(); 8],
+            storage: [Image::default(); CS_UAVS],
             images: Vec::new(),
             formatless: false,
             loaded: 0,
@@ -832,7 +832,7 @@ impl Kernel {
                 // Global coherence asks for no more than Vulkan already gives a dispatch.
                 (157 | 158, 0 | 0x20) => {
                     let slot = resource_slot(0x11e000, &mut args)?;
-                    if slot >= 8 || self.storage[slot as usize].id != 0 {
+                    if slot as usize >= CS_UAVS || self.storage[slot as usize].id != 0 {
                         return Err("invalid or duplicate DXBC compute buffer".into());
                     }
                     let stride = if op == 158 {

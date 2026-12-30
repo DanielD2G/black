@@ -17,7 +17,7 @@ impl Kernel {
                 (156, [_, _, kind]) => self.formatless |= *kind != 0x5555,
                 (163, [.., slot]) => {
                     self.formatless = true;
-                    self.loaded |= 1u8.checked_shl(*slot).unwrap_or(0);
+                    self.loaded |= 1u64.checked_shl(*slot).unwrap_or(0);
                 }
                 _ => {}
             }
@@ -39,7 +39,10 @@ impl Kernel {
             0x3333 => (SINT, SIGNED),
             _ => return Err("unsupported DXBC compute image type".into()),
         };
-        if operand != 0x11e000 || slot >= 8 || self.storage[slot as usize].id != 0 || self.b.full()
+        if operand != 0x11e000
+            || slot as usize >= CS_UAVS
+            || self.storage[slot as usize].id != 0
+            || self.b.full()
         {
             return Err("invalid, duplicate or excessive DXBC compute image binding".into());
         }
@@ -270,7 +273,7 @@ impl Kernel {
         let unordered = group.is_none() && (store || token >> 12 & 255 == 30);
         let (expected, slots) = match group {
             Some(_) => (0x11f006, self.shared.len() as u32),
-            None if unordered => (0x11e006, 8),
+            None if unordered => (0x11e006, CS_UAVS as u32),
             None => (0x107006, SAMPLER_BASE),
         };
         if !store && token & !0xff0 != expected || slot >= slots {

@@ -2080,7 +2080,7 @@ static int material_layout(Gpu *g, const Binding *bindings, uint32_t count, Layo
             slot = number - 160;
         }
         if ((stage > 1 && (kind != DRAW11 || stage < 3 || stage > 4 || !g->adapter->tessellation)) ||
-            (slot >= 158 && !(slot >= 160 && slot < (buffers ? 176 : 168))) ||
+            (slot >= 158 && !(slot >= 160 && slot < (kind == DISPATCH11 ? 224 : buffers ? 176 : 168))) ||
             bindings[i].vectors > limits->maxUniformBufferRange / 16)
             return VK_ERROR_FEATURE_NOT_PRESENT;
         uint64_t bit = UINT64_C(1) << (number % 64);
@@ -2498,8 +2498,8 @@ int black_gpu_bind(Gpu *g, const uint32_t *ids, uint32_t count) {
 }
 
 static uint32_t prepare_storage11(Gpu *g, const DescriptorLayout *layout, const uint32_t *ids,
-                                  VkPipelineStageFlags stage, VkImageMemoryBarrier write[8]) {
-    VkImageMemoryBarrier clear[8];
+                                  VkPipelineStageFlags stage, VkImageMemoryBarrier *write) {
+    VkImageMemoryBarrier clear[MAX_BINDINGS];
     uint32_t writes = 0, clears = 0;
     for (uint32_t i = 0; i < layout->slots; ++i) {
         Resource *view = &g->material->objects[ids[i]];
@@ -2541,7 +2541,7 @@ static uint32_t prepare_storage11(Gpu *g, const DescriptorLayout *layout, const 
     return writes;
 }
 
-static void finish_storage11(Gpu *g, VkPipelineStageFlags stage, VkImageMemoryBarrier write[8],
+static void finish_storage11(Gpu *g, VkPipelineStageFlags stage, VkImageMemoryBarrier *write,
                              uint32_t writes) {
     VkPipelineStageFlags stages = g->adapter->shader_stages | VK_PIPELINE_STAGE_TRANSFER_BIT;
     for (uint32_t i = 0; i < writes; ++i) {

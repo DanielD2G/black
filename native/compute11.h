@@ -290,7 +290,7 @@ int black_gpu_compute11(Gpu *g, uint32_t program, const uint32_t *words, size_t 
 
     order_buffers11(g, layout, ids);
     uint32_t buffers = g->compute11->writes;
-    VkImageMemoryBarrier write[8];
+    VkImageMemoryBarrier write[MAX_BINDINGS];
     uint32_t writes = prepare_storage11(g, layout, ids, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, write);
     dispatch_compute(g, item, descriptors, NULL, x, y, z);
     // Consecutive dispatches keep the same UAVs in GENERAL until the last write.

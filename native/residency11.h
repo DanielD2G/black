@@ -158,7 +158,7 @@ static void evict_image11(Gpu *g, Resource *r, Resource cold) {
         if (v->key.kind != MIP_ALIAS || v->source != r->source || v->serial < r->serial)
             continue;
         v->view = VK_NULL_HANDLE;
-        v->pending_image11 = cold.bytes;
+        v->pending_image11 = cold.pending_image11 ? cold.pending_image11 : cold.bytes;
         v->serial = ++m->serial;
     }
     m->kept11 = NULL;
@@ -169,10 +169,79 @@ static void evict_image11(Gpu *g, Resource *r, Resource cold) {
     m->bytes += cold.bytes;
 }
 
+static int idle_clear11(const Gpu *g, uint32_t id) {
+    const Resource *r = &g->material->objects[id];
+    return r->attachment && r->attachment->plain11 && r->levels == 1 && r->key.layers == 1 &&
+           r->initialized == 1 && idle_image11(g, id);
+}
+
+// Create the replacement image before letting go of the old one. The
+// clear itself is replayed only after the new image gets memory and views.
+static int park_clear11(Gpu *g, Resource *r, VkDeviceMemory *reuse) {
+    Resource cold = {.key = r->key, .source = r->source, .format = r->format,
+                     .width = r->width, .height = r->height, .levels = 1,
+                     .block_bytes = r->block_bytes, .changed = r->changed, .range = r->range,
+                     .pending_image11 = r->bytes};
+    cold.attachment = calloc(1, sizeof(Target));
+    if (!cold.attachment)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    int rc = texture_image11(g, &cold);
+    if (rc != VK_SUCCESS) {
+        free(cold.attachment);
+        return rc;
+    }
+    cold.attachment->image = cold.image;
+    cold.attachment->plain11 = 1;
+    cold.attachment->clear_color11 = r->attachment->clear_color11;
+    if (reuse) {
+        *reuse = r->memory;
+        r->memory = VK_NULL_HANDLE;
+        ++g->material->reused_images11;
+        g->material->reused_bytes11 += r->reusable11;
+    }
+    evict_image11(g, r, cold);
+    ++g->material->parked_clears11;
+    return VK_SUCCESS;
+}
+
+// On an allocation miss, look only at a bounded set of recent clears.
+// The old views and image are destroyed before the new bind at offset zero.
+static int reuse_clear11(Gpu *g, VkDeviceSize size, uint32_t type, VkDeviceMemory *out) {
+    struct Material *m = g->material;
+    for (unsigned i = 0; i < sizeof(m->clear_candidates11) / sizeof(uint32_t); ++i) {
+        uint32_t id = m->clear_candidates11[i] - 1;
+        if (id >= m->count)
+            continue;
+        Resource *r = &m->objects[id];
+        if (r->reusable11 != size || r->memory_type11 != type || !idle_clear11(g, id))
+            continue;
+        int rc = park_clear11(g, r, out);
+        return rc == VK_ERROR_OUT_OF_HOST_MEMORY || rc == VK_ERROR_OUT_OF_DEVICE_MEMORY ? VK_SUCCESS : rc;
+    }
+    return VK_SUCCESS;
+}
+
+static int release_clears11(Gpu *g, size_t goal, uint32_t keep) {
+    struct Material *m = g->material;
+    for (uint32_t i = 0; i < m->count && m->bytes > goal; ++i) {
+        if (i == keep || !idle_clear11(g, i))
+            continue;
+        int rc = park_clear11(g, &m->objects[i], NULL);
+        if (rc == VK_ERROR_OUT_OF_HOST_MEMORY || rc == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+            break;
+        if (rc != VK_SUCCESS)
+            return rc;
+    }
+    return VK_SUCCESS;
+}
+
 static int relieve_images11(Gpu *g, size_t deficit, uint32_t keep) {
     struct Material *m = g->material;
     size_t before = m->bytes;
     size_t goal = deficit < before ? before - deficit : 0;
+    CHECK(release_clears11(g, goal, keep));
+    if (m->bytes <= goal)
+        return VK_SUCCESS;
     goal = goal > (64u << 20) ? goal - (64u << 20) : 0;
     Spill11 s = {0};
     int rc = VK_SUCCESS;

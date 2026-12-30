@@ -17,7 +17,7 @@ static int initial_clear11(Gpu *g, Resource *r) {
     vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, g->adapter->shader_stages,
                          0, 0, NULL, 0, NULL, 1, &b);
     mark_uploaded(r, 0, 1, 1);
-    r->attachment->plain11 = 1;
+    remember_clear11(g, r);
     r->referenced = g->batch;
     ++g->material->replayed_clears11;
     return VK_SUCCESS;

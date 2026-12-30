@@ -2123,7 +2123,128 @@ static void transfer_levels(uint32_t format) {
     printf("staging levels format=%u mixed layouts, pitches, validation and reuse OK\n", format);
 }
 
+// A completed plain image may donate its allocation. Both its SRV and
+// the new owner must still produce their own pixels across bind failures.
+static void clear_alias11(int dedicated) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    enum { side = 1024, size = side * side * 4 };
+    size_t prior = m->bytes = 768u << 20;
+    m->limit = prior + (64u << 20);
+    only_image = dedicated;
+    OK(black_gpu_attachment11(g, 0, side, side, 28, 1, 0));
+    only_image = 0;
+    OK(black_gpu_attachment_srv11(g, 1, 0, 28, 0, 1));
+    OK(black_gpu_clear_target11(g, 0, 28, 0, (float[]){1, 0, 0, 1}));
+    Resource *r = m->objects, *v = r + 1;
+    VkDeviceMemory memory = r->memory;
+    uint64_t serial = v->serial;
+    assert(memory && v->view && r->attachment->plain11 && !idle_clear11(g, 0));
+    age_images(g);
+    assert(idle_clear11(g, 0));
+    OK(black_gpu_attachment11(g, 2, side, side, 28, 1, 0));
+    assert(m->reused_images11 == !dedicated && m->parked_clears11 == !dedicated);
+    if (dedicated) {
+        assert(r->memory == memory && r[2].memory != memory && v->serial == serial);
+    } else {
+        assert(r[2].memory == memory && !r->memory && !v->view);
+        assert(r->serial > serial && v->serial > r->serial);
+        assert(r->pending_image11 == size && v->pending_image11 == size && r->range.mask == 1);
+    }
+    OK(black_gpu_clear_target11(g, 2, 28, 0, (float[]){0, 0, 1, 1}));
+    OK(black_gpu_set_target11(g, 2, 28, 0));
+    Binding binding = {.number = 0, .layers = 1};
+    DescriptorLayout *set;
+    OK(material_layout(g, &binding, 1, DRAW11, &set));
+    m->active = set;
+    uint32_t view = 1;
+    if (!dedicated) {
+        deny_bind = 1;
+        assert(black_gpu_bind(g, &view, 1) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        deny_bind = 0;
+        assert(!r->memory && !m->pin_count11 && r->attachment->plain11 && v->pending_image11);
+    }
+    OK(black_gpu_bind(g, &view, 1));
+    assert(r->memory != r[2].memory && !v->pending_image11 && texture_view_ready(m, v, 1));
+    assert(m->replayed_clears11 == !dedicated && m->bytes == prior + 2 * size);
+    OK(black_gpu_set_target11(g, UINT32_MAX, 0, 0));
+    OK(black_gpu_stage_buffer(g, 3, size));
+    uint32_t *out = malloc(size);
+    assert(out);
+    for (unsigned i = 0; i <= 2; i += 2) {
+        StageCopy copy = {.src = i, .width = side, .height = side, .pitch = side * 4};
+        OK(black_gpu_stage_copy(g, 3, &copy, NULL));
+        int pending;
+        OK(black_gpu_stage_read(g, 3, (uint8_t *)out, size, 1, &pending));
+        assert(!pending);
+        for (unsigned j = 0; j < side * side; ++j)
+            assert(out[j] == (i ? 0xffff0000u : 0xff0000ffu));
+    }
+    free(out);
+    m->bytes -= prior;
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
+// A screen-sized replacement with only a few rows of transfer space.
+// A cold attachment can make room for a single upload. If it is still
+// bound, the transfer has to work with that small budget, without loss.
+static void pressure_bands11(int pinned) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    enum { width = 3040, height = 1904, pitch = width * 4, size = pitch * height, room = 156 * pitch };
+    size_t prior = m->bytes = 768u << 20;
+    m->limit = prior + (96u << 20);
+    OK(black_gpu_attachment11(g, 0, 3072, 2048, 28, 1, 0));
+    const float red[] = {1, 0, 0, 1};
+    OK(black_gpu_clear_target11(g, 0, 28, 0, red));
+    OK(black_gpu_set_target11(g, UINT32_MAX, 0, 0));
+    age_images(g);
+    assert(idle_image11(g, 0));
+    if (pinned)
+        OK(black_gpu_set_target11(g, 0, 28, 0));
+    OK(black_gpu_texture(g, 1, width, height, 28, 1, 1, 0, 0));
+    OK(restore_texture11(g, 1));
+    uint8_t *src = malloc(size), *out = malloc(size);
+    assert(src && out);
+    for (uint32_t i = 0; i < size; ++i)
+        src[i] = (uint8_t)((i * 127) ^ (i >> 7) ^ (i >> 17));
+    Pixels p = {.data = src, .size = size, .pitch = pitch};
+    size_t limit = m->limit = m->bytes + room;
+    uint64_t batch = g->batch;
+    OK(pixels11(g, 1, 0, 1, NULL, &p, NULL, NORMAL_UPLOAD11));
+    assert(m->bytes <= limit && m->limit == limit);
+    uint64_t waits = g->batch - batch - 1;
+    printf("pressure bands pinned=%d bytes=%u room=%u extra_batches=%" PRIu64 " evictions=%" PRIu64 "\n",
+           pinned, size, room, waits, m->evictions11);
+    fflush(stdout);
+    assert(waits == (pinned ? 12 : 0) && m->evictions11 == !pinned);
+    assert(m->parked_clears11 == !pinned);
+    m->limit = prior + (120u << 20);
+    OK(black_gpu_set_target11(g, UINT32_MAX, 0, 0));
+    OK(black_gpu_stage_buffer(g, 2, size));
+    StageCopy read = {.src = 1, .width = width, .height = height, .pitch = pitch};
+    OK(black_gpu_stage_copy(g, 2, &read, NULL));
+    int pending;
+    OK(black_gpu_stage_read(g, 2, out, size, 1, &pending));
+    assert(!pending && !memcmp(src, out, size));
+    read = (StageCopy){.src = 0, .width = 32, .height = 32, .pitch = 128};
+    OK(black_gpu_stage_copy(g, 2, &read, NULL));
+    OK(black_gpu_stage_read(g, 2, out, size, 1, &pending));
+    for (unsigned i = 0; i < 32 * 32; ++i)
+        assert(((uint32_t *)out)[i] == 0xff0000ffu);
+    free(src);
+    free(out);
+    m->bytes -= prior;
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 int main(void) {
+    clear_alias11(0);
+    clear_alias11(1);
+    pressure_bands11(0);
+    pressure_bands11(1);
     cold_packets();
     cold_shared();
     cold_collisions();

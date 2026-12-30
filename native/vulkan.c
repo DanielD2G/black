@@ -2048,11 +2048,11 @@ static int clear_target_ready11(Gpu *g, uint32_t id, uint32_t format, uint32_t m
     int rc = clear_selected11(g, color);
     if (temporary) {
         leave_draw11(g);
-        if (!rc && id != UINT32_MAX) {
+        if (!rc && g->tiles.late_clears11 && id != UINT32_MAX) {
             Resource *r = &g->material->objects[id];
             if (r->levels == 1 && g->format11 == r->format) {
                 memcpy(r->attachment->clear_color11.float32, color, sizeof(VkClearColorValue));
-                r->attachment->plain11 = 1;
+                remember_clear11(g, r);
             }
         }
         g->colors11 = colors;
@@ -2080,7 +2080,7 @@ int black_gpu_clear_target11(Gpu *g, uint32_t id, uint32_t format, uint32_t mip,
                 // clear value, including floats outside the UNORM range.
                 touch11(r);
                 memcpy(r->attachment->clear_color11.float32, color, sizeof(VkClearColorValue));
-                r->attachment->plain11 = 1;
+                remember_clear11(g, r);
                 ++g->material->deferred_clears11;
                 return VK_SUCCESS;
             }

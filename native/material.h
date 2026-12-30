@@ -135,7 +135,8 @@ struct Material {
     int oom_heap11;
     size_t reclaimed11;
     uint64_t reused_images11, reused_bytes11;
-    uint64_t deferred_clears11, replayed_clears11;
+    uint64_t deferred_clears11, replayed_clears11, parked_clears11;
+    uint32_t clear_candidates11[32]; // Weak IDs plus one, revalidated before taking the allocation.
     uint64_t evictions11, evicted_bytes11, restores11, stage_bytes11, packed_reads11, overwritten11;
     PackedLayer11 *packed_index11[PACKED_SLOTS11]; // Weak references, never retain an unused upload.
     size_t packed_shared11;
@@ -377,9 +378,9 @@ static void trace_images11(const Gpu *g) {
             m->stage_bytes11, m->packed_shared11, m->packed_reads11, m->overwritten11);
     fprintf(stderr, "compat targets11 frame=%" PRIu64 " batch=%" PRIu64 " bytes=%zu limit=%zu"
                     " unused=%zu recent=%zu older=%zu candidates=%zu"
-                    " deferred_clears=%" PRIu64 " replayed_clears=%" PRIu64 "\n",
+                    " deferred_clears=%" PRIu64 " replayed_clears=%" PRIu64 " parked_clears=%" PRIu64 "\n",
             (uint64_t)g->frames, (uint64_t)g->batch, m->bytes, m->limit, unused, recent, idle, candidates,
-            m->deferred_clears11, m->replayed_clears11);
+            m->deferred_clears11, m->replayed_clears11, m->parked_clears11);
     trace_placed11(g);
 }
 
@@ -580,6 +581,8 @@ static int material(Gpu *g) {
 }
 
 static int relieve_images11(Gpu *g, size_t deficit, uint32_t keep);
+static int release_clears11(Gpu *g, size_t goal, uint32_t keep);
+static int reuse_clear11(Gpu *g, VkDeviceSize size, uint32_t type, VkDeviceMemory *out);
 
 // VK_NOT_READY means a fence retired work. Recheck the pool and budget.
 static int charge_resource11(Gpu *g, ResourceKey key, size_t bytes, int *drained) {
@@ -1117,6 +1120,8 @@ static int bind_image11(Gpu *g, Resource *r) {
     CHECK(memory_type_for(g, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &r->memory_type11, &r->heap11));
     r->reusable11 = g->requirements2 && !dedicated.requiresDedicatedAllocation ? req.size : 0;
     VkDeviceMemory memory = r->reusable11 ? take_image_memory11(g, req.size, r->memory_type11) : VK_NULL_HANDLE;
+    if (!memory && r->reusable11 >= (1u << 20) && m->bytes >= (512u << 20))
+        CHECK(reuse_clear11(g, req.size, r->memory_type11, &memory));
     if (!memory) {
         VkMemoryDedicatedAllocateInfo only = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
                                                .image = r->image};
@@ -1156,6 +1161,47 @@ static int bind_image11(Gpu *g, Resource *r) {
 
 // Match the sampled and staging texture bounds in d3d11/material.rs.
 enum { TEXTURE_LEVELS11 = 14, TEXTURE_SIDE11 = 1 << (TEXTURE_LEVELS11 - 1) };
+
+// Build the image description in one place for both creation and
+// returning a completed, reproducible clear to the unbound state.
+static int texture_image11(Gpu *g, Resource *r) {
+    uint32_t depth = r->key.depth, cube = r->key.cube, layers = r->key.layers;
+    uint32_t width = r->width, height = r->height, levels = r->levels, format = r->key.format;
+    uint32_t storage = r->key.storage, attachment = r->key.attachment;
+    VkImageCreateInfo image = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                               .imageType = depth ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
+                               .format = r->format,
+                               .extent = {width, height, depth ? depth : 1},
+                               .mipLevels = levels,
+                               .flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
+                               .arrayLayers = layers,
+                               .samples = VK_SAMPLE_COUNT_1_BIT,
+                               .tiling = VK_IMAGE_TILING_OPTIMAL,
+                               .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                        VK_IMAGE_USAGE_SAMPLED_BIT |
+                                        (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0)};
+    if (attachment)
+        image.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    uint32_t members[5], count = 0;
+    if (storage)
+        count = storage_members11(storage, members);
+    else if (attachment)
+        count = color_members11(attachment, members);
+    VkFormat views[5];
+    VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                                        .pViewFormats = views};
+    for (uint32_t i = 0; i < count; ++i)
+        if (members[i] == format || (storage ? black_gpu_load_layout11(g, members[i]).bytes
+                                             : color_caps11(g, members[i])))
+            views[list.viewFormatCount++] = sample_formats[members[i]].vk;
+    r->several = list.viewFormatCount > 1;
+    if (r->several) {
+        image.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        if (g->format_list12)
+            image.pNext = &list;
+    }
+    return black_create_image(g->physical, g->device, &image, &r->image);
+}
 
 // The format is a typed one. `storage` and `attachment` are zero or the format of the resource, which
 // may be typeless.
@@ -1211,39 +1257,7 @@ static int create_texture11(Gpu *g, uint32_t id, uint32_t width, uint32_t height
     r->levels = levels;
     r->block_bytes = block;
     r->format = sample_formats[format].vk;
-    VkImageCreateInfo image = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-                               .imageType = depth ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
-                               .format = r->format,
-                               .extent = {width, height, depth ? depth : 1},
-                               .mipLevels = levels,
-                               .flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
-                               .arrayLayers = layers,
-                               .samples = VK_SAMPLE_COUNT_1_BIT,
-                               .tiling = VK_IMAGE_TILING_OPTIMAL,
-                               .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                        VK_IMAGE_USAGE_SAMPLED_BIT |
-                                        (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0)};
-    if (attachment)
-        image.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    uint32_t members[5], count = 0;
-    if (storage)
-        count = storage_members11(storage, members);
-    else if (attachment)
-        count = color_members11(attachment, members);
-    VkFormat views[5];
-    VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
-                                        .pViewFormats = views};
-    for (uint32_t i = 0; i < count; ++i)
-        if (members[i] == format || (storage ? black_gpu_load_layout11(g, members[i]).bytes
-                                             : color_caps11(g, members[i])))
-            views[list.viewFormatCount++] = sample_formats[members[i]].vk;
-    r->several = list.viewFormatCount > 1;
-    if (r->several) {
-        image.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-        if (g->format_list12)
-            image.pNext = &list;
-    }
-    int rc = black_create_image(g->physical, g->device, &image, &r->image);
+    int rc = texture_image11(g, r);
     if (rc == VK_SUCCESS && defer)
         r->pending_image11 = bytes;
     else if (rc == VK_SUCCESS)
@@ -1593,6 +1607,14 @@ typedef struct {
     uint32_t pitch, slice;
 } Pixels;
 
+static void remember_clear11(Gpu *g, Resource *r) {
+    r->attachment->plain11 = 1;
+    if (r->reusable11 >= (1u << 20)) {
+        uint32_t slots = sizeof(g->material->clear_candidates11) / sizeof(uint32_t);
+        g->material->clear_candidates11[r->source % slots] = r->source + 1;
+    }
+}
+
 // The contents of an image are about to change.
 static void touch11(Resource *r) {
     static uint64_t changes;
@@ -1824,6 +1846,15 @@ retry_upload:
         !trimmed && m->bytes >= (512u << 20)) {
         size_t floor = minimum < MIN_UPLOAD11 ? MIN_UPLOAD11 : minimum;
         size_t room = upload_room11(m);
+        // Several screen-sized bands can otherwise force a queue drain
+        // for every page. Releasing clears requires no GPU read or wait.
+        if (split && room < bytes && room >= floor && bytes <= m->limit) {
+            size_t before = m->bytes;
+            trimmed = 1;
+            CHECK(release_clears11(g, m->limit - bytes, id));
+            if (m->bytes < before)
+                goto retry_upload;
+        }
         if (room < floor) {
             size_t before = m->bytes;
             trimmed = 1;

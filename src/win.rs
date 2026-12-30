@@ -3882,6 +3882,10 @@ impl System {
             ("api-ms-win-crt-string-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll", "_wcsupr") => {
                 wide::upper(image, a)?
             }
+            (
+                "api-ms-win-crt-string-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
+                "wcscpy" | "wcscat",
+            ) => wide::copy_string(image, a, b, function == "wcscat")?,
             ("api-ms-win-crt-string-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll", "wcsncpy") => {
                 wide::copy(image, a, b, cpu.gpr[8] as usize)?
             }

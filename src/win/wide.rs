@@ -74,6 +74,18 @@ pub(super) fn compare(img: &mut Image, op: &str, a: u64, b: u64, count: usize) -
     Err("unterminated wide comparison".into())
 }
 
+pub(super) fn copy_string(img: &mut Image, dst: u64, src: u64, append: bool) -> Result<u64> {
+    let offset = if append {
+        span(img, dst, usize::MAX)?.1
+    } else {
+        0
+    };
+    let (start, len) = span(img, src, usize::MAX)?;
+    let out = img.writable(dst, offset + len + 2)?;
+    img.mem.copy_within(start..start + len + 2, out + offset);
+    Ok(dst)
+}
+
 pub(super) fn copy(img: &mut Image, dst: u64, src: u64, count: usize) -> Result<u64> {
     if count == 0 {
         return Ok(dst);
@@ -110,6 +122,24 @@ mod tests {
         for (dst, ch) in img.mem[p..].as_chunks_mut::<2>().0.iter_mut().zip(units) {
             *dst = ch.to_le_bytes();
         }
+    }
+
+    #[test]
+    fn unbounded_copies_preserve_code_units_and_the_end_of_the_buffer() {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let a = img.stack - 513;
+        let b = img.stack - 257;
+        write(&mut img, a, &[1, 2, 3, 4, 5, 6]);
+        write(&mut img, b, &[0xd800, 0x41, 0]);
+        for op in ["wcscpy", "wcscat"] {
+            let name = format!("api-ms-win-crt-string-l1-1-0.dll!{op}");
+            assert_eq!(nls::invoke(&mut img, &name, &[a, b]).0, a);
+        }
+        assert_eq!(img.read64(a).unwrap(), 0x0041_d800_0041_d800);
+        assert_eq!(img.read32(a + 8).unwrap(), 6 << 16);
+        let find = "api-ms-win-crt-private-l1-1-0.dll!wcschr";
+        assert_eq!(nls::invoke(&mut img, find, &[a, 0x41]).0, a + 2);
+        assert_eq!(nls::invoke(&mut img, find, &[a, 0]).0, a + 8);
     }
 
     #[test]

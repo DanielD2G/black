@@ -133,7 +133,7 @@ pub(crate) fn byte_import(name: &str) -> Option<(&str, &str)> {
         // CRT contracts are hosted by the UCRT, including descriptor imports
         // emitted against the math contract by some x64 toolchains.
         ("api-ms-win-crt-math-l1-1-0.dll", "_fdopen" | "_wfdopen") => (UCRT, op),
-        (PRIVATE, "strchr" | "strrchr" | "strstr") => (UCRT, op),
+        (PRIVATE, "strchr" | "strrchr" | "strstr" | "wcschr") => (UCRT, op),
         (
             PRIVATE | UCRT,
             "_o___pctype_func" | "_o__isctype" | "_o__stricmp" | "_o__strnicmp" | "_o__tolower"

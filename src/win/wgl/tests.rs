@@ -319,6 +319,22 @@ fn programmable_triangle_checks_client_arrays_and_draws_into_a_texture() {
     g.call("glGetProgramiv", [program, 0x8b82, p - 8, 0]);
     assert_eq!(g.img.read32(p - 8), Ok(1));
     g.call("glUseProgram", [program, 0, 0, 0]);
+    g.stack(5, p - 16);
+    g.stack(6, p - 12);
+    g.stack(7, p);
+    for (op, expected, kind) in [
+        ("glGetActiveAttrib", "pos", 0x8b50),
+        ("glGetActiveUniform", "color", 0x8b52),
+    ] {
+        g.call(op, [program, 0, 24, p - 8]);
+        assert_eq!(g.img.read32(p - 8), Ok(expected.len() as u32));
+        assert_eq!(g.img.read32(p - 16), Ok(1));
+        assert_eq!(g.img.read32(p - 12), Ok(kind));
+        assert_eq!(
+            crate::win::byte_string(&g.img, p, 24, None).unwrap(),
+            expected.as_bytes()
+        );
+    }
     bytes(&mut g, b"pos\0");
     let attr = g.call("glGetAttribLocation", [program, p, 0, 0]);
     bytes(&mut g, b"color\0");
@@ -361,6 +377,12 @@ fn programmable_triangle_checks_client_arrays_and_draws_into_a_texture() {
     for indexed in [false, true] {
         g.call("glClear", [0x4000, 0, 0, 0]);
         if indexed {
+            g.call("glUniform4fv", [color, 1, u64::MAX, 0]);
+            assert_eq!(g.call("glGetError", [0; 4]), 0x502);
+            for (i, v) in [1f32, 0.5, 0.25, 1.0].into_iter().enumerate() {
+                g.img.put32(p + 81 + 4 * i as u64, v.to_bits()).unwrap();
+            }
+            g.call("glUniform4fv", [color, 1, p + 81, 0]);
             g.call("glDrawElements", [4, 3, 0x1401, p + 48]);
         } else {
             g.call("glDrawArrays", [4, 0, 3, 0]);
@@ -368,7 +390,12 @@ fn programmable_triangle_checks_client_arrays_and_draws_into_a_texture() {
         g.read([7, 7, 1, 1], 0x1908, p + 64);
         assert_eq!(g.call("glGetError", [0; 4]), 0);
         let pixel = g.img.read32(p + 64).unwrap().to_le_bytes();
-        for (c, expected) in pixel.into_iter().zip([64, 128, 255, 255]) {
+        let want = if indexed {
+            [255, 128, 64, 255]
+        } else {
+            [64, 128, 255, 255]
+        };
+        for (c, expected) in pixel.into_iter().zip(want) {
             assert!(c.abs_diff(expected) <= 1, "{pixel:?}");
         }
     }

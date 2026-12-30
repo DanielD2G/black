@@ -11,6 +11,7 @@ use std::ptr::null;
 
 mod arrays;
 mod targets;
+mod uniform;
 
 #[derive(Default)]
 pub(super) struct Program {
@@ -22,6 +23,7 @@ pub(super) fn extension(op: &str) -> bool {
     !crate::wow::enabled()
         && (arrays::extension(op)
             || targets::extension(op)
+            || uniform::extension(op)
             || matches!(
                 op,
                 "glActiveTexture"
@@ -49,7 +51,7 @@ pub(super) fn extension(op: &str) -> bool {
                     | "glUniform2f"
                     | "glUniform3f"
                     | "glUniform4f"
-                    | "glUniformMatrix4fv"
+                    | "glValidateProgram"
             ))
 }
 
@@ -79,7 +81,7 @@ unsafe extern "C" {
     fn glUniform2f(location: i32, x: f32, y: f32);
     fn glUniform3f(location: i32, x: f32, y: f32, z: f32);
     fn glUniform4f(location: i32, x: f32, y: f32, z: f32, w: f32);
-    fn glUniformMatrix4fv(location: i32, count: i32, transpose: u8, data: *const f32);
+    fn glValidateProgram(program: u32);
 }
 
 const MAX_SOURCE: usize = 4 << 20;
@@ -246,30 +248,8 @@ impl Program {
                     f(3),
                     f32::from_bits(stack(cpu, img, 5)? as u32),
                 ),
-                "glUniformMatrix4fv" => {
-                    if x > 4096 {
-                        return Err(INVALID_VALUE);
-                    }
-                    if x == 0 || loc == -1 {
-                        return Ok(0);
-                    }
-                    let read = |i: u32| -> Gl<[f32; 16]> {
-                        let mut m = floats::<16>(
-                            img,
-                            d.checked_add(i as u64 * 64).ok_or(INVALID_OPERATION)?,
-                        )?;
-                        if y as u8 != 0 {
-                            m = std::array::from_fn(|j| m[j % 4 * 4 + j / 4]);
-                        }
-                        Ok(m)
-                    };
-                    if x == 1 {
-                        glUniformMatrix4fv(loc, 1, 0, read(0)?.as_ptr());
-                    } else {
-                        let m = (0..x).map(read).collect::<Gl<Vec<_>>>()?;
-                        glUniformMatrix4fv(loc, x as i32, 0, m.as_ptr().cast());
-                    }
-                }
+                "glValidateProgram" => glValidateProgram(a),
+                _ if uniform::extension(op) => uniform::call(op, cpu, img)?,
                 _ if targets::extension(op) => return targets::call(op, cpu, img, default_fb),
                 _ => self.arrays.call(op, cpu, img)?,
             }

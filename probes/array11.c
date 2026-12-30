@@ -92,10 +92,11 @@ uint64_t entry(void) {
                                  .ComparisonFunc = D3D11_COMPARISON_NEVER,
                                  .MaxLOD = D3D11_FLOAT32_MAX};
     ID3D11VertexShader *vs;
-    ID3D11PixelShader *ps;
+    ID3D11PixelShader *ps, *load;
     ID3D11InputLayout *input;
     if (FAILED(ID3D11Device_CreateSamplerState(dev, &filter, &sampler)) ||
         FAILED(ID3D11Device_CreateVertexShader(dev, material_vs, sizeof(material_vs), NULL, &vs)) ||
+        FAILED(ID3D11Device_CreatePixelShader(dev, array_load_ps, sizeof(array_load_ps), NULL, &load)) ||
         FAILED(ID3D11Device_CreatePixelShader(dev, shader, sizeof(shader), NULL, &ps)) ||
         FAILED(
             ID3D11Device_CreateInputLayout(dev, layout, 2, material_vs, sizeof(material_vs), &input)))
@@ -221,6 +222,22 @@ uint64_t entry(void) {
             }
         }
         ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)staging, 0);
+        ID3D11DeviceContext_PSSetShader(ctx, load, NULL, 0);
+        const UINT fetch[][8] = {{0, 0, p->slice, mip - p->base},
+                                 {0, 0, info.Texture2DArray.ArraySize, 0},
+                                 {0, 0, 0, info.Texture2DArray.MipLevels},
+                                 {~0u, 0, p->slice, 0}};
+        for (UINT j = 0; j < 4; ++j) {
+            ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)ps_data, 0, NULL, fetch[j], 0, 0);
+            ID3D11DeviceContext_Draw(ctx, 6, 0);
+            ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)staging, (ID3D11Resource *)target);
+            if (FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &map)))
+                return 0x190 + pass;
+            if (*(const uint32_t *)map.pData != (j ? 0 : color(expected, mip, 0, 0)))
+                return 0x200 + 4 * pass + j;
+            ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)staging, 0);
+        }
+        ID3D11DeviceContext_PSSetShader(ctx, ps, NULL, 0);
         resource = NULL;
         ID3D11DeviceContext_PSSetShaderResources(ctx, 3, 1, &resource);
     }
@@ -230,6 +247,7 @@ uint64_t entry(void) {
     ID3D11InputLayout_Release(input);
     ID3D11VertexShader_Release(vs);
     ID3D11PixelShader_Release(ps);
+    ID3D11PixelShader_Release(load);
     ID3D11SamplerState_Release(sampler);
     ID3D11RenderTargetView_Release(view);
     ID3D11Texture2D_Release(target);

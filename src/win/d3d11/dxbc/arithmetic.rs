@@ -21,6 +21,7 @@ struct MathTypes {
     signed: u32,
     product: u32,
     fetch: u32,
+    array_fetch: u32,
     glsl: bool,
 }
 

@@ -221,6 +221,17 @@ material_vs = program(
 )
 
 
+def array_load():
+    return program(
+        0, [], [("SV_Target", 0)],
+        instruction(89, *cb1, 2)
+        + instruction(88 | (8 << 11), 0x107000, 3, 0x5555)
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(45, *dst(OUTPUT, 0), *cb1, 0, *src(7, 3))
+        + instruction(RET),
+    )
+
+
 def array_sample(explicit):
     sample = (*dst(OUTPUT, 0), *src(TEMP, 0), *src(7, 3), 0x106000, 2)
     operation = (
@@ -1403,6 +1414,7 @@ programs = {
     "bias_ps": sample_mode(False),
     "gradient_ps": sample_mode(True),
     "cube_ps": textured(cube=True),
+    "array_load_ps": array_load(),
     "array_ps": array_sample(False),
     "array_lod": array_sample(True),
     **registers(False),

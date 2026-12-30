@@ -1705,6 +1705,9 @@ fn main() {
     let cube_lod = fs::read("cube_lod.dxbc").unwrap();
     let array = fs::read("array_ps.dxbc").unwrap();
     let array_lod = fs::read("array_lod.dxbc").unwrap();
+    let fetch = compile(&fs::read("array_load_ps.dxbc").unwrap(), Stage::Pixel).unwrap();
+    assert_eq!(fetch.bindings.len(), 2);
+    write("array_load_ps.spv", &fetch.words);
     let material = compile(&textured, Stage::Vertex).unwrap();
     assert_eq!(material.bindings.len(), 1);
     assert_eq!(material.bindings[0].number, dxbc::BUFFER_BASE + 1);

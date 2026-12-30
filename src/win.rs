@@ -2878,6 +2878,22 @@ impl System {
                 "GetComputerNameA" | "GetComputerNameW" => {
                     guest_name(image, a, b, "BLACK", wide, false)?
                 }
+                "GetComputerNameExA" | "GetComputerNameExW" => {
+                    let format = a as u32;
+                    let count = cpu.gpr[8];
+                    if format > 7 || count == 0 || (b == 0 && image.read32(count)? != 0) {
+                        set_error(image, 87)?;
+                        0
+                    } else {
+                        // The standalone guest has no DNS suffix or cluster alias.
+                        let name = if matches!(format, 2 | 6) { "" } else { "BLACK" };
+                        let success = guest_name(image, b, count, name, wide, false)?;
+                        if success == 0 {
+                            set_error(image, 234)?;
+                        }
+                        success
+                    }
+                }
                 "InitOnceInitialize"
                 | "InitOnceBeginInitialize"
                 | "InitOnceExecuteOnce"

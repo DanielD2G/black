@@ -138,6 +138,30 @@ mod tests {
     }
 
     #[test]
+    fn computer_name_queries_stay_in_the_guest_namespace() {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let count = img.stack - 512;
+        let out = count - 64;
+        for wide in [false, true] {
+            let api = if wide {
+                "kernel32.dll!GetComputerNameExW"
+            } else {
+                "kernel32.dll!GetComputerNameExA"
+            };
+            for format in 0..8 {
+                let expected = if matches!(format, 2 | 6) { "" } else { "BLACK" };
+                img.put32(count, 0).unwrap();
+                assert_eq!(invoke(&mut img, api, &[format, 0, count]), (0, 234));
+                assert_eq!(img.read32(count), Ok(expected.len() as u32 + 1));
+                assert_eq!(invoke(&mut img, api, &[format, out, count]), (1, 123));
+                assert_eq!(string(&img, out, wide).unwrap(), expected);
+                assert_eq!(img.read32(count), Ok(expected.len() as u32));
+            }
+            assert_eq!(invoke(&mut img, api, &[8, out, count]), (0, 87));
+        }
+    }
+
+    #[test]
     fn player_token_matches_username_owner_and_primary_group() {
         let mut img = crate::tests::vm(&[0xc3]).image;
         let len = img.stack - 256;

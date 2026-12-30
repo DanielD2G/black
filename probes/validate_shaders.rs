@@ -1480,6 +1480,7 @@ fn check_compute() {
         "field_cs",
         "group_cs",
         "image_cs",
+        "array_cs",
         "atomic_cs",
         "indexed_cs",
         "raw_group_cs",

@@ -1339,16 +1339,7 @@ impl Graphics {
         }
         let sp = cpu.gpr[4];
         let g = &mut *self;
-        if g.submitted
-            && matches!(
-                method,
-                Method::Draw
-                    | Method::DrawIndexed
-                    | Method::DrawInstanced
-                    | Method::DrawIndexedInstanced
-                    | Method::Dispatch
-            )
-        {
+        if g.submitted && method.draw_or_dispatch() {
             g.resume(false)?;
         }
         let draw = &mut g.draw;
@@ -1357,6 +1348,9 @@ impl Graphics {
             Method::Dispatch => {
                 self.dispatch_groups11(img, [b as u32, c as u32, d as u32])?;
             }
+            Method::DrawIndexedInstancedIndirect
+            | Method::DrawInstancedIndirect
+            | Method::DispatchIndirect => self.indirect11(method, img, b, c as u32)?,
             Method::VSSetShader | Method::PSSetShader if c == 0 && d as u32 == 0 => {
                 self.bind_draw11(
                     if method == Method::VSSetShader {
@@ -1498,19 +1492,19 @@ impl Graphics {
         Ok(())
     }
 
-    pub(super) fn indirect11(
+    fn indirect11(
         &mut self,
-        method: &str,
+        method: Method,
         img: &dyn d3d12::Guest,
         ptr: u64,
         offset: u32,
     ) -> Result<()> {
         let range = match method {
-            "DispatchIndirect" => {
+            Method::DispatchIndirect => {
                 let groups = self.material.arguments(self.raw, img, ptr, offset)?;
                 return self.dispatch_groups11(img, groups);
             }
-            "DrawInstancedIndirect" => {
+            Method::DrawInstancedIndirect => {
                 let [count, instances, first, instance_start] =
                     self.material.arguments(self.raw, img, ptr, offset)?;
                 DrawRange {
@@ -1521,7 +1515,7 @@ impl Graphics {
                     base: None,
                 }
             }
-            "DrawIndexedInstancedIndirect" => {
+            Method::DrawIndexedInstancedIndirect => {
                 let [count, instances, first, base, instance_start] =
                     self.material.arguments(self.raw, img, ptr, offset)?;
                 DrawRange {

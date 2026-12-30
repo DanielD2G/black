@@ -73,7 +73,10 @@ context_methods! {
     26 => VSSetSamplers,
     33 => OMSetRenderTargets,
     34 => OMSetRenderTargetsAndUnorderedAccessViews,
+    39 => DrawIndexedInstancedIndirect,
+    40 => DrawInstancedIndirect,
     41 => Dispatch,
+    42 => DispatchIndirect,
     44 => RSSetViewports,
     59 => HSSetShaderResources,
     60 => HSSetShader,
@@ -88,6 +91,29 @@ context_methods! {
     69 => CSSetShader,
     70 => CSSetSamplers,
     71 => CSSetConstantBuffers,
+}
+
+impl Method {
+    fn indirect(self) -> bool {
+        matches!(
+            self,
+            Self::DrawIndexedInstancedIndirect
+                | Self::DrawInstancedIndirect
+                | Self::DispatchIndirect
+        )
+    }
+
+    fn draw_or_dispatch(self) -> bool {
+        self.indirect()
+            || matches!(
+                self,
+                Self::Draw
+                    | Self::DrawIndexed
+                    | Self::DrawInstanced
+                    | Self::DrawIndexedInstanced
+                    | Self::Dispatch
+            )
+    }
 }
 
 const DEVICE: u128 = 0x40f1bbf99d8153824e88ac77db6f6ddb;
@@ -554,23 +580,10 @@ impl System {
         if method != "D3D11CreateDevice" && (raw.is_null() || this == 0) {
             return Err("missing D3D11 object".into());
         }
-        if this == self.gpu.context
-            && matches!(
-                method,
-                "DrawIndexedInstancedIndirect" | "DrawInstancedIndirect" | "DispatchIndirect"
-            )
-        {
-            if remote {
+        if let Some(op) = Method::parse(method) {
+            if op.indirect() && remote {
                 return Err("D3D11 indirect commands on the display lab".into());
             }
-            self.gpu.submitter = Some(image.tid);
-            if self.gpu.submitted {
-                self.gpu.resume(false)?;
-            }
-            self.gpu.indirect11(method, image, b, c as u32)?;
-            return Ok(0);
-        }
-        if let Some(op) = Method::parse(method) {
             self.gpu.submitter = Some(image.tid);
             let parallel = self.dxgi.parallel;
             return self.gpu.context_inner11(op, cpu, image, parallel);

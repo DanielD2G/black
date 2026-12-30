@@ -33,15 +33,21 @@ fn valid([size, usage, bind, cpu, misc, stride]: [u32; 6]) -> bool {
         }
 }
 
-impl System {
-    // A staging copy captures the bytes at copy time. In particular, the
-    // producer may run again before the guest maps the destination.
-    pub(in crate::win::d3d11) fn copy_buffer11(
-        &mut self,
+struct BufferCopy11 {
+    dst: u64,
+    source: u64,
+    storage: Option<u32>,
+    left: u32,
+    len: u32,
+}
+
+impl Material {
+    fn buffer_copy11(
+        &self,
         all: bool,
         cpu: &Cpu,
-        img: &mut Image,
-    ) -> Result<u64> {
+        img: &dyn d3d12::Guest,
+    ) -> Result<Option<BufferCopy11>> {
         let [dst, c, d, sp] = [cpu.gpr[2], cpu.gpr[8], cpu.gpr[9], cpu.gpr[4]];
         let (src, at, region) = if all {
             (c, 0, 0)
@@ -56,14 +62,13 @@ impl System {
             }
             (stack(56)?, d as u32, stack(72)?)
         };
-        let m = &self.gpu.material;
         let Some(&Object {
             kind: ShaderBuffer([source_size, ..]),
             mapping: source,
             version,
             mapped: false,
             ..
-        }) = m.objects.get(&src)
+        }) = self.objects.get(&src)
         else {
             return Err("D3D11 expected unmapped source buffer".into());
         };
@@ -72,7 +77,7 @@ impl System {
             mapping,
             mapped: false,
             ..
-        }) = m.objects.get(&dst)
+        }) = self.objects.get(&dst)
         else {
             return Err("D3D11 expected unmapped staging buffer".into());
         };
@@ -82,9 +87,9 @@ impl System {
         let (left, right) = if region == 0 {
             (0, source_size)
         } else {
-            let [left, top, front, right, bottom, back] = words(img, region)?;
+            let [left, top, front, right, bottom, back] = d3d12::words(img, region)?;
             if left >= right || top >= bottom || front >= back {
-                return Ok(0);
+                return Ok(None);
             }
             if (top, front, bottom, back) != (0, 0, 1, 1) {
                 return Err("D3D11 buffer source box".into());
@@ -95,25 +100,89 @@ impl System {
         if right > source_size || at > size || len > size - at {
             return Err("D3D11 buffer copy range".into());
         }
-        let to = img.writable(mapping + u64::from(at), len as usize)?;
-        if let Some(&(id, uploaded)) = m.structured.get(&src)
-            && uploaded == version
-        {
-            #[cfg(feature = "lab")]
-            if self.gpu.draw.remote.is_some() {
-                return Err("D3D11 storage readback on the display lab".into());
-            }
-            if self.gpu.submitted {
-                self.gpu.resume(false)?;
-            }
-            let out = img.mem[to..to + len as usize].as_mut_ptr();
-            check(
-                unsafe { black_gpu_read_storage11(self.gpu.raw, id, left, len, out) },
-                "D3D11 storage readback",
-            )?;
+        let storage = self
+            .structured
+            .get(&src)
+            .and_then(|&(id, uploaded)| (uploaded == version).then_some(id));
+        Ok(Some(BufferCopy11 {
+            dst: mapping + u64::from(at),
+            source,
+            storage,
+            left,
+            len,
+        }))
+    }
+}
+
+impl Graphics {
+    // Safety: out is writable for len bytes through the synchronous readback.
+    unsafe fn read_storage11(&mut self, id: u32, left: u32, len: u32, out: *mut u8) -> Result<()> {
+        #[cfg(feature = "lab")]
+        if self.draw.remote.is_some() {
+            return Err("D3D11 storage readback on the display lab".into());
+        }
+        if self.submitted {
+            self.resume(false)?;
+        }
+        check(
+            unsafe { black_gpu_read_storage11(self.raw, id, left, len, out) },
+            "D3D11 storage readback",
+        )
+    }
+
+    // The submitting thread owns the immediate context. Let other guest
+    // threads run while this one waits for GPU writes to become visible.
+    pub(in crate::win::d3d11) fn copy_buffer_fast11(
+        &mut self,
+        all: bool,
+        cpu: &Cpu,
+    ) -> Result<bool> {
+        let request = match self.material.buffer_copy11(all, cpu, &cpu.fast) {
+            Ok(Some(request)) => request,
+            Ok(None) => return Ok(true),
+            Err(_) => return Ok(false),
+        };
+        let Some(out) = cpu.fast.write(request.dst, request.len as usize) else {
+            return Ok(false);
+        };
+        // The flight pins the permission tables and the mappings until this
+        // call returns. No pointer to the staging buffer escapes the call.
+        if let Some(id) = request.storage {
+            unsafe { self.read_storage11(id, request.left, request.len, out)? };
         } else {
-            let from = img.offset(source + u64::from(left), len as usize)?;
-            img.mem.copy_within(from..from + len as usize, to);
+            let from = request.source + u64::from(request.left);
+            let Some(src) = cpu.fast.read(from, request.len as usize) else {
+                return Ok(false);
+            };
+            unsafe { std::ptr::copy(src, out, request.len as usize) };
+        }
+        Ok(true)
+    }
+}
+
+impl System {
+    // A staging copy captures the bytes at copy time. In particular, the
+    // producer may run again before the guest maps the destination.
+    pub(in crate::win::d3d11) fn copy_buffer11(
+        &mut self,
+        all: bool,
+        cpu: &Cpu,
+        img: &mut Image,
+    ) -> Result<u64> {
+        let Some(request) = self.gpu.material.buffer_copy11(all, cpu, img)? else {
+            return Ok(0);
+        };
+        let len = request.len as usize;
+        let to = img.writable(request.dst, len)?;
+        if let Some(id) = request.storage {
+            let out = img.mem[to..to + len].as_mut_ptr();
+            unsafe {
+                self.gpu
+                    .read_storage11(id, request.left, request.len, out)?
+            };
+        } else {
+            let from = img.offset(request.source + u64::from(request.left), len)?;
+            img.mem.copy_within(from..from + len, to);
         }
         Ok(0)
     }
@@ -603,6 +672,46 @@ mod tests {
         let obj = sys.gpu.material.objects.get_mut(&dst).unwrap();
         map(obj, "Unmap", &mut img, &cpu)?;
         assert!(map(obj, "Unmap", &mut img, &cpu).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fast_buffer_copy_takes_a_snapshot_and_declines_invalid_spans() -> Result<()> {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let p = img.stack - 256;
+        objects::describe(&mut img, p + 128, &[1, 2, 3, 4, 5, 6])?;
+        img.put64(p + 112, p + 128)?;
+        sys.create_shader_buffer11(&mut img, [24, 0, 8, 0, RAW, 0], p + 112, p)?;
+        sys.create_shader_buffer11(&mut img, [24, 3, 0, 0x20000, 0, 0], 0, p + 8)?;
+        let (src, dst) = (img.read64(p)?, img.read64(p + 8)?);
+        let g = &mut sys.gpu;
+        let from = g.material.objects[&src].mapping;
+        let to = g.material.objects[&dst].mapping;
+        let mut cpu = Cpu::default();
+        cpu.gpr[2] = dst;
+        cpu.gpr[8] = src;
+        assert!(!g.copy_buffer_fast11(true, &cpu)?);
+        cpu.fast = crate::vm::fast::Context::view(&img);
+        assert!(g.copy_buffer_fast11(true, &cpu)?);
+        img.put64(from, 0)?;
+        assert_eq!(words::<6>(&img, to)?, [1, 2, 3, 4, 5, 6]);
+        cpu.gpr[8] = 0;
+        cpu.gpr[9] = 4;
+        cpu.gpr[4] = u64::MAX - 7;
+        assert!(!g.copy_buffer_fast11(false, &cpu)?);
+        cpu.gpr[4] = p;
+        for (i, arg) in [0, 0, src, 0, p + 96].into_iter().enumerate() {
+            img.put64(p + 40 + i as u64 * 8, arg)?;
+        }
+        objects::describe(&mut img, p + 96, &[8, 0, 0, 20, 1, 1])?;
+        assert!(g.copy_buffer_fast11(false, &cpu)?);
+        cpu.gpr[9] = 16;
+        assert!(!g.copy_buffer_fast11(false, &cpu)?);
+        cpu.gpr[9] = 0;
+        g.material.objects.get_mut(&dst).unwrap().mapped = true;
+        assert!(!g.copy_buffer_fast11(false, &cpu)?);
+        assert_eq!(words::<6>(&img, to)?, [1, 3, 4, 5, 5, 6]);
         Ok(())
     }
 

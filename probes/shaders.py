@@ -768,6 +768,30 @@ def field_kernel():
     return program(5, [], [], code, model=0x50)
 
 
+def image_atomic_kernel():
+    """Return the old counter and the maximum from a per-lane R32_UINT texel."""
+    index = 0x2400A
+    return program(
+        5, [], [],
+        instruction(156 | (3 << 11), 0x11E000, 0, 0x4444)
+        + instruction(158, 0x11E000, 1, 8)
+        + instruction(95, 0x24000)
+        + instruction(104, 3)
+        + instruction(155, 64, 1, 1)
+        + instruction(30, *dst(TEMP, 0, 1), index, 0x4001, 1)
+        + instruction(MOV, *dst(TEMP, 0, 2), 0x4001, 0)
+        + instruction(30, *dst(TEMP, 1, 1), index, 0x4001, 0x80000000)
+        + instruction(176, 0x11E000, 0, *src(TEMP, 0), 0x10000A, 1)
+        + instruction(176, 0x11E000, 0, *src(TEMP, 0), 0x4001, 1)
+        + instruction(176, 0x11E000, 0, 0x4002, 65, 0, 0, 0, 0x4001, 1000)
+        + instruction(180, *dst(TEMP, 2, 1), 0x11E000, 0, 0x4002, 0, 0, 0, 0, 0x4001, 1)
+        + instruction(180, *dst(TEMP, 2, 2), 0x11E000, 0, *src(TEMP, 0), 0x4001, 0)
+        + instruction(168, *dst(30, 1, 3), index, 0x4001, 0, *src(TEMP, 2))
+        + instruction(RET),
+        model=0x50,
+    )
+
+
 def raw_group_kernel():
     """Use byte addresses in group memory to reverse a block of words."""
     index = 0x2400A
@@ -1593,6 +1617,7 @@ programs["group_cs"] = group_kernel()
 programs["atomic_cs"] = atomic_kernel()
 programs["indexed_cs"] = indexed_kernel()
 programs["raw_group_cs"] = raw_group_kernel()
+programs["image_atomic_cs"] = image_atomic_kernel()
 programs["image_cs"] = image_kernel()
 programs["integer_cs"] = integer_kernel()
 programs.update({f"spill{stride}_cs": spill_kernel(stride) for stride in (8, 16, 64)})

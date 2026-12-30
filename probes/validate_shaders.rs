@@ -1520,6 +1520,9 @@ fn check_compute() {
     }
     let high = kernel("high_cs");
     assert!(high.bindings.iter().any(|b| b.number == base + 63));
+    let atomic = kernel("image_atomic_cs");
+    assert_eq!(images(&atomic.words), [33]);
+    assert_eq!(atomic.bindings[0].vectors, dxbc::Binding::ATOMIC_R32_UINT);
     assert_eq!(images(&integers.words), [0, 0]);
     assert_eq!(images(&kernel("tile_cs").words), [4, 4]);
     assert!(compile_compute(&fs::read("vs12.dxbc").unwrap()).is_err());

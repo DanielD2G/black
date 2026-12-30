@@ -24,6 +24,8 @@ pub(crate) struct Binding {
 impl Binding {
     // A 2D sampled image with four unsigned lanes uses vectors=4 instead of zero.
     pub(crate) const UINT4_LANES: u32 = 4;
+    // Storage-image atomics require an exact format, unlike formatless integer stores.
+    pub(crate) const ATOMIC_R32_UINT: u32 = 3;
     pub(crate) const TEXTURE1D: u32 = u32::MAX - 2;
     pub(crate) const SCATTER: u32 = u32::MAX - 7;
     pub(crate) const FLOAT_BUFFER: u32 = u32::MAX - 6;

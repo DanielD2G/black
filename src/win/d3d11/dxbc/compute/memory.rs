@@ -1,8 +1,8 @@
 use super::*;
 
 impl Kernel {
-    /// Finds the images whose shader type cannot name a format: a view with integer lanes, and
-    /// any view the shader loads from. One of them makes every image of the shader formatless.
+    /// Select the view types before emitting declarations. Image atomics require R32ui,
+    /// even in a shader whose other image types leave conversion to the bound view.
     pub(super) fn scan_images(&mut self, mut stream: &[u32]) -> Result<()> {
         while !stream.is_empty() {
             if self.b.starts_constants(stream) {
@@ -15,6 +15,9 @@ impl Kernel {
             let (op, _, _, args) = instruction(&mut stream)?;
             match (op, args) {
                 (156, [_, _, kind]) => self.formatless |= *kind != 0x5555,
+                (173 | 176, [0x11e000, slot, ..]) | (180, [_, _, 0x11e000, slot, ..]) => {
+                    self.atomics |= 1u64.checked_shl(*slot).unwrap_or(0);
+                }
                 (163, [.., slot]) => {
                     self.formatless = true;
                     self.loaded |= 1u64.checked_shl(*slot).unwrap_or(0);
@@ -48,8 +51,15 @@ impl Kernel {
         }
         let dimension = flags & 31;
         let volume = dimension == 5;
+        let atomic = self.atomics & (1 << slot) != 0;
+        if atomic {
+            if volume || component != UINT {
+                return Err("expected an unsigned 2D image for DXBC atomics".into());
+            }
+            self.b.math.fetch = U2;
+        }
         let (id, ty) = if self.formatless {
-            self.formatless_image(slot, volume, component)
+            self.typed_image(slot, volume, component, atomic)
         } else {
             self.b.storage_binding(slot, dimension, 4)
         };
@@ -66,9 +76,12 @@ impl Kernel {
     }
 
     /// The view converts what a formatless store writes, and names the format of a load.
-    fn formatless_image(&mut self, slot: u32, volume: bool, component: u32) -> (u32, u32) {
+    fn typed_image(&mut self, slot: u32, volume: bool, component: u32, atomic: bool) -> (u32, u32) {
         let b = &mut self.b;
-        let same = self.images.iter().find(|x| x.0 == (component, volume));
+        let same = self
+            .images
+            .iter()
+            .find(|x| x.0 == (component, volume, atomic));
         let (ty, pointer) = if let Some(&(_, ty, pointer)) = same {
             (ty, pointer)
         } else {
@@ -78,15 +91,24 @@ impl Kernel {
             emit(
                 &mut b.constants,
                 25,
-                &[ty, component, dimension, 0, 0, 0, 2, 0],
+                &[
+                    ty,
+                    component,
+                    dimension,
+                    0,
+                    0,
+                    0,
+                    2,
+                    if atomic { 33 } else { 0 },
+                ], // R32ui or Unknown
             );
             emit(&mut b.constants, 32, &[pointer, 0, ty]);
-            self.images.push(((component, volume), ty, pointer));
+            self.images.push(((component, volume, atomic), ty, pointer));
             (ty, pointer)
         };
         let id = b.id();
         let number = STAGE_SLOTS + slot;
-        if self.loaded & 1 << slot == 0 {
+        if !atomic && self.loaded & 1 << slot == 0 {
             emit(&mut b.annotations, 71, &[id, 25]); // NonReadable
         }
         emit(&mut b.annotations, 71, &[id, 34, 0]);
@@ -94,7 +116,9 @@ impl Kernel {
         emit(&mut b.variables, 59, &[pointer, id, 0]);
         b.bindings.push(Binding {
             number,
-            vectors: if component == FLOAT {
+            vectors: if atomic {
+                Binding::ATOMIC_R32_UINT
+            } else if component == FLOAT {
                 0
             } else {
                 Binding::UINT4_LANES
@@ -104,21 +128,7 @@ impl Kernel {
         (id, ty)
     }
 
-    /// Reads texels of the view. Anything outside it is zero.
-    pub(super) fn image_load(&mut self, args: &mut &[u32], dimension: Option<u32>) -> Result<()> {
-        let dst = target(args)?;
-        let address = self.b.typed_operand(args, true)?;
-        let (token, slot) = (take(args)?, take(args)? as usize);
-        let image = *self
-            .storage
-            .get(slot)
-            .filter(|image| image.id != 0)
-            .ok_or("undeclared DXBC UAV")?;
-        let declared = if image.volume { 5 } else { 3 };
-        if token & !0xff0 != 0x11e006 || dimension.is_some_and(|d| d != declared) {
-            return Err("invalid DXBC typed UAV read".into());
-        }
-        let b = &mut self.b;
+    fn checked_texel(b: &mut Builder, image: Image, address: Register) -> Result<(u32, u32, u32)> {
         let (size, lanes) = if image.volume { (U3, 3) } else { (U2, 2) };
         let address = address.read((1 << lanes) - 1)?;
         let bits = b.op(124, BITS, &[address]);
@@ -138,6 +148,81 @@ impl Kernel {
             place.push(x);
         }
         let place = b.op(80, size, &place);
+        Ok((texels, place, inside))
+    }
+
+    pub(super) fn interlocked(&mut self, op: u32, args: &mut &[u32]) -> Result<()> {
+        let start = if op == 180 { 2 } else { 0 };
+        let image = args
+            .get(start + 1)
+            .and_then(|&s| self.storage.get(s as usize))
+            .filter(|i| i.id != 0)
+            .copied();
+        let Some(image) = image else {
+            self.label = self.b.structured_memory(op, args, 0, self.label, None)?;
+            return Ok(());
+        };
+        let dst = if op == 180 {
+            let dst = target(args)?;
+            if dst.0 != 0 || !dst.2.is_power_of_two() {
+                return Err("expected scalar DXBC image atomic destination".into());
+            }
+            Some(dst)
+        } else {
+            None
+        };
+        if take(args)? != 0x11e000 || image.vector != BITS || image.volume {
+            return Err("invalid DXBC atomic image".into());
+        }
+        take(args)?;
+        let b = &mut self.b;
+        let coord = b.typed_operand(args, true)?;
+        let value = b.unsigned(args)?;
+        let (_, xy, inside) = Self::checked_texel(b, image, coord)?;
+        if self.texel_ptr == 0 {
+            self.texel_ptr = b.id();
+            emit(&mut b.constants, 32, &[self.texel_ptr, 11, UINT]);
+        }
+        // Never redirect an out-of-view atomic to an in-bounds texel.
+        let active = b.id();
+        let done = b.id();
+        emit(&mut b.body, 247, &[done, 0]);
+        emit(&mut b.body, 250, &[inside, active, done]);
+        emit(&mut b.body, 248, &[active]);
+        let ptr = b.op(60, self.texel_ptr, &[image.id, xy, ZERO]);
+        let device = b.uint(1);
+        let old = b.op(
+            if op == 176 { 239 } else { 234 },
+            UINT,
+            &[ptr, device, ZERO, value],
+        );
+        emit(&mut b.body, 249, &[done]);
+        emit(&mut b.body, 248, &[done]);
+        if let Some(dst) = dst {
+            let result = b.op(245, UINT, &[old, active, ZERO, self.label]);
+            let value = word_vector(b, [result; 4]);
+            b.write(dst, value, 0)?;
+        }
+        self.label = done;
+        Ok(())
+    }
+
+    /// Reads texels of the view. Anything outside it is zero.
+    pub(super) fn image_load(&mut self, args: &mut &[u32], dimension: Option<u32>) -> Result<()> {
+        let dst = target(args)?;
+        let address = self.b.typed_operand(args, true)?;
+        let (token, slot) = (take(args)?, take(args)? as usize);
+        let image = *self
+            .storage
+            .get(slot)
+            .filter(|image| image.id != 0)
+            .ok_or("undeclared DXBC UAV")?;
+        let declared = if image.volume { 5 } else { 3 };
+        if token & !0xff0 != 0x11e006 || dimension.is_some_and(|d| d != declared) {
+            return Err("invalid DXBC typed UAV read".into());
+        }
+        let b = &mut self.b;
+        let (texels, place, inside) = Self::checked_texel(b, image, address)?;
         let read = b.id();
         let done = b.id();
         let before = self.label;

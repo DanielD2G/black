@@ -2432,6 +2432,15 @@ static int write_set(Gpu *g, DescriptorLayout *set, const uint32_t *ids, uint32_
                 (ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !storage_view(m, r, set->layers[i])) ||
                 (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && !texture_view_ready(m, r, set->layers[i])))
                 return VK_ERROR_INITIALIZATION_FAILED;
+            // An atomic image uses OpImageTexelPointer with a concrete R32ui format.
+            if (set->kind == DISPATCH11 && ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+                set->vectors[i] == 3) {
+                VkFormatProperties props;
+                black_format_properties(g->physical, r->format, &props);
+                if (r->format != VK_FORMAT_R32_UINT ||
+                    !(props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
             VkImageLayout layout = ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                 ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             int depth11 = (set->kind == DRAW11 || set->kind == DISPATCH11) &&

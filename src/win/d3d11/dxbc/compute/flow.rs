@@ -173,10 +173,7 @@ impl Kernel {
             (38 | 77 | 81, 0) => self.b.paired(op, args, 0),
             (27..=28 | 41 | 45, 0) => self.b.arithmetic(op, args, 0, false, dimension),
             (165..=168, 0) => self.buffer_access(op, args, dimension),
-            (173 | 176 | 180, 0) => {
-                self.label = self.b.structured_memory(op, args, 0, self.label, None)?;
-                Ok(())
-            }
+            (173 | 176 | 180, 0) => self.interlocked(op, args),
             // The compiler of the shader only accepts a wait where every invocation of the group
             // arrives, even in a loop.
             (190, 3) if !self.divergent_exit => {

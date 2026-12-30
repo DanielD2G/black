@@ -38,7 +38,9 @@ struct Kernel {
     entry: Vec<u32>,
     storage: [Image; CS_UAVS],
     /// Types of the images without a format: component and depth, type and pointer.
-    images: Vec<((u32, bool), u32, u32)>,
+    images: Vec<((u32, bool, bool), u32, u32)>,
+    atomics: u64,
+    texel_ptr: u32,
     formatless: bool,
     /// The unordered slots with a typed load.
     loaded: u64,
@@ -762,6 +764,8 @@ impl Kernel {
             entry: vec![5, MAIN, 0x6e69616d, 0],
             storage: [Image::default(); CS_UAVS],
             images: Vec::new(),
+            atomics: 0,
+            texel_ptr: 0,
             formatless: false,
             loaded: 0,
             shared: [Shared::default(); 64],
@@ -927,7 +931,7 @@ impl Kernel {
         if b.math.fetch != 0 {
             emit(&mut words, 17, &[50]);
         }
-        if self.loaded != 0 {
+        if self.loaded & !self.atomics != 0 {
             emit(&mut words, 17, &[55]); // StorageImageReadWithoutFormat
         }
         if self.formatless {

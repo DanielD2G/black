@@ -1005,7 +1005,17 @@ mod receiver {
                     && b.layers == Binding::COMPARISON
                     && entry.matches_binding(b)
                     && matches!(self.entry(source)?.kind, Texture { bind: 0x48, .. });
-                if b.vectors != 0
+                let atomic = output
+                    && b.vectors == Binding::ATOMIC_R32_UINT
+                    && matches!(
+                        entry.kind,
+                        View {
+                            format: 42,
+                            dimension: 4,
+                            ..
+                        }
+                    );
+                if b.vectors != 0 && !atomic
                     || !comparison && b.layers != if volume { u32::MAX - 1 } else { 1 }
                 {
                     return Err("D3D11 display compute image dimension mismatch".into());

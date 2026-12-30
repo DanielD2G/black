@@ -201,6 +201,27 @@ static UINT images(void) {
     return 0;
 }
 
+static UINT image_atomics(void) {
+    D3D11_TEXTURE2D_DESC desc = {.Width = LANES + 1, .Height = 1, .MipLevels = 1, .ArraySize = 1,
+        .Format = DXGI_FORMAT_R32_UINT, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_UNORDERED_ACCESS};
+    ID3D11Texture2D *texture;
+    ID3D11UnorderedAccessView *view;
+    static const UINT zero[LANES + 1] = {0};
+    D3D11_SUBRESOURCE_DATA init = {zero, sizeof(zero), 0};
+    if (FAILED(ID3D11Device_CreateTexture2D(dev, &desc, &init, &texture)) ||
+        FAILED(ID3D11Device_CreateUnorderedAccessView(dev, RES(texture), NULL, &view)))
+        return 1;
+    const UINT *out = run(image_atomic_cs, sizeof(image_atomic_cs), NULL, view, 8, LANES * 8, 1);
+    if (!out) return 2;
+    uint64_t seen = 0;
+    for (UINT i = 0; i < LANES; ++i) {
+        if (out[2 * i] >= LANES || out[2 * i + 1] != 0x80000000u + i)
+            return 3;
+        seen |= UINT64_C(1) << out[2 * i];
+    }
+    return seen == UINT64_MAX ? 0 : 4;
+}
+
 static UINT atomics(void) {
     static const UINT init[LANES + 1][2] = {{0, 1}};
     ID3D11Buffer *out = buffer(D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, 8, sizeof(init), init);
@@ -246,6 +267,9 @@ uint64_t entry(void) {
     error = atomics();
     if (error)
         return 0x40000 + error;
+    error = image_atomics();
+    if (error)
+        return 0x70000 + error;
     error = images();
     return error ? 0x30000 + error : 0xcc110300;
 }

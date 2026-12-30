@@ -819,8 +819,25 @@ pub(super) fn shader_stage11(bytes: &[u8]) -> Option<u32> {
     let header = word(code, 0).ok()?;
     match (header >> 16, header & 0xffff) {
         (stage @ (0 | 1), 0x40 | 0x41 | 0x50) => Some(stage),
-        (5, 0x50) => Some(5),
+        (stage @ 3..=5, 0x50) => Some(stage),
         _ => None,
+    }
+}
+
+#[test]
+fn patch_diagnostics_require_well_sized_shader_model_5_tokens() {
+    for stage in [3, 4] {
+        let mut blob = diagnostic_blob12(stage, 0);
+        assert_eq!(shader_stage11(&blob), None);
+        blob[64..68].copy_from_slice(b"ISGN");
+        blob[72..76].copy_from_slice(b"OSGN");
+        blob[80..84].copy_from_slice(b"SHEX");
+        blob[88] = 0x40;
+        assert_eq!(shader_stage11(&blob), None);
+        blob[88] = 0x50;
+        assert_eq!(shader_stage11(&blob), Some(stage));
+        blob[92] += 1;
+        assert_eq!(shader_stage11(&blob), None);
     }
 }
 

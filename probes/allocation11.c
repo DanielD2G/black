@@ -476,6 +476,93 @@ static void cold_layers(uint32_t layers, uint32_t cube, int mixed) {
     printf("cold layers=%u cube=%u fallback=%d OK\n", layers, cube, mixed);
 }
 
+// Large render resources often acquire every view before any operation
+// actually addresses them. Only a real use should consume their backing.
+static void cold_attachment(int storage) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    const size_t prior = m->bytes = 1536u << 20;
+    m->limit = prior + (64u << 20);
+    enum { side = 1024, size = side * side * 4 };
+    uint8_t *out = malloc(size);
+    assert(out);
+    const float rgba[4] = {1, 0, 0, 1};
+    OK(black_gpu_attachment11(g, 0, side, side, 28, 1, storage));
+    OK(black_gpu_attachment_srv11(g, 1, 0, 28, 0, 1));
+    OK(black_gpu_mip_view(g, 2, 0, 0, 1, 0, 1, VIEW_2D, 28));
+    assert(m->bytes == prior && !m->objects[0].memory);
+    uint64_t original = m->objects[0].serial;
+    ceiling = bytes;
+    assert(black_gpu_clear_target11(g, 0, 28, 0, rgba) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(m->bytes == prior && m->objects[0].serial == original);
+    ceiling = UINT64_MAX;
+    OK(black_gpu_clear_target11(g, 0, 28, 0, rgba));
+    OK(black_gpu_stage_buffer(g, 3, size));
+    StageCopy read = {.src = 0, .width = side, .height = side, .pitch = side * 4};
+    OK(black_gpu_stage_copy(g, 3, &read, NULL));
+    int pending = 0;
+    OK(black_gpu_stage_read(g, 3, out, size, 1, &pending));
+    assert(!pending && m->objects[0].memory);
+    for (unsigned i = 0; i < size; i += 4)
+        assert(out[i] == 255 && !out[i + 1] && !out[i + 2] && out[i + 3] == 255);
+    for (uint32_t id = 1; id <= 2; ++id) {
+        Binding binding = {.number = 0, .layers = 1};
+        DescriptorLayout *set;
+        Descriptors *entry;
+        OK(material_layout(g, &binding, 1, DRAW11, &set));
+        OK(descriptor_set(g, set, &id, 1, &entry));
+        assert(texture_view_ready(m, &m->objects[id], 1));
+    }
+    free(out);
+    m->bytes -= prior;
+    black_gpu_destroy(g);
+    assert(!bytes);
+    printf("deferred render target storage=%d OK\n", storage);
+}
+
+// A compute output can be the first and only user of a texture. A driver
+// failure during binding or view creation must not lose its reservation,
+// leave a partially written descriptor or charge the image twice.
+static void pending_storage(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    const size_t prior = m->bytes = 1536u << 20;
+    m->limit = prior + (64u << 20);
+    enum { side = 1024, size = side * side * 4 };
+    OK(black_gpu_texture(g, 0, side, side, 28, 1, 1, 0, 1));
+    OK(black_gpu_mip_view(g, 1, 0, 0, 1, 0, 1, VIEW_2D, 28));
+    assert(m->bytes == prior && !m->objects[0].memory);
+    const Binding binding = {.number = 160, .layers = 1};
+    uint32_t id = 1;
+    DescriptorLayout *set;
+    Descriptors *entry = NULL;
+    OK(material_layout(g, &binding, 1, DISPATCH11, &set));
+    deny_bind = 1;
+    assert(descriptor_set(g, set, &id, 1, &entry) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(!entry && m->bytes == prior && !m->objects[0].memory);
+    deny_bind = 0;
+    deny_view = 1;
+    assert(descriptor_set(g, set, &id, 1, &entry) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    assert(!entry && m->bytes == prior + size && m->objects[0].memory);
+    deny_view = 0;
+    OK(descriptor_set(g, set, &id, 1, &entry));
+    assert(entry && m->bytes == prior + size && storage_view(m, &m->objects[id], 1));
+    // Keep an old view across ID reuse. It cannot bind the replacement.
+    OK(black_gpu_texture(g, 2, side, side, 28, 1, 1, 0, 1));
+    OK(black_gpu_mip_view(g, 3, 2, 0, 1, 0, 1, VIEW_2D, 28));
+    OK(black_gpu_material_release(g, 2));
+    OK(black_gpu_texture(g, 2, side, side, 28, 1, 1, 0, 1));
+    id = 3;
+    assert(descriptor_set(g, set, &id, 1, &entry) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(m->bytes == prior + size && !m->objects[2].memory);
+    OK(black_gpu_material_release(g, 3));
+    OK(black_gpu_material_release(g, 2));
+    m->bytes -= prior;
+    black_gpu_destroy(g);
+    assert(!bytes);
+    puts("deferred compute image: binding, view retry and stale aliases OK");
+}
+
 static void depth_charge(void) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
@@ -795,6 +882,9 @@ int main(void) {
     cold_layers(6, 1, 0);
     cold_layers(9, 0, 0);
     cold_layers(9, 0, 1);
+    cold_attachment(0);
+    cold_attachment(1);
+    pending_storage();
     buffer_pool12();
     printf("sizeof(Resource)=%zu sizeof(Material)=%zu\n", sizeof(Resource), sizeof(struct Material));
     for (int i = 0; i < 3; i++)

@@ -66,6 +66,7 @@ typedef struct {
     VkImageLayout depth_layout;
     uint16_t uploaded[6], *arrays;
     PackedLayer11 *packed11;
+    size_t pending_image11; // Charge on first use. Pending view aliases name the same source.
 } Resource;
 
 typedef struct Upload {
@@ -257,7 +258,7 @@ int black_gpu_material_release(Gpu *g, uint32_t id) {
         g->format11 = VK_FORMAT_UNDEFINED;
     }
     // A subrange view is owned by its source image or buffer, including during GPU retirement.
-    if (r->packed11) {
+    if (r->packed11 || r->pending_image11) {
         destroy_resource(g, r);
     } else if (r->key.kind < MIP_ALIAS) {
         if (in_flight(g, r->referenced)) {
@@ -450,6 +451,31 @@ static int material(Gpu *g) {
     return VK_SUCCESS;
 }
 
+// VK_NOT_READY means a fence retired work. Recheck the pool and budget.
+static int charge_resource11(Gpu *g, ResourceKey key, size_t bytes, int *drained) {
+    struct Material *m = g->material;
+    m->request11 = bytes;
+    m->required11 = 0;
+    m->oom_heap11 = -1;
+    m->reclaimed11 = 0;
+    int rc = reserve_bytes(g, bytes);
+    if (bytes <= (256u << 20) && retry_material11(g, rc)) {
+        CHECK(black_gpu_prior12(g, 1));
+        return VK_NOT_READY;
+    }
+    m->budget_denied11 = rc == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    // Structured buffers are prepared before binding the draw or dispatch.
+    // No command in progress holds a slice of the new buffer.
+    if (m->budget_denied11 && !*drained &&
+        (key.kind == SAMPLED_TEXTURE || key.kind == DEPTH_STENCIL || key.kind == STAGING_BUFFER ||
+         (key.kind == CONSTANT_BUFFER && key.storage))) {
+        CHECK(drain_budget11(g, drained));
+        if (*drained)
+            return VK_NOT_READY;
+    }
+    return rc;
+}
+
 static int resource(Gpu *g, uint32_t id, ResourceKey key, size_t bytes, Resource **out) {
     CHECK(material(g));
     struct Material *m = g->material;
@@ -497,25 +523,9 @@ retry:
             goto retry;
         }
     }
-    m->request11 = bytes;
-    m->required11 = 0;
-    m->oom_heap11 = -1;
-    m->reclaimed11 = 0;
-    int rc = reserve_bytes(g, bytes);
-    if (bytes <= (256u << 20) && retry_material11(g, rc)) {
-        CHECK(black_gpu_prior12(g, 1));
+    int rc = charge_resource11(g, key, bytes, &drained);
+    if (rc == VK_NOT_READY)
         goto retry;
-    }
-    m->budget_denied11 = rc == VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    // Structured buffers are prepared before binding the draw or dispatch.
-    // No command in progress holds a slice of the new buffer.
-    if (m->budget_denied11 && !drained &&
-        (key.kind == SAMPLED_TEXTURE || key.kind == DEPTH_STENCIL || key.kind == STAGING_BUFFER ||
-         (key.kind == CONSTANT_BUFFER && key.storage))) {
-        CHECK(drain_budget11(g, &drained));
-        if (drained)
-            goto retry;
-    }
     if (rc != VK_SUCCESS)
         return rc;
     r->key = key;
@@ -801,6 +811,10 @@ static int texture_view_as(Gpu *g, Resource *r, uint32_t src, uint32_t base, uin
     // These views have identity component mapping. A mip alias can have
     // a different format from the image it points into.
     r->format = format;
+    if (texture->pending_image11 && (texture != r || !texture->memory)) {
+        r->pending_image11 = texture->pending_image11;
+        return VK_SUCCESS;
+    }
     VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                                   .image = texture->image,
                                   .viewType = type,
@@ -817,8 +831,12 @@ static int texture_view_as(Gpu *g, Resource *r, uint32_t src, uint32_t base, uin
         usage = view_usage11(g, format, texture->key.attachment != 0);
         view.pNext = &usage;
     }
-    if (texture == r)
-        return vkCreateImageView(g->device, &view, NULL, &r->view);
+    if (texture == r) {
+        VkImageView handle;
+        CHECK(vkCreateImageView(g->device, &view, NULL, &handle));
+        r->view = handle;
+        return VK_SUCCESS;
+    }
     for (MipView *v = texture->views; v; v = v->next) {
         if (v->format == format && !memcmp(&v->range, &r->range, sizeof(r->range))) {
             r->view = v->handle;
@@ -851,7 +869,8 @@ int black_gpu_mip_view(Gpu *g, uint32_t id, uint32_t src, uint32_t base, uint32_
                        uint32_t first, uint32_t layers, uint32_t dimension, uint32_t format) {
     if (!g->material || src >= g->material->count || !count || !layers)
         return VK_ERROR_INITIALIZATION_FAILED;
-    CHECK(restore_texture11(g, src));
+    if (g->material->objects[src].packed11)
+        CHECK(restore_texture11(g, src));
     const Resource *texture = &g->material->objects[src];
     if (!texture->image || base >= texture->levels || count > texture->levels - base ||
         first >= texture->key.layers || layers > texture->key.layers - first ||
@@ -972,7 +991,13 @@ static int create_texture11(Gpu *g, uint32_t id, uint32_t width, uint32_t height
     ResourceKey key = {.kind = SAMPLED_TEXTURE, .width = width, .height = height,
                        .levels = levels, .format = format, .layers = layers, .cube = cube,
                        .storage = storage, .depth = depth, .attachment = attachment};
-    CHECK(resource(g, id, key, bytes * layers, &r));
+    // Large targets and UAVs can live for many frames with views but no
+    // commands. Validate and create the VkImage now, deferring its backing
+    // and hardware views until the first read, write or target selection.
+    int defer = (storage || attachment) && !depth && layers == 1 &&
+                bytes >= (1u << 20) && bytes <= (256u << 20) &&
+                g->material && g->material->bytes >= (1u << 30);
+    CHECK(resource(g, id, key, defer ? 0 : bytes * layers, &r));
     if (r->image)
         return VK_SUCCESS;
     if (layers > sizeof(r->uploaded) / sizeof(r->uploaded[0])) {
@@ -1018,7 +1043,9 @@ static int create_texture11(Gpu *g, uint32_t id, uint32_t width, uint32_t height
             image.pNext = &list;
     }
     int rc = black_create_image(g->physical, g->device, &image, &r->image);
-    if (rc == VK_SUCCESS)
+    if (rc == VK_SUCCESS && defer)
+        r->pending_image11 = bytes;
+    else if (rc == VK_SUCCESS)
         rc = bind_image11(g, r);
     if (rc != VK_SUCCESS)
         return settle11(g, r, rc);
@@ -1402,6 +1429,8 @@ static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
     if (!g->material || id >= g->material->count || !src || !count || (box && count != 1))
         return VK_ERROR_INITIALIZATION_FAILED;
     Resource *r = &g->material->objects[id];
+    if (r->pending_image11)
+        CHECK(restore_texture11(g, id));
     if (r->packed11 && (band != INITIAL_UPLOAD11 || box || count != r->levels ||
                         base != (r->packed11->layer + 1) * r->levels))
         CHECK(restore_texture11(g, id));
@@ -1554,11 +1583,59 @@ retry_upload:
     return VK_SUCCESS;
 }
 
+static int attachment_views11(Gpu *g, Resource *r);
+
+// Only single-layer 2D images reach this path. Their serial and those of
+// their aliases remain stable across retries. There can be no cached set or
+// command referencing an image until binding and view creation both succeed.
+static int bind_pending11(Gpu *g, uint32_t id) {
+    struct Material *m = g->material;
+    Resource *r = &m->objects[id];
+    if (r->key.kind == MIP_ALIAS) {
+        Resource *source = &m->objects[r->source];
+        if (!source->serial || source->serial > r->serial)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        if (source->pending_image11)
+            CHECK(bind_pending11(g, r->source));
+        ViewRange range = r->range;
+        uint32_t dimension = range.binding == UINT32_MAX ? VIEW_ARRAY : VIEW_2D;
+        CHECK(texture_view_as(g, r, r->source, __builtin_ctz(range.mask), __builtin_popcount(range.mask),
+                              range.first, range.layers, dimension, r->format));
+    } else {
+        if (!r->memory) {
+            int rc, drained = 0;
+            do {
+                rc = charge_resource11(g, r->key, r->pending_image11, &drained);
+            } while (rc == VK_NOT_READY);
+            if (rc != VK_SUCCESS)
+                return rc;
+            r->bytes = r->pending_image11;
+            rc = bind_image11(g, r);
+            if (rc != VK_SUCCESS) {
+                m->bytes -= r->bytes;
+                r->bytes = 0;
+                if (r->memory)
+                    free_device_memory(g, r->memory);
+                r->memory = VK_NULL_HANDLE;
+                return rc;
+            }
+        }
+        if (!r->view)
+            CHECK(texture_view(g, r, id, 0, r->levels, 0, 1, VIEW_2D));
+        if (r->attachment)
+            CHECK(attachment_views11(g, r));
+    }
+    r->pending_image11 = 0;
+    return VK_SUCCESS;
+}
+
 // Recreate through the normal allocation and transfer paths. Keep the
 // charged host copy until both operations succeed, so a failed bind,
 // readback, or update can be retried without losing the original texels.
 static int restore_texture11(Gpu *g, uint32_t id) {
     Resource *r = &g->material->objects[id];
+    if (r->pending_image11)
+        return bind_pending11(g, id);
     if (!r->packed11)
         return VK_SUCCESS;
     Resource saved = *r;
@@ -1733,6 +1810,7 @@ int black_gpu_fill_view11(Gpu *g, uint32_t id) {
     struct Material *m = g->material;
     if (!m || id >= m->count)
         return VK_ERROR_INITIALIZATION_FAILED;
+    CHECK(restore_texture11(g, id));
     const Resource *view = &m->objects[id];
     if (view->key.kind == CONSTANT_BUFFER || view->key.kind == GEOMETRY_ALIAS11 || !view->view || !view->range.mask || !view->range.layers)
         return 0;
@@ -2447,7 +2525,7 @@ static int write_set(Gpu *g, DescriptorLayout *set, const uint32_t *ids, uint32_
             continue;
         if (ids[i] >= m->count || !m->objects[ids[i]].serial)
             return VK_ERROR_INITIALIZATION_FAILED;
-        if (m->objects[ids[i]].packed11)
+        if (m->objects[ids[i]].packed11 || m->objects[ids[i]].pending_image11)
             CHECK(restore_texture11(g, ids[i]));
         if (m->objects[ids[i]].serial > newest)
             newest = m->objects[ids[i]].serial;

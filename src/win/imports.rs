@@ -1163,14 +1163,18 @@ mod tests {
                             | "RtlLookupFunctionEntry"
                             | "RtlUnwindEx"
                             | "RtlVirtualUnwind"
+                            | "__C_specific_handler"
                     )
             }
             // Macros for the same names without Ptr.
             "user32.dll" => op.contains("LongPtr"),
             // Their buffer and their frames are others in 32 bits.
-            "api-ms-win-crt-private-l1-1-0.dll" => matches!(op, "__intrinsic_setjmpex" | "longjmp"),
+            "api-ms-win-crt-private-l1-1-0.dll" => matches!(
+                op,
+                "__intrinsic_setjmpex" | "longjmp" | "__C_specific_handler"
+            ),
             "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" => {
-                op.contains("setjmp") || op == "longjmp"
+                op.contains("setjmp") || matches!(op, "longjmp" | "__C_specific_handler")
                     // The 32-bit CRT supplies its own data exports.
                     || dll=="msvcrt.dll" && time::variable(op).is_some()
             }

@@ -16,6 +16,7 @@ pub(in crate::vm) enum Own {
     PeekMessage,
     Unwind,
     UnwindEx,
+    SpecificHandler,
     LookupFunction,
     DeleteFiber,
     SwitchToFiber,
@@ -104,6 +105,10 @@ impl Own {
             ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlLookupFunctionEntry") => {
                 Self::LookupFunction
             }
+            (
+                "api-ms-win-crt-private-l1-1-0.dll" | "vcruntime140.dll" | "ntdll.dll",
+                "__C_specific_handler",
+            ) => Self::SpecificHandler,
             ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlUnwind") => Self::Unwind,
             ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlUnwindEx") => Self::UnwindEx,
             ("kernel32.dll" | "kernelbase.dll", op) => match op {
@@ -277,6 +282,11 @@ mod tests {
         );
         assert_eq!(own("user32.dll!CreateThread"), Own::None);
         assert_eq!(own("ntdll.dll!RtlUnwindEx"), Own::UnwindEx);
+        assert_eq!(
+            own("api-ms-win-crt-private-l1-1-0.dll!__C_specific_handler"),
+            Own::SpecificHandler
+        );
+        assert_eq!(own("user32.dll!__C_specific_handler"), Own::None);
         assert_eq!(own("ntdll.dll!SwitchToFiber"), Own::None);
         assert_eq!(
             own("api-ms-win-crt-private-l1-1-0.dll!__intrinsic_setjmpex"),

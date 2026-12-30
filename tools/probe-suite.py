@@ -489,6 +489,7 @@ PROBES = {
         "float_ps": "0x6000",
         "mask_ps": "0x6000",
         "indexed_ps": "0x6000",
+        "indexed_branch_ps": "0x6000",
         "scan_weight_ps": "0x6000",
         "scan_model5_ps": "0x6000",
         "table_ps": "0x6000",

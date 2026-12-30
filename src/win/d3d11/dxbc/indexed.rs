@@ -99,6 +99,78 @@ impl Builder {
         Ok(())
     }
 
+    // A MOV in a branch or loop must run at its original position. Use
+    // per-invocation storage for the general translator and leave immutable
+    // literal tables in the straight-line translator folded as before.
+    fn indexed_store(&mut self, args: &mut &[u32]) -> Result<()> {
+        let mask = ((take(args)? >> 4) & 15) as u8;
+        let slot = take(args)?;
+        let index = take(args)?;
+        let at = self
+            .indexed
+            .iter()
+            .position(|x| x.slot == Some(slot))
+            .ok_or("undeclared DXBC indexable temporary")?;
+        let array = &self.indexed[at];
+        if index as usize >= array.values.len() || mask == 0 || mask & !array.lanes != 0 {
+            return Err("invalid DXBC indexed store".into());
+        }
+        let mut value = self.source(args, mask)?;
+        let (id, ptr, _, _) = self.indexed_table(at)?;
+        let index = self.uint(index);
+        let address = self.op(65, ptr, &[id, index]);
+        if mask != 15 {
+            let old = self.op(61, VECTOR, &[address]);
+            let lane = |i: u32| if mask & (1 << i) == 0 { i } else { i + 4 };
+            value = self.op(
+                79,
+                VECTOR,
+                &[old, value, lane(0), lane(1), lane(2), lane(3)],
+            );
+        }
+        emit(&mut self.body, 62, &[address, value]);
+        Ok(())
+    }
+
+    fn indexed_table(&mut self, at: usize) -> Result<(u32, u32, u32, u8)> {
+        self.math.uint = true;
+        Ok(if let Some(table) = self.indexed[at].table {
+            table
+        } else {
+            let n = self.indexed[at].values.len() as u32;
+            let count = self.uint(n);
+            let length = self.uint(n + 1);
+            let zero = self.literal([0; 4]);
+            let ty = self.id();
+            let ptr = self.id();
+            let element_ptr = self.id();
+            let init = self.id();
+            let id = self.id();
+            let array = &mut self.indexed[at];
+            if self.general && array.slot.is_some() {
+                // The initializer also covers lanes not written on a given path.
+                array.values.fill(Register {
+                    written: array.lanes,
+                    ..Register::all(zero)
+                });
+            }
+            let written = array.values.iter().fold(15, |mask, x| mask & x.written);
+            if written == 0 {
+                return Err("uninitialized DXBC indexed component".into());
+            }
+            emit(&mut self.constants, 28, &[ty, VECTOR, length]);
+            emit(&mut self.constants, 32, &[ptr, 6, ty]);
+            emit(&mut self.constants, 32, &[element_ptr, 6, VECTOR]);
+            self.constants.extend([((n + 4) << 16) | 44, ty, init]);
+            self.constants.extend(array.values.iter().map(|v| v.value));
+            self.constants.push(zero);
+            emit(&mut self.variables, 59, &[ptr, id, 6, init]);
+            let table = (id, element_ptr, count, written);
+            array.table = Some(table);
+            table
+        })
+    }
+
     fn indexed_source(
         &mut self,
         args: &mut &[u32],
@@ -115,6 +187,19 @@ impl Builder {
             if slot.is_none() && index >= self.indexed[at].values.len() {
                 return Ok(Register::all(self.literal([0; 4])));
             }
+            if self.general && slot.is_some() {
+                if index >= self.indexed[at].values.len() {
+                    return Err("DXBC indexed load out of range".into());
+                }
+                let (id, ptr, _, written) = self.indexed_table(at)?;
+                let index = self.uint(index as u32);
+                let address = self.op(65, ptr, &[id, index]);
+                return Ok(Register {
+                    value: self.op(61, VECTOR, &[address]),
+                    written,
+                    ..Register::default()
+                });
+            }
             return self.indexed[at]
                 .values
                 .get(index)
@@ -128,34 +213,7 @@ impl Builder {
             let add = self.uint(offset);
             index = self.op(128, UINT, &[index, add]);
         }
-        let (id, element_ptr, count, written) = if let Some(table) = self.indexed[at].table {
-            table
-        } else {
-            let n = self.indexed[at].values.len() as u32;
-            let count = self.uint(n);
-            let length = self.uint(n + 1);
-            let zero = self.literal([0; 4]);
-            let ty = self.id();
-            let ptr = self.id();
-            let element_ptr = self.id();
-            let init = self.id();
-            let id = self.id();
-            let array = &mut self.indexed[at];
-            let written = array.values.iter().fold(15, |mask, x| mask & x.written);
-            if written == 0 {
-                return Err("uninitialized DXBC indexed component".into());
-            }
-            emit(&mut self.constants, 28, &[ty, VECTOR, length]);
-            emit(&mut self.constants, 32, &[ptr, 6, ty]);
-            emit(&mut self.constants, 32, &[element_ptr, 6, VECTOR]);
-            self.constants.extend([((n + 4) << 16) | 44, ty, init]);
-            self.constants.extend(array.values.iter().map(|v| v.value));
-            self.constants.push(zero);
-            emit(&mut self.variables, 59, &[ptr, id, 6, init]);
-            let table = (id, element_ptr, count, written);
-            array.table = Some(table);
-            table
-        };
+        let (id, element_ptr, count, written) = self.indexed_table(at)?;
         // Redirect negative and oversized indices to a zero sentinel before the access.
         if !within(highest, offset, self.indexed[at].values.len() as u32) {
             let valid = self.op(176, BOOL, &[index, count]);
@@ -165,7 +223,11 @@ impl Builder {
         Ok(Register {
             value: self.op(61, VECTOR, &[address]),
             written,
-            uniform: if uniform { written } else { 0 },
+            uniform: if uniform && !(self.general && slot.is_some()) {
+                written
+            } else {
+                0
+            },
             local_index: 0,
             ceiling: Ceiling::default(),
         })

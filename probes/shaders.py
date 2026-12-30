@@ -487,6 +487,19 @@ def arithmetic_fixtures():
     sat = 1 << 13
     nan = float("nan")
     return {
+        "indexed_branch_ps": math_pixel(
+            instruction(105, 3, 2, 4),
+            instruction(MOV, 0x2030f2, 3, 1, *literal(0, 0.5, 1, 1)),
+            instruction(MOV, *dst(TEMP, 0), *a),
+            instruction(31 | (1 << 18), 0x10103A, 0),
+            instruction(MOV, 0x203012, 3, 1, 0x10000A, 0),
+            instruction(18),
+            instruction(MOV, 0x203012, 3, 1, *zero),
+            instruction(21),
+            instruction(MOV, *dst(TEMP, 1, 1), 0x4001, 1),
+            instruction(MOV, *dst(TEMP, 2), 0x4203E46, 3, 0x10000A, 1),
+            instruction(50, *out, *v, *src(TEMP, 2), *b),
+        ),
         "indexed_ps": math_pixel(
             instruction(105, 3, 2, 1),
             instruction(MOV, 0x203012, 3, 0, 0x4001, 0),

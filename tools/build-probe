@@ -854,7 +854,7 @@ build hdr11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timesta
 build attachment11-reuse -DBLACK_COLOR_REUSE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/attachment11.c -ld3d11
 build attachment11-swap -DBLACK_SWAP_SRGB -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/attachment11.c -ld3d11 -ldxgi -luser32
 build blend11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/blend11.c -ld3d11
-for shader in dot_ps float_ps mask_ps indexed_ps scan_weight_ps scan_model5_ps table_ps flow_ps endless_ps nested_sample_ps slots_ps; do
+for shader in dot_ps float_ps mask_ps indexed_ps indexed_branch_ps scan_weight_ps scan_model5_ps table_ps flow_ps endless_ps nested_sample_ps slots_ps; do
     build "$shader" -Itarget "-DBLACK_TEST_PIXEL=$shader" -Wl,--entry,entry,--no-insert-timestamp probes/triangle.c -ld3d11
 done
 for mode in draw state format stale; do

@@ -632,7 +632,13 @@ fn check_arithmetic(vs: &dxbc::Shader) {
         assert_eq!(ps.bindings.len(), usize::from(name == "loop_ps"));
         write(&format!("{name}.spv"), &ps.words);
     }
-    for name in ["dot_ps", "float_ps", "mask_ps", "indexed_ps"] {
+    for name in [
+        "dot_ps",
+        "float_ps",
+        "mask_ps",
+        "indexed_ps",
+        "indexed_branch_ps",
+    ] {
         let blob = fs::read(format!("{name}.dxbc")).unwrap();
         let mut ps = compile(&blob, Stage::Pixel).unwrap();
         assert!(ps.bindings.is_empty());

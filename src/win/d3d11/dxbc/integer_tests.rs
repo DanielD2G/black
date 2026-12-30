@@ -912,3 +912,49 @@ fn only_the_shortest_loops_ask_to_be_unrolled() {
     assert_eq!(control(true, 9), 0);
     assert_eq!(control(false, 8), 0);
 }
+
+#[test]
+fn branch_writes_indexable_temps_in_private_memory_at_the_point_of_use() {
+    let compile = |slot: u32, index: u32, mask: u32| -> Result<Builder> {
+        let mut b = Builder {
+            general: true,
+            bound: VOLUME_PTR + 1,
+            ..Builder::default()
+        };
+        let mut bytes = vec![0; 8];
+        let code = program(&[
+            &[0x02000068, 2],
+            &[0x04000069, 0, 2, 4],
+            &[0x05000036, X, 0, IMM, 1],
+            IF_NZ,
+            &[0x06000036, 0x203002 | mask, slot, index, READ_X, 0],
+            ELSE,
+            &[0x06000036, 0x2030f2, 0, 1, IMM, 5],
+            ENDIF,
+            &[0x06000036, 0x1000f2, 1, 0x203e46, 0, 1],
+            RET,
+        ]);
+        bytes.extend(code.iter().flat_map(|v| v.to_le_bytes()));
+        tokens(&mut b, Stage::Vertex, &bytes, &[], &[])?;
+        Ok(b)
+    };
+    let b = compile(0, 1, 0x20).unwrap();
+    assert_eq!(instructions(&b.variables, 59).len(), 1);
+    assert_eq!(instructions(&b.body, 62).len(), 2);
+    let accesses = instructions(&b.body, 65);
+    assert_eq!(accesses.len(), 3);
+    assert!(
+        accesses
+            .iter()
+            .all(|a| a[3] == b.indexed[0].table.unwrap().0)
+    );
+    assert!(
+        instructions(&b.body, 79)
+            .iter()
+            .any(|op| op[5..] == [0, 5, 2, 3])
+    );
+    assert_eq!(instructions(&b.body, 61).last().unwrap()[3], accesses[2][2]);
+    assert!(compile(1, 1, 0xf0).is_err());
+    assert!(compile(0, 2, 0xf0).is_err());
+    assert!(compile(0, 1, 0).is_err());
+}

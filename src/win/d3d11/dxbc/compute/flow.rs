@@ -122,10 +122,10 @@ impl Kernel {
                     let step = (op, flags, dimension);
                     match self.shading {
                         Some(_) if writes_indexed(op, args) => {
-                            if depth != 0 {
-                                return Err("unsupported DXBC conditional indexed write".into());
+                            if flags != 0 {
+                                return Err("unsupported DXBC indexed write modifier".into());
                             }
-                            self.b.indexed_literal(&mut args)?;
+                            self.b.indexed_store(&mut args)?;
                         }
                         Some(shading) => {
                             self.label = self.b.operation(step, &mut args, self.label, &shading)?;

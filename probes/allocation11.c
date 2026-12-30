@@ -1142,6 +1142,13 @@ static void cold_layers(uint32_t layers, uint32_t cube, int mixed) {
     assert(data && out);
     Pixels px = {.data = data, .size = size, .pitch = side * 4};
     OK(black_gpu_texture(g, 0, side, side, 28, 1, layers, cube, 0));
+    assert(m->bytes == prior && m->objects[0].pending_image11 == layers * size && !m->objects[0].memory);
+    uint32_t dim = !cube ? VIEW_ARRAY : layers == 6 ? VIEW_CUBE : VIEW_CUBE_ARRAY;
+    uint32_t binding = !cube ? UINT32_MAX : layers == 6 ? 6 : UINT32_MAX - 2;
+    assert(m->objects[0].range.layers == layers && m->objects[0].range.binding == binding);
+    OK(black_gpu_stage_buffer(g, 1, size));
+    OK(black_gpu_mip_view(g, 2, 0, 0, 1, 0, layers, dim, 28));
+    assert(!m->objects[2].view && m->objects[2].pending_image11 == layers * size);
     for (uint32_t i = 0; i < layers; ++i) {
         memset(data, 91 + i, size);
         if (mixed && i == 2)
@@ -1153,19 +1160,17 @@ static void cold_layers(uint32_t layers, uint32_t cube, int mixed) {
         else
             assert(!m->objects[0].packed11 && m->objects[0].image);
     }
-    OK(black_gpu_stage_buffer(g, 1, size));
     if (!mixed) {
         uint32_t alias = 2;
-        uint32_t dim = !cube ? VIEW_ARRAY : layers == 6 ? VIEW_CUBE : VIEW_CUBE_ARRAY;
-        OK(black_gpu_mip_view(g, alias, 0, 0, 1, 0, layers, dim, 28));
         assert(m->objects[0].packed11 && m->objects[alias].pending_image11);
-        Binding binding = {.number = 0, .layers = !cube ? UINT32_MAX : layers == 6 ? 6 : UINT32_MAX - 2};
+        Binding b = {.number = 0, .layers = binding};
         DescriptorLayout *set;
         Descriptors *entry;
-        OK(material_layout(g, &binding, 1, DRAW11, &set));
+        OK(material_layout(g, &b, 1, DRAW11, &set));
         OK(descriptor_set(g, set, &alias, 1, &entry));
-        assert(texture_view_ready(m, &m->objects[alias], binding.layers));
     }
+    OK(restore_texture11(g, 2));
+    assert(texture_view_ready(m, &m->objects[2], binding) && texture_view_ready(m, &m->objects[0], binding));
     for (uint32_t i = 0; i < layers; ++i) {
         StageCopy read = {.src = 0, .level = i, .width = side, .height = side, .pitch = side * 4};
         int pending = 0;
@@ -2207,13 +2212,13 @@ static void host_cube11(int fail) {
     struct Material *m = g->material;
     enum { side = 4096, levels = 13, face = 11184824, count = 6, block = 8 };
     OK(black_gpu_texture(g, 0, side, side, 71, levels, count, 1, 0));
-    assert(m->bytes == face * count);
+    assert(!m->bytes && m->objects[0].pending_image11 == face * count && !m->objects[0].memory);
     int supported = m->objects[0].host_next11 != 0;
     if (!supported || fail) {
         // Leave enough room for one large level on the fallback path.
-        m->limit = m->bytes + (8u << 20);
+        m->limit = face * count + (8u << 20);
     } else {
-        m->limit = m->bytes;
+        m->limit = face * count;
     }
 #ifdef VK_EXT_host_image_copy
     if (fail)

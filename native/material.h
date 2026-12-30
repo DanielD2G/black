@@ -1299,6 +1299,13 @@ static int track_targets11(Resource *r) {
     return VK_SUCCESS;
 }
 
+static int primary_view11(Gpu *g, Resource *r, uint32_t id) {
+    uint32_t layers = r->key.layers;
+    uint32_t dimension = r->key.depth ? VIEW_3D : r->key.cube ? (layers == 6 ? VIEW_CUBE : VIEW_CUBE_ARRAY) :
+                         layers > 1 ? VIEW_ARRAY : VIEW_2D;
+    return texture_view(g, r, id, 0, r->levels, 0, layers, dimension);
+}
+
 // The format is a typed one. `storage` and `attachment` are zero or the format of the resource, which
 // may be typeless.
 static int create_texture11(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uint32_t depth,
@@ -1334,13 +1341,14 @@ static int create_texture11(Gpu *g, uint32_t id, uint32_t width, uint32_t height
     int defer = (storage || attachment) && !depth && layers == 1 &&
                 bytes >= (1u << 20) && bytes <= (256u << 20) &&
                 g->material && g->material->bytes >= (1u << 30);
-    // A complete initial upload may stay packed. Avoid allocating a whole
-    // device image merely to discard it during that upload.
-    if (!storage && !attachment && !depth && layers == 1 && packable_block11(block) &&
-        bytes >= (256u << 10) && bytes <= (64u << 20) &&
-        (bytes >= (16u << 20) || (g->material && g->material->bytes >= (512u << 20))))
+    // An initial upload may stay packed, one layer at a time. Avoid
+    // allocating an entire array only to discard it on the first face.
+    size_t total = bytes * layers;
+    if (!storage && !attachment && !depth && packable_block11(block) &&
+        bytes >= (256u << 10) && bytes <= (64u << 20) && total <= (256u << 20) &&
+        (total >= (16u << 20) || (g->material && g->material->bytes >= (512u << 20))))
         defer = 1;
-    CHECK(resource(g, id, key, defer ? 0 : bytes * layers, &r));
+    CHECK(resource(g, id, key, defer ? 0 : total, &r));
     if (r->image)
         return VK_SUCCESS;
     if (layers > sizeof(r->uploaded) / sizeof(r->uploaded[0])) {
@@ -1355,14 +1363,12 @@ static int create_texture11(Gpu *g, uint32_t id, uint32_t width, uint32_t height
     r->format = sample_formats[format].vk;
     int rc = texture_image11(g, r);
     if (rc == VK_SUCCESS && defer)
-        r->pending_image11 = bytes;
+        r->pending_image11 = total;
     else if (rc == VK_SUCCESS)
         rc = bind_image11(g, r);
     if (rc != VK_SUCCESS)
         return settle11(g, r, rc);
-    uint32_t dimension = depth ? VIEW_3D : cube ? (layers == 6 ? VIEW_CUBE : VIEW_CUBE_ARRAY) :
-                         layers > 1 ? VIEW_ARRAY : VIEW_2D;
-    return settle11(g, r, texture_view(g, r, id, 0, levels, 0, layers, dimension));
+    return settle11(g, r, primary_view11(g, r, id));
 }
 
 int black_gpu_texture(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uint32_t format,
@@ -2072,8 +2078,8 @@ retry_upload:
 static int attachment_views11(Gpu *g, Resource *r);
 static int initial_clear11(Gpu *g, Resource *r);
 
-// Pending images are single-layer 2D. Aliases can also name packed arrays
-// and cubes. Serials stay stable across retries. There can be no cached set or
+// Pending primary views and aliases retain their full dimension and range.
+// Serials stay stable across retries. There can be no cached set or
 // command referencing an image until binding and view creation both succeed.
 static int bind_pending11(Gpu *g, uint32_t id) {
     struct Material *m = g->material;
@@ -2110,7 +2116,7 @@ static int bind_pending11(Gpu *g, uint32_t id) {
             }
         }
         if (!r->view)
-            CHECK(texture_view(g, r, id, 0, r->levels, 0, 1, VIEW_2D));
+            CHECK(primary_view11(g, r, id));
         if (r->attachment) {
             CHECK(attachment_views11(g, r));
             if (r->attachment->plain11)

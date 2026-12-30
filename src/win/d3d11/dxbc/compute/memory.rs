@@ -29,7 +29,7 @@ impl Kernel {
         Ok(())
     }
 
-    pub(super) fn storage_image(&mut self, dimension: u32, args: &mut &[u32]) -> Result<()> {
+    pub(super) fn storage_image(&mut self, flags: u32, args: &mut &[u32]) -> Result<()> {
         let operand = take(args)?;
         let slot = take(args)?;
         let kind = take(args)?;
@@ -43,12 +43,16 @@ impl Kernel {
         {
             return Err("invalid, duplicate or excessive DXBC compute image binding".into());
         }
+        let dimension = flags & 31;
         let volume = dimension == 5;
         let (id, ty) = if self.formatless {
             self.formatless_image(slot, volume, component)
         } else {
             self.b.storage_binding(slot, dimension, 4)
         };
+        if flags & 0x20 != 0 {
+            emit(&mut self.b.annotations, 71, &[id, 23]); // Coherent
+        }
         self.storage[slot as usize] = Image {
             id,
             ty,

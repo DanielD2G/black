@@ -1419,6 +1419,17 @@ fn check_compute() {
                 .unwrap()
                 * 4
         };
+        let at = position(0x11e000) - 4;
+        let mut coherent = blob.clone();
+        coherent[at + 2] |= 1; // D3D11_SB_GLOBALLY_COHERENT_ACCESS
+        let global = compile_compute(&coherent).unwrap();
+        assert_eq!(global.bindings[0].layers, layers);
+        let decorated = |words: &[u32]| words.windows(3).any(|w| w[0] == 0x30047 && w[2] == 23);
+        assert!(!decorated(&shader.words));
+        assert!(decorated(&global.words));
+        write(&format!("{name}_coherent.spv"), &global.words);
+        coherent[at + 2] |= 2;
+        assert!(compile_compute(&coherent).is_err());
         let mut divergent = blob.clone();
         let at = position(0x0304001f);
         for (i, token) in [0x0204001fu32, 0x2400a, 0x0100003a].iter().enumerate() {

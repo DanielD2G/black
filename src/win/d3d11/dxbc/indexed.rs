@@ -103,21 +103,39 @@ impl Builder {
     // per-invocation storage for the general translator and leave immutable
     // literal tables in the straight-line translator folded as before.
     fn indexed_store(&mut self, args: &mut &[u32]) -> Result<()> {
-        let mask = ((take(args)? >> 4) & 15) as u8;
+        let token = take(args)?;
+        let mode = token >> 25;
+        let mask = ((token >> 4) & 15) as u8;
         let slot = take(args)?;
-        let index = take(args)?;
         let at = self
             .indexed
             .iter()
             .position(|x| x.slot == Some(slot))
             .ok_or("undeclared DXBC indexable temporary")?;
-        let array = &self.indexed[at];
-        if index as usize >= array.values.len() || mask == 0 || mask & !array.lanes != 0 {
+        let length = self.indexed[at].values.len() as u32;
+        if mask == 0 || mask & !self.indexed[at].lanes != 0 {
             return Err("invalid DXBC indexed store".into());
         }
+        let (id, ptr, count, _) = self.indexed_table(at)?;
+        let index = if mode == 0 {
+            let index = take(args)?;
+            if index >= length {
+                return Err("DXBC indexed store out of range".into());
+            }
+            self.uint(index)
+        } else {
+            let offset = if mode == 3 { take(args)? } else { 0 };
+            let (mut index, _, _) = self.relative_index(args)?;
+            if offset != 0 {
+                let add = self.uint(offset);
+                index = self.op(128, UINT, &[index, add]);
+            }
+            // Out-of-range writes must not change the zero used for reads.
+            let sink = self.uint(length + 1);
+            let valid = self.op(176, BOOL, &[index, count]);
+            self.op(169, UINT, &[valid, index, sink])
+        };
         let mut value = self.source(args, mask)?;
-        let (id, ptr, _, _) = self.indexed_table(at)?;
-        let index = self.uint(index);
         let address = self.op(65, ptr, &[id, index]);
         if mask != 15 {
             let old = self.op(61, VECTOR, &[address]);
@@ -139,7 +157,8 @@ impl Builder {
         } else {
             let n = self.indexed[at].values.len() as u32;
             let count = self.uint(n);
-            let length = self.uint(n + 1);
+            let mutable = self.general && self.indexed[at].slot.is_some();
+            let length = self.uint(n + 1 + u32::from(mutable));
             let zero = self.literal([0; 4]);
             let ty = self.id();
             let ptr = self.id();
@@ -147,7 +166,7 @@ impl Builder {
             let init = self.id();
             let id = self.id();
             let array = &mut self.indexed[at];
-            if self.general && array.slot.is_some() {
+            if mutable {
                 // The initializer also covers lanes not written on a given path.
                 array.values.fill(Register {
                     written: array.lanes,
@@ -161,9 +180,13 @@ impl Builder {
             emit(&mut self.constants, 28, &[ty, VECTOR, length]);
             emit(&mut self.constants, 32, &[ptr, 6, ty]);
             emit(&mut self.constants, 32, &[element_ptr, 6, VECTOR]);
-            self.constants.extend([((n + 4) << 16) | 44, ty, init]);
+            self.constants
+                .extend([((n + 4 + u32::from(mutable)) << 16) | 44, ty, init]);
             self.constants.extend(array.values.iter().map(|v| v.value));
             self.constants.push(zero);
+            if mutable {
+                self.constants.push(zero);
+            }
             emit(&mut self.variables, 59, &[ptr, id, 6, init]);
             let table = (id, element_ptr, count, written);
             array.table = Some(table);

@@ -119,7 +119,7 @@ impl Builder {
         } else if matches!(op & !0xffc, 0x4208002 | 0x6208002) {
             let value = self.dynamic_constant(src, op >> 25 == 3)?;
             self.swizzle(op, value)?
-        } else if op & !0xffc == 0x203002 || op & !0xffc == 0x4203002 {
+        } else if matches!(op & !0xffc, 0x203002 | 0x4203002 | 0x6203002) {
             let slot = take(src)?;
             let value = self.indexed_source(src, Some(slot), op >> 25)?;
             self.swizzle(op, value)?

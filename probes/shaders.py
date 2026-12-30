@@ -492,12 +492,16 @@ def arithmetic_fixtures():
             instruction(MOV, 0x2030f2, 3, 1, *literal(0, 0.5, 1, 1)),
             instruction(MOV, *dst(TEMP, 0), *a),
             instruction(31 | (1 << 18), 0x10103A, 0),
-            instruction(MOV, 0x203012, 3, 1, 0x10000A, 0),
+            instruction(MOV, *dst(TEMP, 1, 1), 0x4001, 1),
+            instruction(MOV, 0x4203012, 3, 0x10000A, 1, 0x10000A, 0),
+            # Out-of-bounds writes cannot change the zero returned by a later load.
+            instruction(MOV, 0x62030F2, 3, 1, 0x10000A, 1, *a),
             instruction(18),
             instruction(MOV, 0x203012, 3, 1, *zero),
             instruction(21),
             instruction(MOV, *dst(TEMP, 1, 1), 0x4001, 1),
             instruction(MOV, *dst(TEMP, 2), 0x4203E46, 3, 0x10000A, 1),
+            instruction(ADD, *dst(TEMP, 2), *src(TEMP, 2), 0x6203E46, 3, 1, 0x10000A, 1),
             instruction(50, *out, *v, *src(TEMP, 2), *b),
         ),
         "indexed_ps": math_pixel(

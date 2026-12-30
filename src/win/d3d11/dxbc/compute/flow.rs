@@ -121,7 +121,12 @@ impl Kernel {
                 _ => {
                     let step = (op, flags, dimension);
                     match self.shading {
-                        Some(_) if writes_indexed(op, args) => {
+                        Some(_)
+                            if op == 54
+                                && args.first().is_some_and(|word| {
+                                    matches!(word & !0xf0, 0x203002 | 0x4203002 | 0x6203002)
+                                }) =>
+                        {
                             if flags != 0 {
                                 return Err("unsupported DXBC indexed write modifier".into());
                             }

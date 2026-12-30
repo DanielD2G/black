@@ -347,7 +347,7 @@ impl Device {
             else {
                 return Err("retired D3D11 display shader".into());
             };
-            ps.link_graphics(vs)?;
+            ps.link11(vs)?;
             let targets = blend::Blend::masked([target; 8], &ps.color_masks12());
             let mut raster = state::DEFAULT_RASTER;
             if let Some(state) = self.raster {

@@ -1011,7 +1011,7 @@ impl Drawing {
                         .fold(0u16, |mask, a| mask | 1 << a.slot)
                 });
                 if let Some(ps) = &mut ps {
-                    ps.link_graphics(vs)?;
+                    ps.link11(vs)?;
                 }
                 self.bindings.clear();
                 material.invalidate_bindings();

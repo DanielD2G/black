@@ -612,9 +612,20 @@ fn check_packed_varyings() {
     let reason = wide_ps.link(&vs).unwrap_err();
     assert!(reason.contains("unmatched DXBC varying BLUE0:t3.e"));
     assert!(reason.contains("BLUE0:t3.4"));
+    let mut packed = compile(&vertex, Stage::Vertex).unwrap();
+    assert!(wide_ps.link11(&mut packed).is_err());
     wide_ps.link(&wide_vs).unwrap();
     write("wide_vs.spv", &wide_vs.words);
     write("wide_ps.spv", &wide_ps.words);
+
+    let mut direct = compile(&fs::read("direct_vs.dxbc").unwrap(), Stage::Vertex).unwrap();
+    let mut consumer = compile(&fs::read("direct_ps.dxbc").unwrap(), Stage::Pixel).unwrap();
+    let original = consumer.words.clone();
+    assert!(consumer.link(&direct).is_err());
+    consumer.link11(&mut direct).unwrap();
+    assert_eq!(consumer.words, original);
+    write("direct_vs.spv", &direct.words);
+    write("direct_ps.spv", &consumer.words);
 
     let second_input = pixel.windows(4).position(|w| w == b"ISGN").unwrap() + 16 + 24;
     for (field, bad) in [(20, 2), (20, 5), (12, 1)] {

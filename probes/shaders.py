@@ -172,6 +172,26 @@ texcoord = ("TEXCOORD", 0, 3)
 cb1 = (0x208E46, 1)
 
 
+def register_pair():
+    # The narrow field with the consumer's label lives elsewhere.
+    vs = program(1, [position, color],
+                 [("SV_Position", 1), ("FIELD", 0, 4), ("VECTOR", 0)],
+                 instruction(95, *dst(INPUT, 0)) + instruction(95, *dst(INPUT, 1))
+                 + instruction(103, *dst(OUTPUT, 0), 1)
+                 + instruction(101, *dst(OUTPUT, 1, 4))
+                 + instruction(101, *dst(OUTPUT, 2))
+                 + instruction(MOV, *dst(OUTPUT, 0), *src(INPUT, 0))
+                 + instruction(MOV, *dst(OUTPUT, 1, 4), *src(INPUT, 0))
+                 + instruction(MOV, *dst(OUTPUT, 2), *src(INPUT, 1))
+                 + instruction(RET))
+    ps = program(0, [("FIELD", 0, 15, 14, 3, 2)], [("SV_Target", 0)],
+                 instruction(98 | (2 << 11), *dst(INPUT, 2, 14))
+                 + instruction(101, *dst(OUTPUT, 0))
+                 + instruction(MOV, *dst(OUTPUT, 0), *src(INPUT, 2, 0xf9))
+                 + instruction(RET))
+    return vs, ps
+
+
 def packed_pair(split=False, wide=False):
     fields = ([("RG", 1, 0), ("BLUE", 14, 0)] if wide else
               [("RG", 3, 0), ("BLUE", 4, int(split)), ("ALPHA", 8, 0)])
@@ -1763,6 +1783,7 @@ if len(sys.argv) > 2:
     programs["loop_ps"] = counted_pixel(True)
     programs["loop_immediate"] = counted_pixel(False)
     programs["split_vs"], programs["split_ps"] = packed_pair(True)
+    programs["direct_vs"], programs["direct_ps"] = register_pair()
     programs["wide_vs"], programs["wide_ps"] = packed_pair(wide=True)
     programs["cube_gradient"] = sample_mode(True, 6)
     programs["volume_gradient"] = sample_mode(True, 5)

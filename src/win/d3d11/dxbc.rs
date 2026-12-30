@@ -60,6 +60,20 @@ const DEPTH_SLOT: usize = REGISTERS;
 const OUTPUT_COUNT: usize = DEPTH_SLOT + 1;
 
 impl Parameter {
+    fn required(&self) -> u8 {
+        if self.used != 0 && self.used & !self.mask == 0 {
+            self.used
+        } else {
+            self.mask
+        }
+    }
+
+    fn supplies(&self, input: &Self) -> bool {
+        self.system == 0
+            && self.component == input.component
+            && input.required() & !(self.mask & !self.used) == 0
+    }
+
     pub(super) fn accepts_vertex_format(&self, format: u32) -> bool {
         match self.component {
             1 => matches!(format, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62),
@@ -149,6 +163,32 @@ impl Shader {
     }
     pub fn link_graphics(&mut self, vertex: &mut Shader) -> Result<()> {
         self.link(vertex)?;
+        self.compact(vertex)
+    }
+
+    pub fn link11(&mut self, vertex: &mut Shader) -> Result<()> {
+        // D3D11.3 §4.4.3.2 connects oN directly to vN. Independently
+        // compiled signatures can label the same register differently.
+        // Require the entire physical interface to agree, with one writer
+        // per input (never splice adjacent packed fields). Retain semantic
+        // linking for shaders built with displaced registers.
+        if self.inputs.iter().all(|input| {
+            vertex
+                .outputs
+                .iter()
+                .any(|output| output.register == input.register && output.supplies(input))
+        }) {
+            for (input, &at) in self.inputs.iter().zip(&self.locations) {
+                self.words[at] = input.register;
+            }
+            self.compact(vertex)
+        } else {
+            self.link_by_name(vertex, true)?;
+            self.compact(vertex)
+        }
+    }
+
+    fn compact(&mut self, vertex: &mut Shader) -> Result<()> {
         if !vertex
             .outputs
             .iter()
@@ -216,17 +256,17 @@ impl Shader {
     }
 
     pub fn link(&mut self, vertex: &Shader) -> Result<()> {
+        self.link_by_name(vertex, false)
+    }
+
+    fn link_by_name(&mut self, vertex: &Shader, check_writes: bool) -> Result<()> {
         let mut inputs = 0u32;
         let mut outputs = 0u32;
         for (param, &patch) in self.inputs.iter().zip(&self.locations) {
             // A consumer may reserve more lanes than it reads. Both
             // interfaces use full vectors, so only the read lanes have
             // to be present on the producer. Keep unknown masks strict.
-            let required = if param.used != 0 && param.used & !param.mask == 0 {
-                param.used
-            } else {
-                param.mask
-            };
+            let required = param.required();
             let source = vertex
                 .outputs
                 .iter()
@@ -236,6 +276,7 @@ impl Shader {
                         && p.name == param.name
                         && p.index == param.index
                         && required & !p.mask == 0
+                        && (!check_writes || required & p.used == 0)
                 })
                 .ok_or_else(|| {
                     let available = vertex

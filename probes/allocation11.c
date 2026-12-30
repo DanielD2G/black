@@ -304,6 +304,46 @@ static void guest_heaps12(void) {
     puts("D3D12 recovery, exact allocation, UMA and error checks OK");
 }
 
+// Reading several GPU-written records from one batch only needs one
+// submission. A later write still has to become visible before the CPU
+// reads its new contents, even with the same handle and offset.
+static void storage_readbacks11(void) {
+    Gpu *g = open_gpu();
+    uint32_t data[8], record[5];
+    OK(black_gpu_argument_buffer11(g, 0, sizeof(data), 0x88));
+    OK(black_gpu_structured11(g, 1, sizeof(data), 4, 0x88));
+    OK(black_gpu_argument_buffer11(g, 2, sizeof(data), 0x88));
+    for (uint32_t round = 0; round < 3; ++round) {
+        OK(begin(g));
+        uint64_t batch = g->batch;
+        for (uint32_t id = 0; id < 3; ++id) {
+            for (unsigned i = 0; i < 8; ++i)
+                data[i] = 1000 * round + 100 * id + i;
+            Resource *r = &g->material->objects[id];
+            vkCmdUpdateBuffer(g->cmd, r->uniform.buffer, 0, sizeof(data), data);
+            r->referenced = batch;
+            r->initialized = 1;
+        }
+        assert(black_gpu_arguments11(g, 0, 16, sizeof(record), record) == VK_ERROR_INITIALIZATION_FAILED);
+        assert(g->recording);
+        OK(black_gpu_arguments11(g, 0, 4, sizeof(record), record));
+        assert(!g->pending && !g->recording);
+        for (unsigned i = 0; i < 5; ++i)
+            assert(record[i] == 1000 * round + i + 1);
+        OK(black_gpu_read_storage11(g, 1, 8, sizeof(record), (uint8_t *)record));
+        for (unsigned i = 0; i < 5; ++i)
+            assert(record[i] == 1000 * round + 102 + i);
+        OK(black_gpu_arguments11(g, 2, 0, 12, record));
+        assert(!memcmp(data, record, 12));
+        assert(black_gpu_arguments11(g, 1, 0, 12, record) == VK_ERROR_INITIALIZATION_FAILED);
+        assert(black_gpu_read_storage11(g, 1, 28, 8, (uint8_t *)record) == VK_ERROR_INITIALIZATION_FAILED);
+        assert(g->batch == batch);
+    }
+    puts("storage readback: three buffers, one submit per write batch OK");
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 static void scenario(int kind, int submit) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
@@ -1082,6 +1122,7 @@ int main(void) {
         return 0;
     }
     growth_headroom();
+    storage_readbacks11();
     mapped_gaps12();
     guest_headroom();
     guest_transfers(0);

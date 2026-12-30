@@ -58,7 +58,7 @@ typedef struct {
         ViewRange range;
         struct { uint32_t offset, bytes; } raw;
     };
-    uint64_t referenced, host_batch11;
+    uint64_t referenced;
     uint32_t initialized;
     uint64_t changed; // Told apart by touch11.
     int shadowed; // The current uniform slice is readable by seed11.h and faded11.h.
@@ -125,6 +125,7 @@ struct Material {
     int budget_denied11;
     int oom_heap11;
     size_t reclaimed11;
+    uint64_t host_batch11; // Storage writes through this batch are visible to the CPU.
     DescriptorLayout *layouts, *active;
     Descriptors *bound;
     Upload *uploads;
@@ -530,7 +531,7 @@ retry:
                 memset(r->arrays, 0, (key.layers + key.levels) * sizeof(*r->arrays));
             else
                 memset(r->uploaded, 0, sizeof(r->uploaded));
-            r->referenced = r->host_batch11 = 0;
+            r->referenced = 0;
             r->uniform_offset = r->available = r->ring_used = 0;
             r->ring_batch = r->offset_serial = 0;
             r->source = id;
@@ -2195,29 +2196,27 @@ int black_gpu_stage_copy(Gpu *g, uint32_t id, const StageCopy *c, const uint8_t 
     return VK_SUCCESS;
 }
 
-// A single dispatch can produce many records. Make the whole coherent
-// allocation visible once. Subsequent GPU references (including transfers)
-// must be in a later batch because the wait ends the current recording.
-static int resolve_storage11(Gpu *g, Resource *r) {
-    if (r->host_batch11 == r->referenced)
+// One dispatch can produce records in multiple coherent buffers. Make all
+// preceding shader and transfer writes on this queue visible to the host
+// together. Completing the submission closes the batch, so later writes
+// necessarily have a higher batch number.
+static int resolve_storage11(Gpu *g, const Resource *r) {
+    if (r->referenced <= g->material->host_batch11)
         return VK_SUCCESS;
     CHECK(begin(g));
     end_draw(g);
-    VkBufferMemoryBarrier ready = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                                    .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                                    .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                    .buffer = r->uniform.buffer, .size = VK_WHOLE_SIZE};
+    VkMemoryBarrier ready = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                             .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                             .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
     vkCmdPipelineBarrier(g->cmd, g->adapter->shader_stages | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &ready, 0, NULL);
+                         VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &ready, 0, NULL, 0, NULL);
     int target = 1;
 #ifdef BLACK_DISPLAY
     target = !g->current->foreign;
 #endif
     CHECK(black_gpu_submit12(g, target));
     CHECK(black_gpu_complete(g, 1));
-    r->host_batch11 = r->referenced;
+    g->material->host_batch11 = g->batch;
     return VK_SUCCESS;
 }
 

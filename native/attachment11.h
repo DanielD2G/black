@@ -96,17 +96,9 @@ int black_gpu_attachment11(Gpu *g, uint32_t id, uint32_t width, uint32_t height,
         return rc;
     Resource *r = &g->material->objects[id];
     if (rc == VK_SUCCESS && !r->attachment) {
-        r->attachment = calloc(levels, sizeof(Target));
-        if (r->attachment) {
-            for (uint32_t i = 0; i < levels; ++i) {
-                r->attachment[i].image = r->image;
-                r->attachment[i].mip = i;
-            }
-            if (!r->pending_image11)
-                rc = attachment_views11(g, r);
-        } else {
-            rc = VK_ERROR_OUT_OF_HOST_MEMORY;
-        }
+        rc = track_targets11(r);
+        if (!rc && !r->pending_image11)
+            rc = attachment_views11(g, r);
     }
     if (rc != VK_SUCCESS && r->serial) {
         destroy_resource(g, r);

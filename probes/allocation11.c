@@ -2123,6 +2123,75 @@ static void transfer_levels(uint32_t format) {
     printf("staging levels format=%u mixed layouts, pitches, validation and reuse OK\n", format);
 }
 
+// A target with views but no contents needs neither a copy nor a fence.
+// Cover attachment-only, storage-only and mixed images with several mips.
+static void unused_targets11(int target, int storage) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    enum { side = 1024, base = side * side * 4, levels = 3, size = base + base / 4 + base / 16 };
+    const size_t prior = m->bytes = 768u << 20;
+    m->limit = prior + size;
+    if (target)
+        OK(black_gpu_attachment11(g, 0, side, side, 28, levels, storage));
+    else
+        OK(black_gpu_texture(g, 0, side, side, 28, levels, 1, 0, storage));
+    OK(black_gpu_mip_view(g, 1, 0, 1, 1, 0, 1, VIEW_2D, 28));
+    Resource *r = m->objects, *v = r + 1;
+    assert(r->memory && v->view && m->bytes == m->limit && !unused_image11(g, 0));
+    uint64_t serial = v->serial;
+    ++g->frames;
+    assert(unused_image11(g, 0));
+    uint32_t view = 1;
+    m->pins11 = &view;
+    m->pin_count11 = 1;
+    OK(relieve_images11(g, base, UINT32_MAX));
+    assert(!m->evictions11 && r->memory);
+    m->pins11 = NULL;
+    m->pin_count11 = 0;
+    if (target) {
+        OK(black_gpu_set_target11(g, 0, 28, 2));
+        assert(!unused_image11(g, 0));
+        OK(black_gpu_set_target11(g, UINT32_MAX, 0, 0));
+    }
+    uint64_t batch = g->batch;
+    OK(black_gpu_stage_buffer(g, 2, base / 4));
+    assert(m->parked_unused11 == 1 && g->batch == batch && m->evicted_bytes11 == size);
+    assert(!r->memory && !v->view && r->pending_image11 == size && v->pending_image11 == size);
+    assert(v->serial > r->serial && r->serial > serial && !r->initialized);
+    if (target)
+        for (unsigned i = 0; i < levels; ++i)
+            assert(r->attachment[i].mip == i && r->attachment[i].image == r->image);
+    m->limit += base;
+    deny_view = 1;
+    assert(black_gpu_fill_view11(g, 1) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    deny_view = 0;
+    assert(r->memory && r->pending_image11 && m->bytes == prior + size + base / 4);
+    assert(black_gpu_fill_view11(g, 1) == 1);
+    assert(!r->pending_image11 && !v->pending_image11 && v->view && uploaded_mask(r, 0) == 2);
+    if (storage)
+        assert(storage_view(m, v, 1));
+    if (target)
+        OK(black_gpu_clear_target11(g, 0, 28, 2, (float[]){1, 1, 1, 1}));
+    uint8_t *out = malloc(base / 4);
+    assert(out);
+    for (unsigned i = 1; i <= (target ? 2 : 1); ++i) {
+        StageCopy copy = {.src = 0, .level = i, .width = side >> i, .height = side >> i,
+                          .pitch = (side >> i) * 4};
+        OK(black_gpu_stage_copy(g, 2, &copy, NULL));
+        int pending;
+        OK(black_gpu_stage_read(g, 2, out, base / 4, 1, &pending));
+        assert(!pending);
+        for (unsigned j = 0; j < (base >> (2 * i)); ++j)
+            assert(out[j] == (i == 1 ? 0 : 255));
+    }
+    free(out);
+    ++g->frames;
+    assert(!unused_image11(g, 0));
+    m->bytes -= prior;
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 // Loading leaves a large transfer, a cached target and a vertex buffer.
 // Keep small updates on the smaller page, preserve outstanding transfers
 // across the entire idle interval, then reclaim only the old allocations.
@@ -2305,6 +2374,9 @@ static void pressure_bands11(int pinned) {
 }
 
 int main(void) {
+    unused_targets11(1, 0);
+    unused_targets11(0, 1);
+    unused_targets11(1, 1);
     idle_pools11();
     clear_alias11(0);
     clear_alias11(1);

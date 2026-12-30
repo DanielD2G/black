@@ -55,7 +55,11 @@ typedef struct {
     VkImageView view;
     VkSampler sampler;
     HostBuffer uniform;
-    uint64_t ring_batch, offset_serial;
+    union {
+        uint64_t ring_batch;
+        uint64_t acquired_frame11; // Image with storage but no commands yet.
+    };
+    uint64_t offset_serial;
     uint32_t uniform_offset, available, ring_used;
     uint32_t width, height, levels, block_bytes;
     VkFormat format;
@@ -139,7 +143,7 @@ struct Material {
     size_t reclaimed11;
     uint64_t reused_images11, reused_bytes11;
     uint64_t aged_cache11, aged_uploads11;
-    uint64_t deferred_clears11, replayed_clears11, parked_clears11;
+    uint64_t deferred_clears11, replayed_clears11, parked_clears11, parked_unused11;
     uint32_t clear_candidates11[32]; // Weak IDs plus one, revalidated before taking the allocation.
     uint64_t evictions11, evicted_bytes11, restores11, stage_bytes11, packed_reads11, overwritten11;
     PackedLayer11 *packed_index11[PACKED_SLOTS11]; // Weak references, never retain an unused upload.
@@ -384,9 +388,10 @@ static void trace_images11(const Gpu *g) {
             m->stage_bytes11, m->packed_shared11, m->packed_reads11, m->overwritten11);
     fprintf(stderr, "compat targets11 frame=%" PRIu64 " batch=%" PRIu64 " bytes=%zu limit=%zu"
                     " unused=%zu recent=%zu older=%zu candidates=%zu"
-                    " deferred_clears=%" PRIu64 " replayed_clears=%" PRIu64 " parked_clears=%" PRIu64 "\n",
+                    " deferred_clears=%" PRIu64 " replayed_clears=%" PRIu64 " parked_clears=%" PRIu64
+                    " parked_unused=%" PRIu64 "\n",
             (uint64_t)g->frames, (uint64_t)g->batch, m->bytes, m->limit, unused, recent, idle, candidates,
-            m->deferred_clears11, m->replayed_clears11, m->parked_clears11);
+            m->deferred_clears11, m->replayed_clears11, m->parked_clears11, m->parked_unused11);
     size_t uploads = 0, free_uploads = 0, cached = 0;
     for (const Upload *u = m->uploads; u; u = u->next) {
         uploads += u->staging.size;
@@ -632,7 +637,7 @@ static int material(Gpu *g) {
 }
 
 static int relieve_images11(Gpu *g, size_t deficit, uint32_t keep);
-static int release_clears11(Gpu *g, size_t goal, uint32_t keep);
+static int release_simple_images11(Gpu *g, size_t goal, uint32_t keep);
 static int reuse_clear11(Gpu *g, VkDeviceSize size, uint32_t type, VkDeviceMemory *out);
 
 // VK_NOT_READY means a fence retired work. Recheck the pool and budget.
@@ -708,6 +713,8 @@ retry:
                 r->attachment->plain11 = 0;
             r->uniform_offset = r->available = r->ring_used = 0;
             r->ring_batch = r->offset_serial = 0;
+            if (key.kind == SAMPLED_TEXTURE)
+                r->acquired_frame11 = g->frames;
             r->source = id;
             r->serial = ++m->serial;
             return VK_SUCCESS;
@@ -1201,6 +1208,8 @@ static int bind_image11(Gpu *g, Resource *r) {
     }
     r->memory = memory;
     CHECK(vkBindImageMemory(g->device, r->image, memory, 0));
+    if (r->key.kind == SAMPLED_TEXTURE)
+        r->acquired_frame11 = g->frames;
     // Depth reserves the widest possible depth/stencil fallback before the
     // physical format is allocated. Return only the unused reservation.
     if (r->key.kind == DEPTH_STENCIL && req.size < r->bytes) {
@@ -1214,7 +1223,7 @@ static int bind_image11(Gpu *g, Resource *r) {
 enum { TEXTURE_LEVELS11 = 14, TEXTURE_SIDE11 = 1 << (TEXTURE_LEVELS11 - 1) };
 
 // Build the image description in one place for both creation and
-// returning a completed, reproducible clear to the unbound state.
+// returning an unused or reproducible target to the unbound state.
 static int texture_image11(Gpu *g, Resource *r) {
     uint32_t depth = r->key.depth, cube = r->key.cube, layers = r->key.layers;
     uint32_t width = r->width, height = r->height, levels = r->levels, format = r->key.format;
@@ -1252,6 +1261,17 @@ static int texture_image11(Gpu *g, Resource *r) {
             image.pNext = &list;
     }
     return black_create_image(g->physical, g->device, &image, &r->image);
+}
+
+static int track_targets11(Resource *r) {
+    r->attachment = calloc(r->levels, sizeof(Target));
+    if (!r->attachment)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t i = 0; i < r->levels; ++i) {
+        r->attachment[i].image = r->image;
+        r->attachment[i].mip = i;
+    }
+    return VK_SUCCESS;
 }
 
 // The format is a typed one. `storage` and `attachment` are zero or the format of the resource, which
@@ -1909,11 +1929,11 @@ retry_upload:
         size_t floor = minimum < MIN_UPLOAD11 ? MIN_UPLOAD11 : minimum;
         size_t room = upload_room11(m);
         // Several screen-sized bands can otherwise force a queue drain
-        // for every page. Releasing clears requires no GPU read or wait.
+        // for every page. Unused and plain targets need no GPU read.
         if (split && room < bytes && room >= floor && bytes <= m->limit) {
             size_t before = m->bytes;
             trimmed = 1;
-            CHECK(release_clears11(g, m->limit - bytes, id));
+            CHECK(release_simple_images11(g, m->limit - bytes, id));
             if (m->bytes < before)
                 goto retry_upload;
         }

@@ -229,10 +229,13 @@ static int reserve_range12(Pool12 *p, Heap12 *h, VkMemoryRequirements req) {
     }
 }
 
-// With no room for another allocation, use a compatible gap of any size.
+// A transfer can also fit in a smaller mapped pool. Keep the restriction
+// in the other direction so a small upload cannot pin a larger block.
+// At the allocation limit (size == 0), try every compatible gap.
 static int reuse_pool12(Gpu *g, Heap12 *h, VkMemoryRequirements req, int mapped, VkDeviceSize size) {
     for (Pool12 *p = g->pool12; p; p = p->next)
-        if ((!size || p->size == size) && !!p->mapped == mapped && !p->placed &&
+        if ((!size || p->size == size || (mapped && p->size < size)) &&
+            !!p->mapped == mapped && !p->placed &&
             (req.memoryTypeBits & (1u << p->type)) && reserve_range12(p, h, req))
             return 1;
     return 0;

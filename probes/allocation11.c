@@ -713,6 +713,35 @@ static void abandoned(void) {
     assert(!bytes);
 }
 
+// A burst of medium transfers can use a gap in an existing small
+// mapped pool. The reverse would let a tiny buffer pin a large pool.
+static void mapped_gaps12(void) {
+    Gpu *g = open_gpu();
+    const uint32_t mib = 1u << 20;
+    Heap12 *small, *medium, *more, *tail;
+    OK(black_heap_create12(g, UPLOAD12, mib, 0, &small));
+    assert(g->pool_bytes12 == 16 * mib);
+    memset(small->storage.mapped, 0x67, mib);
+    OK(black_heap_create12(g, READBACK12, 9 * mib, 0, &medium));
+    fprintf(stderr, "mixed mapped pools=%u bytes=%llu\n", (unsigned)g->pool_count12,
+            (unsigned long long)g->pool_bytes12);
+    assert(medium->pool == small->pool && medium->offset >= mib);
+    assert(g->pool_count12 == 1 && g->pool_bytes12 == 16 * mib);
+    for (size_t i = 0; i < mib; ++i)
+        assert(((uint8_t *)small->storage.mapped)[i] == 0x67);
+    OK(black_heap_create12(g, UPLOAD12, 9 * mib, 0, &more));
+    assert(more->pool != small->pool && g->pool_bytes12 == 80 * mib);
+    black_heap_release12(g, medium);
+    black_heap_release12(g, small);
+    OK(black_heap_create12(g, READBACK12, mib, 0, &tail));
+    assert(tail->pool != more->pool);
+    black_heap_release12(g, more);
+    assert(g->pool_bytes12 == 16 * mib);
+    black_heap_release12(g, tail);
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 static void buffer_pool12(void) {
     Gpu *g = open_gpu();
     const unsigned page = 65536;
@@ -884,6 +913,7 @@ int main(void) {
         return 0;
     }
     growth_headroom();
+    mapped_gaps12();
     for (int limited = 0; limited < 2; ++limited) {
         cold_upload(28, limited);
         cold_upload(72, limited);

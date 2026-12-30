@@ -19,7 +19,10 @@ const TEXTURE_LEVELS: usize = TEXTURE_SIDE.ilog2() as usize + 1;
 
 const CS_OFFSET: usize = 2 * STAGE_SLOTS as usize;
 const UAV_OFFSET: usize = CS_OFFSET + STAGE_SLOTS as usize;
-const OM_OFFSET: usize = UAV_OFFSET + 8;
+// The D3D11.1 context tracks all compute slots even when the current
+// shader only addresses a subset. An inactive slot can still alias an SRV.
+const CS_UAVS: usize = 64;
+const OM_OFFSET: usize = UAV_OFFSET + CS_UAVS;
 const SLOT_COUNT: usize = OM_OFFSET + 8;
 
 /// Array and volume views as `Binding::layers` stores them.
@@ -1190,17 +1193,18 @@ impl Graphics {
 
     fn set_unordered11(&mut self, offset: usize, start: usize, list: &[[u8; 8]]) -> Result<()> {
         let m = &mut self.material;
-        let old = &m.bound[offset..offset + 8];
-        let mut next = [0; 8];
-        next.copy_from_slice(old);
-        let end = start + list.len();
-        for (dst, bytes) in next[start..end].iter_mut().zip(list) {
+        let first = offset + start;
+        let end = first + list.len();
+        let old = &m.bound[first..end];
+        let mut next = [0; CS_UAVS];
+        let next = &mut next[..list.len()];
+        for (dst, bytes) in next.iter_mut().zip(list) {
             *dst = u64::from_le_bytes(*bytes);
         }
         if old == next {
             return Ok(());
         }
-        let mut outputs: [Option<&Kind>; 8] = [None; 8];
+        let mut outputs: [Option<&Kind>; CS_UAVS] = [None; CS_UAVS];
         for (i, ptr) in next.iter().enumerate() {
             if *ptr == 0 {
                 continue;
@@ -1242,14 +1246,14 @@ impl Graphics {
             outputs[i] = Some(kind);
         }
         // Retain every replacement before releasing a view moved to another slot.
-        for i in start..end {
+        for i in 0..next.len() {
             if next[i] != 0 && next[i] != old[i] {
                 m.objects.get_mut(&next[i]).unwrap().retain()?;
             }
         }
-        for (i, &ptr) in next.iter().enumerate().take(end).skip(start) {
+        for (i, &ptr) in next.iter().enumerate() {
             let m = &mut self.material;
-            let slot = offset + i;
+            let slot = first + i;
             let old = std::mem::replace(&mut m.bound[slot], ptr);
             if old == ptr {
                 continue;
@@ -1259,18 +1263,16 @@ impl Graphics {
                 let obj = &m.objects[&ptr];
                 m.slots[slot] = obj.id;
                 let kind = obj.kind;
-                let other = if offset == OM_OFFSET {
-                    UAV_OFFSET
-                } else {
-                    OM_OFFSET
-                };
-                for j in other..other + 8 {
+                // Newly bound outputs displace older aliases both in the
+                // same stage and in the other one. Simultaneous writes in
+                // this call were checked together before touching the table.
+                for j in (UAV_OFFSET..first).chain(end..SLOT_COUNT) {
                     let m = &mut self.material;
                     let alias = m.bound[j];
                     if alias != 0 && kind.overlaps(&m.objects[&alias].kind) {
                         m.bound[j] = 0;
                         m.slots[j] = u32::MAX;
-                        m.dirty |= other == OM_OFFSET;
+                        m.dirty |= j >= OM_OFFSET;
                         self.release_material11(alias)?;
                     }
                 }
@@ -1303,7 +1305,7 @@ impl Graphics {
             Method::VSSetConstantBuffers => (0, BUFFER_BASE, 14),
             Method::PSSetConstantBuffers => (1, BUFFER_BASE, 14),
             Method::CSSetConstantBuffers => (2, BUFFER_BASE, 14),
-            Method::CSSetUnorderedAccessViews => (2, STAGE_SLOTS, 64),
+            Method::CSSetUnorderedAccessViews => (2, STAGE_SLOTS, CS_UAVS as u32),
             _ => return Err("D3D11 binding method".into()),
         };
         if start > limit || count > limit - start || (count != 0 && ptr == 0) {
@@ -1318,19 +1320,7 @@ impl Graphics {
         let size = count as usize * 8;
         let list = img.bytes(ptr, size)?.as_chunks::<8>().0;
         if base == STAGE_SLOTS {
-            // D3D11.1 permits clearing all 64 CS slots. Shaders at our
-            // feature level can only use u0..u7. Validate the whole update
-            // before changing a slot, including any out-of-profile bindings.
-            let active = list.len().min(8usize.saturating_sub(start as usize));
-            if list[active..].iter().any(|v| *v != [0; 8]) {
-                return Err(format!(
-                    "unsupported D3D11 compute UAV range start={start} count={count}"
-                ));
-            }
-            if active == 0 {
-                return Ok(());
-            }
-            return self.set_unordered11(UAV_OFFSET, start as usize, &list[..active]);
+            return self.set_unordered11(UAV_OFFSET, start as usize, list);
         }
         for (i, bytes) in list.iter().enumerate() {
             let mut object = u64::from_le_bytes(*bytes);
@@ -2102,13 +2092,13 @@ mod tests {
         );
         assert!(
             sys.gpu
-                .set_material11(&img, Method::CSSetUnorderedAccessViews, 7, 2, addr)
+                .set_material11(&img, Method::CSSetUnorderedAccessViews, 63, 2, addr)
                 .is_err()
         );
         let empty = img.stack - 1024;
         let p = img.writable(empty, 64 * 8)?;
         img.mem[p..p + 64 * 8].fill(0);
-        img.put64(empty + 63 * 8, 3)?;
+        img.put64(empty + 63 * 8, 2)?; // SRV in a UAV list must leave all slots intact.
         assert!(
             sys.gpu
                 .set_material11(&img, Method::CSSetUnorderedAccessViews, 0, 64, empty)
@@ -2116,6 +2106,20 @@ mod tests {
         );
         assert!(sys.gpu.material.compute_outputs(&bindings));
         img.put64(empty + 63 * 8, 0)?;
+        img.put64(addr, 3)?;
+        sys.gpu
+            .set_material11(&img, Method::CSSetUnorderedAccessViews, 8, 1, addr)?;
+        assert_eq!(sys.gpu.material.bound[UAV_OFFSET + 1], 0);
+        assert_eq!(sys.gpu.material.bound[UAV_OFFSET + 8], 3);
+        assert_eq!(sys.gpu.material.objects[&3].refs, 2);
+        sys.gpu
+            .set_material11(&img, Method::CSSetUnorderedAccessViews, 63, 1, addr)?;
+        assert_eq!(sys.gpu.material.bound[UAV_OFFSET + 8], 0);
+        assert_eq!(sys.gpu.material.bound[UAV_OFFSET + 63], 3);
+        sys.gpu
+            .set_material11(&img, Method::CSSetUnorderedAccessViews, 1, 1, addr)?;
+        assert_eq!(sys.gpu.material.bound[UAV_OFFSET + 63], 0);
+        assert_eq!(sys.gpu.material.objects[&3].refs, 2);
         sys.gpu
             .set_material11(&img, Method::CSSetUnorderedAccessViews, 8, 56, empty)?;
         assert!(sys.gpu.material.compute_outputs(&bindings));

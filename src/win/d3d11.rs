@@ -82,6 +82,8 @@ context_methods! {
 }
 
 const DEVICE: u128 = 0x40f1bbf99d8153824e88ac77db6f6ddb;
+const DEVICE1: u128 = 0x86e6cbbdbda99ca443d608efa04bfb29;
+const CONTEXT1: u128 = 0xe190fa8c8b386b8e4082b5fbbb2c6faa;
 const CONTEXT: u128 = 0xda906179f826af8e44fbe089c0bfa96c;
 const DEVICE_CHILD: u128 = 0xaeded5b0cf44c8bc489b16b01841e5c8;
 const DXGI_DEVICE: u128 = 0x4cc8445ffd88328c44e6137754ec77fa;
@@ -299,7 +301,7 @@ impl System {
         let module = self.module("d3d11.dll").ok_or("D3D11 module missing")?;
         if end >= 42 {
             let fallback = self.resolve(image, module, "Unsupported".to_owned())?;
-            let interface = if end == 42 { "Device" } else { "Context" };
+            let interface = if end <= 49 { "Device" } else { "Context" };
             for i in 3..=end {
                 let missing = if self.guest_debug {
                     if methods.iter().any(|&(slot, _)| slot == i) {
@@ -430,6 +432,23 @@ impl System {
         if method == "D3D11CreateDeviceAndSwapChain" {
             return self.create_with_chain11(cpu, image);
         }
+        // The 11.1 runtime also works with feature level 11.0. Keep the
+        // optional driver features off in D3D11_FEATURE_D3D11_OPTIONS.
+        let method = match method {
+            "CopySubresourceRegion1" => "CopySubresourceRegion",
+            "UpdateSubresource1" => "UpdateSubresource",
+            "VSSetConstantBuffers1"
+            | "PSSetConstantBuffers1"
+            | "CSSetConstantBuffers1"
+            | "HSSetConstantBuffers1"
+            | "DSSetConstantBuffers1"
+            | "GSSetConstantBuffers1"
+                if image.read64(cpu.gpr[4] + 40)? == 0 && image.read64(cpu.gpr[4] + 48)? == 0 =>
+            {
+                &method[..method.len() - 1]
+            }
+            _ => method,
+        };
         self.reclaim11()?;
         let start = self.gpu.chain.meter.start();
         let mut result = Ok(0);
@@ -695,8 +714,10 @@ impl System {
                     let p = image.offset(b, 16)?;
                     let iid = u128::from_le_bytes(image.mem[p..p + 16].try_into().unwrap());
                     let ptr = match (device, iid) {
-                        (true, DEVICE | dxgi::IUNKNOWN) => self.gpu.device,
-                        (false, CONTEXT | DEVICE_CHILD | dxgi::IUNKNOWN) => self.gpu.context,
+                        (true, DEVICE | DEVICE1 | dxgi::IUNKNOWN) => self.gpu.device,
+                        (false, CONTEXT | CONTEXT1 | DEVICE_CHILD | dxgi::IUNKNOWN) => {
+                            self.gpu.context
+                        }
                         (true, DXGI_DEVICE | dxgi::OBJECT) => self.dxgi_interface11(image)?,
                         _ => {
                             image.put64(c, 0)?;
@@ -797,7 +818,28 @@ impl System {
                 return Ok([0, dxgi::DEVICE_REMOVED][usize::from(self.gpu.removed)]);
             }
             "GetCreationFlags" if this == self.gpu.device => return Ok(self.gpu.flags as u64),
-            "GetImmediateContext" if this == self.gpu.device => {
+            // Discards are optional hints. Existing data can stay allocated.
+            "DiscardResource" | "DiscardView" | "DiscardView1" if this == self.gpu.context => {}
+            "CreateDeferredContext1"
+            | "CreateBlendState1"
+            | "CreateRasterizerState1"
+            | "CreateDeviceContextState"
+            | "OpenSharedResource1"
+            | "OpenSharedResourceByName"
+                if this == self.gpu.device =>
+            {
+                let out = match method {
+                    "CreateDeviceContextState" => image.read64(sp + 64)?,
+                    "OpenSharedResourceByName" => image.read64(sp + 40)?,
+                    "OpenSharedResource1" => d,
+                    _ => c,
+                };
+                if out != 0 {
+                    image.put64(out, 0)?;
+                }
+                return Ok(0x887a0004);
+            }
+            "GetImmediateContext" | "GetImmediateContext1" if this == self.gpu.device => {
                 image.put64(b, self.gpu.context)?;
                 self.gpu.add_ref(true)?;
             }
@@ -962,6 +1004,13 @@ impl System {
                             (39, "GetDeviceRemovedReason"),
                             (40, "GetImmediateContext"),
                             (42, "GetExceptionMode"),
+                            (43, "GetImmediateContext1"),
+                            (44, "CreateDeferredContext1"),
+                            (45, "CreateBlendState1"),
+                            (46, "CreateRasterizerState1"),
+                            (47, "CreateDeviceContextState"),
+                            (48, "OpenSharedResource1"),
+                            (49, "OpenSharedResourceByName"),
                         ],
                     )?;
                     self.gpu.context = self.interface11(
@@ -1034,6 +1083,25 @@ impl System {
                             (112, "GetType"),
                             (113, "GetContextFlags"),
                             (114, "FinishCommandList"),
+                            (115, "CopySubresourceRegion1"),
+                            (116, "UpdateSubresource1"),
+                            (117, "DiscardResource"),
+                            (118, "DiscardView"),
+                            (119, "VSSetConstantBuffers1"),
+                            (120, "HSSetConstantBuffers1"),
+                            (121, "DSSetConstantBuffers1"),
+                            (122, "GSSetConstantBuffers1"),
+                            (123, "PSSetConstantBuffers1"),
+                            (124, "CSSetConstantBuffers1"),
+                            (125, "VSGetConstantBuffers1"),
+                            (126, "HSGetConstantBuffers1"),
+                            (127, "DSGetConstantBuffers1"),
+                            (128, "GSGetConstantBuffers1"),
+                            (129, "PSGetConstantBuffers1"),
+                            (130, "CSGetConstantBuffers1"),
+                            (131, "SwapDeviceContextState"),
+                            (132, "ClearView"),
+                            (133, "DiscardView1"),
                         ],
                     )?;
                     self.gpu.adapter = adapter;
@@ -1219,7 +1287,7 @@ mod tests {
         let mut sys = System::new(&img);
         for debug in [false, true] {
             sys.guest_debug = debug;
-            for (end, interface) in [(42, "Device"), (114, "Context")] {
+            for (end, interface) in [(49, "Device"), (133, "Context")] {
                 let obj = sys.interface11(&mut img, &[(5, "CreateTexture2D"), (end, "Last")])?;
                 let table = img.read64(obj)?;
                 let name = |slot: u64| -> Result<&str> {

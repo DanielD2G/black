@@ -141,6 +141,30 @@ static int commands(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
     return 0;
 }
 
+static int check_runtime(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
+    ID3D11Device1 *runtime;
+    ID3D11DeviceContext1 *immediate, *queried, *deferred = (void *)1;
+    D3D11_FEATURE_DATA_D3D11_OPTIONS options;
+    if (FAILED(ID3D11Device_QueryInterface(dev, &IID_ID3D11Device1, (void **)&runtime)) ||
+        !runtime || ID3D11Device1_GetFeatureLevel(runtime) != D3D_FEATURE_LEVEL_11_0)
+        return 6;
+    options.ConstantBufferOffsetting = TRUE;
+    if (FAILED(ID3D11Device1_CheckFeatureSupport(runtime, D3D11_FEATURE_D3D11_OPTIONS,
+                                                &options, sizeof(options))) ||
+        options.ConstantBufferOffsetting || options.ConstantBufferPartialUpdate ||
+        options.ClearView || options.OutputMergerLogicOp)
+        return 51;
+    ID3D11Device1_GetImmediateContext1(runtime, &immediate);
+    if (FAILED(ID3D11DeviceContext_QueryInterface(ctx, &IID_ID3D11DeviceContext1, (void **)&queried)) ||
+        !immediate || immediate != queried || ID3D11DeviceContext1_Release(queried) != 2 ||
+        ID3D11DeviceContext1_Release(immediate) != 1)
+        return 52;
+    if (SUCCEEDED(ID3D11Device1_CreateDeferredContext1(runtime, 0, &deferred)) || deferred ||
+        ID3D11Device1_Release(runtime) != 1)
+        return 53;
+    return 0;
+}
+
 uint64_t entry(void) {
     ID3D11Device *dev, *again;
     ID3D11DeviceContext *ctx, *other;
@@ -167,8 +191,8 @@ uint64_t entry(void) {
             ID3D11DeviceContext_GetContextFlags(ctx)) return 4;
         if (FAILED(ID3D11Device_QueryInterface(dev, &IID_ID3D11Device, (void **)&again)) ||
             again != dev || ID3D11Device_Release(again) != 1) return 5;
-        if (ID3D11Device_QueryInterface(dev, &IID_ID3D11Device1, (void **)&again) != E_NOINTERFACE ||
-            again) return 6;
+        int runtime = check_runtime(dev, ctx);
+        if (runtime) return runtime;
         if (FAILED(ID3D11DeviceContext_QueryInterface(ctx, &IID_ID3D11DeviceChild, (void **)&other)) ||
             other != ctx || ID3D11DeviceContext_Release(other) != 1) return 7;
         ID3D11Device_GetImmediateContext(dev, &other);

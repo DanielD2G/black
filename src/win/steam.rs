@@ -684,6 +684,14 @@ impl System {
         name: &str,
     ) -> Result<u64> {
         let s = self.steam.as_ref().ok_or("no Steam user")?;
+        // The flat export can also receive the version 018 object. Its
+        // SetRichPresence entry moved from slot 43 to slot 41.
+        if name == "ISteamFriends017.43"
+            && let Some(&(native, object)) = s.extra.get("SteamFriends018")
+            && this == object
+        {
+            return self.friends_method(image, native, 43, 41, arg, name);
+        }
         if s.guest_friends != this || s.friends17.is_null() {
             return Err("invalid SteamFriends object".into());
         }

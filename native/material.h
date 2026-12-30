@@ -585,7 +585,7 @@ static int drain_budget11(Gpu *g, int *drained) {
 #ifdef BLACK_DISPLAY
     target = !g->current->foreign;
 #endif
-    fprintf(stderr, "compat material drain target=%d %s\n", target, detail);
+    fprintf(stderr, "compat material drain target=%d %s frame=%" PRIu64 "\n", target, detail, g->frames);
     CHECK(black_gpu_submit12(g, target));
     CHECK(black_gpu_complete(g, 1));
     *drained = 1;
@@ -2008,6 +2008,11 @@ retry_upload:
         size_t room = upload_room11(m);
         VkExtent3D extent = copies[0].imageExtent;
         if (room >= MIN_UPLOAD11 && room >= row && room < bytes) {
+            if (ledger_on())
+                fprintf(stderr, "compat split11 frame=%" PRIu64 " id=%u format=%u width=%u height=%u"
+                                " depth=%u bytes=%zu room=%zu packed=%d defined=%d\n",
+                        g->frames, id, r->key.format, extent.width, extent.height, extent.depth,
+                        bytes, room, packed != NULL, !!written_mask);
             uint32_t step = (uint32_t)(room / row) * dim;
             uint32_t rows = blocks(extent.height, dim);
             uint32_t planes = row * rows > room ? 1 : (uint32_t)(room / (row * rows));

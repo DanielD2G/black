@@ -8,6 +8,7 @@ typedef struct {
     VkCommandBuffer cmd;
     VkFence fence;
     HostBuffer buffer;
+    uint64_t reads, bytes, wait_ns;
 } Spill11;
 
 static int open_spill11(Gpu *g, Spill11 *s) {
@@ -20,7 +21,7 @@ static int open_spill11(Gpu *g, Spill11 *s) {
     return host_buffer(g, &s->buffer, 2u << 20, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
 }
 
-static int read_band11(Gpu *g, const Resource *r, const Spill11 *s, const VkBufferImageCopy *region) {
+static int read_band11(Gpu *g, const Resource *r, Spill11 *s, const VkBufferImageCopy *region) {
     VkCommandBufferBeginInfo start = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     CHECK(vkResetCommandPool(g->device, s->pool, 0));
@@ -44,13 +45,18 @@ static int read_band11(Gpu *g, const Resource *r, const Spill11 *s, const VkBuff
     CHECK(vkEndCommandBuffer(s->cmd));
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                            .commandBufferCount = 1, .pCommandBuffers = &s->cmd};
+    int64_t start_ns = ledger_on() ? gpu_clock_ns() : 0;
     CHECK(submit_queue12(g->driver12, g->queue, &submit, s->fence));
-    return wait_fence12(g->driver12, g->device, s->fence, UINT64_MAX);
+    CHECK(wait_fence12(g->driver12, g->device, s->fence, UINT64_MAX));
+    if (start_ns)
+        s->wait_ns += gpu_clock_ns() - start_ns;
+    ++s->reads;
+    return VK_SUCCESS;
 }
 
 // Preserve exactly the written subresources. For volumes copy as many
 // complete Z slices as fit, or one part of a single slice if necessary.
-static int pack_level11(Gpu *g, const Resource *r, const Spill11 *s, uint32_t layer, uint32_t level,
+static int pack_level11(Gpu *g, const Resource *r, Spill11 *s, uint32_t layer, uint32_t level,
                         uint8_t **dst, uint8_t *end) {
     uint32_t w = mip_size(r->width, level), h = mip_size(r->height, level);
     uint32_t d = mip_size(r->key.depth, level), dim = sample_formats[r->key.format].block.dim;
@@ -68,6 +74,7 @@ static int pack_level11(Gpu *g, const Resource *r, const Spill11 *s, uint32_t la
                 .imageOffset = {0, (int32_t)y, (int32_t)z}, .imageExtent = {w, height, depth}};
             CHECK(read_band11(g, r, s, &part));
             size_t bytes = row * blocks(height, dim) * depth;
+            s->bytes += bytes;
             if (!pack_content11(dst, end, s->buffer.mapped, bytes, r->block_bytes, 1))
                 return VK_INCOMPLETE;
         }
@@ -75,7 +82,7 @@ static int pack_level11(Gpu *g, const Resource *r, const Spill11 *s, uint32_t la
     return VK_SUCCESS;
 }
 
-static int save_image11(Gpu *g, const Spill11 *s, const Resource *r, Resource *cold) {
+static int save_image11(Gpu *g, Spill11 *s, const Resource *r, Resource *cold) {
     size_t limit = r->bytes - r->bytes / 4;
     if (limit > (16u << 20))
         limit = 16u << 20;
@@ -264,6 +271,7 @@ static int relieve_images11(Gpu *g, size_t deficit, uint32_t keep) {
     goal = goal > (64u << 20) ? goal - (64u << 20) : 0;
     Spill11 s = {0};
     int rc = VK_SUCCESS;
+    int64_t start_ns = ledger_on() ? gpu_clock_ns() : 0;
     while (m->bytes > goal) {
         Resource *r = NULL;
         for (uint32_t i = 0; i < m->count; ++i) {
@@ -296,10 +304,12 @@ static int relieve_images11(Gpu *g, size_t deficit, uint32_t keep) {
         vkDestroyCommandPool(g->device, s.pool, NULL);
     if (s.buffer.buffer)
         free_host_buffer(g, &s.buffer);
-    if (ledger_on() && s.pool)
+    if (start_ns && s.pool)
         fprintf(stderr, "compat residency11 saved=%zu total=%" PRIu64 " evicted=%" PRIu64
-                        " restored=%" PRIu64 " deficit=%zu rc=%d\n", before - m->bytes,
-                m->evicted_bytes11, m->evictions11, m->restores11, deficit, rc);
+                        " restored=%" PRIu64 " deficit=%zu rc=%d frame=%" PRIu64
+                        " reads=%" PRIu64 " bytes=%" PRIu64 " wait_us=%" PRIu64 " elapsed_us=%" PRId64 "\n",
+                before - m->bytes, m->evicted_bytes11, m->evictions11, m->restores11, deficit, rc,
+                g->frames, s.reads, s.bytes, s.wait_ns / 1000, (gpu_clock_ns() - start_ns) / 1000);
     // Failure to allocate scratch space leaves the usual host recovery available.
     return rc == VK_ERROR_OUT_OF_HOST_MEMORY || rc == VK_ERROR_OUT_OF_DEVICE_MEMORY ? VK_SUCCESS : rc;
 }

@@ -213,6 +213,8 @@ typedef struct {
 
 typedef uintptr_t (*GuestPageout)(uintptr_t base, uintptr_t len, uintptr_t cursor, uint64_t goal);
 
+enum { DIRECT_LIMIT11 = 16 };
+
 typedef struct Gpu {
     TileDevice tiles;
     PrimeDevice11 prime11;
@@ -394,6 +396,8 @@ typedef struct Gpu {
     atomic_uint pipeline_count12; // Only who has the device adds one. Others may read it.
     struct Compute11 *compute11;
     struct Geometry *geometry;
+    uint64_t returned11[DIRECT_LIMIT11];
+    unsigned returned_count11;
     struct Material *material;
     uint64_t vertex_checked, vertex_supported;
     uint8_t sample_support[100], color_support[100];
@@ -485,11 +489,19 @@ void black_host_memory(uint64_t *total, uint64_t *available);
 
 #define HOST_RESERVE (1ull << 30)
 
+static int trim_direct11(Gpu *g);
+
 // Only after cheaper retries have failed. Advice never counts as free
 // space. A real driver OOM may also mean fragmentation or a heap limit,
 // so retry only if measured host pressure has actually cleared.
 static int recover_memory(Gpu *g, int rc, uint64_t bytes, uint64_t goal) {
-    if (rc != VK_ERROR_OUT_OF_DEVICE_MEMORY || !g->pageout || g->batch < g->retry_pageout ||
+    if (rc != VK_ERROR_OUT_OF_DEVICE_MEMORY)
+        return 0;
+    // Retry a failed driver allocation after freeing our own storage.
+    // A budget check still has to measure the available memory below.
+    if (trim_direct11(g) && !goal)
+        return 1;
+    if (!g->pageout || g->batch < g->retry_pageout ||
         !bytes || bytes > g->adapter->info.shared / 2 ||
         (g->adapter->max_allocation_size && bytes > g->adapter->max_allocation_size))
         return 0;
@@ -601,6 +613,11 @@ static void free_target(Gpu *g, Target *target) {
 #endif
 }
 
+// Only the dispatcher can return a reservation to the guest allocator.
+uint64_t black_gpu_return_geometry11(Gpu *g) {
+    return g->returned_count11 ? g->returned11[--g->returned_count11] : 0;
+}
+
 // A D3D11 device can be recreated inside a live guest. Only return
 // reservations the driver actually relinquished at teardown.
 size_t black_gpu_destroy_ranges11(Gpu *g, uint64_t *ranges, size_t capacity) {
@@ -661,6 +678,8 @@ size_t black_gpu_destroy_ranges11(Gpu *g, uint64_t *ranges, size_t capacity) {
         free_material(g);
         collect_heaps12(g, 1);
         reclaimed = free_parked12(g, ranges, capacity);
+        while (reclaimed < capacity && g->returned_count11)
+            ranges[reclaimed++] = black_gpu_return_geometry11(g);
         free_host_buffer(g, &g->readback);
         for (uint32_t i = 0; i < g->target_count; ++i)
             free_target(g, &g->targets[i]);

@@ -3,23 +3,54 @@
 // A discard can expose a fresh piece of coherent Vulkan memory to the
 // program. Reuse the geometry retirement masks so an open command buffer
 // and all submitted frames keep their bytes, even after buffer release.
-enum { DIRECT_BLOCK11 = 1 << 20, DIRECT_UNIT11 = DIRECT_BLOCK11 / 64, DIRECT_LIMIT11 = 16 };
+enum { DIRECT_BLOCK11 = 1 << 20, DIRECT_UNIT11 = DIRECT_BLOCK11 / 64 };
 
 static int can_grow_direct11(const Gpu *g) {
     const struct Geometry *geo = g->geometry;
-    return geo->direct_count11 < DIRECT_LIMIT11 && geo->allocations < GEOMETRY_CHUNKS &&
-           geo->bytes <= GEOMETRY_BUDGET - DIRECT_BLOCK11;
+    return geo->retry_direct11 <= g->frames && geo->direct_count11 < DIRECT_LIMIT11 &&
+           geo->allocations < GEOMETRY_CHUNKS && geo->bytes <= GEOMETRY_BUDGET - DIRECT_BLOCK11;
 }
 
-static void link_direct11(Gpu *g, GeometryChunk *chunk, HostBuffer storage, uint64_t guest) {
+static void link_direct11(Gpu *g, GeometryChunk *chunk, Heap12 *heap, uint64_t guest) {
     struct Geometry *geo = g->geometry;
-    chunk->storage = storage;
+    chunk->backing11 = heap;
+    chunk->storage = heap->storage;
     chunk->guest = guest;
     chunk->next = geo->direct11;
     geo->direct11 = chunk;
     ++geo->direct_count11;
     ++geo->allocations;
     geo->bytes += DIRECT_BLOCK11;
+}
+
+// Release idle blocks before evicting unrelated guest pages. An open or
+// submitted draw owns its slices even if the last COM handle is gone.
+static int trim_direct11(Gpu *g) {
+    struct Geometry *geo = g->geometry;
+    if (!geo || !geo->direct11 || g->parked12)
+        return 0;
+    int released = 0;
+    GeometryChunk **link = &geo->direct11;
+    while (*link && g->returned_count11 < DIRECT_LIMIT11) {
+        GeometryChunk *c = *link;
+        if (held_pages(g, c)) {
+            link = &c->next;
+            continue;
+        }
+        *link = c->next;
+        --geo->direct_count11;
+        --geo->allocations;
+        geo->bytes -= DIRECT_BLOCK11;
+        black_heap_release12(g, c->backing11);
+        Pool12 *p = take_parked12(g, DIRECT_BLOCK11);
+        if (p && !free_placed12(g, p))
+            g->returned11[g->returned_count11++] = c->guest;
+        free(c);
+        released = 1;
+    }
+    if (released && geo->retry_direct11 < g->frames + 60)
+        geo->retry_direct11 = g->frames + 60;
+    return released;
 }
 
 // Reached only on the dispatcher, with a new, exclusively owned reservation.
@@ -32,13 +63,16 @@ int black_gpu_place_geometry11(Gpu *g, uint64_t guest, void *host, uint64_t byte
     Heap12 *heap = NULL;
     int rc = black_host_place12(g, UPLOAD12, host, bytes, &heap);
     if (rc) {
+        // An advertised extension may still lack a suitable cached type.
+        // Avoid reservation and driver retries on every Map.
+        g->geometry->retry_direct11 = rc == VK_ERROR_FEATURE_NOT_PRESENT ? UINT64_MAX : g->frames + 60;
         free(chunk);
         return rc;
     }
-    // This heap stays live until device destruction. Return its reservation
+    // On pressure or device destruction, return its reservation
     // via the same teardown path as parked D3D12 mappings.
     black_upload_park12(g, heap, guest);
-    link_direct11(g, chunk, heap->storage, guest);
+    link_direct11(g, chunk, heap, guest);
     return VK_SUCCESS;
 }
 

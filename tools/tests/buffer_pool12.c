@@ -148,7 +148,7 @@ static int mapped_geometry(Gpu *g) {
     CHECK(black_heap_create12(g, READBACK12, 65536, 0, &down));
     GeometryChunk *chunk = calloc(1, sizeof(*chunk) + 64 * sizeof(Page));
     assert(chunk);
-    link_direct11(g, chunk, up->storage, base);
+    link_direct11(g, chunk, up, base);
     const Index index = {.id = id, .format = 57};
     uint64_t uploaded = g->stats.frame.upload_bytes;
     for (unsigned i = 0; i < 2; ++i) {
@@ -175,6 +175,7 @@ static int mapped_geometry(Gpu *g) {
     CHECK(black_gpu_submit12(g, 0));
     black_gpu_buffer_release(g, id);
     assert(!chunk->live && held_pages(g, chunk) == 63);
+    assert(!trim_direct11(g));
     CHECK(black_gpu_complete(g, 1));
     const uint16_t expected[] = {1, 8, 2, 9};
     assert(!memcmp(expected, down->storage.mapped, sizeof(expected)));
@@ -186,7 +187,9 @@ static int mapped_geometry(Gpu *g) {
     black_gpu_buffer_release(g, id);
     assert(!held_pages(g, chunk));
     black_heap_release12(g, down);
-    black_heap_release12(g, up);
+    assert(trim_direct11(g) && !g->geometry->direct11 && !can_grow_direct11(g));
+    g->frames += 60;
+    assert(can_grow_direct11(g));
     g->placed_align12 = alignment;
     return 0;
 }

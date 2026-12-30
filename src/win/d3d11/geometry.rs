@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn black_gpu_buffer_written11(gpu: *mut c_void, id: u32, guest: *const u8, discard: i32)
     -> i32;
     fn black_gpu_map_geometry11(gpu: *mut c_void, id: u32, discard: i32, need: *mut u64) -> u64;
+    fn black_gpu_return_geometry11(gpu: *mut c_void) -> u64;
     fn black_gpu_place_geometry11(
         gpu: *mut c_void,
         guest: u64,
@@ -576,13 +577,21 @@ impl System {
     }
 
     // Reserve whole pages only on demand. The device owns a successful
-    // mapping until teardown, including slices still used by submitted draws.
+    // mapping while any live or submitted buffer still uses its slices.
     fn direct_geometry11(&mut self, img: &mut Image, id: u32, discard: bool) -> Result<u64> {
         let raw = self.gpu.raw;
         let mut need = 0;
         let at = unsafe { black_gpu_map_geometry11(raw, id, discard.into(), &mut need) };
         if need == 0 {
             return Ok(at);
+        }
+        loop {
+            let retired = unsafe { black_gpu_return_geometry11(raw) };
+            if retired == 0 {
+                break;
+            }
+            self.virtual_free(img, retired, 0, 0x8000)?;
+            self.gpu.geometry.reservations -= 1;
         }
         let guest = self.virtual_alloc(img, 0, need, 0x3000, 4)?;
         if guest == 0 {

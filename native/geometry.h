@@ -33,6 +33,7 @@ typedef struct GeometryChunk {
     size_t stride;
     uint64_t mask, live;
     uint64_t guest; // Zero for ordinary host buffers.
+    struct Heap12 *backing11;
     // Released slices that the batches in flight still use.
     struct { uint64_t slices, batch; } retired[HELD12 + 1];
     struct GeometryChunk *next;
@@ -79,6 +80,7 @@ struct Geometry {
     GeometryChunk *chunks[DEDICATED_GEOMETRY + 1];
     GeometryChunk *direct11;
     uint32_t direct_count11;
+    uint64_t retry_direct11;
     uint32_t next_free;
     size_t bytes;
     unsigned allocations;
@@ -258,6 +260,8 @@ static void trim_geometry(Gpu *g, size_t stride, size_t limit) {
                 link = &(*link)->next;
         }
     }
+    if (geo->bytes + stride > limit || geo->allocations == GEOMETRY_CHUNKS)
+        trim_direct11(g);
 }
 
 enum { GEOMETRY_BUDGET = 256 << 20, GEOMETRY_LIMIT12 = 1 << 30 };

@@ -283,6 +283,7 @@ impl System {
             format: *typed,
             refs: 1,
             face,
+            array_rtv: false,
             read,
         };
         self.new_attachment_view11(img, view, out)

@@ -92,6 +92,7 @@ struct Attachment {
     format: u32,
     refs: u32,
     face: Option<u32>,
+    array_rtv: bool,
     /// The read-only flags of a depth view.
     read: u32,
 }
@@ -745,13 +746,30 @@ impl System {
                 .attachment(texture)
                 .ok_or("unsupported D3D11 render target")?
         };
-        let requested = if desc == 0 {
-            0
+        let (requested, array_rtv) = if desc == 0 {
+            (0, false)
         } else {
-            let [format, 4, 0] = words(img, desc)? else {
-                return Ok(dxgi::INVALID_ARG);
-            };
-            format
+            match words::<3>(img, desc)? {
+                [format, 4, 0] => (format, false),
+                // A view of the only slice is the same attachment. Preserve its
+                // array dimension for GetDesc without widening other ranges.
+                [format, 5, 0]
+                    if !primary
+                        && matches!(
+                            self.gpu.material.objects[&texture].kind,
+                            Texture {
+                                layers: 1,
+                                samples: 1,
+                                depth: 0,
+                                ..
+                            }
+                        )
+                        && words::<2>(img, desc + 12)? == [0, 1] =>
+                {
+                    (format, true)
+                }
+                _ => return Ok(dxgi::INVALID_ARG),
+            }
         };
         if primary && (requested == 0 || requested == base) {
             return self.create_target_view11(img, desc, out);
@@ -786,6 +804,7 @@ impl System {
             format,
             refs: 1,
             face: None,
+            array_rtv,
             read: 0,
         };
         self.new_attachment_view11(img, view, out)
@@ -863,6 +882,7 @@ impl System {
                 };
                 objects::describe(img, b, &[a.format, dim, a.read, 0, 0, 0])?
             }
+            "GetDesc" if a.array_rtv => objects::describe(img, b, &[a.format, 5, 0, 0, 1])?,
             "GetDesc" => objects::describe(img, b, &[a.format, 4, 0, 0, 0])?,
             "GetResource" => {
                 let texture = a.texture;

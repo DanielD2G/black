@@ -90,6 +90,9 @@ pub(super) fn initial() -> BTreeMap<String, Value> {
         entry("PROCESSOR_ARCHITECTURE", "AMD64".to_owned()),
         // SDL2 disables its entire Windows joystick driver when DirectInput COM creation fails.
         entry("SDL_DIRECTINPUT_ENABLED", "0".to_owned()),
+        // SDL2 otherwise prefers WM_INPUT to XInput. Only the mouse currently
+        // supplies raw messages, so let SDL poll the controller directly.
+        entry("SDL_JOYSTICK_RAWINPUT", "0".to_owned()),
     ])
 }
 
@@ -131,16 +134,17 @@ fn guest_can_override_or_remove_sdl_input_default() {
     let mut sys = System::new(&img);
     sys.init_process_params(&mut img).unwrap();
     let (key, data) = (img.stack - 128, img.stack - 256);
-    let name = "SDL_DIRECTINPUT_ENABLED";
-    paths::write(&mut img, key, name, true, name.len()).unwrap();
-    let first = sys.crt_variable(&mut img, key, true).unwrap();
-    assert_eq!(string(&img, first, true).unwrap(), "0");
-    paths::write(&mut img, data, "1", true, 1).unwrap();
-    assert_eq!(sys.set_variable(&mut img, key, data, true), Ok(1));
-    let changed = sys.crt_variable(&mut img, key, true).unwrap();
-    assert_eq!(string(&img, changed, true).unwrap(), "1");
-    assert_eq!(sys.set_variable(&mut img, key, 0, true), Ok(1));
-    assert_eq!(sys.crt_variable(&mut img, key, true), Ok(0));
+    for name in ["SDL_DIRECTINPUT_ENABLED", "SDL_JOYSTICK_RAWINPUT"] {
+        paths::write(&mut img, key, name, true, name.len()).unwrap();
+        let first = sys.crt_variable(&mut img, key, true).unwrap();
+        assert_eq!(string(&img, first, true).unwrap(), "0");
+        paths::write(&mut img, data, "1", true, 1).unwrap();
+        assert_eq!(sys.set_variable(&mut img, key, data, true), Ok(1));
+        let changed = sys.crt_variable(&mut img, key, true).unwrap();
+        assert_eq!(string(&img, changed, true).unwrap(), "1");
+        assert_eq!(sys.set_variable(&mut img, key, 0, true), Ok(1));
+        assert_eq!(sys.crt_variable(&mut img, key, true), Ok(0));
+    }
 }
 
 impl System {

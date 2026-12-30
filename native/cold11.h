@@ -91,24 +91,29 @@ static int unpack_blocks11(PackedRead11 *p, uint8_t *dst, size_t size, size_t bl
 
 // Called only after pixels11 has checked the complete input layout. Keep
 // the usual path for small working sets, partial updates and mutable views.
-static int pack_texture11(Gpu *g, Resource *r, uint32_t layer, size_t bytes, const Pixels *src) {
+static int pack_texture11(Gpu *g, Resource *r, uint32_t base, uint32_t count,
+                          size_t bytes, const Pixels *src) {
     ResourceKey key = r->key;
     struct Material *m = g->material;
+    uint32_t first = base % key.levels;
     if ((!r->packed11 && m->bytes < (512u << 20) && r->bytes < (16u << 20) &&
          r->pending_image11 < (16u << 20)) ||
-        bytes < (256u << 10) || key.kind != SAMPLED_TEXTURE || key.depth ||
+        (!first && bytes < (256u << 10)) || key.kind != SAMPLED_TEXTURE || key.depth ||
         key.storage || key.attachment || r->attachment || r->views || r->initialized || r->referenced ||
         (r->block_bytes != 4 && r->block_bytes != 8 && r->block_bytes != 16))
         return 0;
-    size_t capacity = bytes - bytes / 4;
+    // Each layer must save space on its first upload. Its smaller mips
+    // may need a literal header even for a single block. Allow that tail
+    // only after the leading levels of this layer have already qualified.
+    size_t capacity = first ? bytes + count * sizeof(uint32_t) : bytes - bytes / 4;
     PackedLayer11 *p = malloc(sizeof(*p) + capacity);
     if (!p)
         return 0;
     uint8_t *cursor = p->data;
     uint32_t dim = sample_formats[key.format].block.dim;
-    for (uint32_t i = 0; i < key.levels; ++i) {
-        uint32_t row = blocks(mip_size(key.width, i), dim) * r->block_bytes;
-        size_t size = (size_t)row * blocks(mip_size(key.height, i), dim);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t row = blocks(mip_size(key.width, first + i), dim) * r->block_bytes;
+        size_t size = (size_t)row * blocks(mip_size(key.height, first + i), dim);
         if (src[i].pitch != row ||
             !pack_blocks11(&cursor, p->data + capacity, src[i].data, size, r->block_bytes)) {
             free(p);
@@ -125,10 +130,11 @@ static int pack_texture11(Gpu *g, Resource *r, uint32_t layer, size_t bytes, con
         free(p);
         return 0;
     }
-    packed->layer = layer;
+    packed->base = base;
+    packed->count = count;
     packed->length = length;
     packed->previous = r->packed11;
-    if (!layer) {
+    if (!base) {
         Resource cold = {.key = key, .source = r->source, .serial = r->serial, .format = r->format,
                          .width = r->width, .height = r->height, .levels = r->levels,
                          .block_bytes = r->block_bytes};

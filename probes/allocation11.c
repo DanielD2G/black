@@ -512,7 +512,7 @@ static void large_upload(uint32_t format, size_t transfer) {
 
 // A large collection of sampled textures need not occupy its full device
 // allocation before first use. The application can recycle its source at once.
-static void cold_upload(uint32_t format, int limited) {
+static void cold_upload(uint32_t format, int limited, int streamed) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
     const uint32_t side = 1024, levels = 11;
@@ -538,7 +538,17 @@ static void cold_upload(uint32_t format, int limited) {
     const size_t prior = m->bytes = 768u << 20;
     m->limit = prior + 3 * size;
     OK(black_gpu_texture(g, 0, side, side, format, levels, 1, 0, 0));
-    OK(black_gpu_pixels(g, 0, 0, levels, NULL, px));
+    if (streamed) {
+        ceiling = bytes;
+        for (unsigned i = 0; i < levels; ++i) {
+            const uint32_t box[] = {0, 0, side >> i, side >> i};
+            OK(black_gpu_pixels(g, 0, i, 1, i % 2 ? NULL : box, &px[i]));
+            assert(m->objects[0].packed11 && !m->objects[0].memory && bytes == ceiling);
+        }
+        ceiling = UINT64_MAX;
+    } else {
+        OK(black_gpu_pixels(g, 0, 0, levels, NULL, px));
+    }
     memset(data, 0x23, size);
     assert(m->bytes > prior && m->bytes - prior < size / 2 && !m->uploads);
     size_t saved = m->bytes;
@@ -658,6 +668,51 @@ static void cold_access(void) {
     black_gpu_destroy(g);
     assert(!bytes);
     puts("cold use: partial copy, update, aliases, binding, reuse and fallback OK");
+}
+
+// A partial write to a previously packed mip must preserve the surrounding
+// texels, the top level and later levels, even after a failed restoration.
+static void cold_mip_edit(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    const size_t prior = m->bytes = 768u << 20;
+    m->limit = prior + (32u << 20);
+    enum { side = 256, size = side * side * 4 };
+    uint8_t *data = malloc(size), *out = malloc(size);
+    assert(data && out);
+    OK(black_gpu_texture(g, 0, side, side, 28, 3, 1, 0, 0));
+    for (unsigned i = 0; i < 3; ++i) {
+        memset(data, 37 + i, size);
+        Pixels px = {.data = data, .size = size >> (2 * i), .pitch = (side * 4) >> i};
+        OK(black_gpu_pixels(g, 0, i, 1, NULL, &px));
+    }
+    assert(m->objects[0].packed11);
+    const uint32_t box[] = {7, 2, 1, 1};
+    memset(data, 255, 4);
+    Pixels pixel = {.data = data, .size = 4, .pitch = 4};
+    ceiling = bytes;
+    assert(black_gpu_pixels(g, 0, 1, 1, box, &pixel) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(m->objects[0].packed11);
+    ceiling = UINT64_MAX;
+    OK(black_gpu_pixels(g, 0, 1, 1, box, &pixel));
+    OK(black_gpu_stage_buffer(g, 1, size));
+    for (unsigned i = 0; i < 3; ++i) {
+        unsigned n = side >> i;
+        StageCopy copy = {.src = 0, .level = i, .width = n, .height = n, .pitch = n * 4};
+        int pending = 0;
+        OK(black_gpu_stage_copy(g, 1, &copy, NULL));
+        OK(black_gpu_stage_read(g, 1, out, size, 1, &pending));
+        memset(data, 37 + i, size);
+        if (i == 1)
+            memset(data + (2 * n + 7) * 4, 255, 4);
+        assert(!pending && !memcmp(data, out, n * n * 4));
+    }
+    free(data);
+    free(out);
+    m->bytes -= prior;
+    black_gpu_destroy(g);
+    assert(!bytes);
+    puts("cold mip edit: retry and preserve adjacent levels OK");
 }
 
 // Simulate an asset load with no free device allocations. Only the texture
@@ -1209,6 +1264,7 @@ int main(void) {
     if (black_adreno_profile()) {
         adreno_profile();
         cold_views();
+        cold_mip_edit();
         cold_access();
         return 0;
     }
@@ -1220,11 +1276,14 @@ int main(void) {
     guest_transfers(1);
     guest_heaps12();
     for (int limited = 0; limited < 2; ++limited) {
-        cold_upload(28, limited);
-        cold_upload(72, limited);
-        cold_upload(77, limited);
+        for (int streamed = 0; streamed < 2; ++streamed) {
+            cold_upload(28, limited, streamed);
+            cold_upload(72, limited, streamed);
+            cold_upload(77, limited, streamed);
+        }
     }
     cold_access();
+    cold_mip_edit();
     cold_views();
     cold_layers(12, 1, 0);
     cold_layers(6, 1, 0);

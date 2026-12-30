@@ -33,7 +33,7 @@ typedef struct {
 
 typedef struct PackedLayer11 {
     struct PackedLayer11 *previous;
-    uint32_t layer;
+    uint32_t base, count;
     size_t length;
     uint8_t data[];
 } PackedLayer11;
@@ -1524,20 +1524,21 @@ static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
     if (!g->material || id >= g->material->count || (!src && !packed) || !count || (box && count != 1))
         return VK_ERROR_INITIALIZATION_FAILED;
     Resource *r = &g->material->objects[id];
-    // UpdateSubresource may spell out the full rectangle. Only a complete
-    // layer can take the same cold path as initial data for all its mips.
-    if (box && band == INITIAL_UPLOAD11 && !r->key.depth && r->levels == 1 &&
-        !box[0] && !box[1] && box[2] == r->width && box[3] == r->height)
-        box = NULL;
-    if (r->packed11 && (band != INITIAL_UPLOAD11 || box || count != r->levels ||
-                        base != (r->packed11->layer + 1) * r->levels))
-        CHECK(restore_texture11(g, id));
     if ((!r->image && !r->packed11) || base >= r->levels * r->key.layers || (box && r->key.depth))
         return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t layer = r->key.layers == 1 ? 0 : base / r->levels;
     uint32_t first = base - layer * r->levels;
     if (count > r->levels - first)
         return VK_ERROR_INITIALIZATION_FAILED;
+    // UpdateSubresource may spell out the full rectangle of a single mip.
+    // Keep only consecutive, complete subresources. Restore before edits,
+    // overwrites or holes so normal upload masks and barriers still apply.
+    if (box && band == INITIAL_UPLOAD11 && !box[0] && !box[1] &&
+        box[2] == mip_size(r->width, first) && box[3] == mip_size(r->height, first))
+        box = NULL;
+    if (r->packed11 && (band != INITIAL_UPLOAD11 || box ||
+                        base != r->packed11->base + r->packed11->count))
+        CHECK(restore_texture11(g, id));
     uint32_t mask = ((1u << count) - 1) << first;
     uint32_t written_mask = r->packed11 ? 0 : uploaded_mask(r, layer) & mask;
     if (written_mask && written_mask != mask) {
@@ -1583,10 +1584,9 @@ static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
     if (bytes > (64u << 20))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (band == INITIAL_UPLOAD11) {
-        if (!box && count == r->levels && (!base || r->packed11) &&
-            pack_texture11(g, r, layer, bytes, src))
+        if (!box && (!base || r->packed11) && pack_texture11(g, r, base, count, bytes, src))
             return VK_SUCCESS;
-        // A later layer did not compress. Restore only those already provided.
+        // A later range did not pack. Restore only the preceding subresources.
         if (r->packed11)
             CHECK(restore_texture11(g, id));
         band = NORMAL_UPLOAD11;
@@ -1759,7 +1759,7 @@ static int restore_texture11(Gpu *g, uint32_t id) {
                               key.layers, key.cube, 0, 0);
     for (const PackedLayer11 *p = saved.packed11; p && rc == VK_SUCCESS; p = p->previous) {
         PackedRead11 packed = {.src = p->data, .length = p->length};
-        rc = pixels11(g, id, p->layer * key.levels, key.levels, NULL, NULL, &packed, NORMAL_UPLOAD11);
+        rc = pixels11(g, id, p->base, p->count, NULL, NULL, &packed, NORMAL_UPLOAD11);
         if (rc == VK_SUCCESS && (packed.left || packed.length))
             rc = VK_ERROR_INITIALIZATION_FAILED;
     }

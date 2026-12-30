@@ -3905,6 +3905,16 @@ impl System {
                 "api-ms-win-crt-string-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
                 "_wcsicmp" | "_wcsnicmp" | "wcscmp" | "wcsncmp",
             ) => wide::compare(image, function, a, b, cpu.gpr[8] as usize)?,
+            ("api-ms-win-crt-string-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll", "_strupr") => {
+                if a == 0 {
+                    convert::errno(image, 22)?;
+                } else {
+                    let n = byte_string(image, a, usize::MAX, None)?.len();
+                    let p = image.writable(a, n + 1)?;
+                    image.mem[p..p + n].make_ascii_uppercase();
+                }
+                a
+            }
             ("api-ms-win-crt-string-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll", "_wcsupr") => {
                 wide::upper(image, a)?
             }

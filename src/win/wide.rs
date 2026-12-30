@@ -181,6 +181,36 @@ mod tests {
     }
 
     #[test]
+    fn narrow_upper_returns_the_original_pointer_and_stops_at_nul() {
+        let mut v = crate::tests::vm(&[0xc3]);
+        let mut sys = System::new(&v.image);
+        let src = v.image.stack - 128;
+        for dll in [
+            "api-ms-win-crt-string-l1-1-0.dll",
+            "ucrtbase.dll",
+            "msvcrt.dll",
+        ] {
+            v.image
+                .put64(src, u64::from_le_bytes(*b"ig_01\xff\0x"))
+                .unwrap();
+            for ptr in [src, 0] {
+                v.cpu.gpr[4] = v.image.stack;
+                v.cpu.gpr[1] = ptr;
+                sys.call(
+                    &format!("{dll}!_strupr"),
+                    &mut v.cpu,
+                    &mut v.image,
+                    false,
+                    &[],
+                )
+                .unwrap();
+                assert_eq!(v.cpu.gpr[0], ptr);
+            }
+            assert_eq!(v.image.read64(src).unwrap().to_le_bytes(), *b"IG_01\xff\0x");
+        }
+    }
+
+    #[test]
     fn upper_and_copy_preserve_unpaired_surrogates_padding_and_sentinels() {
         let mut v = crate::tests::vm(&[0xc3]);
         let mut sys = System::new(&v.image);

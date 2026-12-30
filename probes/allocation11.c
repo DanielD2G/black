@@ -1517,7 +1517,47 @@ static void residency_noise(void) {
     puts("noise residency: skip unchanged data, pinned view and stale alias OK");
 }
 
+static void volume_bands(uint32_t room, int padded) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    enum { w = 253, h = 158, d = 13, row = w * 4, size = row * h * d };
+    uint32_t pitch = row + 16, slice = pitch * h + (padded ? 32 : 0);
+    uint8_t *src = malloc(slice * d), *dst = malloc(size);
+    assert(src && dst);
+    for (unsigned z = 0; z < d; ++z)
+        for (unsigned y = 0; y < h; ++y)
+            memset(src + z * slice + y * pitch, z * 17 + y, pitch);
+    m->limit = 2 * size + room;
+    OK(black_gpu_volume11(g, 0, w, h, d, 28, 1, 0));
+    OK(black_gpu_stage_buffer(g, 1, size));
+    Pixels px = {src, slice * (d - 1) + pitch * (h - 1) + row, pitch, padded ? slice : 0};
+    StageCopy read = {.src = 0, .width = w, .height = h, .pitch = row};
+    assert(black_gpu_pixels(g, 0, 0, 1, (uint32_t[]){0, 0, w, h}, &px) == VK_ERROR_INITIALIZATION_FAILED);
+    OK(black_gpu_pixels(g, 0, 0, 1, NULL, &px));
+    for (int packed = 0; packed < 2; ++packed) {
+        if (packed) {
+            age_images(g);
+            OK(relieve_images11(g, 1, UINT32_MAX));
+            assert(m->objects[0].packed11);
+        }
+        OK(black_gpu_stage_copy(g, 1, &read, NULL));
+        int pending;
+        OK(black_gpu_stage_read(g, 1, dst, size, 1, &pending));
+        assert(!pending && m->limit == 2 * size + room && m->bytes <= m->limit);
+        for (unsigned z = 0; z < d; ++z)
+            for (unsigned y = 0; y < h; ++y)
+                assert(!memcmp(src + z * slice + y * pitch, dst + (z * h + y) * row, row));
+    }
+    printf("volume bands room=%u padded=%d bytes=%d restored OK\n", room, padded, size);
+    free(src);
+    free(dst);
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 int main(void) {
+    volume_bands(96u << 10, 1);
+    volume_bands(480u << 10, 0);
     residency_levels(61, 0);
     residency_levels(54, 0);
     residency_levels(28, 31);

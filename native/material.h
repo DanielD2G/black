@@ -1594,11 +1594,15 @@ static void zero_before_copy(Gpu *g, Resource *dst, VkImageMemoryBarrier barrier
 enum UploadBand11 { NORMAL_UPLOAD11, FIRST_BAND11, NEXT_BAND11, INITIAL_UPLOAD11 };
 
 static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
-                    const uint32_t box[4], const Pixels *src, PackedRead11 *packed, enum UploadBand11 band) {
+                    const uint32_t *box, const Pixels *src, PackedRead11 *packed, enum UploadBand11 band) {
     if (!g->material || id >= g->material->count || (!src && !packed) || !count || (box && count != 1))
         return VK_ERROR_INITIALIZATION_FAILED;
     Resource *r = &g->material->objects[id];
-    if ((!r->image && !r->packed11) || base >= r->levels * r->key.layers || (box && r->key.depth))
+    // Public rectangles have four components. Only internal split uploads
+    // carry two more for the first Z slice and the slice count.
+    int volume_band = r->key.depth && (band == FIRST_BAND11 || band == NEXT_BAND11);
+    if ((!r->image && !r->packed11) || base >= r->levels * r->key.layers ||
+        (box && r->key.depth && !volume_band))
         return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t layer = r->key.layers == 1 ? 0 : base / r->levels;
     uint32_t first = base - layer * r->levels;
@@ -1634,6 +1638,11 @@ static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
                            (h % 4 && y + h != height))))
             return VK_ERROR_INITIALIZATION_FAILED;
         uint32_t depth = mip_size(r->key.depth, first + i);
+        if (volume_band) {
+            if (!box || !box[5] || box[5] > depth || box[4] > depth - box[5])
+                return VK_ERROR_INITIALIZATION_FAILED;
+            depth = box[5];
+        }
         uint32_t row = blocks(w, dim) * block, plane = blocks(h, dim), rows = plane * depth;
         if (src) {
             size_t span = (size_t)(plane - 1) * src[i].pitch + row;
@@ -1646,7 +1655,7 @@ static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
         copies[i] = (VkBufferImageCopy){
             .bufferOffset = bytes,
             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, first + i, layer, 1},
-            .imageOffset = {(int32_t)x, (int32_t)y, 0},
+            .imageOffset = {(int32_t)x, (int32_t)y, volume_band ? (int32_t)box[4] : 0},
             .imageExtent = {w, h, depth}};
         bytes += (size_t)row * rows;
     }
@@ -1667,7 +1676,7 @@ static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
     }
     if (r->pending_image11)
         CHECK(restore_texture11(g, id));
-    int drained = 0;
+    int drained = 0, trimmed = 0;
 retry_upload:
     CHECK(begin(g));
     end_draw(g);
@@ -1675,7 +1684,7 @@ retry_upload:
                (box[2] != mip_size(r->width, first) || box[3] != mip_size(r->height, first));
     int rc = zero && dim > 1 ? zero_blocks11(g, r, first) : VK_SUCCESS;
     Upload *u;
-    int split = !band && !zero && !r->key.depth && bytes > MIN_UPLOAD11;
+    int split = !band && !zero && bytes > MIN_UPLOAD11;
     size_t row = blocks(copies[0].imageExtent.width, dim) * block;
     // Defer pressure relief for a chain until a single level cannot fit.
     size_t minimum = !split ? bytes : count > 1 ? 0 : row;
@@ -1686,10 +1695,22 @@ retry_upload:
         if (drained)
             goto retry_upload;
     }
-    // A single 2D upload can exceed even the space left after a fence.
-    // Reuse the available transfer page in block-row bands. Only split
-    // complete writes or updates of already initialized subresources.
+    // Never evict the destination, even on a partial update of an idle image.
     struct Material *m = g->material;
+    if (rc == VK_ERROR_OUT_OF_DEVICE_MEMORY && m->budget_denied11 && minimum &&
+        !trimmed && m->bytes >= (512u << 20)) {
+        size_t floor = minimum < MIN_UPLOAD11 ? MIN_UPLOAD11 : minimum;
+        size_t room = upload_room11(m);
+        if (room < floor) {
+            size_t before = m->bytes;
+            trimmed = 1;
+            CHECK(relieve_images11(g, floor - room, id));
+            if (m->bytes < before)
+                goto retry_upload;
+        }
+    }
+    // Reuse the available transfer page in complete planes or block rows.
+    // Split only full writes or updates of already initialized subresources.
     if (rc == VK_ERROR_OUT_OF_DEVICE_MEMORY && m->budget_denied11 && split) {
         if (count > 1) {
             CHECK(pixels11(g, id, base, 1, NULL, src, packed, NORMAL_UPLOAD11));
@@ -1699,16 +1720,23 @@ retry_upload:
         VkExtent3D extent = copies[0].imageExtent;
         if (room >= MIN_UPLOAD11 && room >= row && room < bytes) {
             uint32_t step = (uint32_t)(room / row) * dim;
-            for (uint32_t at = 0; at < extent.height; at += step) {
-                uint32_t h = extent.height - at;
-                uint32_t rect[4] = {x, y + at, extent.width, h < step ? h : step};
-                Pixels part;
-                if (src) {
-                    size_t offset = (size_t)(at / dim) * src->pitch;
-                    part = (Pixels){src->data + offset, src->size - offset, src->pitch, 0};
+            uint32_t rows = blocks(extent.height, dim);
+            uint32_t planes = row * rows > room ? 1 : (uint32_t)(room / (row * rows));
+            for (uint32_t z = 0; z < extent.depth; z += planes) {
+                uint32_t depth = extent.depth - z;
+                for (uint32_t at = 0; at < extent.height; at += step) {
+                    uint32_t h = extent.height - at;
+                    uint32_t rect[6] = {x, y + at, extent.width, h < step ? h : step,
+                                        z, depth < planes ? depth : planes};
+                    Pixels part;
+                    if (src) {
+                        size_t slice = src->slice ? src->slice : (size_t)rows * src->pitch;
+                        size_t offset = (size_t)z * slice + (size_t)(at / dim) * src->pitch;
+                        part = (Pixels){src->data + offset, src->size - offset, src->pitch, src->slice};
+                    }
+                    CHECK(pixels11(g, id, base, 1, rect, src ? &part : NULL, packed,
+                                   (z || at) ? NEXT_BAND11 : FIRST_BAND11));
                 }
-                CHECK(pixels11(g, id, base, 1, rect, src ? &part : NULL, packed,
-                               at ? NEXT_BAND11 : FIRST_BAND11));
             }
             // Publish initialization only after every band succeeded.
             mark_uploaded(r, layer, 1, mask);

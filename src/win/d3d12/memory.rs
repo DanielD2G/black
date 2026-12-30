@@ -55,17 +55,18 @@ unsafe extern "C" {
     ) -> i32;
     pub(super) fn black_heap_release12(g: *mut c_void, h: *mut c_void);
     fn black_placed_uploads12(g: *const c_void) -> i32;
-    fn black_upload_place12(
+    fn black_host_place12(
         g: *mut c_void,
+        kind: u32,
         address: *mut c_void,
         size: u64,
         out: *mut *mut c_void,
     ) -> i32;
     pub(super) fn black_upload_park12(g: *mut c_void, h: *mut c_void, guest: u64) -> i32;
     pub(super) fn black_upload_evict12(g: *mut c_void) -> u64;
-    fn black_upload_reuse12(g: *mut c_void, size: u64, guest: *mut u64) -> *mut c_void;
+    fn black_host_reuse12(g: *mut c_void, kind: u32, size: u64, guest: *mut u64) -> *mut c_void;
     fn black_upload_shared12(g: *const c_void, size: u64) -> u64;
-    fn black_upload_piece12(g: *mut c_void, size: u64, guest: *mut u64) -> *mut c_void;
+    fn black_host_piece12(g: *mut c_void, kind: u32, size: u64, guest: *mut u64) -> *mut c_void;
     pub(super) fn black_upload_direct12(h: *const c_void, offset: u64, skew: i32) -> i32;
     fn black_heap_copy12(
         g: *mut c_void,
@@ -1439,7 +1440,9 @@ impl Memory {
         let storage = separate();
         if !storage.is_null() && self.upload_fallback.is_none() {
             self.upload_fallback = Some(size);
-            eprintln!("compat D3D12 upload heap uses separate storage size={size} status={status}");
+            eprintln!(
+                "compat D3D12 host-visible heap uses separate storage size={size} status={status}"
+            );
         }
         storage
     }
@@ -1536,7 +1539,7 @@ impl System {
         }))
     }
 
-    // A direct upload has no separate storage yet. Try mapping only once we
+    // A direct host-visible heap has no separate storage yet. Try mapping only once we
     // have a real guest range, whether for a whole heap or a placed span.
     fn guest_storage12(
         &mut self,
@@ -1550,10 +1553,13 @@ impl System {
             self.trim_uploads12(img)?;
             // Only a committed resource owns its padding exclusively. Keep
             // the full GPU address range and heap accounting, but map just
-            // the buffer for shared uploads. Explicit heaps can have aliases.
-            raw = self.upload_piece12(img, bytes.next_multiple_of(4096), &mut guest)?;
+            // the buffer for shared mappings. Explicit heaps can have aliases.
+            raw =
+                self.host_piece12(img, desc.props[0], bytes.next_multiple_of(4096), &mut guest)?;
             if raw.is_null() {
-                raw = unsafe { black_upload_reuse12(self.gpu12.raw, desc.size, &mut guest) };
+                raw = unsafe {
+                    black_host_reuse12(self.gpu12.raw, desc.props[0], desc.size, &mut guest)
+                };
             }
             if guest != 0 {
                 return Ok(Some((guest, raw)));
@@ -1571,7 +1577,7 @@ impl System {
         };
         if raw.is_null() {
             // Without room for a mapping the block keeps separate storage.
-            let status = self.map_upload12(img, guest, desc.size, &mut raw);
+            let status = self.map_host12(img, desc.props[0], guest, desc.size, &mut raw);
             raw = self
                 .gpu12
                 .memory
@@ -1584,16 +1590,24 @@ impl System {
         Ok(Some((guest, raw)))
     }
 
-    fn map_upload12(&self, img: &mut Image, guest: u64, size: u64, raw: &mut *mut c_void) -> i32 {
+    fn map_host12(
+        &self,
+        img: &mut Image,
+        kind: u32,
+        guest: u64,
+        size: u64,
+        raw: &mut *mut c_void,
+    ) -> i32 {
         let at = img.mem.offset(guest);
         let host = img.mem[at..at + size as usize].as_mut_ptr();
-        unsafe { black_upload_place12(self.gpu12.raw, host.cast(), size, raw) }
+        unsafe { black_host_place12(self.gpu12.raw, kind, host.cast(), size, raw) }
     }
 
-    /// Takes a small upload from a block that several share, null without one.
-    fn upload_piece12(
+    /// Takes a small host-visible buffer from a block that several share, null without one.
+    fn host_piece12(
         &mut self,
         img: &mut Image,
+        kind: u32,
         size: u64,
         guest: &mut u64,
     ) -> Result<*mut c_void> {
@@ -1602,7 +1616,7 @@ impl System {
         if shared == 0 {
             return Ok(std::ptr::null_mut());
         }
-        let raw = unsafe { black_upload_piece12(gpu, size, guest) };
+        let raw = unsafe { black_host_piece12(gpu, kind, size, guest) };
         if !raw.is_null() {
             return Ok(raw);
         }
@@ -1611,7 +1625,7 @@ impl System {
             return Ok(raw);
         }
         let mut block = std::ptr::null_mut();
-        if self.map_upload12(img, range, shared, &mut block) != 0
+        if self.map_host12(img, kind, range, shared, &mut block) != 0
             || unsafe { black_upload_park12(gpu, block, range) } == 0
         {
             if !block.is_null() {
@@ -1622,7 +1636,7 @@ impl System {
         }
         unsafe {
             black_heap_release12(gpu, block);
-            Ok(black_upload_piece12(gpu, size, guest))
+            Ok(black_host_piece12(gpu, kind, size, guest))
         }
     }
 

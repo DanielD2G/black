@@ -73,29 +73,55 @@ static int shared_uploads(Gpu *g) {
     pool->guest = base;
     pool->shared = 1;
     uint64_t a, b, c;
-    Heap12 *first = black_upload_piece12(g, 4096, &a);
-    Heap12 *next = black_upload_piece12(g, 8192, &b);
-    Heap12 *full = black_upload_piece12(g, 65536, &c);
+    Heap12 *first = black_host_piece12(g, UPLOAD12, 4096, &a);
+    Heap12 *next = black_host_piece12(g, UPLOAD12, 8192, &b);
+    Heap12 *full = black_host_piece12(g, UPLOAD12, 65536, &c);
     assert(first && next && full && a == base && b == a + 4096);
     assert(c == base + 65536);
     memset(first->storage.mapped, 0xaa, 4096);
     memset(next->storage.mapped, 0xbb, 8192);
     black_heap_release12(g, full);
     black_heap_release12(g, next);
-    next = black_upload_piece12(g, 8192, &b);
+    next = black_host_piece12(g, UPLOAD12, 8192, &b);
     assert(next && b == a + 4096);
     for (size_t i = 0; i < 8192; ++i)
         assert(((uint8_t *)next->storage.mapped)[i] == 0);
     for (size_t i = 0; i < 4096; ++i)
         assert(((uint8_t *)first->storage.mapped)[i] == 0xaa);
+    // Mixed pieces share one allocation, never a range. Exercise a real
+    // transfer into a persistently mapped readback at a nonzero offset.
+    black_heap_release12(g, next);
+    next = black_host_piece12(g, READBACK12, 8192, &b);
+    assert(next && b == a + 4096 && next->pool == first->pool);
+    assert(black_upload_direct12(first, 0, 0) && !black_upload_direct12(next, 0, 1));
+    assert(!black_host_piece12(g, DEFAULT12, 4096, &c));
+    uint8_t *guest = (uint8_t *)pool->mapped + (b - base);
+    assert(guest == next->storage.mapped);
+    CHECK(black_heap_copy12(g, next, 128, first, 0, 4096, first->storage.mapped));
+    CHECK(black_gpu_submit12(g, 0));
+    assert(black_heap_read12(g, next, 128, guest + 128, 4096) == VK_ERROR_INITIALIZATION_FAILED);
+    CHECK(black_gpu_complete(g, 1));
+    // Visible before any CPU publication, with both guard regions intact.
+    for (size_t i = 0; i < 8192; ++i)
+        assert(guest[i] == (i >= 128 && i < 4224 ? 0xaa : 0));
+    CHECK(black_heap_read12(g, next, 128, guest + 128, 4096));
+    assert(black_heap_settled12(next, 4097, guest, 4096) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(black_heap_settled12(first, 0, guest, 1) == VK_ERROR_INITIALIZATION_FAILED);
+    uint8_t separate[4096];
+    CHECK(black_heap_settled12(next, 128, separate, sizeof(separate)));
+    assert(!memcmp(separate, first->storage.mapped, sizeof(separate)));
     black_heap_release12(g, first);
     black_heap_release12(g, next);
     assert(g->parked_bytes12 == bytes);
-    first = black_upload_piece12(g, 4096, &a);
+    first = black_host_piece12(g, UPLOAD12, 4096, &a);
     assert(first && a == base);
     for (size_t i = 0; i < 4096; ++i)
         assert(((uint8_t *)first->storage.mapped)[i] == 0);
     black_heap_release12(g, first);
+    Heap12 *whole = black_host_reuse12(g, READBACK12, bytes, &a);
+    assert(whole && a == base && whole->kind == READBACK12 && whole->storage.mapped == pool->mapped);
+    assert(black_upload_park12(g, whole, a));
+    black_heap_release12(g, whole);
     assert(take_parked12(g, bytes) == pool);
     pool->placed = 0;
     free_pool12(g, pool);

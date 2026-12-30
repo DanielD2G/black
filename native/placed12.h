@@ -254,20 +254,27 @@ static int placed_heap12(const Heap12 *h) {
     return h->pool && h->pool->placed;
 }
 
+static int placed_upload12(const Heap12 *h) {
+    return h->kind == UPLOAD12 && placed_heap12(h);
+}
+
+// Keep identical usage on both sides of a parked allocation. A readback
+// needs TRANSFER_DST for copies, query resolves and immediate writes.
 static int placed_buffer12(Gpu *g, uint64_t size, VkBuffer *out) {
     VkBufferCreateInfo buffer = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
-        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                 VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                  VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT};
     return vkCreateBuffer(g->device, &buffer, NULL, out);
 }
 
-static Heap12 *placed_ready12(Gpu *g, Heap12 *h) {
+static Heap12 *placed_ready12(Gpu *g, Heap12 *h, uint32_t kind) {
 #ifdef BLACK_SSBO_DXIL
     h->owner = g;
 #endif
-    h->kind = UPLOAD12;
+    h->kind = kind;
     memset(h->storage.mapped, 0, h->storage.size);
     track_heap12(&g->heaps12, h);
     return h;
@@ -275,12 +282,13 @@ static Heap12 *placed_ready12(Gpu *g, Heap12 *h) {
 
 // The caller owns the range and must end the mapping before reusing it.
 // After VK_ERROR_MEMORY_MAP_FAILED the contents of the range are undefined.
-int black_upload_place12(Gpu *g, void *address, uint64_t size, Heap12 **out) {
+int black_host_place12(Gpu *g, uint32_t kind, void *address, uint64_t size, Heap12 **out) {
 #ifdef __APPLE__
     if (g->try_placed12)
-        fprintf(stderr, "compat placed upload attempt size=%" PRIu64 "\n", size);
+        fprintf(stderr, "compat placed %s attempt size=%" PRIu64 "\n",
+                kind == READBACK12 ? "readback" : "upload", size);
 #endif
-    if (!g->placed_align12 || !size || size % 65536 || size > black_heap_limit12(g) ||
+    if ((kind != UPLOAD12 && kind != READBACK12) || !g->placed_align12 || !size || size % 65536 || size > black_heap_limit12(g) ||
         (uintptr_t)address % g->placed_align12)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     Heap12 *h = calloc(1, sizeof(*h));
@@ -296,7 +304,7 @@ int black_upload_place12(Gpu *g, void *address, uint64_t size, Heap12 **out) {
         free(h);
         return rc;
     }
-    *out = placed_ready12(g, h);
+    *out = placed_ready12(g, h, kind);
     return VK_SUCCESS;
 }
 
@@ -374,7 +382,9 @@ static void link_pool12(Gpu *g, Pool12 *p) {
     g->pool12 = p;
 }
 
-Heap12 *black_upload_reuse12(Gpu *g, uint64_t size, uint64_t *guest) {
+Heap12 *black_host_reuse12(Gpu *g, uint32_t kind, uint64_t size, uint64_t *guest) {
+    if (kind != UPLOAD12 && kind != READBACK12)
+        return NULL;
     Heap12 *h = g->parked12 ? calloc(1, sizeof(*h)) : NULL;
     Pool12 *p = h ? take_parked12(g, size) : NULL;
     if (!p) {
@@ -401,7 +411,7 @@ Heap12 *black_upload_reuse12(Gpu *g, uint64_t size, uint64_t *guest) {
     h->storage.memory = p->memory;
     h->storage.mapped = p->mapped;
     h->storage.size = size;
-    return placed_ready12(g, h);
+    return placed_ready12(g, h, kind);
 }
 
 // Programs create hundreds of small uploads at once, and mapping each of them
@@ -413,7 +423,9 @@ uint64_t black_upload_shared12(const Gpu *g, uint64_t size) {
         SHARED : 0;
 }
 
-Heap12 *black_upload_piece12(Gpu *g, uint64_t size, uint64_t *guest) {
+Heap12 *black_host_piece12(Gpu *g, uint32_t kind, uint64_t size, uint64_t *guest) {
+    if (kind != UPLOAD12 && kind != READBACK12)
+        return NULL;
     const uint64_t shared = black_upload_shared12(g, size);
     Heap12 *h = shared ? calloc(1, sizeof(*h)) : NULL;
     if (!h)
@@ -457,7 +469,7 @@ Heap12 *black_upload_piece12(Gpu *g, uint64_t size, uint64_t *guest) {
     h->storage.mapped = (uint8_t *)p->mapped + h->offset;
     h->storage.size = size;
     *guest = p->guest + h->offset;
-    return placed_ready12(g, h);
+    return placed_ready12(g, h, kind);
 }
 
 static void free_parked12(Gpu *g) {
@@ -471,5 +483,5 @@ static void free_parked12(Gpu *g) {
 
 // Whether a descriptor may name the upload heap itself at this offset.
 int black_upload_direct12(const Heap12 *h, uint64_t offset, int skew) {
-    return h && placed_heap12(h) && !h->retired && (skew || offset % h->pool->placed == 0);
+    return h && placed_upload12(h) && !h->retired && (skew || offset % h->pool->placed == 0);
 }

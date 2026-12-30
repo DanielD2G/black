@@ -22,9 +22,9 @@ impl Description {
         }
     }
 
-    /// Whether the GPU can read the guest range of this heap without a copy.
+    /// Whether the GPU can access the guest range of this heap without a copy.
     pub(super) fn direct(self, gpu: *mut c_void) -> bool {
-        self.props[0] == UPLOAD && unsafe { black_placed_uploads12(gpu) } != 0
+        matches!(self.props[0], UPLOAD | READBACK) && unsafe { black_placed_uploads12(gpu) } != 0
     }
 
     fn request(gpu: *mut c_void, cpu: &Cpu, img: &Image, method: &str) -> Option<Self> {

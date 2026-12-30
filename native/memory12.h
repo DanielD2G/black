@@ -534,7 +534,11 @@ int black_heap_texture12(Gpu *g, Heap12 *h, uint64_t offset, uint32_t pitch, con
 int black_heap_settled12(const Heap12 *h, uint64_t offset, void *dst, size_t len) {
     if (!dst || h->kind != READBACK12 || offset > h->storage.size || len > h->storage.size - offset)
         return VK_ERROR_INITIALIZATION_FAILED;
-    memcpy(dst, (const uint8_t *)h->storage.mapped + offset, len);
+    // A placed readback is already at the destination. Keep the same
+    // completion, range and access checks on both paths.
+    const uint8_t *src = (const uint8_t *)h->storage.mapped + offset;
+    if (dst != src)
+        memcpy(dst, src, len);
     return VK_SUCCESS;
 }
 

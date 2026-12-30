@@ -1530,9 +1530,10 @@ def execute(platform, args, mode, batch):
             ok = check(batch, mode, result)
             if mac and batch == ["heapmaps12"] and env.get("BLACK_PLACED_UPLOADS") == "try":
                 sizes = re.findall(r"compat placed upload attempt size=(\d+)", result.stdout)
+                reads = re.findall(r"compat placed readback attempt size=(\d+)", result.stdout)
                 # Only the eager heap owns a complete mapping. Growing spans
                 # share a stable guest reservation even with a direct driver.
-                ok = ok and list(map(int, sizes)) == [64 << 20]
+                ok = ok and list(map(int, sizes)) == list(map(int, reads)) == [64 << 20]
             if mac and batch == ["heapreuse12"]:
                 sizes = re.findall(r"compat heap12 backing size=(\d+)", result.stdout)
                 # 512 reuses in each heap must allocate only on growth.

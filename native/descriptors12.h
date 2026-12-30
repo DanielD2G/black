@@ -195,7 +195,7 @@ static int buffer_descriptor12(Gpu *g, const Slot12 *s,
         uint64_t offset = v->sampler[0] | ((uint64_t)v->sampler[1] << 32);
         uint64_t align = typed ? limits->minTexelBufferOffsetAlignment :
                          uniform ? limits->minUniformBufferOffsetAlignment : limits->minStorageBufferOffsetAlignment;
-        if (heap->retired || (heap->kind != DEFAULT12 && !placed_heap12(heap)) || offset % align ||
+        if (heap->retired || (heap->kind != DEFAULT12 && !placed_upload12(heap)) || offset % align ||
             offset > heap->storage.size || bytes > heap->storage.size - offset)
             return VK_ERROR_INITIALIZATION_FAILED;
         if (!g->ahead12)
@@ -243,7 +243,7 @@ static int refused_buffer12(const Gpu *g, const Pipeline12 *p, const Slot12 *s, 
         v->bytes > most ? "view larger than the device takes" :
         !h ? (s->kind ? "writable view of a copied buffer" : "upload of a copied buffer") :
         h->retired ? "released heap" :
-        h->kind != DEFAULT12 && !placed_heap12(h) ? "heap without a device buffer" :
+        h->kind != DEFAULT12 && !placed_upload12(h) ? "heap without a device buffer" :
         offset % align ? "unaligned view" : "view past the heap";
     const uint32_t count = count_failure12(p, reason, s->binding, 1);
     if (count == 1 || doubled12(count))

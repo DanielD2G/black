@@ -255,7 +255,6 @@ pub struct System {
     directories: Arc<BTreeSet<String>>,
     /// The host spelling of imported user files and folders, by path key.
     spelling: BTreeMap<String, String>,
-    fmode: u32,
     purecall_handler: u64,
     pub(crate) abort_behavior: u32,
     pub(crate) invalid_handler: u64,
@@ -711,7 +710,6 @@ impl System {
             .into_iter()
             .collect::<BTreeSet<_>>()
             .into(),
-            fmode: 0,
             purecall_handler: 0,
             abort_behavior: 2,
             invalid_handler: 0,
@@ -3458,11 +3456,10 @@ impl System {
                     }
                 }
             }
-            ("api-ms-win-crt-stdio-l1-1-0.dll", "_set_fmode") => {
-                self.fmode = a as u32;
-                0
-            }
-            ("api-ms-win-crt-stdio-l1-1-0.dll", "__p__commode") => image.gs + 0x6000,
+            (
+                "api-ms-win-crt-stdio-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll",
+                "__p__fmode" | "_get_fmode" | "_set_fmode" | "__p__commode",
+            ) => self.stdio(function, cpu, image, trace, source)?,
             ("vcruntime140.dll" | "msvcrt.dll" | "ucrtbase.dll", "_set_purecall_handler") => {
                 std::mem::replace(&mut self.purecall_handler, a)
             }

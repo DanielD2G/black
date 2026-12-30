@@ -3,6 +3,32 @@ use super::*;
 const FAILED: u64 = u32::MAX as u64;
 
 #[test]
+fn direct_fmode_writes_affect_new_files_unless_the_mode_is_explicit() {
+    let mut g = Guest::new();
+    let path = g.text(0, r"..\Content\Data.bin", false);
+    let read = g.text(64, "r", false);
+    let text = g.text(80, "rt", false);
+    let slot = g.call("__p__fmode", &[]);
+    g.image.put32(slot, 0x8000).unwrap();
+    let fd = g.call("_open", &[path, 0]);
+    let stream = g.call("fopen", &[path, read]);
+    let explicit = g.call("fopen", &[path, text]);
+    assert_eq!(g.call("_set_fmode", &[0x4000]), 0);
+    let next = g.call("_open", &[path, 0]);
+    let inherited = g.call("_fileno", &[stream]);
+    let overridden = g.call("_fileno", &[explicit]);
+    for (file, mode) in [
+        (fd, 0x8000),
+        (inherited, 0x8000),
+        (overridden, 0x4000),
+        (next, 0x4000),
+    ] {
+        assert_eq!(g.call("_setmode", &[file, 0x4000]), mode);
+        assert_eq!(g.call("_close", &[file]), 0);
+    }
+}
+
+#[test]
 fn imported_handles_keep_access_position_and_lock_ownership() {
     let mut g = Guest::new();
     let name = g.text(0, r"..\Content\Data.bin", true);

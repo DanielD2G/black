@@ -559,7 +559,13 @@ impl System {
                     delete_on_close: false,
                 });
                 self.files.handles.insert(handle, Handle::sync(file));
-                self.attach(fd, id, handle, self.fmode == 0x8000, false);
+                self.attach(
+                    fd,
+                    id,
+                    handle,
+                    image.read32(image.crt_fmode())? == 0x8000,
+                    false,
+                );
                 Ok(Some(id))
             }
             0 | u64::MAX => Ok(None),
@@ -664,6 +670,7 @@ impl System {
             return error(image, 22);
         }
         let mut attributes = 0;
+        let default = image.read32(image.crt_fmode())?;
         let mode = if low {
             let flags = flags as u32;
             if shared && flags & 0x100 != 0 {
@@ -681,13 +688,13 @@ impl System {
                     attributes |= FILE_ATTRIBUTE_READONLY;
                 }
             }
-            Mode::flags(flags, self.fmode)
+            Mode::flags(flags, default)
                 .and_then(|m| m.sharing(if shared { share as u32 } else { 0x40 }))
         } else {
             string(image, flags, wide).ok().and_then(|text| {
                 Mode::parse(
                     &text,
-                    self.fmode,
+                    default,
                     if op.ends_with("fsopen") {
                         c as u32
                     } else {
@@ -952,6 +959,19 @@ impl System {
             _ => op,
         };
         match op {
+            "__p__commode" => Ok(image.gs + 0x6000),
+            "__p__fmode" => Ok(image.crt_fmode()),
+            "_set_fmode" => {
+                image.put32(image.crt_fmode(), a as u32)?;
+                Ok(0)
+            }
+            "_get_fmode" => {
+                if a == 0 {
+                    return fail(image, 22, 22);
+                }
+                image.put32(a, image.read32(image.crt_fmode())?)?;
+                Ok(0)
+            }
             "strerror" | "_wcserror" | "strerror_s" | "_wcserror_s" => {
                 error_string(image, op, a, b, c)
             }
@@ -1006,9 +1026,10 @@ impl System {
                 if b == 0 {
                     return fail(image, 22, 0);
                 }
+                let default = image.read32(image.crt_fmode())?;
                 let Some(mode) = string(image, b, op == "_wfdopen")
                     .ok()
-                    .and_then(|text| Mode::parse(&text, self.fmode, 0x40))
+                    .and_then(|text| Mode::parse(&text, default, 0x40))
                 else {
                     return fail(image, 22, 0);
                 };
@@ -1305,6 +1326,51 @@ mod tests {
         [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]] = args;
         sys.call(op, &mut cpu, image, false, &[]).unwrap();
         cpu.gpr[0]
+    }
+
+    #[test]
+    fn fmode_is_shared_across_threads_and_crt_imports() {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let slot = call(
+            &mut sys,
+            &mut img,
+            "api-ms-win-crt-stdio-l1-1-0.dll!__p__fmode",
+            [0; 4],
+        );
+        assert_eq!(img.read32(slot), Ok(0x4000));
+        img.put32(slot, 0x8000).unwrap();
+        img.teb = img.stack - 0x8000;
+        assert_eq!(
+            call(&mut sys, &mut img, "ucrtbase.dll!__p__fmode", [0; 4]),
+            slot
+        );
+        let out = img.stack - 128;
+        assert_eq!(
+            call(
+                &mut sys,
+                &mut img,
+                "ucrtbase.dll!_get_fmode",
+                [out, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(img.read32(out), Ok(0x8000));
+        assert_eq!(
+            call(&mut sys, &mut img, "ucrtbase.dll!_get_fmode", [0; 4]),
+            22
+        );
+        assert_eq!(img.read32(img.teb + 0x6050), Ok(22));
+        assert_eq!(
+            call(
+                &mut sys,
+                &mut img,
+                "api-ms-win-crt-stdio-l1-1-0.dll!_set_fmode",
+                [0x4000, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(img.read32(slot), Ok(0x4000));
     }
 
     #[test]

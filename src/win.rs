@@ -3613,16 +3613,17 @@ impl System {
                 let bits = u64::from_le_bytes(bits);
                 math::class(bits, single)
             }
-            ("api-ms-win-crt-runtime-l1-1-0.dll", f) => match f {
-                "_initialize_narrow_environment" | "_initialize_wide_environment" => {
-                    image.put64(image.gs + 0x6030, 0)?;
-                    0
-                }
-                "_get_initial_narrow_environment" | "_get_initial_wide_environment" => {
-                    image.gs + 0x6030
-                }
-                _ => return self.unbound(name, cpu, image, trace),
-            },
+            (
+                "api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll",
+                "_initialize_narrow_environment"
+                | "_initialize_wide_environment"
+                | "_get_initial_narrow_environment"
+                | "_get_initial_wide_environment",
+            )
+            | (
+                "api-ms-win-crt-environment-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
+                "__p__environ" | "__p__wenviron",
+            ) => self.crt_environment(image, function)?,
             (
                 "api-ms-win-crt-math-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll",
                 "lround" | "lroundf" | "lroundl" | "llround" | "llroundf" | "llroundl",

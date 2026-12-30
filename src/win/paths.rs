@@ -905,7 +905,12 @@ impl System {
         }
     }
 
-    fn argument_list(&mut self, image: &mut Image, args: &[String], wide: bool) -> Result<u64> {
+    pub(super) fn string_list(
+        &mut self,
+        image: &mut Image,
+        args: &[String],
+        wide: bool,
+    ) -> Result<u64> {
         let stride = 1 + wide as usize;
         let word = crate::wow::word() as usize;
         let table = (args.len() + 1) * word;
@@ -936,7 +941,7 @@ impl System {
             };
             let ptr = image.writable(cpu.gpr[2], 4)?;
             image.mem[ptr..ptr + 4].copy_from_slice(&(args.len() as u32).to_le_bytes());
-            return self.argument_list(image, &args, true);
+            return self.string_list(image, &args, true);
         }
         let wide = op.ends_with('W') || op.contains("_wide_") || op.contains("__w");
         let i = wide as usize;
@@ -969,7 +974,7 @@ impl System {
                 }
                 args
             };
-            let list = self.argument_list(image, &args, wide)?;
+            let list = self.string_list(image, &args, wide)?;
             image.put64(argv, list)?;
             image.put64(argc, args.len() as u64)?;
             self.launch.args_ready[i] = true;

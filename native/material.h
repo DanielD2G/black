@@ -284,11 +284,49 @@ static uint64_t material_budget11(const AdapterInfo *info) {
     return info->dedicated ? info->dedicated / 4 : info->shared / 8;
 }
 
+// The Vulkan ledger cannot tell active render targets from sampled images,
+// or see packed host data at all. Walk the live set only at budget growth
+// with memory tracing enabled. Pending images are uncharged logical bytes.
+static void trace_images11(const struct Material *m) {
+    size_t sampled = 0, targets = 0, storage = 0, depth = 0, packed = 0, pending = 0, staging = 0;
+    uint32_t packed_count = 0, pending_count = 0, aliases = 0;
+    for (uint32_t i = 0; i < m->count; ++i) {
+        const Resource *r = &m->objects[i];
+        if (!r->serial)
+            continue;
+        if (r->key.kind == MIP_ALIAS)
+            aliases += r->pending_image11 != 0;
+        else if (r->key.kind == DEPTH_STENCIL)
+            depth += r->bytes;
+        else if (r->key.kind == STAGING_BUFFER)
+            staging += r->bytes;
+        else if (r->key.kind == SAMPLED_TEXTURE) {
+            if (r->packed11) {
+                packed += r->bytes;
+                ++packed_count;
+            } else if (r->pending_image11 && !r->bytes) {
+                pending += r->pending_image11;
+                ++pending_count;
+            } else if (r->key.attachment)
+                targets += r->bytes;
+            else if (r->key.storage)
+                storage += r->bytes;
+            else
+                sampled += r->bytes;
+        }
+    }
+    fprintf(stderr, "compat live_images sampled=%zu targets=%zu storage=%zu depth=%zu staging=%zu"
+                    " packed=%zu/%u unbound=%zu/%u pending_views=%u\n",
+            sampled, targets, storage, depth, staging, packed, packed_count, pending, pending_count, aliases);
+}
+
 // The initial budget only makes stale upload pages and cached objects go first. Windows keeps
 // serving allocations until memory runs out, so grow while the host still has room to spare.
 static int grow_material(Gpu *g, size_t bytes) {
     struct Material *m = g->material;
     const AdapterInfo *info = &g->adapter->info;
+    if (ledger_on())
+        trace_images11(m);
     const uint64_t step = 128u << 20;
     uint64_t total, available;
     black_host_memory(&total, &available);

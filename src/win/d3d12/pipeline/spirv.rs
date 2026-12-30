@@ -1370,6 +1370,7 @@ impl Pipeline {
                 };
                 // Whether the same arguments always lead to the same item.
                 let mut lasts = false;
+                let root = matches!(source, Root(_));
                 let view = match source {
                     Root(Sample::Constants(words)) => {
                         let at = unsafe { words.as_ptr().offset_from_unsigned(base) };
@@ -1388,6 +1389,12 @@ impl Pipeline {
                     }
                     Root(_) | Same | Array(_) | Place(_) => {
                         return Err("invalid DXIL root source".into());
+                    }
+                    // A CBV already gives the GPU address and size. Send it
+                    // straight to the same resolver as a root buffer.
+                    Descriptor(d) if d[0] == 3 => {
+                        let address = u64::from(d[2]) | u64::from(d[3]) << 32;
+                        Some(BufferView::root(address, d[4]))
                     }
                     Descriptor(d) => {
                         let i = b.binding as usize;
@@ -1433,8 +1440,13 @@ impl Pipeline {
                         &mut cx,
                     ) {
                         Ok(item) => {
-                            // Bytes of upload memory. Other buffers may note their use.
-                            lasts = item.sampler[3] == 0;
+                            // Table entries need a cacheable register class.
+                            // Of root buffers only upload bytes can be kept.
+                            lasts = if root {
+                                item.sampler[3] == 0
+                            } else {
+                                class != 0
+                            };
                             item
                         }
                         Err(cause) => self.unusable(b, cause)?,

@@ -1262,6 +1262,10 @@ impl Graphics {
                     // Direct3D accepts it and runs nothing.
                     return Ok(0);
                 };
+                if !g.material.compute_outputs(&shader.bindings) {
+                    compute::validate_dispatch(shader.threads, groups)?;
+                    return Ok(0);
+                }
                 g.material.prepare_target_reads(
                     &shader.bindings,
                     g.raw,

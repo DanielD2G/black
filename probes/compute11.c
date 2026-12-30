@@ -59,6 +59,8 @@ static UINT run(ID3D11Device *dev, ID3D11DeviceContext *ctx, int volume) {
     }
     ID3D11UnorderedAccessView *empty = NULL;
     ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &empty, NULL);
+    // With the output detached, stores must leave the previous volume intact.
+    ID3D11DeviceContext_Dispatch(ctx, 1, 1, 1);
     ID3D11DeviceContext_CSSetShader(ctx, NULL, NULL, 0);
     ID3D11DeviceContext_CopyResource(ctx, stage, out);
     ID3D11Resource_Release(out);

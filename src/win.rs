@@ -4349,7 +4349,8 @@ impl System {
                 | "CoMarshalInterThreadInterfaceInStream"
                 | "CoGetInterfaceAndReleaseStream"
                 | "CoSetProxyBlanket",
-            ) => self.com_call(function, cpu, image)?,
+            )
+            | ("combase.dll", "RoGetBufferMarshaler") => self.com_call(function, cpu, image)?,
             (
                 "ole32.dll",
                 "OleInitialize" | "OleUninitialize" | "RegisterDragDrop" | "RevokeDragDrop"

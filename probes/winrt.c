@@ -49,6 +49,20 @@ uint64_t entry(void) {
     if (RoGetActivationFactory(ref,&iid,&factory)!=CO_E_NOTINITIALIZED || factory) return 9;
     if (RoInitialize(RO_INIT_MULTITHREADED)!=S_OK || RoInitialize(RO_INIT_MULTITHREADED)!=S_FALSE) return 10;
     if (RoInitialize(RO_INIT_SINGLETHREADED)!=RPC_E_CHANGED_MODE) return 11;
+    HMODULE buffer = LoadLibraryW(L"api-ms-win-core-winrt-robuffer-l1-1-0.dll");
+    if (!buffer) return 65;
+    union {
+        FARPROC fn;
+        HRESULT (WINAPI *get)(IMarshal **);
+    } marshaler = {.fn=GetProcAddress(buffer, "RoGetBufferMarshaler")};
+    IMarshal *object = NULL;
+    if (!marshaler.fn || marshaler.get(&object) != S_OK || !object) return 66;
+    static const GUID marshal_id = {3,0,0,{0xc0,0,0,0,0,0,0,0x46}};
+    IMarshal *again = NULL;
+    if (object->lpVtbl->QueryInterface(object, &marshal_id, (void **)&again) || !again) return 67;
+    again->lpVtbl->Release(again);
+    object->lpVtbl->Release(object);
+    FreeLibrary(buffer);
     UINT64 apt=0;
     if (RoGetApartmentIdentifier(&apt)||!apt) return 12;
     if (RoGetActivationFactory(ref,&iid,&factory)!=REGDB_E_CLASSNOTREG || factory) return 13;

@@ -37,7 +37,7 @@ wbemcli.h dshow.h inputscope.h msctf.h ncrypt.h softpub.h wintrust.h mscat.h
 # so that the numbers of the rest stay and a difference can be read.
 LATER = """
 wininet.h evntprov.h evntrace.h sddl.h aclapi.h ntsecapi.h security.h secext.h
-pathcch.h appmodel.h winldap.h wmsdkidl.h
+pathcch.h appmodel.h winldap.h wmsdkidl.h robuffer.h
 """.split()
 # The interfaces of those that Black gives. wmsdkidl.h has sixty more.
 LATER_INTERFACES = {"IWMSyncReader"}

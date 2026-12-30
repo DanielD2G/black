@@ -324,12 +324,14 @@ impl System {
                 };
                 self.com_query(img, p, id, out)
             }
-            "CoCreateFreeThreadedMarshaler" => {
-                if img.put64(b, 0).is_err() {
+            "CoCreateFreeThreadedMarshaler" | "RoGetBufferMarshaler" => {
+                // Both return an in-process marshaler. The WinRT call has no outer unknown.
+                let out = if op == "RoGetBufferMarshaler" { a } else { b };
+                if out == 0 || img.put64(out, 0).is_err() {
                     return Ok(POINTER);
                 }
                 let p = self.com_object(img, Kind::Marshaler)?;
-                img.put64(b, p)?;
+                img.put64(out, p)?;
                 Ok(if p == 0 { 0x8007000e } else { 0 })
             }
             "CoMarshalInterThreadInterfaceInStream" => {
@@ -459,6 +461,32 @@ impl System {
             _ => Ok(0x80004001),
         }
     }
+}
+
+#[test]
+fn buffer_marshaler_exposes_imarshal_and_releases_its_reference() {
+    let mut img = crate::tests::vm(&[0xc3]).image;
+    let mut sys = System::new(&img);
+    let mut cpu = Cpu::default();
+    cpu.gpr[4] = img.stack - 128;
+    let out = img.stack - 256;
+    cpu.gpr[1] = out;
+    sys.call(
+        "api-ms-win-core-winrt-robuffer-l1-1-0.dll!RoGetBufferMarshaler",
+        &mut cpu,
+        &mut img,
+        false,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(cpu.gpr[0], 0);
+    let p = img.read64(out).unwrap();
+    assert_ne!(p, 0);
+    assert_eq!(sys.com_query(&mut img, p, MARSHAL, out + 8), Ok(0));
+    assert_eq!(img.read64(out + 8), Ok(p));
+    assert_eq!(sys.com_release(p), 1);
+    assert_eq!(sys.com_release(p), 0);
+    assert!(!sys.com.objects.contains_key(&p));
 }
 
 #[test]

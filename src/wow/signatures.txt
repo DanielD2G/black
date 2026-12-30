@@ -21113,6 +21113,7 @@ F RetrieveUrlCacheEntryFileW si u S624 u i
 F RetrieveUrlCacheEntryStreamA su u S623 u i i
 F RetrieveUrlCacheEntryStreamW su u S624 u i i
 F RevertSecurityContext si S605
+F RoGetBufferMarshaler si PcIMarshal
 F RoGetErrorReportingFlags si u
 F RoOriginateError si i u
 F RoOriginateErrorW si i i u

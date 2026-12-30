@@ -1,0 +1,143 @@
+// A guest window with a CPU-readable front buffer. Keep its bitmap available
+// to GDI after SwapBuffers. The display can retain a slot beyond its feedback.
+#pragma once
+#include <stdio.h>
+#include <time.h>
+
+enum { BITMAP_SLOTS = 3 };
+typedef struct {
+    BlackPresenter *display;
+    AHardwareBuffer *images[BITMAP_SLOTS];
+    int fences[BITMAP_SLOTS];
+    uint32_t width, height;
+    int previous;
+    int stats;
+    uint64_t count;
+} BlackBitmap;
+
+static void discard_images(BlackBitmap *b) {
+    for (int i = 0; i < BITMAP_SLOTS; ++i) {
+        if (b->fences[i] >= 0)
+            close(b->fences[i]);
+        b->fences[i] = -1;
+        if (b->images[i])
+            AHardwareBuffer_release(b->images[i]);
+        b->images[i] = NULL;
+    }
+    b->previous = -1;
+}
+
+void black_bitmap_close(BlackBitmap *b) {
+    if (b) {
+        discard_images(b);
+        black_present_close(b->display);
+        free(b);
+    }
+}
+
+static int bitmap_size(BlackBitmap *b, uint32_t w, uint32_t h) {
+    if (b->width) {
+        int rc = black_present_resize(b->display);
+        if (rc)
+            return rc;
+        discard_images(b);
+    }
+    AHardwareBuffer_Desc desc = {
+        .width = w, .height = h, .layers = 1,
+        .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+        .usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+                 AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY};
+    for (int i = 0; i < BITMAP_SLOTS; ++i) {
+        int rc = AHardwareBuffer_allocate(&desc, &b->images[i]);
+        if (!rc)
+            rc = black_present_register(b->display, i, b->images[i]);
+        if (rc)
+            return rc;
+    }
+    b->width = w;
+    b->height = h;
+    fprintf(stderr, "compat bitmap display width=%u height=%u\n", w, h);
+    return 0;
+}
+
+static int bitmap_send(BlackBitmap *b, const uint32_t *rgba, uint32_t w, uint32_t h) {
+    if (w != b->width || h != b->height) {
+        int rc = bitmap_size(b, w, h);
+        if (rc)
+            return rc;
+    }
+    int slot = (b->previous + 1) % BITMAP_SLOTS;
+    if (b->fences[slot] >= 0) {
+        struct pollfd wait = {.fd = b->fences[slot], .events = POLLIN};
+        int rc = TEMP_FAILURE_RETRY(poll(&wait, 1, 3000));
+        if (rc != 1 || wait.revents != POLLIN)
+            return rc < 0 ? -errno : rc == 0 ? -ETIMEDOUT : -EIO;
+        close(b->fences[slot]);
+        b->fences[slot] = -1;
+    }
+    AHardwareBuffer *image = b->images[slot];
+    AHardwareBuffer_Desc desc;
+    AHardwareBuffer_describe(image, &desc);
+    if (desc.stride < w)
+        return -EINVAL;
+    void *ptr;
+    int rc = AHardwareBuffer_lock(image, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &ptr);
+    if (rc)
+        return rc;
+    for (size_t y = 0; y < h; ++y)
+        memcpy((uint32_t *)ptr + y * desc.stride, rgba + y * w, w * sizeof(*rgba));
+    int ready = -1;
+    rc = AHardwareBuffer_unlock(image, &ready);
+    struct timespec sent;
+    if (b->stats)
+        clock_gettime(CLOCK_MONOTONIC, &sent);
+    if (!rc)
+        rc = black_present_submit_policy(b->display, slot, ready, 1, 0);
+    if (ready >= 0)
+        close(ready);
+    if (rc)
+        return rc;
+    BlackFrame frame;
+    rc = black_present_wait(b->display, &frame, 5000);
+    if (rc)
+        return rc;
+    if (frame.shown != slot || frame.released != b->previous) {
+        if (frame.release_fd >= 0)
+            close(frame.release_fd);
+        return -EPROTO;
+    }
+    if (frame.released >= 0)
+        b->fences[frame.released] = frame.release_fd;
+    b->previous = slot;
+    if (b->stats)
+        fprintf(stderr, "compat bitmap count=%llu sent_ns=%lld present_ns=%lld\n",
+                (unsigned long long)++b->count, sent.tv_sec * 1000000000LL + sent.tv_nsec,
+                (long long)frame.present_ns);
+    return 0;
+}
+
+int black_bitmap_present(BlackBitmap **state, const uint32_t *rgba, uint32_t w, uint32_t h) {
+    if (!*state) {
+        BlackBitmap *b = calloc(1, sizeof(*b));
+        if (!b)
+            return -ENOMEM;
+        for (int i = 0; i < BITMAP_SLOTS; ++i)
+            b->fences[i] = -1;
+        b->previous = -1;
+        b->display = black_present_open_local();
+        if (!b->display) {
+            int err = errno;
+            free(b);
+            return err ? -err : -EIO;
+        }
+        const char *stats = getenv("BLACK_LOAD_STATS");
+        b->stats = stats && !strcmp(stats, "1");
+        *state = b;
+    }
+    int rc = bitmap_send(*state, rgba, w, h);
+    if (rc) {
+        black_bitmap_close(*state);
+        *state = NULL;
+    }
+    return rc;
+}

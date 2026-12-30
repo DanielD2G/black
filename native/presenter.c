@@ -336,3 +336,5 @@ void black_present_close(BlackPresenter *p) {
         free(p);
     }
 }
+
+#include "bitmap.h"

@@ -43,6 +43,8 @@ pub(in crate::win) struct State {
     current: BTreeMap<u32, Binding>,
     next: u32,
     strings: BTreeMap<u32, u64>,
+    #[cfg(target_os = "android")]
+    screen: cgl::Screen,
     staging: Vec<u32>,
     readback: Vec<u8>,
 }
@@ -245,6 +247,8 @@ impl State {
                 }
                 self.resize(window, size, windows)?;
                 let frame = self.drawables[&window].as_ref().unwrap();
+                #[cfg(target_os = "android")]
+                let show = windows.gl_visible(window) && crate::win::dxgi::present::local();
                 let dest = windows.gl_pixels(dc).ok_or(NO_MEMORY)?;
                 #[cfg(target_os = "android")]
                 let active = rc.and_then(|rc| self.contexts.get_mut(&rc));
@@ -261,6 +265,13 @@ impl State {
                     .ok_or(INVALID_HANDLE)?;
                 if let Some(ctx) = active {
                     ctx.record(pending);
+                }
+                #[cfg(target_os = "android")]
+                if show {
+                    self.screen.present(frame.size, dest).map_err(|rc| {
+                        eprintln!("compat bitmap presentation failed: {rc}");
+                        INVALID_HANDLE
+                    })?;
                 }
                 Ok(1)
             }

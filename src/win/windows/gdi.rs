@@ -340,6 +340,13 @@ impl Gdi {
 }
 
 impl Windows {
+    #[cfg(target_os = "android")]
+    pub(in crate::win) fn gl_visible(&self, hwnd: u64) -> bool {
+        self.items.get(&hwnd).is_some_and(|item| {
+            item.style & (WS_VISIBLE | WS_MINIMIZE) == WS_VISIBLE && !item.destroying
+        })
+    }
+
     #[cfg(all(
         any(target_os = "macos", target_os = "android"),
         target_arch = "aarch64"

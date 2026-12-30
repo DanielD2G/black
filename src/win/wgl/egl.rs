@@ -237,3 +237,30 @@ impl Drop for Frame {
         }
     }
 }
+
+// The display belongs to the process, not a guest thread or GL context.
+#[derive(Default)]
+pub(super) struct Screen(Handle);
+
+unsafe extern "C" {
+    fn black_bitmap_present(screen: *mut Handle, rgba: *const u32, w: u32, h: u32) -> i32;
+    fn black_bitmap_close(screen: Handle);
+}
+
+impl Screen {
+    pub fn present(&mut self, [w, h]: [i32; 2], pixels: &[u32]) -> Result<(), i32> {
+        if w <= 0 || h <= 0 || pixels.len() != w as usize * h as usize {
+            return Err(-22);
+        }
+        // Copies exactly w*h pixels before returning. The native state owns
+        // the display connection and all outstanding buffers and fences.
+        let rc = unsafe { black_bitmap_present(&mut self.0, pixels.as_ptr(), w as u32, h as u32) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        unsafe { black_bitmap_close(self.0) }
+    }
+}

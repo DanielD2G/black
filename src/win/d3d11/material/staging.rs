@@ -199,7 +199,9 @@ pub(super) struct Readback {
 
 impl Material {
     pub(in crate::win::d3d11) fn staging(&self, ptr: u64) -> bool {
-        self.objects.get(&ptr).is_some_and(|o| o.usage == 3)
+        self.objects
+            .get(&ptr)
+            .is_some_and(|o| matches!(o.kind, Staging { .. }))
     }
 }
 

@@ -1983,7 +1983,7 @@ int black_gpu_stage_copy(Gpu *g, uint32_t id, const StageCopy *c, const uint8_t 
 // A single dispatch can produce many records. Make the whole coherent
 // allocation visible once. Subsequent GPU references (including transfers)
 // must be in a later batch because the wait ends the current recording.
-static int resolve_arguments11(Gpu *g, Resource *r) {
+static int resolve_storage11(Gpu *g, Resource *r) {
     if (r->host_batch11 == r->referenced)
         return VK_SUCCESS;
     CHECK(begin(g));
@@ -2016,7 +2016,19 @@ int black_gpu_arguments11(Gpu *g, uint32_t id, uint32_t offset, uint32_t size, u
     if (r->key.kind != CONSTANT_BUFFER || r->key.format != 42 || !(r->key.storage & 0x80) || !r->initialized ||
         !r->uniform.mapped || (uint64_t)offset + size > r->uniform.size)
         return VK_ERROR_INITIALIZATION_FAILED;
-    CHECK(resolve_arguments11(g, r));
+    CHECK(resolve_storage11(g, r));
+    memcpy(out, (uint8_t *)r->uniform.mapped + offset, size);
+    return VK_SUCCESS;
+}
+
+int black_gpu_read_storage11(Gpu *g, uint32_t id, uint32_t offset, uint32_t size, uint8_t *out) {
+    if (!g || !g->material || id >= g->material->count || !out || !size)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Resource *r = &g->material->objects[id];
+    if (r->key.kind != CONSTANT_BUFFER || !(r->key.storage & 0x80) || !r->initialized ||
+        !r->uniform.mapped || (uint64_t)offset + size > r->key.width || r->key.width > r->uniform.size)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    CHECK(resolve_storage11(g, r));
     memcpy(out, (uint8_t *)r->uniform.mapped + offset, size);
     return VK_SUCCESS;
 }

@@ -9,6 +9,13 @@ const OUT_OF_MEMORY: u64 = 0x8007000e;
 const MAX_OBJECTS: u32 = 4096;
 
 fn valid([size, usage, bind, cpu, misc, stride]: [u32; 6]) -> bool {
+    if usage == 3 {
+        return size != 0
+            && bind == 0
+            && misc == 0
+            && stride == 0
+            && matches!(cpu, 0x10000 | 0x20000 | 0x30000);
+    }
     size != 0
         && size.is_multiple_of(4)
         && (matches!(
@@ -27,6 +34,90 @@ fn valid([size, usage, bind, cpu, misc, stride]: [u32; 6]) -> bool {
 }
 
 impl System {
+    // A staging copy captures the bytes at copy time. In particular, the
+    // producer may run again before the guest maps the destination.
+    pub(in crate::win::d3d11) fn copy_buffer11(
+        &mut self,
+        all: bool,
+        cpu: &Cpu,
+        img: &mut Image,
+    ) -> Result<u64> {
+        let [dst, c, d, sp] = [cpu.gpr[2], cpu.gpr[8], cpu.gpr[9], cpu.gpr[4]];
+        let (src, at, region) = if all {
+            (c, 0, 0)
+        } else {
+            let stack = |at| img.read64(sp.checked_add(at).ok_or("D3D11 buffer copy stack")?);
+            if c as u32 != 0
+                || stack(40)? as u32 != 0
+                || stack(48)? as u32 != 0
+                || stack(64)? as u32 != 0
+            {
+                return Err("D3D11 buffer copy subresource or coordinates".into());
+            }
+            (stack(56)?, d as u32, stack(72)?)
+        };
+        let m = &self.gpu.material;
+        let Some(&Object {
+            kind: ShaderBuffer([source_size, ..]),
+            mapping: source,
+            version,
+            mapped: false,
+            ..
+        }) = m.objects.get(&src)
+        else {
+            return Err("D3D11 expected unmapped source buffer".into());
+        };
+        let Some(&Object {
+            kind: ShaderBuffer([size, 3, ..]),
+            mapping,
+            mapped: false,
+            ..
+        }) = m.objects.get(&dst)
+        else {
+            return Err("D3D11 expected unmapped staging buffer".into());
+        };
+        if src == dst || all && source_size != size {
+            return Err("D3D11 incompatible buffer copy".into());
+        }
+        let (left, right) = if region == 0 {
+            (0, source_size)
+        } else {
+            let [left, top, front, right, bottom, back] = words(img, region)?;
+            if left >= right || top >= bottom || front >= back {
+                return Ok(0);
+            }
+            if (top, front, bottom, back) != (0, 0, 1, 1) {
+                return Err("D3D11 buffer source box".into());
+            }
+            (left, right)
+        };
+        let len = right - left;
+        if right > source_size || at > size || len > size - at {
+            return Err("D3D11 buffer copy range".into());
+        }
+        let to = img.writable(mapping + u64::from(at), len as usize)?;
+        if let Some(&(id, uploaded)) = m.structured.get(&src)
+            && uploaded == version
+        {
+            #[cfg(feature = "lab")]
+            if self.gpu.draw.remote.is_some() {
+                return Err("D3D11 storage readback on the display lab".into());
+            }
+            if self.gpu.submitted {
+                self.gpu.resume(false)?;
+            }
+            let out = img.mem[to..to + len as usize].as_mut_ptr();
+            check(
+                unsafe { black_gpu_read_storage11(self.gpu.raw, id, left, len, out) },
+                "D3D11 storage readback",
+            )?;
+        } else {
+            let from = img.offset(source + u64::from(left), len as usize)?;
+            img.mem.copy_within(from..from + len as usize, to);
+        }
+        Ok(0)
+    }
+
     pub(in crate::win::d3d11) fn create_shader_buffer11(
         &mut self,
         img: &mut Image,
@@ -184,6 +275,13 @@ impl System {
 }
 
 unsafe extern "C" {
+    fn black_gpu_read_storage11(
+        raw: *mut c_void,
+        id: u32,
+        offset: u32,
+        size: u32,
+        out: *mut u8,
+    ) -> i32;
     fn black_gpu_arguments11(
         raw: *mut c_void,
         id: u32,
@@ -194,6 +292,13 @@ unsafe extern "C" {
 }
 
 impl Material {
+    pub(in crate::win::d3d11) fn is_shader_buffer(&self, ptr: u64) -> bool {
+        matches!(
+            self.objects.get(&ptr).map(|o| o.kind),
+            Some(ShaderBuffer(_))
+        )
+    }
+
     pub(in crate::win::d3d11) fn arguments<const N: usize>(
         &self,
         raw: *mut c_void,
@@ -390,7 +495,7 @@ impl Material {
 }
 
 pub(super) fn map(obj: &mut Object, method: &str, img: &mut Image, cpu: &Cpu) -> Result<u64> {
-    let ShaderBuffer([size, 2, ..]) = obj.kind else {
+    let ShaderBuffer([size, usage @ (2 | 3), _, access, ..]) = obj.kind else {
         return Ok(dxgi::INVALID_ARG);
     };
     if cpu.gpr[8] as u32 != 0 {
@@ -405,11 +510,17 @@ pub(super) fn map(obj: &mut Object, method: &str, img: &mut Image, cpu: &Cpu) ->
         return Ok(0);
     }
     let out = img.read64(cpu.gpr[4] + 48)?;
-    if obj.mapped
-        || !matches!(cpu.gpr[9] as u32, 2 | 4)
-        || img.read64(cpu.gpr[4] + 40)? as u32 != 0
-        || out == 0
-    {
+    let flags = img.read64(cpu.gpr[4] + 40)? as u32;
+    let mode = cpu.gpr[9] as u32;
+    let allowed = match (usage, mode) {
+        (2, 2 | 4) => flags == 0,
+        (3, 1..=3) => {
+            let need = [0, 0x20000, 0x10000, 0x30000][mode as usize];
+            access & need == need && flags & !0x100000 == 0
+        }
+        _ => false,
+    };
+    if obj.mapped || !allowed || out == 0 {
         return Ok(dxgi::INVALID_ARG);
     }
     img.writable(out, 16)?;
@@ -447,6 +558,53 @@ pub(super) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_copy_checks_access_lifetime_and_byte_ranges() -> Result<()> {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let p = img.stack - 256;
+        let read = [24, 3, 0, 0x20000, 0, 0];
+        assert!(valid(read));
+        assert!(!valid([24, 3, 8, 0x20000, 0, 0]));
+        assert!(!valid([24, 3, 0, 0, 0, 0]));
+        objects::describe(&mut img, p + 128, &[1, 2, 3, 4, 5, 6])?;
+        img.put64(p + 112, p + 128)?;
+        sys.create_shader_buffer11(&mut img, [24, 0, 8, 0, RAW, 0], p + 112, p)?;
+        sys.create_shader_buffer11(&mut img, read, 0, p + 8)?;
+        let (src, dst) = (img.read64(p)?, img.read64(p + 8)?);
+        assert!(!sys.gpu.material.staging(dst));
+        let mut cpu = Cpu::default();
+        cpu.gpr[4] = p;
+        cpu.gpr[2] = dst;
+        cpu.gpr[8] = src;
+        sys.copy_buffer11(true, &cpu, &mut img)?;
+        cpu.gpr[8] = 0;
+        cpu.gpr[9] = 16;
+        for (i, arg) in [0, 0, src, 0, p + 96].into_iter().enumerate() {
+            img.put64(p + 40 + i as u64 * 8, arg)?;
+        }
+        objects::describe(&mut img, p + 96, &[4, 0, 0, 16, 1, 1])?;
+        assert!(sys.copy_buffer11(false, &cpu, &mut img).is_err());
+        cpu.gpr[9] = 12;
+        sys.copy_buffer11(false, &cpu, &mut img)?;
+        img.put64(p + 40, 0x100000)?;
+        img.put64(p + 48, p + 160)?;
+        let obj = sys.gpu.material.objects.get_mut(&dst).unwrap();
+        cpu.gpr[9] = 2;
+        assert_eq!(map(obj, "Map", &mut img, &cpu)?, dxgi::INVALID_ARG);
+        cpu.gpr[9] = 1;
+        assert_eq!(map(obj, "Map", &mut img, &cpu)?, 0);
+        let data = img.read64(p + 160)?;
+        assert_eq!(words::<6>(&img, data)?, [1, 2, 3, 2, 3, 4]);
+        cpu.gpr[8] = src;
+        assert!(sys.copy_buffer11(true, &cpu, &mut img).is_err());
+        cpu.gpr[8] = 0;
+        let obj = sys.gpu.material.objects.get_mut(&dst).unwrap();
+        map(obj, "Unmap", &mut img, &cpu)?;
+        assert!(map(obj, "Unmap", &mut img, &cpu).is_err());
+        Ok(())
+    }
 
     #[test]
     fn indirect_records_must_fit_and_be_aligned() -> Result<()> {

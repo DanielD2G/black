@@ -591,6 +591,9 @@ impl System {
             return self.map_stage11(method, cpu, image);
         }
         if this == self.gpu.context && matches!(method, "CopySubresourceRegion" | "CopyResource") {
+            if self.gpu.material.is_shader_buffer(b) {
+                return self.copy_buffer11(method == "CopyResource", cpu, image);
+            }
             return self.copy_texture11(method, cpu, image);
         }
         if self.gpu.submitted
@@ -1153,7 +1156,7 @@ impl System {
             }
             "CreateBuffer" if this == self.gpu.device => {
                 let desc = words::<6>(image, b)?;
-                if desc[4] & 0x70 != 0 && desc[2] & 3 == 0 {
+                if desc[1] == 3 || desc[4] & 0x70 != 0 && desc[2] & 3 == 0 {
                     return self.create_shader_buffer11(image, desc, c, d);
                 }
                 if desc[2] == 4 {

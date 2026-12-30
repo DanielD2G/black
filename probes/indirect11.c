@@ -97,6 +97,29 @@ uint64_t entry(void) {
         }
         ID3D11DeviceContext_Unmap(ctx, RES(stage), 0);
     }
+    // Copy the GPU-written record into an interior byte range, leaving
+    // sentinel values at both ends. A later dispatch must not change it.
+    ID3D11Buffer *readback;
+    const UINT sentinels[6] = {11, 12, 13, 14, 15, 16};
+    buf = (D3D11_BUFFER_DESC){.ByteWidth = sizeof(sentinels), .Usage = D3D11_USAGE_STAGING,
+                               .CPUAccessFlags = D3D11_CPU_ACCESS_READ};
+    data.pSysMem = sentinels;
+    if (FAILED(ID3D11Device_CreateBuffer(dev, &buf, &data, &readback)))
+        return 8;
+    D3D11_BOX box = {0, 0, 0, 16, 1, 1};
+    ID3D11DeviceContext_CopySubresourceRegion(ctx, RES(readback), 0, 4, 0, 0, RES(args), 0, &box);
+    ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &view, NULL);
+    ID3D11DeviceContext_Dispatch(ctx, 1, 1, 1);
+    ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &none, NULL);
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (FAILED(ID3D11DeviceContext_Map(ctx, RES(readback), 0, D3D11_MAP_READ, 0, &mapped)))
+        return 9;
+    const UINT *record = mapped.pData;
+    if (record[0] != 11 || record[1] != 3 || record[2] != 1 || record[3] != 4 ||
+        record[4] != 0 || record[5] != 16)
+        return 10;
+    ID3D11DeviceContext_Unmap(ctx, RES(readback), 0);
+    ID3D11Buffer_Release(readback);
     ID3D11DeviceContext_ClearState(ctx);
     return 0xd311a260;
 }

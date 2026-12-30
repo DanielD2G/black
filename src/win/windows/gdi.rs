@@ -95,6 +95,8 @@ pub(super) struct Gdi {
     brushes: BTreeMap<u64, u32>,
     fonts: BTreeMap<u64, [u8; 92]>,
     bitmaps: Surfaces,
+    #[cfg(target_os = "android")]
+    gl_front: Option<(u64, crate::win::wgl::Front)>,
     regions: BTreeMap<u64, region::Region>,
     window_regions: BTreeMap<u64, region::Region>,
     region_rects: usize,
@@ -160,6 +162,10 @@ impl Gdi {
         true
     }
     pub(super) fn remove_window(&mut self, hwnd: u64) {
+        #[cfg(target_os = "android")]
+        if self.gl_front.as_ref().is_some_and(|(id, _)| *id == hwnd) {
+            self.gl_front = None;
+        }
         self.dc.retain(|_, dc| dc.target != Target::Window(hwnd));
         self.bitmaps.remove(hwnd);
         self.clear_shape(hwnd);
@@ -340,6 +346,29 @@ impl Gdi {
 }
 
 impl Windows {
+    // The display rotates its slots. Before another window can reuse them,
+    // or before a GDI operation, retain the front pixels in the window DC.
+    #[cfg(target_os = "android")]
+    pub(in crate::win) fn sync_front(&mut self, replacing: Option<u64>) -> bool {
+        if let Some((key, image)) = &self.gdi.gl_front {
+            if replacing == Some(*key) {
+                return true;
+            }
+            if let Some(map) = self.gdi.bitmaps.get_mut(*key)
+                && !image.read(&mut map.pixels, map.w, map.h)
+            {
+                return false;
+            }
+            self.gdi.gl_front = None;
+        }
+        true
+    }
+
+    #[cfg(target_os = "android")]
+    pub(in crate::win) fn set_front(&mut self, key: u64, image: Option<crate::win::wgl::Front>) {
+        self.gdi.gl_front = image.map(|front| (key, front));
+    }
+
     #[cfg(target_os = "android")]
     pub(in crate::win) fn gl_visible(&self, hwnd: u64) -> bool {
         self.items.get(&hwnd).is_some_and(|item| {
@@ -382,6 +411,10 @@ impl Windows {
     }
 
     pub(super) fn gdi_dispatch(&mut self, op: &str, cpu: &Cpu, img: &mut Image) -> Result<u64> {
+        #[cfg(target_os = "android")]
+        if !self.sync_front(None) {
+            return bad(img, 6);
+        }
         if self.gdi.sections.is_empty() {
             return self.gdi_call(op, cpu, img);
         }

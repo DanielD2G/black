@@ -251,7 +251,23 @@ impl State {
                 let frame = self.drawables[&window].as_ref().unwrap();
                 #[cfg(target_os = "android")]
                 let show = windows.gl_visible(window) && crate::win::dxgi::present::local();
+                #[cfg(target_os = "android")]
+                if !windows.sync_front(Some(window)) {
+                    return Err(INVALID_HANDLE);
+                }
                 let dest = windows.gl_pixels(dc).ok_or(NO_MEMORY)?;
+                #[cfg(target_os = "android")]
+                if show && let Some(ctx) = rc.and_then(|rc| self.contexts.get_mut(&rc)) {
+                    let (pending, front) = self
+                        .screen
+                        .blit(frame, &ctx.native)
+                        .map_err(|_| INVALID_HANDLE)?;
+                    ctx.record(pending);
+                    if front.is_some() {
+                        windows.set_front(window, front);
+                        return Ok(1);
+                    }
+                }
                 #[cfg(target_os = "android")]
                 let active = rc.and_then(|rc| self.contexts.get_mut(&rc));
                 #[cfg(target_os = "macos")]
@@ -275,6 +291,8 @@ impl State {
                         INVALID_HANDLE
                     })?;
                 }
+                #[cfg(target_os = "android")]
+                windows.set_front(window, None);
                 Ok(1)
             }
             _ => Err(50),

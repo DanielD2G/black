@@ -3,6 +3,7 @@
 #pragma once
 #include <stdio.h>
 #include <time.h>
+#include "bitmap_gl.h"
 
 enum { BITMAP_SLOTS = 3 };
 typedef struct {
@@ -11,7 +12,7 @@ typedef struct {
     int fences[BITMAP_SLOTS];
     uint32_t width, height;
     int previous;
-    int stats;
+    int stats, blit;
     uint64_t count;
 } BlackBitmap;
 
@@ -47,8 +48,16 @@ static int bitmap_size(BlackBitmap *b, uint32_t w, uint32_t h) {
         .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
         .usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
                  AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY};
+    const uint64_t cpu = desc.usage;
+    if (b->blit)
+        desc.usage |= AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHARDWAREBUFFER_USAGE_CPU_READ_RARELY;
     for (int i = 0; i < BITMAP_SLOTS; ++i) {
         int rc = AHardwareBuffer_allocate(&desc, &b->images[i]);
+        if (rc && !i && b->blit) {
+            b->blit = 0;
+            desc.usage = cpu;
+            rc = AHardwareBuffer_allocate(&desc, &b->images[i]);
+        }
         if (!rc)
             rc = black_present_register(b->display, i, b->images[i]);
         if (rc)
@@ -76,18 +85,29 @@ static int bitmap_send(BlackBitmap *b, const uint32_t *rgba, uint32_t w, uint32_
         b->fences[slot] = -1;
     }
     AHardwareBuffer *image = b->images[slot];
-    AHardwareBuffer_Desc desc;
-    AHardwareBuffer_describe(image, &desc);
-    if (desc.stride < w)
-        return -EINVAL;
-    void *ptr;
-    int rc = AHardwareBuffer_lock(image, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &ptr);
-    if (rc)
-        return rc;
-    for (size_t y = 0; y < h; ++y)
-        memcpy((uint32_t *)ptr + y * desc.stride, rgba + y * w, w * sizeof(*rgba));
-    int ready = -1;
-    rc = AHardwareBuffer_unlock(image, &ready);
+    int ready = -1, rc = 0;
+    if (!rgba) {
+        if (!b->blit || !bitmap_blit(image, w, h)) {
+            b->blit = 0;
+            return 1; // no submission, retry the same slot with CPU pixels
+        }
+        if (b->blit == 1) {
+            fprintf(stderr, "compat bitmap GPU blit width=%u height=%u\n", w, h);
+            b->blit = 2;
+        }
+    } else {
+        AHardwareBuffer_Desc desc;
+        AHardwareBuffer_describe(image, &desc);
+        if (desc.stride < w)
+            return -EINVAL;
+        void *ptr;
+        rc = AHardwareBuffer_lock(image, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &ptr);
+        if (rc)
+            return rc;
+        for (size_t y = 0; y < h; ++y)
+            memcpy((uint32_t *)ptr + y * desc.stride, rgba + y * w, w * sizeof(*rgba));
+        rc = AHardwareBuffer_unlock(image, &ready);
+    }
     struct timespec sent;
     if (b->stats)
         clock_gettime(CLOCK_MONOTONIC, &sent);
@@ -124,6 +144,7 @@ int black_bitmap_present(BlackBitmap **state, const uint32_t *rgba, uint32_t w, 
         for (int i = 0; i < BITMAP_SLOTS; ++i)
             b->fences[i] = -1;
         b->previous = -1;
+        b->blit = !rgba;
         b->display = black_present_open_local();
         if (!b->display) {
             int err = errno;
@@ -135,9 +156,17 @@ int black_bitmap_present(BlackBitmap **state, const uint32_t *rgba, uint32_t w, 
         *state = b;
     }
     int rc = bitmap_send(*state, rgba, w, h);
-    if (rc) {
+    if (rc < 0) {
         black_bitmap_close(*state);
         *state = NULL;
     }
     return rc;
+}
+
+// Valid until the next swap. Retain the image independently of the
+// presenter so a resize or teardown cannot invalidate a pending GDI read.
+AHardwareBuffer *black_bitmap_front(BlackBitmap *b) {
+    AHardwareBuffer *image = b->images[b->previous];
+    AHardwareBuffer_acquire(image);
+    return image;
 }

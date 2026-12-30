@@ -245,9 +245,38 @@ pub(super) struct Screen(Handle);
 unsafe extern "C" {
     fn black_bitmap_present(screen: *mut Handle, rgba: *const u32, w: u32, h: u32) -> i32;
     fn black_bitmap_close(screen: Handle);
+    fn black_bitmap_front(screen: Handle) -> Handle;
+    fn black_bitmap_read(image: Handle, dest: *mut u32, w: u32, h: u32) -> i32;
+    fn AHardwareBuffer_release(image: Handle);
+}
+
+pub(in crate::win) struct Front(Handle);
+
+impl Front {
+    pub(in crate::win) fn read(&self, pixels: &mut [u32], w: usize, h: usize) -> bool {
+        w.checked_mul(h) == Some(pixels.len())
+            && unsafe { black_bitmap_read(self.0, pixels.as_mut_ptr(), w as u32, h as u32) == 0 }
+    }
+}
+
+impl Drop for Front {
+    fn drop(&mut self) {
+        unsafe { AHardwareBuffer_release(self.0) }
+    }
 }
 
 impl Screen {
+    pub fn blit(&mut self, frame: &Frame, ctx: &Context) -> Result<(u32, Option<Front>), i32> {
+        let current = ctx.bind(frame).ok_or(-22)?;
+        let pending = current.error();
+        let [w, h] = frame.size;
+        match unsafe { black_bitmap_present(&mut self.0, std::ptr::null(), w as u32, h as u32) } {
+            0 => Ok((pending, Some(Front(unsafe { black_bitmap_front(self.0) })))),
+            1 => Ok((pending, None)),
+            rc => Err(rc),
+        }
+    }
+
     pub fn present(&mut self, [w, h]: [i32; 2], pixels: &[u32]) -> Result<(), i32> {
         if w <= 0 || h <= 0 || pixels.len() != w as usize * h as usize {
             return Err(-22);

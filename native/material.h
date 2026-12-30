@@ -1257,9 +1257,18 @@ static void mark_uploaded(Resource *r, uint32_t layer, uint32_t layers, uint32_t
     }
 }
 
-static void zero_before_copy(Gpu *g, VkImageMemoryBarrier barrier) {
-    VkClearColorValue zero = {0};
-    vkCmdClearColorImage(g->cmd, barrier.image, barrier.newLayout, &zero, 1, &barrier.subresourceRange);
+static int zero_blocks11(Gpu *g, const Resource *src, uint32_t mip);
+static void copy_zero_blocks11(Gpu *g, Resource *src, VkImageSubresourceRange range);
+
+// A first partial write defines the whole mip. Never expose the previous
+// occupant of a recycled image outside the new tile.
+static void zero_before_copy(Gpu *g, Resource *dst, VkImageMemoryBarrier barrier) {
+    if (sample_formats[dst->key.format].block.dim > 1) {
+        copy_zero_blocks11(g, dst, barrier.subresourceRange);
+    } else {
+        VkClearColorValue zero = {0};
+        vkCmdClearColorImage(g->cmd, barrier.image, barrier.newLayout, &zero, 1, &barrier.subresourceRange);
+    }
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.oldLayout = barrier.newLayout;
     vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1321,6 +1330,10 @@ int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     CHECK(begin(g));
     end_draw(g);
+    int zero = !written_mask && box &&
+               (box[2] != mip_size(r->width, first) || box[3] != mip_size(r->height, first));
+    if (zero && dim > 1)
+        CHECK(zero_blocks11(g, r, first));
     Upload *u;
     CHECK(upload_space(g, bytes, align, &u));
     for (uint32_t i = 0; i < count; ++i) {
@@ -1356,9 +1369,8 @@ int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, count, layer, 1}};
     vkCmdPipelineBarrier(g->cmd, written ? g->adapter->shader_stages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
-    if (!written && box && (r->key.storage || r->attachment) &&
-        (box[2] != mip_size(r->width, first) || box[3] != mip_size(r->height, first)))
-        zero_before_copy(g, barrier);
+    if (zero)
+        zero_before_copy(g, r, barrier);
     vkCmdCopyBufferToImage(g->cmd, u->staging.buffer, r->image, barrier.newLayout, count, copies);
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -1625,7 +1637,7 @@ int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
         // Multiple levels or layers are copied only by a full CopyResource.
         int discard = c->levels > 1 || c->layers > 1 ||
                       !(uploaded_mask(dst, c->dst_layer) & (1u << c->dst_mip));
-        zero = discard && (dst->key.storage || dst->attachment) &&
+        zero = discard &&
                (c->width != mip_size(dst->width, c->dst_mip) ||
                 c->height != mip_size(dst->height, c->dst_mip));
         barriers[n++] = copy_transition(dst, c->dst_layer, c->layers, c->dst_mip, c->levels, 1, discard);
@@ -1638,6 +1650,8 @@ int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
         CHECK(begin(g));
         end_draw(g);
     }
+    if (zero && sample_formats[dst->key.format].block.dim > 1)
+        CHECK(zero_blocks11(g, dst, c->dst_mip));
     if (missing)
         CHECK(prepare_copy_source11(g, src, c, missing));
     VkImageCopy copies[13];
@@ -1654,7 +1668,7 @@ int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
     vkCmdPipelineBarrier(g->cmd, g->adapter->shader_stages | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, n - first, barriers + first);
     if (zero)
-        zero_before_copy(g, barriers[n - 1]);
+        zero_before_copy(g, dst, barriers[n - 1]);
     if (c->width == (src ? mip_size(src->width, c->src_mip) : g->extent.width) &&
         c->height == (src ? mip_size(src->height, c->src_mip) : g->extent.height))
         ++g->stats.frame.full_copies;

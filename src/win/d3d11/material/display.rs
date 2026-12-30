@@ -1282,34 +1282,14 @@ mod receiver {
             if payload.len() != (pitch * rows) as usize || payload.len() > MAX_UPLOAD {
                 return Err("invalid D3D11 display pixel payload".into());
             }
-            let mut bounds = if region == full {
+            let bounds = if region == full {
                 std::ptr::null()
             } else {
                 region.as_ptr()
             };
-            let mut first = Vec::new();
-            // Vulkan clears the untouched area of a fresh color attachment on the GPU.
-            let (pixels, pitch) = if region != full
-                && *mask & (1 << mip) == 0
-                && !matches!(self.kind, Texture { bind: 0x28, .. })
-            {
-                let stride = w.div_ceil(dim) * bytes;
-                first.resize((stride * h.div_ceil(dim)) as usize, 0);
-                let start = (y / dim * stride + x / dim * bytes) as usize;
-                for (dst, src) in first[start..]
-                    .chunks_mut(stride as usize)
-                    .zip(payload.chunks_exact(pitch as usize))
-                {
-                    dst[..src.len()].copy_from_slice(src);
-                }
-                bounds = std::ptr::null();
-                (&first[..], stride)
-            } else {
-                (payload, pitch)
-            };
             let source = Pixels {
-                data: pixels.as_ptr(),
-                size: pixels.len(),
+                data: payload.as_ptr(),
+                size: payload.len(),
                 pitch,
                 slice: 0,
             };

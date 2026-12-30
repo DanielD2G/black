@@ -316,8 +316,6 @@ pub(in crate::win::d3d11::material) mod receiver {
             width,
             height,
         ] = args;
-        // Vulkan zeroes untouched pixels before the first partial copy to a color attachment.
-        let attachment = matches!(b, Texture { bind: 0x28, .. });
         let (a, na) = texture(a)?;
         let (b, nb) = texture(b)?;
         let full = layers > 1 || levels > 1;
@@ -351,9 +349,10 @@ pub(in crate::win::d3d11::material) mod receiver {
         sm.check_volume(dm, width, height)?;
         sm.region(sx, sy, width, height)?;
         dm.region(dx, dy, width, height)?;
-        if (width, height) != (dm.width, dm.height)
+        // The uploader clears fresh textures, but the swap buffer has no texture backing.
+        if dst == u32::MAX
+            && (width, height) != (dm.width, dm.height)
             && initialized[dst_layer as usize] & (1 << dst_mip) == 0
-            && !attachment
         {
             return Err("partial display copy to an uninitialized texture".into());
         }
@@ -496,12 +495,14 @@ pub(in crate::win::d3d11::material) mod receiver {
             let dst = hdr(10, 0x28);
             let args = [1, 2, 0, 0, 1, 0, 0, 1, 0, 0, 16, 8, 16, 8];
             assert!(texture_copy(src, dst, &[0], args).is_ok());
-            assert!(texture_copy(src, hdr(10, 8), &[0], args).is_err());
+            assert!(texture_copy(src, hdr(10, 8), &[0], args).is_ok());
             assert!(texture_copy(src, hdr(10, 8), &[1], args).is_ok());
             assert!(texture_copy(image(0, 1), dst, &[0], args).is_err());
             assert_eq!(check_copy_source(src, &[0], args), Ok(true));
             let mut to_swap = args;
             to_swap[1] = u32::MAX;
+            assert!(texture_copy(src, dst, &[0], to_swap).is_err());
+            assert!(texture_copy(src, dst, &[1], to_swap).is_ok());
             assert!(check_copy_source(src, &[0], to_swap).is_err());
             assert_eq!(check_copy_source(src, &[1], to_swap), Ok(false));
             let mut outside = args;

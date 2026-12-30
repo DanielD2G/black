@@ -18,7 +18,8 @@ enum { SIDE = 16, LEVELS = 5, WRITTEN = 2, WIDTH = SIDE >> WRITTEN };
 static Block sentinel[SIDE][SIDE];
 static Block pattern[WIDTH][WIDTH];
 
-static uint64_t verify(ID3D11DeviceContext *ctx, ID3D11Texture2D *stage, UINT level, BOOL patched) {
+static uint64_t verify(ID3D11DeviceContext *ctx, ID3D11Texture2D *stage, UINT level, UINT pass,
+                       const Block expected[WIDTH][WIDTH]) {
     D3D11_MAPPED_SUBRESOURCE map;
     UINT side = SIDE >> level;
     if (FAILED(ID3D11DeviceContext_Map(ctx, RES(stage), level, D3D11_MAP_READ, 0, &map)) ||
@@ -28,10 +29,8 @@ static uint64_t verify(ID3D11DeviceContext *ctx, ID3D11Texture2D *stage, UINT le
     for (UINT y = 0; y < side && !error; ++y) {
         const Block *row = (const Block *)((const BYTE *)map.pData + y * map.RowPitch);
         for (UINT x = 0; x < side; ++x) {
-            BOOL cleared = patched && x >= 1 && x < 3 && y >= 1 && y < 3;
-            Block expected = level == WRITTEN && !cleared ? pattern[y][x] : 0;
-            if (row[x] != expected) {
-                error = (0xeeull << 56) | ((uint64_t)(level | (patched << 4)) << 48) |
+            if (row[x] != (level == WRITTEN ? expected[y][x] : 0)) {
+                error = (0xeeull << 56) | ((uint64_t)(level | (pass << 4)) << 48) |
                         ((uint64_t)y << 40) | ((uint64_t)x << 32) | (UINT)row[x];
                 break;
             }
@@ -61,6 +60,7 @@ uint64_t entry(void) {
         FAILED(ID3D11Device_CreateTexture2D(dev, &desc, NULL, &blank)) ||
         FAILED(ID3D11Device_CreateTexture2D(dev, &desc, initial, &dst)))
         return 2;
+    D3D11_TEXTURE2D_DESC sampled = desc;
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -74,16 +74,44 @@ uint64_t entry(void) {
     ID3D11DeviceContext_CopyResource(ctx, RES(stage), RES(dst));
     UINT checked = 0;
     for (UINT level = 0; level < LEVELS; ++level) {
-        uint64_t error = verify(ctx, stage, level, FALSE);
+        uint64_t error = verify(ctx, stage, level, 0, pattern);
         if (error) return error;
         checked += (SIDE >> level) * (SIDE >> level);
     }
     D3D11_BOX box = {3 * DIM, 4 * DIM, 0, 5 * DIM, 6 * DIM, 1};
     ID3D11DeviceContext_CopySubresourceRegion(ctx, RES(dst), WRITTEN, DIM, DIM, 0, RES(blank), 1, &box);
     ID3D11DeviceContext_CopySubresourceRegion(ctx, RES(stage), WRITTEN, 0, 0, 0, RES(dst), WRITTEN, NULL);
-    uint64_t error = verify(ctx, stage, WRITTEN, TRUE);
+    for (UINT y = 1; y < 3; ++y)
+        for (UINT x = 1; x < 3; ++x)
+            pattern[y][x] = 0;
+    uint64_t error = verify(ctx, stage, WRITTEN, 1, pattern);
     if (error) return error;
     checked += WIDTH * WIDTH;
+    // Recycle the image. The first tile must leave the rest blank, the second
+    // must preserve the first. Try both orders on opposite diagonals.
+    for (UINT pass = 0; pass < 2; ++pass) {
+        ID3D11Texture2D_Release(dst);
+        if (FAILED(ID3D11Device_CreateTexture2D(dev, &sampled, NULL, &dst)))
+            return 4;
+        Block tiles[WIDTH][WIDTH] = {0};
+        for (UINT i = 0; i < 2; ++i) {
+            UINT x = 2 * i, y = 2 * (i ^ pass);
+            D3D11_BOX tile = {x * DIM, y * DIM, 0, (x + 2) * DIM, (y + 2) * DIM, 1};
+            if (i == pass) {
+                ID3D11DeviceContext_UpdateSubresource(ctx, RES(dst), WRITTEN, &tile, sentinel, sizeof(sentinel[0]), 0);
+            } else {
+                ID3D11DeviceContext_CopySubresourceRegion(ctx, RES(dst), WRITTEN, tile.left, tile.top, 0,
+                                                        RES(src), WRITTEN, &tile);
+            }
+            for (UINT v = y; v < y + 2; ++v)
+                for (UINT u = x; u < x + 2; ++u)
+                    tiles[v][u] = i == pass ? fill : tag | (v << 8) | u;
+        }
+        ID3D11DeviceContext_CopySubresourceRegion(ctx, RES(stage), WRITTEN, 0, 0, 0, RES(dst), WRITTEN, NULL);
+        error = verify(ctx, stage, WRITTEN, 2 + pass, tiles);
+        if (error) return error;
+        checked += WIDTH * WIDTH;
+    }
     ID3D11Texture2D_Release(stage);
     ID3D11Texture2D_Release(dst);
     ID3D11Texture2D_Release(blank);

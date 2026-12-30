@@ -1603,8 +1603,27 @@ int black_gpu_target11(Gpu *g, uint32_t width, uint32_t height, uint32_t format)
 }
 
 // The ledger names who asked for it.
-#define host_buffer(g, b, size, usage) host_buffer_for(g, b, size, usage, __func__)
-static int host_buffer_for(Gpu *g, HostBuffer *b, size_t size, VkBufferUsageFlags usage, const char *who) {
+// The first coherent type may be write-combined. Prefer a cached mapping
+// for CPU reads, including repeated scans of the same snapshot. Keep the
+// ordinary upload policy and fall back if the cached heap is exhausted.
+static int host_memory_for(Gpu *g, VkMemoryRequirements req, VkDeviceMemory *out, int read, const char *who) {
+    VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size};
+    if (read && !memory_type_for(g, req, flags | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &info.memoryTypeIndex, NULL)) {
+        int rc = allocate_memory_for(g, &info, out, who);
+        if (rc != VK_ERROR_OUT_OF_DEVICE_MEMORY)
+            return rc;
+        req.memoryTypeBits &= ~(1u << info.memoryTypeIndex);
+        if (memory_type_for(g, req, flags, &info.memoryTypeIndex, NULL))
+            return rc;
+        return allocate_memory_for(g, &info, out, who);
+    }
+    return allocate_on_heap_for(g, req, flags, out, NULL, who);
+}
+
+#define host_buffer(g, b, size, usage) host_buffer_for(g, b, size, usage, 0, __func__)
+#define read_buffer(g, b, size, usage) host_buffer_for(g, b, size, usage, 1, __func__)
+static int host_buffer_for(Gpu *g, HostBuffer *b, size_t size, VkBufferUsageFlags usage, int read, const char *who) {
     if (b->buffer || !size || size > (64u << 20))
         return VK_ERROR_INITIALIZATION_FAILED;
     b->size = size;
@@ -1613,14 +1632,13 @@ static int host_buffer_for(Gpu *g, HostBuffer *b, size_t size, VkBufferUsageFlag
     CHECK(vkCreateBuffer(g->device, &buffer, NULL, &b->buffer));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(g->device, b->buffer, &req);
-    CHECK(allocate_on_heap_for(g, req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                               &b->memory, NULL, who));
+    CHECK(host_memory_for(g, req, &b->memory, read, who));
     CHECK(vkBindBufferMemory(g->device, b->buffer, b->memory, 0));
     return vkMapMemory(g->device, b->memory, 0, VK_WHOLE_SIZE, 0, &b->mapped);
 }
 
 int black_gpu_staging_bytes(Gpu *g, size_t size) {
-    return host_buffer(g, &g->readback, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    return read_buffer(g, &g->readback, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
 }
 
 int black_gpu_staging(Gpu *g) {

@@ -21,7 +21,7 @@ static int open_spill11(Gpu *g, Spill11 *s) {
     CHECK(pool_buffer12(g->device, s->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, &s->cmd));
     VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     CHECK(vkCreateFence(g->device, &fence, NULL, &s->fence));
-    return host_buffer(g, &s->buffer, 2u << 20, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    return read_buffer(g, &s->buffer, 2u << 20, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
 }
 
 static void close_spill11(Gpu *g, Spill11 *s) {
@@ -39,7 +39,7 @@ static void close_spill11(Gpu *g, Spill11 *s) {
 // the smaller allocation until its replacement is mapped successfully.
 static int grow_spill11(Gpu *g, Spill11 *s) {
     HostBuffer large = {0};
-    int rc = host_buffer(g, &large, 8u << 20, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    int rc = read_buffer(g, &large, 8u << 20, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     if (rc == VK_SUCCESS) {
         free_host_buffer(g, &s->buffer);
         s->buffer = large;

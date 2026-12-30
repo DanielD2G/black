@@ -11,9 +11,17 @@ static VkDeviceSize sizes[128], bytes, ceiling = UINT64_MAX;
 static unsigned attempts, heaps, heap, binds;
 static int deny_bind, deny_view, deny_sampler;
 static uint32_t real_type;
+static int mock_host_types, cached_denied, chosen_type;
 static VkResult forced;
 static void probe_props(VkPhysicalDevice p, VkPhysicalDeviceMemoryProperties *out) {
     vkGetPhysicalDeviceMemoryProperties(p, out);
+    if (mock_host_types) {
+        VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        out->memoryTypeCount = 3;
+        out->memoryTypes[0] = (VkMemoryType){flags, 0};
+        out->memoryTypes[1] = (VkMemoryType){flags | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0};
+        out->memoryTypes[2] = (VkMemoryType){VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0};
+    }
     if (heaps) {
         out->memoryHeapCount = heaps;
         out->memoryHeaps[0].size = 11784867840ull;
@@ -50,6 +58,12 @@ static VkResult alloc(VkDevice d, const VkMemoryAllocateInfo *a, const VkAllocat
         info.memoryTypeIndex = real_type;
     }
     ++attempts;
+    if (mock_host_types) {
+        chosen_type = a->memoryTypeIndex;
+        if (cached_denied && chosen_type == 1)
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        info.memoryTypeIndex = real_type;
+    }
     if (forced)
         return forced;
     if (bytes + a->allocationSize > ceiling)
@@ -1906,6 +1920,35 @@ static void residency_target(int storage) {
     assert(!bytes);
 }
 
+static void cached_readback11(void) {
+    Gpu *g = open_gpu();
+    VkMemoryRequirements req = {.size = 4096, .memoryTypeBits = 7};
+    VkDeviceMemory memory;
+    mock_host_types = 1;
+    OK(host_memory_for(g, req, &memory, 0, __func__));
+    assert(chosen_type == 0);
+    free_device_memory(g, memory);
+    OK(host_memory_for(g, req, &memory, 1, __func__));
+    assert(chosen_type == 1);
+    free_device_memory(g, memory);
+    cached_denied = 1;
+    attempts = 0;
+    OK(host_memory_for(g, req, &memory, 1, __func__));
+    assert(attempts == 2 && chosen_type == 0);
+    free_device_memory(g, memory);
+    req.memoryTypeBits = 6;
+    assert(host_memory_for(g, req, &memory, 1, __func__) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(attempts == 3 && chosen_type == 1);
+    req.memoryTypeBits = 5;
+    OK(host_memory_for(g, req, &memory, 1, __func__));
+    assert(chosen_type == 0);
+    free_device_memory(g, memory);
+    mock_host_types = cached_denied = 0;
+    black_gpu_destroy(g);
+    assert(!bytes);
+    puts("readback cache preference, coherent fallback and upload policy OK");
+}
+
 // Read back non-uniform content across transfer bands and holes in the
 // layer/mip mask. A snapshot must not define untouched subresources.
 static void residency_levels(uint32_t format, uint32_t depth) {
@@ -2646,6 +2689,7 @@ int main(void) {
     transfer_chain(77);
     volume_bands(96u << 10, 1);
     volume_bands(480u << 10, 0);
+    cached_readback11();
     residency_levels(61, 0);
     residency_levels(54, 0);
     residency_levels(28, 31);

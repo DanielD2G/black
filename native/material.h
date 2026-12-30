@@ -2700,7 +2700,7 @@ int black_gpu_stage_buffer(Gpu *g, uint32_t id, uint32_t size) {
     CHECK(resource(g, id, key, size, &r));
     if (r->uniform.buffer)
         return VK_SUCCESS;
-    return settle11(g, r, host_buffer(g, &r->uniform, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+    return settle11(g, r, read_buffer(g, &r->uniform, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT));
 }
 

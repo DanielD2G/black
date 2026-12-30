@@ -265,6 +265,7 @@ pub struct System {
     sigterm: u64,
     sigbreak: u64,
     nerr_initialized: bool,
+    error_list: u64,
     private_heaps: BTreeMap<u64, heap::Heap>,
     fast_heap: heap::native::Native,
     allocations: BTreeMap<u64, usize>,
@@ -723,6 +724,7 @@ impl System {
             sigterm: 0,
             sigbreak: 0,
             nerr_initialized: false,
+            error_list: 0,
             heap: image.process_heap() + 16,
             heap_end: image.stack_limit(),
             recycled: Default::default(),
@@ -3562,15 +3564,10 @@ impl System {
                 | "_get_narrow_winmain_command_line"
                 | "_get_wide_winmain_command_line",
             ) => self.command_api(function, cpu, image)?,
-            ("api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll", "__sys_nerr") => {
-                let slot = image.gs + 0x6008;
-                if !self.nerr_initialized {
-                    let p = image.writable(slot, 4)?;
-                    image.mem[p..p + 4].copy_from_slice(&43u32.to_le_bytes());
-                    self.nerr_initialized = true;
-                }
-                slot
-            }
+            (
+                "api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll",
+                "__sys_nerr" | "__sys_errlist",
+            ) => self.error_table(image, function)?,
             (
                 "api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll",
                 "_set_invalid_parameter_handler",

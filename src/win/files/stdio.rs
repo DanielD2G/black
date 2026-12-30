@@ -518,6 +518,26 @@ impl Local {
 }
 
 impl System {
+    pub(in crate::win) fn error_table(&mut self, image: &mut Image, op: &str) -> Result<u64> {
+        const COUNT: u32 = 43;
+        if op == "__sys_nerr" {
+            let slot = image.gs + 0x6008;
+            if !self.nerr_initialized {
+                image.put32(slot, COUNT)?;
+                self.nerr_initialized = true;
+            }
+            return Ok(slot);
+        }
+        if self.error_list == 0 {
+            // The CRT keeps the fallback message just beyond the numbered entries.
+            let entries = (0..=COUNT)
+                .map(|code| error_text(code).to_owned())
+                .collect::<Vec<_>>();
+            self.error_list = self.string_list(image, &entries, false)?;
+        }
+        Ok(self.error_list)
+    }
+
     fn vacant_fd(&self) -> Option<u32> {
         (3..FD_LIMIT)
             .find(|&fd| self.files.fds.get(fd).copied().unwrap_or(0) == 0)
@@ -1417,6 +1437,32 @@ mod tests {
         assert!(!sys.allocations.contains_key(&out));
         assert!(!sys.allocations.contains_key(&dup));
         assert!(sys.files.handles.is_empty());
+    }
+
+    #[test]
+    fn error_list_is_shared_and_independent_of_strerror_scratch_space() {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let api = "api-ms-win-crt-runtime-l1-1-0.dll!__sys_errlist";
+        let list = call(&mut sys, &mut img, api, [0; 4]);
+        assert_ne!(list, 0);
+        let count = call(&mut sys, &mut img, "ucrtbase.dll!__sys_nerr", [0; 4]);
+        let n = img.read32(count).unwrap();
+        for i in 0..=n {
+            let ptr = img.read_word(list + u64::from(i) * 8).unwrap();
+            let tmp = call(
+                &mut sys,
+                &mut img,
+                "ucrtbase.dll!strerror",
+                [u64::from(i), 0, 0, 0],
+            );
+            assert_ne!(ptr, tmp);
+            assert_eq!(string(&img, ptr, false), string(&img, tmp, false));
+        }
+        assert_eq!(
+            call(&mut sys, &mut img, "ucrtbase.dll!__sys_errlist", [0; 4]),
+            list
+        );
     }
 
     #[test]

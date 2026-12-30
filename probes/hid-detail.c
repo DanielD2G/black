@@ -34,7 +34,7 @@ uint64_t entry(void) {
                                NULL, OPEN_EXISTING, 0, NULL);
         CHECK(h != INVALID_HANDLE_VALUE);
         HIDD_ATTRIBUTES attr = {.Size = sizeof(attr)};
-        CHECK(HidD_GetAttributes(h, &attr) && attr.ProductID == 1);
+        CHECK(HidD_GetAttributes(h, &attr) && attr.VendorID == 0x045e && attr.ProductID == 0x028e);
         CHECK(!HidD_GetFeature(h, report, sizeof(report)) && GetLastError() == ERROR_NOT_SUPPORTED);
         CHECK(!HidD_SetFeature(h, report, sizeof(report)) && GetLastError() == ERROR_NOT_SUPPORTED);
         CHECK(report[0] == 0 && report[1] == 42 && report[2] == 99);

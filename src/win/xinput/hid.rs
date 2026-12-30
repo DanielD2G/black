@@ -51,10 +51,11 @@ pub(in crate::win) fn is_file(h: u64) -> bool {
     (FILE..FILE + LIMIT * 4).contains(&h)
 }
 
+#[cfg(test)]
 pub(in crate::win) fn name(index: usize) -> String {
     // Windows applications identify XInput collections by the IG_ marker.
     format!(
-        r"\\?\HID#VID_0000&PID_0001&IG_{index:02}#Black{index}#{{4d1e55b2-f16f-11cf-88cb-001111000030}}"
+        r"\\?\HID#VID_045E&PID_028E&IG_{index:02}#Black{index}#{{4d1e55b2-f16f-11cf-88cb-001111000030}}"
     )
 }
 

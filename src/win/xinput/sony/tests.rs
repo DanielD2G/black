@@ -6,6 +6,21 @@ use super::*;
 use crate::win::{Image, paths, string};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[test]
+fn virtual_pad_has_one_xinput_identity_across_interfaces() {
+    let mut img = crate::tests::vm(&[0xc3]).image;
+    let mut sys = System::new(&img);
+    sys.update_pad(0, Some(BlackPad::default()));
+    let id = sys.pad_identity(0);
+    assert_eq!(id.attributes(), (0x045e, 0x028e, 1));
+    assert_eq!(sys.xinput_identity(0), Some(id.attributes()));
+    assert_eq!(id.hardware(), "VID_045E&PID_028E&IG_00");
+    assert!(id.path().contains(&id.hardware()));
+    let out = img.stack - 64;
+    assert_eq!(sys.input.execute(&mut img, CapsEx, 0, 1, out), Ok(0));
+    assert_eq!(img.read64(out + 20).unwrap(), 0x0001_028e_045e);
+}
+
 fn device(product: u16, bus: HidBus, mode: HidMode) -> HidPad {
     HidPad {
         vendor: 0x054c,
@@ -225,7 +240,7 @@ fn sony_rejects_short_outputs_and_unreported_battery_without_touching_memory() {
     sys.update_pad(0, Some(BlackPad::default()));
     assert_eq!(sys.input.execute(&mut img, Battery, 0, 0, out), Ok(50));
     assert_eq!(sys.input.execute(&mut img, CapsEx, 0, 0, out + 8), Ok(0));
-    assert_eq!(bytes(&img, out + 28, 6), [0, 0, 1, 0, 1, 0]);
+    assert_eq!(bytes(&img, out + 28, 6), [0x5e, 4, 0x8e, 2, 1, 0]);
     let dev = device(0x09cc, HidBus::Bluetooth, HidMode::Automatic);
     let mut data = [0; 78];
     data[0] = 1;

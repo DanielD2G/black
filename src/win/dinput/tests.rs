@@ -189,7 +189,7 @@ fn creation_errors_presence_and_com_identity() {
     assert_eq!(g.method(dev, 15, &[p + 64]), 0);
     let info = read(&g.img, p + 64, 580).unwrap();
     assert_eq!(&info[40..60], b"Black XInput Gamepad");
-    assert_eq!(word(info, 20), 0x10000);
+    assert_eq!(word(info, 20), 0x028e045e);
     assert_eq!(word(info, 576), 0x50001);
     assert_eq!(g.method(dev, 2, &[]), 0);
     assert!(g.sys.input.direct.objects.is_empty());
@@ -340,7 +340,7 @@ fn metadata_filters_and_properties_match_the_hid_collection() {
     assert_eq!(read(&g.img, p + 32, path.len()).unwrap(), path);
     words(&mut g.img, p, &[20, 16, 0, 0]);
     assert_eq!(g.method(dev, 5, &[24, p]), 0);
-    assert_eq!(word(read(&g.img, p, 20).unwrap(), 16), 0x10000);
+    assert_eq!(word(read(&g.img, p, 20).unwrap(), 16), 0x028e045e);
     assert_eq!(g.method(dev, 6, &[24, p]), DENIED);
     assert_eq!(g.method(dev, 6, &[1, p]), UNSUPPORTED);
     g.sys.update_pad(3, None);

@@ -3687,7 +3687,8 @@ impl System {
                 | "fmaxf" | "sinh" | "sinhf" | "cosh" | "coshf" | "tanh" | "tanhf" | "asinh"
                 | "asinhf" | "erf" | "erff" | "nextafter" | "nextafterf" | "expm1" | "expm1l"
                 | "expm1f" | "log1p" | "log1pl" | "log1pf" | "lgamma" | "lgammal" | "lgammaf"
-                | "copysign" | "copysignf" | "copysignl" | "_copysign" | "_copysignf",
+                | "hypot" | "hypotf" | "_hypot" | "copysign" | "copysignf" | "copysignl"
+                | "_copysign" | "_copysignf",
             ) => {
                 math::scalar(cpu, function);
                 cpu.gpr[0]

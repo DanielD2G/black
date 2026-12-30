@@ -333,6 +333,31 @@ fn indirect_sites_survive_table_collisions_and_are_thread_local() {
 }
 
 #[test]
+fn retiring_either_way_of_a_collision_leaves_the_other_reachable() {
+    let other = A ^ 0x2002;
+    assert_eq!(link::slot(A), link::slot(other));
+    for (dead, live) in [(A, other), (other, A)] {
+        let mut f = Flow::new(0);
+        for ip in [A, other] {
+            f.add(emit(ip, &[], Direct(D)));
+        }
+        for (tid, order) in [(1, [A, other]), (2, [other, A])] {
+            for ip in order {
+                assert_eq!(f.enter(ip, &mut state(), tid, true), D);
+            }
+        }
+        let spans = f.cache.regions[&dead].code.spans();
+        f.cache.invalidate(dead).unwrap();
+        assert_eq!(f.cache.threads.len(), 2);
+        for t in f.cache.threads.values() {
+            assert_eq!(t.reaches(live), Some(f.cache.regions[&live].code.pc(true)));
+            assert_eq!(t.reaches(dead), None);
+            assert!(t.ways().all(|pc| !spans.iter().any(|s| s.contains(&pc))));
+        }
+    }
+}
+
+#[test]
 fn a_dropped_region_leaves_no_way_in_and_the_others_stay_reachable() {
     let mut f = Flow::new(0);
     let mut cpu = state();

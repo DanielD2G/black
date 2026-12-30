@@ -81,22 +81,26 @@ impl Thread {
 
     /// Drop every way into `dead`. Generated code tests only the tag of a
     /// return or a call site, so those get another valid entry instead.
-    pub fn forget(&mut self, dead: &Block, ip: u64, pc: usize) {
+    pub fn forget(&mut self, target: u64, dead: &Block, ip: u64, pc: usize) {
         if self.0.is_empty() {
             return;
         }
         let [a, b] = dead.code.spans();
         let inside = |pc: u64| a.contains(&(pc as usize)) || b.contains(&(pc as usize));
-        let (frames, rest) = self.0.split_at_mut(RING);
-        let (targets, sites) = rest[TABLE - RING..].split_at_mut(SLOTS - TABLE);
-        for entry in frames.iter_mut().chain(sites) {
-            if inside(entry[1]) {
-                *entry = [ip, pc as u64];
-            }
-        }
-        for entry in targets {
+        // Both seed and the tier bridge place a region's entry only in
+        // its own bucket. Either way may hold it after a collision.
+        let at = slot(target);
+        for entry in &mut self.0[at..at + 2] {
             if inside(entry[1]) {
                 *entry = [0; 2];
+            }
+        }
+        // Return continuations may point inside the dead caller even
+        // when their guest tag belongs to a different region.
+        let (frames, sites) = self.0.split_at_mut(SLOTS);
+        for entry in frames[..RING].iter_mut().chain(sites) {
+            if inside(entry[1]) {
+                *entry = [ip, pc as u64];
             }
         }
     }

@@ -414,7 +414,7 @@ impl Cache {
         if let Some((&seed, region)) = self.regions.iter().next() {
             let pc = region.code.pc(true);
             for thread in self.threads.values_mut() {
-                thread.forget(&old.code, seed, pc);
+                thread.forget(ip, &old.code, seed, pc);
             }
         } else {
             self.threads.clear();

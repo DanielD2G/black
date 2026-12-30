@@ -32,6 +32,10 @@ enum { SET_WAYS12 = 8, MIN_SETS12 = 16, MAX_SETS12 = 1024, MAX_SET_POOLS12 = 64 
 typedef struct SetCache12 {
     SetEntry12 *entries, *last;
     DescriptorKey12 *scratch;
+    // Lasting sets fill one pool at a time, even across submissions.
+    DescriptorBatch12 *open, *unscanned;
+    uint64_t scan_batch;
+    unsigned scan_held;
     uint32_t capacity, size, pools;
     // Moves of each constant buffer, in binding order. They are not part of the key.
     uint32_t offsets[MAX_DYNAMIC12];
@@ -107,20 +111,20 @@ static int next_set12(Pipeline12 *p, unsigned index, DescriptorBatch12 **out, Vk
     Gpu *g = p->gpu;
     const Layout12 *l = p->layout;
     Sets12 *own = sets12(p, index);
-    DescriptorBatch12 *b = own->batches;
-    int lasting = lasting_set12(p, index), append = 0;
-    if (lasting) {
-        // Adding a set does not disturb the others in a pool. Fill pools
-        // before recycling one that neither live submission has used.
-        while (b && b->used == b->capacity)
+    SetCache12 *c = own->cache;
+    int lasting = lasting_set12(p, index);
+    DescriptorBatch12 *b = lasting ? c->open : NULL, *next = NULL;
+    if (!b) {
+        // A skipped pool stays busy until the batch ends or a fence retires.
+        // Cache only the start of the search, never permission to recycle.
+        b = lasting && c->scan_batch == g->batch && c->scan_held == g->held12
+            ? c->unscanned : own->batches;
+        while (b && (is_held12(g, b->batch) ||
+                     (b->batch == g->batch && (lasting || b->used == b->capacity))))
             b = b->next;
-        append = b != NULL;
-        if (!b)
-            b = own->batches;
+        if (b)
+            next = b->next;
     }
-    while (!append && b && (is_held12(g, b->batch) ||
-                            (b->batch == g->batch && (lasting || b->used == b->capacity))))
-        b = b->next;
     if (!b) {
         uint32_t counts[9] = {0}, n = 0;
         int indexed = 0, arrays = 0;
@@ -157,13 +161,19 @@ static int next_set12(Pipeline12 *p, unsigned index, DescriptorBatch12 **out, Vk
         ledger_pool(indexed ? LEDGER_INDEXED : LEDGER_FIXED, held);
         b->next = own->batches;
         own->batches = b;
-        ++own->cache->pools;
-    } else if (!append && b->batch != g->batch) {
+        ++c->pools;
+    } else if ((!lasting || !c->open) && b->batch != g->batch) {
         if (!b->sets)
             CHECK(vkResetDescriptorPool(g->device, b->pool, 0));
         reset_views12(g, b);
         b->used = 0;
         ++b->resets;
+    }
+    if (lasting && !c->open) {
+        c->open = b;
+        c->scan_batch = g->batch;
+        c->scan_held = g->held12;
+        c->unscanned = next;
     }
     VkDescriptorSetAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = b->pool, .descriptorSetCount = 1, .pSetLayouts = &l->sets[index]};
@@ -173,6 +183,8 @@ static int next_set12(Pipeline12 *p, unsigned index, DescriptorBatch12 **out, Vk
         CHECK(vkAllocateDescriptorSets(g->device, &alloc, set));
     b->batch = g->batch;
     ++b->used;
+    if (lasting && b->used == b->capacity)
+        c->open = NULL;
     *out = b;
     return VK_SUCCESS;
 }

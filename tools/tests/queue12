@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/../.."
 sdk=${ANDROID_HOME:-"$HOME/Library/Android/sdk"}
 ndk=${ANDROID_NDK_HOME:-"$sdk/ndk/27.3.13750724"}
-tools/build-probe replay12 replay12-turns passclears12 passread12 passuav12 immediate12 images12 uploadpages12 \
+tools/build-probe replay12 replay12-turns passclears12 passread12 longpasses12 passuav12 immediate12 images12 uploadpages12 \
     colorarray12-zero colorarray12-columns colorarray12-solid colorarray12-mixed
 clang -O2 -Wall -Wextra -Werror -dynamiclib \
     -idirafter "${BLACK_VULKAN_HEADERS:-$ndk/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include}" \
@@ -26,6 +26,8 @@ run clears "$black" target/passclears12.exe
 run constants "$black" target/images12.exe
 run pages BLACK_TRIAL12= "$black" target/uploadpages12.exe
 run read "$black" target/passread12.exe
+run stripes BLACK_QUEUE12=0 BLACK_MERGE_SUBMITS=1 BLACK_DEFER_GPU=1 "$black" target/longpasses12.exe
+run merged BLACK_QUEUE12=0 BLACK_MERGE_SUBMITS=1 BLACK_DEFER_GPU=0 "$black" target/longpasses12.exe
 run uav "$black" target/passuav12.exe
 run ordered BLACK_FREE_ORDER=0 "$black" target/passuav12.exe
 run zero "$black" target/colorarray12-zero.exe
@@ -67,6 +69,10 @@ check pages 0x5ca70041 'n["copies"] == 145 && n["copy_waits"] == 79'
 # Each partial clear shares its pass with the blit. The first source
 # may still need a pass to materialize its pending full clear.
 check read 0x2000 'n["passes"] >= 8 && n["passes"] <= 9'
+# Four signalled passes and one readback. Without rotation the first
+# wait submits all four passes together before the readback.
+check stripes 0x12001000 'n["submits"] == 5'
+check merged 0x12001000 'n["submits"] == 2'
 # The resource and global UAV barriers divide 24 draws into three groups.
 check uav 0x12001800 'n["passes"] == 3'
 check ordered 0x12001800 'n["passes"] == 24'

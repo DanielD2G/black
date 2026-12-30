@@ -27,6 +27,7 @@ unsafe extern "C" {
         elapsed: *mut u64,
     ) -> i32;
     fn black_gpu_behind12(raw: *mut c_void) -> u32;
+    fn black_gpu_long_pass12(raw: *mut c_void) -> i32;
     fn black_gpu_passing12(raw: *mut c_void) -> i32;
     fn black_gpu_awaited12(raw: *mut c_void, elapsed: u64);
     fn black_gpu_hungry12(raw: *mut c_void, reserve: u32) -> i32;
@@ -1198,6 +1199,19 @@ impl Graphics {
         crate::timeline::note("listed", from.allocator, 0);
         // The batch has it now.
         self.submission.start(from.allocator);
+        Ok(true)
+    }
+
+    /// The direct path has no queue worker to feed the GPU between lists.
+    /// Submit a long pass at its signal so later work can overlap it. The
+    /// signal still belongs to this batch until its real fence retires.
+    pub(super) fn direct_signal(&mut self, id: u64, value: u64) -> Result<bool> {
+        if !self.queue_signal(id, value) {
+            return Ok(false);
+        }
+        if self.idle_batch() && unsafe { black_gpu_long_pass12(self.raw) != 0 } {
+            self.flush_open()?;
+        }
         Ok(true)
     }
 

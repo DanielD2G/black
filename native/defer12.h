@@ -299,6 +299,15 @@ static VkResult prior_status12(const Gpu *g, unsigned at) {
     return fence_status12(g->driver12, g->device, g->prior12[at]->ready);
 }
 
+// A signal after a long offscreen pass is a useful submission boundary.
+// A later wait for it would otherwise drain every list merged after it.
+// Only end passes that keep their results and can rotate to another slot.
+int black_gpu_long_pass12(const Gpu *g) {
+    return g && g->recording && (g->rendering == 1 || g->rendering == 2) &&
+           g->tiles.load.draws >= 1024 && !g->tiles.discard && !g->tiles.dropped &&
+           !g->queries && !g->copied && !g->secondary12 && !g->slice_copies && !g->upscale;
+}
+
 // Whether the device has at most the requested number of unfinished batches.
 // An open pass goes on in the next list, so one that a tiler draws is not cut for
 // this.

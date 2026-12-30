@@ -577,7 +577,7 @@ impl Owned {
             }
             Operation::Signal if g.is(Queue, this) && g.fences.contains_key(&b) => {
                 delivery::event(Mark::DirectSignal, this, b, c);
-                if !g.queue_signal(b, c) {
+                if !g.direct_signal(b, c)? {
                     g.fences.get_mut(&b).unwrap().reach(c);
                 }
             }

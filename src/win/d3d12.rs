@@ -2099,7 +2099,7 @@ impl System {
     fn signal12(&mut self, fence: u64, value: u64, image: &mut Image) -> Result<()> {
         delivery::event(Mark::Signal, image.tid.into(), fence, value);
         let g = &mut self.gpu12;
-        if !g.queue_signal(fence, value) {
+        if !g.direct_signal(fence, value)? {
             g.complete(true)?;
             let settled = g.settled();
             g.memory.publish_readbacks(g.raw, image, settled)?;

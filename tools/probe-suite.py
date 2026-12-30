@@ -529,6 +529,7 @@ PROBES = {
         "ones12": "0x12000111",
         "passclears12": "0x9a55c1ea",
         "passread12": "0x2000",
+        "longpasses12": "0x12001000",
         "passuav12": "0x12001800",
         "shortlists12": "0x510a7030",
         "lists12": "0x3c3f",

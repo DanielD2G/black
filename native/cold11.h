@@ -2,6 +2,8 @@
 
 #include "lz11.h"
 
+enum { MIN_DICTIONARY11 = 4096 };
+
 // Keep complete, as yet unused, sampled images in host memory when repeated
 // texel blocks make this cheaper than a device allocation. The packets span
 // whole blocks (including BC endpoints and selectors), never decoded colors.
@@ -78,7 +80,7 @@ static int pack_chunks11(uint8_t **dst, uint8_t *end, const uint8_t *data, size_
             cap = room > 6 ? room - 6 : 0;
         int uniform = !memcmp(data, data + block, bytes - block);
         size_t packed = 0;
-        if (bytes >= 4096 && !uniform && cap) {
+        if (bytes >= MIN_DICTIONARY11 && !uniform && cap) {
             if (planes)
                 planar11(data, planes, bytes / 4);
             packed = lz_pack11(planes ? planes : data, bytes, *dst + 6, cap);
@@ -107,7 +109,7 @@ static int pack_chunks11(uint8_t **dst, uint8_t *end, const uint8_t *data, size_
 static int pack_blocks11(uint8_t **dst, uint8_t *end, const uint8_t *data, size_t size, size_t block) {
     if (!packable_block11(block) || size % block || size / block > 0x3fffffff)
         return 0;
-    if (size < 4096)
+    if (size < MIN_DICTIONARY11)
         return pack_runs11(dst, end, data, size, block);
     if (!memcmp(data, data + block, size - block))
         return pack_repeat11(dst, end, data, size, block);
@@ -137,6 +139,7 @@ typedef struct {
     const uint8_t *decoded;
 } PackedRead11;
 
+// A null destination advances over unrequested mips, rows or texels.
 static int unpack_blocks11(PackedRead11 *p, uint8_t *dst, size_t size, size_t block) {
     if (!packable_block11(block) || size % block)
         return 0;
@@ -160,9 +163,18 @@ static int unpack_blocks11(PackedRead11 *p, uint8_t *dst, size_t size, size_t bl
                 memcpy(&length, p->src, sizeof(length));
                 p->src += sizeof(length);
                 p->length -= sizeof(length);
+                if (!length || length > p->length)
+                    return 0;
+                if (!dst && p->left <= size) {
+                    p->src += length;
+                    p->length -= length;
+                    size -= p->left;
+                    p->left = 0;
+                    continue;
+                }
                 if (!p->scratch)
                     p->scratch = malloc(HISTORY11);
-                if (!p->scratch || length > p->length || !lz_unpack11(p->src, length, p->scratch, p->left))
+                if (!p->scratch || !lz_unpack11(p->src, length, p->scratch, p->left))
                     return 0;
                 p->src += length;
                 p->length -= length;
@@ -175,18 +187,23 @@ static int unpack_blocks11(PackedRead11 *p, uint8_t *dst, size_t size, size_t bl
         size_t span = p->left < size ? p->left : size;
         p->left -= span;
         if (p->decoded) {
-            if (p->stride)
+            if (dst && p->stride)
                 interleave11(p->decoded, dst, span / 4, p->stride);
-            else
+            else if (dst)
                 memcpy(dst, p->decoded, span);
             p->decoded = p->left ? p->decoded + (p->stride ? span / 4 : span) : NULL;
-            dst += span;
-            size -= span;
-            continue;
-        }
-        if (p->repeat) {
+        } else if (p->repeat) {
+            const uint8_t *run = p->src;
+            if (!p->left) {
+                p->src += block;
+                p->length -= block;
+            }
+            if (!dst) {
+                size -= span;
+                continue;
+            }
             uint8_t pattern[16];
-            memcpy(pattern, p->src, block);
+            memcpy(pattern, run, block);
             for (size_t i = block; i < sizeof(pattern); i *= 2)
                 memcpy(pattern + i, pattern, i);
             size_t i = 0;
@@ -195,12 +212,13 @@ static int unpack_blocks11(PackedRead11 *p, uint8_t *dst, size_t size, size_t bl
             if (span != i)
                 memcpy(dst + i, pattern, span - i);
         } else {
-            memcpy(dst, p->src, span);
+            if (dst)
+                memcpy(dst, p->src, span);
+            p->src += span;
+            p->length -= span;
         }
-        size_t used = p->repeat ? (p->left ? 0 : block) : span;
-        p->src += used;
-        p->length -= used;
-        dst += span;
+        if (dst)
+            dst += span;
         size -= span;
     }
     return 1;

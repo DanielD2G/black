@@ -640,10 +640,32 @@ static void cold_upload(uint32_t format, int limited, int streamed) {
     assert(m->bytes > prior && m->bytes - prior < size / 2 && !m->uploads);
     size_t saved = m->bytes;
     OK(black_gpu_stage_buffer(g, 1, px[0].size));
-    // A failed device allocation must leave all the subresources retryable.
+    // A host read must not need a device image. Exercise both separate
+    // packets and multiple levels in the same upload.
     ceiling = bytes;
     StageCopy copy = {.src = 0, .width = side, .height = side, .pitch = px[0].pitch};
-    assert(black_gpu_stage_copy(g, 1, &copy, NULL) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    for (unsigned i = 0; i < levels; ++i) {
+        copy.level = i;
+        copy.width = copy.height = side >> i;
+        copy.pitch = px[i].pitch;
+        OK(black_gpu_stage_copy(g, 1, &copy, NULL));
+        int pending;
+        OK(black_gpu_stage_read(g, 1, out, px[0].size, 0, &pending));
+        assert(!pending && !memcmp(out, expected + (px[i].data - data), px[i].size));
+    }
+    assert(m->objects[0].packed11 && m->packed_reads11 == size && !m->uploads);
+    StageCopy rect = {.src = 0, .level = 1, .x = 13 * block.dim, .y = 9 * block.dim,
+                      .width = 45 * block.dim, .height = 65 * block.dim,
+                      .offset = 4 * block.bytes, .pitch = 48 * block.bytes};
+    OK(black_gpu_stage_copy(g, 1, &rect, data));
+    int waiting;
+    OK(black_gpu_stage_read(g, 1, out, px[0].size, 0, &waiting));
+    for (unsigned y = 0; y < 65; ++y)
+        memcpy(data + rect.offset + y * rect.pitch,
+               expected + px[0].size + (9 + y) * px[1].pitch + 13 * block.bytes, 45 * block.bytes);
+    assert(!waiting && !memcmp(data, out, px[0].size) && m->objects[0].packed11);
+    // A failed hardware allocation still leaves all levels retryable.
+    assert(restore_texture11(g, 0) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
     assert(m->bytes == saved + px[0].size);
     ceiling = UINT64_MAX;
     // The device image fits, but even its top mip exceeds one available
@@ -652,6 +674,7 @@ static void cold_upload(uint32_t format, int limited, int streamed) {
         m->limit = m->bytes + size + (160u << 10);
     OK(begin(g));
     uint64_t first = g->batch;
+    OK(restore_texture11(g, 0));
     for (unsigned i = 0; i < levels; ++i) {
         copy.level = i;
         copy.width = copy.height = side >> i;
@@ -931,6 +954,53 @@ static void cold_copy(int streamed) {
     black_gpu_destroy(g);
     assert(!bytes);
     printf("cold CopyResource: streamed=%d, pending view, release and first use OK\n", streamed);
+}
+
+static void cold_read_hazard(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    const size_t prior = m->bytes = 768u << 20;
+    m->limit = prior + (16u << 20);
+    enum { side = 256, size = side * side * 4 };
+    uint8_t *data = malloc(size);
+    assert(data);
+    Pixels px = {.data = data, .pitch = side * 4, .size = size};
+    for (unsigned i = 0; i < 3; ++i) {
+        OK(black_gpu_texture(g, i, side, side, 28, 1, 1, 0, 0));
+        if (i == 2)
+            break;
+        memset(data, 16 + i, size);
+        OK(black_gpu_pixels(g, i, 0, 1, NULL, &px));
+        assert(m->objects[i].packed11);
+    }
+    OK(black_gpu_stage_buffer(g, 3, size));
+    StageCopy copy = {.src = 0, .width = side, .height = side, .pitch = side * 4};
+    OK(black_gpu_stage_copy(g, 3, &copy, NULL));
+    assert(!m->objects[3].referenced && m->objects[0].packed11 && m->packed_reads11 == size);
+    // An unsubmitted transfer must read the old bytes before a new
+    // readback can replace them, even when its source is on the CPU.
+    copy.src = 3;
+    OK(black_gpu_stage_upload11(g, 2, &copy));
+    assert(in_flight(g, m->objects[3].referenced));
+    copy.src = 1;
+    OK(black_gpu_stage_copy(g, 3, &copy, NULL));
+    assert(!m->objects[1].packed11 && m->packed_reads11 == size);
+    for (unsigned i = 0; i < 2; ++i) {
+        if (i) {
+            copy.src = 2;
+            OK(black_gpu_stage_copy(g, 3, &copy, NULL));
+        }
+        int pending;
+        OK(black_gpu_stage_read(g, 3, data, size, 1, &pending));
+        assert(!pending);
+        for (unsigned j = 0; j < size; ++j)
+            assert(data[j] == 17 - i);
+    }
+    m->bytes -= prior;
+    free(data);
+    black_gpu_destroy(g);
+    assert(!bytes);
+    puts("cold read: CPU to GPU upload then ordered GPU replacement OK");
 }
 
 static void cold_collisions(void) {
@@ -1776,11 +1846,15 @@ static void volume_bands(uint32_t room, int padded) {
     StageCopy read = {.src = 0, .width = w, .height = h, .pitch = row};
     assert(black_gpu_pixels(g, 0, 0, 1, (uint32_t[]){0, 0, w, h}, &px) == VK_ERROR_INITIALIZATION_FAILED);
     OK(black_gpu_pixels(g, 0, 0, 1, NULL, &px));
-    for (int packed = 0; packed < 2; ++packed) {
-        if (packed) {
+    for (int packed = 0; packed < 3; ++packed) {
+        if (packed == 1) {
             age_images(g);
             OK(relieve_images11(g, 1, UINT32_MAX));
             assert(m->objects[0].packed11);
+        } else if (packed == 2) {
+            assert(m->objects[0].packed11 && m->packed_reads11 == size);
+            OK(restore_texture11(g, 0));
+            assert(m->restores11 == 1);
         }
         OK(black_gpu_stage_copy(g, 1, &read, NULL));
         int pending;
@@ -1848,6 +1922,7 @@ int main(void) {
     cold_collisions();
     cold_copy(0);
     cold_copy(1);
+    cold_read_hazard();
     transfer_chain(28);
     transfer_chain(77);
     volume_bands(96u << 10, 1);

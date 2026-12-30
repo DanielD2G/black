@@ -135,7 +135,7 @@ struct Material {
     int oom_heap11;
     size_t reclaimed11;
     uint64_t reused_images11, reused_bytes11;
-    uint64_t evictions11, evicted_bytes11, restores11, stage_bytes11;
+    uint64_t evictions11, evicted_bytes11, restores11, stage_bytes11, packed_reads11;
     PackedLayer11 *packed_index11[PACKED_SLOTS11]; // Weak references, never retain an unused upload.
     size_t packed_shared11;
     const uint32_t *pins11; // Inputs of a multi-resource operation being restored together.
@@ -356,10 +356,10 @@ static void trace_images11(const struct Material *m) {
     fprintf(stderr, "compat live_images sampled=%zu targets=%zu storage=%zu depth=%zu staging=%zu"
                     " packed=%zu/%u unbound=%zu/%u pending_views=%u reused=%" PRIu64 "/%" PRIu64
                     " saved=%" PRIu64 " evicted=%" PRIu64 " restored=%" PRIu64
-                    " stage_upload=%" PRIu64 " packed_shared=%zu\n",
+                    " stage_upload=%" PRIu64 " packed_shared=%zu packed_reads=%" PRIu64 "\n",
             sampled, targets, storage, depth, staging, packed, packed_count, pending, pending_count, aliases,
             m->reused_bytes11, m->reused_images11, m->evicted_bytes11, m->evictions11, m->restores11,
-            m->stage_bytes11, m->packed_shared11);
+            m->stage_bytes11, m->packed_shared11, m->packed_reads11);
 }
 
 // The initial budget only makes stale upload pages and cached objects go first. Windows keeps
@@ -2372,6 +2372,59 @@ typedef struct {
     uint32_t src, level, x, y, width, height, offset, pitch;
 } StageCopy;
 
+// The host snapshot is authoritative while a texture has no backing.
+// Decode straight into a free coherent slice. A busy destination must
+// remain ordered with its prior accesses through the usual GPU path.
+static int read_packed11(Gpu *g, const Resource *src, Resource *dst, const StageCopy *c,
+                         const uint8_t *preserve, uint32_t dim, uint32_t width, uint32_t depth) {
+    if (!dst->uniform.mapped || in_flight(g, dst->referenced))
+        return VK_NOT_READY;
+    const PackedLayer11 *p = src->packed11;
+    while (p && (c->level < p->base || c->level - p->base >= p->count))
+        p = p->previous;
+    if (!p)
+        return VK_NOT_READY; // Missing levels require the normal initialization rules.
+    size_t block = src->block_bytes, pitch = (size_t)blocks(width, dim) * block;
+    size_t row = (size_t)blocks(c->width, dim) * block;
+    size_t rows = (size_t)blocks(c->height, dim) * depth;
+    size_t skip = (c->y / dim) * pitch + (c->x / dim) * block;
+    for (uint32_t i = p->base; i < c->level; ++i) {
+        uint32_t level = i % src->levels;
+        skip += block * blocks(mip_size(src->width, level), dim) *
+                blocks(mip_size(src->height, level), dim) * mip_size(src->key.depth, level);
+    }
+    PackedRead11 read = {.src = p->data, .length = p->length};
+    // Get any scratch space before changing the destination. Small mips
+    // and single run packets never need a dictionary.
+    size_t height = mip_size(src->height, c->level % src->levels);
+    if (p->length > sizeof(uint32_t) + block && pitch * blocks(height, dim) * depth >= MIN_DICTIONARY11) {
+        read.scratch = malloc(HISTORY11);
+        if (!read.scratch)
+            return VK_NOT_READY;
+    }
+    uint8_t *mapped = dst->uniform.mapped;
+    if (preserve && mapped != preserve)
+        memcpy(mapped, preserve, dst->uniform.size);
+    int ok = unpack_blocks11(&read, NULL, skip, block);
+    if (ok && row == pitch && row == c->pitch) {
+        ok = unpack_blocks11(&read, mapped + c->offset, rows * row, block);
+    } else {
+        for (size_t i = 0; ok && i < rows; ++i) {
+            if (i && pitch != row)
+                ok = unpack_blocks11(&read, NULL, pitch - row, block);
+            if (ok)
+                ok = unpack_blocks11(&read, mapped + c->offset + i * c->pitch, row, block);
+        }
+    }
+    free(read.scratch);
+    if (!ok)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    dst->referenced = 0;
+    dst->initialized = 1;
+    g->material->packed_reads11 += rows * row;
+    return VK_SUCCESS;
+}
+
 int black_gpu_stage_copy(Gpu *g, uint32_t id, const StageCopy *c, const uint8_t *preserve) {
     struct Material *m = g->material;
     if (!m || !c || id >= m->count || m->objects[id].key.kind != STAGING_BUFFER)
@@ -2385,15 +2438,14 @@ int black_gpu_stage_copy(Gpu *g, uint32_t id, const StageCopy *c, const uint8_t 
     if (c->src != UINT32_MAX) {
         if (c->src >= m->count)
             return VK_ERROR_INITIALIZATION_FAILED;
-        CHECK(restore_texture11(g, c->src));
         src = &m->objects[c->src];
-        if (!src->image || level >= src->levels * src->key.layers)
+        if (src->key.kind != SAMPLED_TEXTURE || !src->block_bytes || (!src->image && !src->packed11) ||
+            level >= src->levels * src->key.layers)
             return VK_ERROR_INITIALIZATION_FAILED;
         if (src->key.layers != 1) {
             layer = level / src->levels;
             level %= src->levels;
         }
-        missing = !(uploaded_mask(src, layer) & (1u << level));
         width = mip_size(src->width, level);
         height = mip_size(src->height, level);
         block = src->block_bytes;
@@ -2411,6 +2463,15 @@ int black_gpu_stage_copy(Gpu *g, uint32_t id, const StageCopy *c, const uint8_t 
         c->offset + (size_t)(blocks(c->height, dim) * depth - 1) * c->pitch +
                 blocks(c->width, dim) * block > buf->size)
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (src) {
+        if (src->packed11) {
+            int rc = read_packed11(g, src, dst, c, preserve, dim, width, depth);
+            if (rc != VK_NOT_READY)
+                return rc;
+        }
+        CHECK(restore_texture11(g, c->src));
+        missing = !(uploaded_mask(src, layer) & (1u << level));
+    }
     VkImageMemoryBarrier image = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                                   .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
                                   .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,

@@ -1673,20 +1673,24 @@ impl System {
                     return Ok(0x887a0004);
                 }
                 let (dimension, base, count, first_layer, layer_count) = if unordered {
-                    let mip = if c == 0 {
-                        0
+                    let (dim, mip) = if c == 0 {
+                        (default_dimension, 0)
                     } else {
                         let [_, dim, mip, first, n] = words(img, c)?;
-                        if dim != default_dimension
+                        let single_array = dim == 5
+                            && default_dimension == 4
+                            && first == 0
+                            && matches!(n, 1 | u32::MAX);
+                        if (dim != default_dimension && !single_array)
                             || mip >= levels
                             || (depth != 0
                                 && (first != 0 || (n != (depth >> mip).max(1) && n != u32::MAX)))
                         {
                             return Ok(dxgi::INVALID_ARG);
                         }
-                        mip
+                        (dim, mip)
                     };
-                    (default_dimension, mip, 1, 0, 1)
+                    (dim, mip, 1, 0, 1)
                 } else if c != 0 {
                     let [_, dim, first, n, slice, slices] = words(img, c)?;
                     if first >= levels || n == 0 || (n != u32::MAX && n > levels - first) {

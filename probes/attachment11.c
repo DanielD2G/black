@@ -66,6 +66,17 @@ static int array_view(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
     if (ID3D11Device_CreateRenderTargetView(dev, RES(texture), &desc, &view) != E_INVALIDARG || view) return 0;
     desc.Texture2DArray = (D3D11_TEX2D_ARRAY_RTV){0, 1, 1};
     if (ID3D11Device_CreateRenderTargetView(dev, RES(texture), &desc, &view) != E_INVALIDARG || view) return 0;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uav = {.Format = DXGI_FORMAT_R16_FLOAT,
+        .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY, .Texture2DArray = {0, 0, UINT_MAX}};
+    ID3D11UnorderedAccessView *storage = NULL;
+    if (ID3D11Device_CreateUnorderedAccessView(dev, RES(texture), &uav, &storage) || !storage) return 0;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC found;
+    ID3D11UnorderedAccessView_GetDesc(storage, &found);
+    if (found.Format != uav.Format || found.ViewDimension != uav.ViewDimension ||
+        found.Texture2DArray.FirstArraySlice || found.Texture2DArray.ArraySize != 1) return 0;
+    ID3D11UnorderedAccessView_Release(storage);
+    uav.Texture2DArray.ArraySize = 2;
+    if (ID3D11Device_CreateUnorderedAccessView(dev, RES(texture), &uav, &storage) != E_INVALIDARG || storage) return 0;
     ID3D11Texture2D_Release(texture);
     return 1;
 }

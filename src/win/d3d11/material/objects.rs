@@ -332,7 +332,11 @@ impl System {
                         dimension,
                         base,
                         0,
-                        if dimension == 8 { layer_count } else { 0 },
+                        if matches!(dimension, 5 | 8) {
+                            layer_count
+                        } else {
+                            0
+                        },
                     ],
                 )?,
                 View {

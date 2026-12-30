@@ -680,7 +680,11 @@ mod receiver {
                         && count == 1
                         && first_layer == 0
                         && layer_count == (depth >> base).max(1)
-                        && dimension == if depth == 0 { 4 } else { 8 }
+                        && if depth == 0 {
+                            layers == 1 && matches!(dimension, 4 | 5)
+                        } else {
+                            dimension == 8
+                        }
                 }
                 _ => false,
             };

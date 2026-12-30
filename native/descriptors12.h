@@ -601,7 +601,6 @@ static int bind_one12(Gpu *g, Pipeline12 *p, unsigned index, const Write12 *item
         }
     }
     size_t bytes = n * sizeof(*c->scratch);
-    _Static_assert(sizeof(*c->scratch) % sizeof(uint64_t) == 0, "keys are hashed by words");
     // Constants can move without changing the set. Compare the resolved handles
     // after all resource accesses and dynamic offsets have been recorded.
     SetEntry12 *last = c->last;
@@ -612,18 +611,22 @@ static int bind_one12(Gpu *g, Pipeline12 *p, unsigned index, const Write12 *item
         *out = last->set;
         return VK_SUCCESS;
     }
+    // Mix the handles and offsets independently. Only the last multiply
+    // depends on the previous descriptor. A hit still compares every byte.
     uint64_t mixed = 0xe7037ed1a0b428dbu;
-    const unsigned char *data = (const unsigned char *)c->scratch;
-    for (size_t i = 0; i < bytes; i += sizeof(uint64_t)) {
-        uint64_t word;
-        memcpy(&word, data + i, sizeof(word));
-        mixed = fold12(mixed ^ word, 0xa0761d6478bd642fu);
+    for (uint32_t i = 0; i < n; ++i) {
+        uint64_t words[5];
+        _Static_assert(sizeof(words) == sizeof(*c->scratch), "descriptor key size");
+        memcpy(words, &c->scratch[i], sizeof(words));
+        uint64_t a = fold12(words[0] ^ 0xe7037ed1a0b428dbu, words[2] ^ 0xa0761d6478bd642fu);
+        uint64_t b = fold12(words[1] ^ 0x8ebc6af09c88c6e3u, words[3] ^ 0x589965cc75374cc3u);
+        mixed = fold12(mixed ^ a ^ b, words[4] ^ 0x1d8e4e27c47d124fu);
     }
     const uint32_t hash = (uint32_t)(mixed ^ mixed >> 32);
     SetEntry12 *entry = set_ways12(c, hash);
     for (unsigned i = 0; i < SET_WAYS12; ++i, ++entry) {
         if (entry->hash == hash && entry->count == n &&
-            (!bytes || !memcmp(entry->keys, data, bytes)) && live_set12(g, p, entry, lasting)) {
+            (!bytes || !memcmp(entry->keys, c->scratch, bytes)) && live_set12(g, p, entry, lasting)) {
             entry->batch = entry->pool->batch = g->batch;
             if (!index)
                 c->last = entry;

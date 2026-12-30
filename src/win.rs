@@ -261,6 +261,9 @@ pub struct System {
     pub(crate) new_handler: u64,
     pub(crate) math_handler: u64,
     pub(crate) sigabrt: u64,
+    sigint: u64,
+    sigterm: u64,
+    sigbreak: u64,
     nerr_initialized: bool,
     private_heaps: BTreeMap<u64, heap::Heap>,
     fast_heap: heap::native::Native,
@@ -716,6 +719,9 @@ impl System {
             new_handler: 0,
             math_handler: 0,
             sigabrt: 0,
+            sigint: 0,
+            sigterm: 0,
+            sigbreak: 0,
             nerr_initialized: false,
             heap: image.process_heap() + 16,
             heap_end: image.stack_limit(),
@@ -3592,12 +3598,8 @@ impl System {
                     std::mem::replace(slot, a)
                 }
             }
-            ("api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll", "signal") if a as u32 == 22 => {
-                if b == u64::MAX {
-                    b
-                } else {
-                    std::mem::replace(&mut self.sigabrt, b)
-                }
+            ("api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll", "signal") => {
+                self.register_signal(image, a as u32, b)?
             }
             ("api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll", "_set_new_handler") => {
                 std::mem::replace(&mut self.new_handler, a)

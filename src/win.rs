@@ -2534,8 +2534,15 @@ impl System {
                     }
                 }
                 "SetUnhandledExceptionFilter" => std::mem::replace(&mut self.exception_filter, a),
-                "CreateDirectoryW" | "CreateDirectoryA" if b == 0 => {
-                    self.disk(function, cpu, image, trace, source)?
+                "CreateDirectoryW" | "CreateDirectoryA" => {
+                    // A SECURITY_ATTRIBUTES with no descriptor requests the default
+                    // permissions. Directory creation returns no handle to inherit.
+                    if b != 0 && (image.offset(b, 24).is_err() || image.read64(b + 8)? != 0) {
+                        set_error(image, 87)?;
+                        0
+                    } else {
+                        self.disk(function, cpu, image, trace, source)?
+                    }
                 }
                 "WaitNamedPipeW"
                 | "WaitNamedPipeA"

@@ -1291,19 +1291,8 @@ int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
         return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t layer = r->key.layers == 1 ? 0 : base / r->levels;
     uint32_t first = base - layer * r->levels;
-    // D3D11 supplies initial data in layer-major order. Pack each mip's layers
-    // together so one Vulkan region covers all of them.
-    uint32_t layers = 1;
-    if (count > r->levels - first) {
-        if (first || count % r->levels || count / r->levels > r->key.layers - layer)
-            return VK_ERROR_INITIALIZATION_FAILED;
-        layers = count / r->levels;
-        count = r->levels;
-        // Only initial data spans layers, so they all start in UNDEFINED.
-        for (uint32_t j = 0; j < layers; ++j)
-            if (uploaded_mask(r, layer + j))
-                return VK_ERROR_INITIALIZATION_FAILED;
-    }
+    if (count > r->levels - first)
+        return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t mask = ((1u << count) - 1) << first;
     uint32_t written_mask = uploaded_mask(r, layer) & mask;
     if (written_mask && written_mask != mask) {
@@ -1326,31 +1315,26 @@ int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
             return VK_ERROR_INITIALIZATION_FAILED;
         uint32_t depth = mip_size(r->key.depth, first + i);
         uint32_t row = blocks(w, dim) * block, plane = blocks(h, dim), rows = plane * depth;
-        for (uint32_t j = 0; j < layers; ++j) {
-            const Pixels *p = &src[j * count + i];
-            size_t span = (size_t)(plane - 1) * p->pitch + row;
-            size_t stride = p->slice ? p->slice : (size_t)plane * p->pitch;
-            if (!p->data || p->pitch < row || stride < span ||
-                p->size < (size_t)(depth - 1) * stride + span)
-                return VK_ERROR_INITIALIZATION_FAILED;
-        }
+        size_t span = (size_t)(plane - 1) * src[i].pitch + row;
+        size_t stride = src[i].slice ? src[i].slice : (size_t)plane * src[i].pitch;
+        if (!src[i].data || src[i].pitch < row || stride < span ||
+            src[i].size < (size_t)(depth - 1) * stride + span)
+            return VK_ERROR_INITIALIZATION_FAILED;
         bytes = (bytes + align - 1) & ~(align - 1);
         copies[i] = (VkBufferImageCopy){
             .bufferOffset = bytes,
-            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, first + i, layer, layers},
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, first + i, layer, 1},
             .imageOffset = {(int32_t)x, (int32_t)y, 0},
             .imageExtent = {w, h, depth}};
-        bytes += (size_t)row * rows * layers;
+        bytes += (size_t)row * rows;
     }
-    // Split large arrays at a layer boundary, or a single mip chain after
-    // its largest level. Host buffers are limited to 64 MiB.
-    if (bytes > (64u << 20)) {
-        if (layers == 1 && count == 1)
-            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-        uint32_t split = layers > 1 ? (layers / 2) * count : 1;
-        CHECK(black_gpu_pixels(g, id, base, split, NULL, src));
-        return black_gpu_pixels(g, id, base + split, layers * count - split, NULL, src + split);
+    // A full 4096² RGBA chain is larger than a single 64 MiB host buffer.
+    if (bytes > (64u << 20) && count > 1) {
+        CHECK(black_gpu_pixels(g, id, base, 1, NULL, src));
+        return black_gpu_pixels(g, id, base + 1, count - 1, NULL, src + 1);
     }
+    if (bytes > (64u << 20))
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     CHECK(begin(g));
     end_draw(g);
     int zero = !written_mask && box &&
@@ -1365,20 +1349,17 @@ int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
         uint8_t *dst = (uint8_t *)u->staging.mapped + copy->bufferOffset;
         uint32_t row = blocks(copy->imageExtent.width, dim) * block;
         uint32_t rows = blocks(copy->imageExtent.height, dim) * copy->imageExtent.depth;
-        g->stats.frame.upload_bytes += (size_t)row * rows * layers;
-        for (uint32_t j = 0; j < layers; ++j) {
-            const Pixels *p = &src[j * count + i];
-            uint32_t planes = p->slice ? copy->imageExtent.depth : 1;
-            uint32_t lines = p->slice ? blocks(copy->imageExtent.height, dim) : rows;
-            for (uint32_t z = 0; z < planes; ++z) {
-                const uint8_t *plane = p->data + (size_t)z * p->slice;
-                if (row == p->pitch)
-                    memcpy(dst, plane, (size_t)row * lines);
-                else
-                    for (uint32_t k = 0; k < lines; ++k)
-                        memcpy(dst + k * row, plane + (size_t)k * p->pitch, row);
-                dst += (size_t)row * lines;
-            }
+        g->stats.frame.upload_bytes += (size_t)row * rows;
+        uint32_t planes = src[i].slice ? copy->imageExtent.depth : 1;
+        uint32_t lines = src[i].slice ? blocks(copy->imageExtent.height, dim) : rows;
+        for (uint32_t z = 0; z < planes; ++z) {
+            const uint8_t *plane = src[i].data + (size_t)z * src[i].slice;
+            if (row == src[i].pitch)
+                memcpy(dst, plane, (size_t)row * lines);
+            else
+                for (uint32_t j = 0; j < lines; ++j)
+                    memcpy(dst + j * row, plane + (size_t)j * src[i].pitch, row);
+            dst += (size_t)row * lines;
         }
     }
     u->cursor += bytes;
@@ -1392,7 +1373,7 @@ int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
                                     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                     .image = r->image,
-                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, count, layer, layers}};
+                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, count, layer, 1}};
     vkCmdPipelineBarrier(g->cmd, written ? g->adapter->shader_stages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
     if (zero)
@@ -1404,7 +1385,7 @@ int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
     barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, g->adapter->shader_stages,
                          0, 0, NULL, 0, NULL, 1, &barrier);
-    mark_uploaded(r, layer, layers, mask);
+    mark_uploaded(r, layer, 1, mask);
     r->referenced = g->batch;
     return VK_SUCCESS;
 }

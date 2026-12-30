@@ -263,17 +263,9 @@ impl Object {
                     1
                 };
                 let mip = if layers == 1 { base } else { base % levels };
-                let mut rect = [0; 4];
-                let mut single = [Pixels::default(); TEXTURE_LEVELS];
-                let mut array;
-                let total = (faces * count) as usize;
-                let sources = if total <= single.len() {
-                    &mut single[..total]
-                } else {
-                    array = vec![Pixels::default(); total];
-                    &mut array[..]
-                };
                 for face in 0..faces {
+                    let mut rect = [0; 4];
+                    let mut sources = [Pixels::default(); TEXTURE_LEVELS];
                     for i in 0..count {
                         let (data, pitch, slice) = upload.source(img, face * levels + i)?;
                         let mut w = (width >> (mip + i)).max(1);
@@ -327,36 +319,37 @@ impl Object {
                             )?;
                             continue;
                         }
-                        sources[(face * count + i) as usize] = Pixels {
+                        sources[i as usize] = Pixels {
                             data: source.as_ptr(),
                             size,
                             pitch,
                             slice: gap,
                         };
                     }
+                    #[cfg(feature = "lab")]
+                    if remote.is_some() {
+                        continue;
+                    }
+                    let bounds = if region == 0 || depth != 0 {
+                        std::ptr::null()
+                    } else {
+                        rect.as_ptr()
+                    };
+                    check(
+                        unsafe {
+                            black_gpu_pixels(
+                                raw,
+                                self.id,
+                                base + face * levels,
+                                count,
+                                bounds,
+                                sources.as_ptr(),
+                            )
+                        },
+                        "texture upload",
+                    )?;
                 }
-                #[cfg(feature = "lab")]
-                if remote.is_some() {
-                    return Ok(());
-                }
-                let bounds = if region == 0 || depth != 0 {
-                    std::ptr::null()
-                } else {
-                    rect.as_ptr()
-                };
-                check(
-                    unsafe {
-                        black_gpu_pixels(
-                            raw,
-                            self.id,
-                            base,
-                            faces * count,
-                            bounds,
-                            sources.as_ptr(),
-                        )
-                    },
-                    "texture upload",
-                )
+                Ok(())
             }
             _ => Err("unsupported D3D11 subresource upload".into()),
         }

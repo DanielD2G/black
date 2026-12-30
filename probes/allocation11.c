@@ -303,7 +303,7 @@ static void large_upload(uint32_t format, size_t transfer) {
 
 // A large collection of sampled textures need not occupy its full device
 // allocation before first use. The application can recycle its source at once.
-static void cold_upload(uint32_t format) {
+static void cold_upload(uint32_t format, int limited) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
     const uint32_t side = 1024, levels = 11;
@@ -340,11 +340,18 @@ static void cold_upload(uint32_t format) {
     assert(black_gpu_stage_copy(g, 1, &copy, NULL) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
     assert(m->bytes == saved + px[0].size);
     ceiling = UINT64_MAX;
+    // The device image fits, but even its top mip exceeds one available
+    // staging page. Runs and literals must survive both row and mip splits.
+    if (limited)
+        m->limit = m->bytes + size + (160u << 10);
+    OK(begin(g));
+    uint64_t first = g->batch;
     for (unsigned i = 0; i < levels; ++i) {
         copy.level = i;
         copy.width = copy.height = side >> i;
         copy.pitch = px[i].pitch;
         OK(black_gpu_stage_copy(g, 1, &copy, NULL));
+        assert(m->bytes <= m->limit && (!limited || g->batch > first));
         int pending = 0;
         OK(black_gpu_stage_read(g, 1, out, px[0].size, 1, &pending));
         assert(!pending && !memcmp(out, expected + (px[i].data - data), px[i].size));
@@ -875,9 +882,11 @@ int main(void) {
         return 0;
     }
     growth_headroom();
-    cold_upload(28);
-    cold_upload(72);
-    cold_upload(77);
+    for (int limited = 0; limited < 2; ++limited) {
+        cold_upload(28, limited);
+        cold_upload(72, limited);
+        cold_upload(77, limited);
+    }
     cold_access();
     cold_layers(6, 1, 0);
     cold_layers(9, 0, 0);

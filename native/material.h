@@ -1425,8 +1425,8 @@ static void zero_before_copy(Gpu *g, Resource *dst, VkImageMemoryBarrier barrier
 enum UploadBand11 { NORMAL_UPLOAD11, FIRST_BAND11, NEXT_BAND11, INITIAL_UPLOAD11 };
 
 static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
-                    const uint32_t box[4], const Pixels *src, enum UploadBand11 band) {
-    if (!g->material || id >= g->material->count || !src || !count || (box && count != 1))
+                    const uint32_t box[4], const Pixels *src, PackedRead11 *packed, enum UploadBand11 band) {
+    if (!g->material || id >= g->material->count || (!src && !packed) || !count || (box && count != 1))
         return VK_ERROR_INITIALIZATION_FAILED;
     Resource *r = &g->material->objects[id];
     if (r->pending_image11)
@@ -1445,7 +1445,7 @@ static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
     if (written_mask && written_mask != mask) {
         // A single image barrier requires the same old layout for all levels.
         for (uint32_t i = 0; i < count; ++i)
-            CHECK(pixels11(g, id, base + i, 1, NULL, src + i, NORMAL_UPLOAD11));
+            CHECK(pixels11(g, id, base + i, 1, NULL, src ? src + i : NULL, packed, NORMAL_UPLOAD11));
         return VK_SUCCESS;
     }
     uint32_t block = r->block_bytes, dim = sample_formats[r->key.format].block.dim;
@@ -1462,11 +1462,13 @@ static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
             return VK_ERROR_INITIALIZATION_FAILED;
         uint32_t depth = mip_size(r->key.depth, first + i);
         uint32_t row = blocks(w, dim) * block, plane = blocks(h, dim), rows = plane * depth;
-        size_t span = (size_t)(plane - 1) * src[i].pitch + row;
-        size_t stride = src[i].slice ? src[i].slice : (size_t)plane * src[i].pitch;
-        if (!src[i].data || src[i].pitch < row || stride < span ||
-            src[i].size < (size_t)(depth - 1) * stride + span)
-            return VK_ERROR_INITIALIZATION_FAILED;
+        if (src) {
+            size_t span = (size_t)(plane - 1) * src[i].pitch + row;
+            size_t stride = src[i].slice ? src[i].slice : (size_t)plane * src[i].pitch;
+            if (!src[i].data || src[i].pitch < row || stride < span ||
+                src[i].size < (size_t)(depth - 1) * stride + span)
+                return VK_ERROR_INITIALIZATION_FAILED;
+        }
         bytes = (bytes + align - 1) & ~(align - 1);
         copies[i] = (VkBufferImageCopy){
             .bufferOffset = bytes,
@@ -1477,8 +1479,8 @@ static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
     }
     // A full 4096² RGBA chain is larger than a single 64 MiB host buffer.
     if (bytes > (64u << 20) && count > 1) {
-        CHECK(pixels11(g, id, base, 1, NULL, src, NORMAL_UPLOAD11));
-        return pixels11(g, id, base + 1, count - 1, NULL, src + 1, NORMAL_UPLOAD11);
+        CHECK(pixels11(g, id, base, 1, NULL, src, packed, NORMAL_UPLOAD11));
+        return pixels11(g, id, base + 1, count - 1, NULL, src ? src + 1 : NULL, packed, NORMAL_UPLOAD11);
     }
     if (bytes > (64u << 20))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -1511,7 +1513,11 @@ retry_upload:
     // complete writes or updates of already initialized subresources.
     struct Material *m = g->material;
     if (rc == VK_ERROR_OUT_OF_DEVICE_MEMORY && m->budget_denied11 && !band && !zero &&
-        count == 1 && !r->key.depth && bytes > MIN_UPLOAD11) {
+        !r->key.depth && bytes > MIN_UPLOAD11) {
+        if (count > 1) {
+            CHECK(pixels11(g, id, base, 1, NULL, src, packed, NORMAL_UPLOAD11));
+            return pixels11(g, id, base + 1, count - 1, NULL, src ? src + 1 : NULL, packed, NORMAL_UPLOAD11);
+        }
         size_t room = m->limit - m->bytes;
         for (const Upload *page = m->uploads; page; page = page->next)
             room += page->staging.size;
@@ -1524,9 +1530,13 @@ retry_upload:
             for (uint32_t at = 0; at < extent.height; at += step) {
                 uint32_t h = extent.height - at;
                 uint32_t rect[4] = {x, y + at, extent.width, h < step ? h : step};
-                size_t offset = (size_t)(at / dim) * src->pitch;
-                Pixels part = {src->data + offset, src->size - offset, src->pitch, 0};
-                CHECK(pixels11(g, id, base, 1, rect, &part, at ? NEXT_BAND11 : FIRST_BAND11));
+                Pixels part;
+                if (src) {
+                    size_t offset = (size_t)(at / dim) * src->pitch;
+                    part = (Pixels){src->data + offset, src->size - offset, src->pitch, 0};
+                }
+                CHECK(pixels11(g, id, base, 1, rect, src ? &part : NULL, packed,
+                               at ? NEXT_BAND11 : FIRST_BAND11));
             }
             // Publish initialization only after every band succeeded.
             mark_uploaded(r, layer, 1, mask);
@@ -1542,6 +1552,11 @@ retry_upload:
         uint32_t row = blocks(copy->imageExtent.width, dim) * block;
         uint32_t rows = blocks(copy->imageExtent.height, dim) * copy->imageExtent.depth;
         g->stats.frame.upload_bytes += (size_t)row * rows;
+        if (packed) {
+            if (!unpack_blocks11(packed, dst, (size_t)row * rows, block))
+                return VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
         uint32_t planes = src[i].slice ? copy->imageExtent.depth : 1;
         uint32_t lines = src[i].slice ? blocks(copy->imageExtent.height, dim) : rows;
         for (uint32_t z = 0; z < planes; ++z) {
@@ -1640,33 +1655,15 @@ static int restore_texture11(Gpu *g, uint32_t id) {
         return VK_SUCCESS;
     Resource saved = *r;
     ResourceKey key = r->key;
-    Pixels src[TEXTURE_LEVELS11];
-    uint32_t dim = sample_formats[key.format].block.dim;
-    size_t bytes = 0;
-    for (uint32_t i = 0; i < key.levels; ++i) {
-        uint32_t row = blocks(mip_size(key.width, i), dim) * r->block_bytes;
-        size_t size = (size_t)row * blocks(mip_size(key.height, i), dim);
-        src[i] = (Pixels){.pitch = row, .size = size};
-        bytes += size;
-    }
-    uint8_t *data = malloc(bytes);
-    if (!data)
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    size_t offset = 0;
-    for (uint32_t i = 0; i < key.levels; ++i) {
-        src[i].data = data + offset;
-        offset += src[i].size;
-    }
     *r = (Resource){0};
     int rc = create_texture11(g, id, key.width, key.height, 0, key.format, key.levels,
                               key.layers, key.cube, 0, 0);
     for (const PackedLayer11 *p = saved.packed11; p && rc == VK_SUCCESS; p = p->previous) {
-        if (!unpack_blocks11(p->data, p->length, data, bytes, saved.block_bytes))
+        PackedRead11 packed = {.src = p->data, .length = p->length};
+        rc = pixels11(g, id, p->layer * key.levels, key.levels, NULL, NULL, &packed, NORMAL_UPLOAD11);
+        if (rc == VK_SUCCESS && (packed.left || packed.length))
             rc = VK_ERROR_INITIALIZATION_FAILED;
-        else
-            rc = pixels11(g, id, p->layer * key.levels, key.levels, NULL, src, NORMAL_UPLOAD11);
     }
-    free(data);
     if (rc == VK_SUCCESS) {
         destroy_resource(g, &saved);
     } else {
@@ -1684,7 +1681,7 @@ static int restore_texture11(Gpu *g, uint32_t id) {
 
 int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
                      const uint32_t box[4], const Pixels *src) {
-    return pixels11(g, id, base, count, box, src, INITIAL_UPLOAD11);
+    return pixels11(g, id, base, count, box, src, NULL, INITIAL_UPLOAD11);
 }
 
 typedef struct {

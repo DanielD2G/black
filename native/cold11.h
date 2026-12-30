@@ -41,27 +41,52 @@ static int pack_blocks11(uint8_t **dst, uint8_t *end, const uint8_t *data, size_
     return 1;
 }
 
-static int unpack_blocks11(const uint8_t *src, size_t length, uint8_t *dst, size_t size, size_t block) {
-    while (length >= sizeof(uint32_t)) {
-        uint32_t header;
-        memcpy(&header, src, sizeof(header));
-        src += sizeof(header);
-        length -= sizeof(header);
-        size_t count = header & 0x7fffffffu;
-        if (!count || count > size / block)
-            return 0;
-        size_t span = count * block, stored = (header >> 31) ? block : span;
-        if (stored > length)
-            return 0;
-        memcpy(dst, src, stored);
-        for (size_t filled = stored; filled < span; filled *= 2)
-            memcpy(dst + filled, dst, filled < span - filled ? filled : span - filled);
-        src += stored;
-        length -= stored;
+// Transfer space can run out in the middle of a packet. Keep the input
+// cursor across staging pages and never read back write-combined memory.
+typedef struct {
+    const uint8_t *src;
+    size_t length, left;
+    int repeat;
+} PackedRead11;
+
+static int unpack_blocks11(PackedRead11 *p, uint8_t *dst, size_t size, size_t block) {
+    if ((block != 4 && block != 8 && block != 16) || size % block)
+        return 0;
+    while (size) {
+        if (!p->left) {
+            uint32_t header;
+            if (p->length < sizeof(header))
+                return 0;
+            memcpy(&header, p->src, sizeof(header));
+            p->src += sizeof(header);
+            p->length -= sizeof(header);
+            p->repeat = header >> 31;
+            p->left = (size_t)(header & 0x7fffffffu) * block;
+            if (!p->left || (p->repeat ? block : p->left) > p->length)
+                return 0;
+        }
+        size_t span = p->left < size ? p->left : size;
+        p->left -= span;
+        if (p->repeat) {
+            uint8_t pattern[16];
+            memcpy(pattern, p->src, block);
+            for (size_t i = block; i < sizeof(pattern); i *= 2)
+                memcpy(pattern + i, pattern, i);
+            size_t i = 0;
+            for (; i + sizeof(pattern) <= span; i += sizeof(pattern))
+                memcpy(dst + i, pattern, sizeof(pattern));
+            if (span != i)
+                memcpy(dst + i, pattern, span - i);
+        } else {
+            memcpy(dst, p->src, span);
+        }
+        size_t used = p->repeat ? (p->left ? 0 : block) : span;
+        p->src += used;
+        p->length -= used;
         dst += span;
         size -= span;
     }
-    return !length && !size;
+    return 1;
 }
 
 // Called only after pixels11 has checked the complete input layout. Keep

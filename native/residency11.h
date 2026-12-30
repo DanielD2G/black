@@ -311,21 +311,46 @@ static int park_image11(Gpu *g, Resource *r, VkDeviceMemory *reuse) {
     return VK_SUCCESS;
 }
 
-// On an allocation miss, look only at a bounded set of recent clears.
+// On an allocation miss prefer unused targets to completed plain clears.
 // The old views and image are destroyed before the new bind at offset zero.
-static int reuse_clear11(Gpu *g, VkDeviceSize size, uint32_t type, VkDeviceMemory *out) {
+static int reuse_idle11(Gpu *g, VkDeviceSize size, uint32_t type, VkDeviceMemory *out) {
     struct Material *m = g->material;
-    for (unsigned i = 0; i < sizeof(m->clear_candidates11) / sizeof(uint32_t); ++i) {
-        uint32_t id = m->clear_candidates11[i] - 1;
-        if (id >= m->count)
-            continue;
-        Resource *r = &m->objects[id];
-        if (r->reusable11 != size || r->memory_type11 != type || !idle_clear11(g, id))
-            continue;
-        int rc = park_image11(g, r, out);
-        return rc == VK_ERROR_OUT_OF_HOST_MEMORY || rc == VK_ERROR_OUT_OF_DEVICE_MEMORY ? VK_SUCCESS : rc;
+    for (unsigned clear = 0; clear < 2; ++clear) {
+        for (unsigned i = 0; i < sizeof(m->idle_candidates11[0]) / sizeof(uint32_t); ++i) {
+            uint32_t id = m->idle_candidates11[clear][i] - 1;
+            if (id >= m->count)
+                continue;
+            Resource *r = &m->objects[id];
+            if (r->reusable11 != size || r->memory_type11 != type ||
+                !(clear ? idle_clear11(g, id) : unused_image11(g, id)))
+                continue;
+            int rc = park_image11(g, r, out);
+            return rc == VK_ERROR_OUT_OF_HOST_MEMORY || rc == VK_ERROR_OUT_OF_DEVICE_MEMORY ? VK_SUCCESS : rc;
+        }
     }
     return VK_SUCCESS;
+}
+
+// A scene can reserve targets which never receive a single command.
+// Scan a bounded slice and return at most one such allocation per turn.
+// This needs no GPU copy or wait. A failed replacement keeps the original.
+static void age_unused11(Gpu *g) {
+    struct Material *m = g->material;
+    if (m->bytes < (512u << 20))
+        return;
+    for (uint32_t i = 0; i < 128 && i < m->count; ++i) {
+        if (m->unused_cursor11 >= m->count)
+            m->unused_cursor11 = 0;
+        uint32_t id = m->unused_cursor11++;
+        Resource *r = &m->objects[id];
+        if (r->key.kind != SAMPLED_TEXTURE || g->frames - r->acquired_frame11 < IDLE_FRAMES11 ||
+            !unused_image11(g, id))
+            continue;
+        int rc = park_image11(g, r, NULL);
+        if (rc != VK_SUCCESS && rc != VK_ERROR_OUT_OF_HOST_MEMORY && rc != VK_ERROR_OUT_OF_DEVICE_MEMORY)
+            g->tiles.error = rc;
+        return;
+    }
 }
 
 static int release_simple_images11(Gpu *g, size_t goal, uint32_t keep) {

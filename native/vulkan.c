@@ -2701,6 +2701,8 @@ static void advance_frame(Gpu *g, uint64_t submitted) {
     gpu_time_present(&g->stats, g->frames + 1, submitted);
     ++g->frames;
     if (g->frames >= IDLE_FRAMES11) {
+        if ((g->frames & 3) == 2 && g->material)
+            age_unused11(g);
         switch (g->frames & 15) {
         case 0: if (g->material) age_uploads11(g); break;
         case 4: if (g->geometry) age_geometry11(g); break;

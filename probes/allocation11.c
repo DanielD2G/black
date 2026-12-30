@@ -2468,6 +2468,51 @@ static void unused_targets11(int target, int storage) {
     assert(!bytes);
 }
 
+// Leave two full-screen targets untouched after creating their views.
+// One ages out and one donates the exact allocation to a new owner.
+static void idle_targets11(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    enum { w = 3040, h = 1904, size = w * h * 4 };
+    size_t prior = m->bytes = 768u << 20;
+    m->limit = prior + 4 * size;
+    for (uint32_t i = 0; i < 4; i += 2) {
+        OK(black_gpu_attachment11(g, i, w, h, 28, 1, 0));
+        OK(black_gpu_mip_view(g, i + 1, i, 0, 1, 0, 1, VIEW_2D, 28));
+    }
+    Resource *r = m->objects;
+    VkDeviceMemory first = r[0].memory;
+    assert(first && r[2].memory && first != r[2].memory && r[1].view && r[3].view);
+    uint64_t batch = g->batch;
+    g->frames += IDLE_FRAMES11 - 1;
+    age_unused11(g);
+    assert(m->bytes == prior + 2 * size);
+    OK(black_gpu_set_target11(g, 0, 28, 0));
+    uint32_t alias = 3;
+    m->pins11 = &alias;
+    m->pin_count11 = 1;
+    ++g->frames;
+    age_unused11(g);
+    assert(m->bytes == prior + 2 * size && !m->parked_unused11);
+    m->pins11 = NULL;
+    m->pin_count11 = 0;
+    age_unused11(g);
+    assert(m->parked_unused11 == 1 && m->bytes == prior + size && !r[2].memory && !r[3].view);
+    OK(black_gpu_set_target11(g, UINT32_MAX, 0, 0));
+    attempts = 0;
+    OK(black_gpu_attachment11(g, 4, w, h, 28, 1, 0));
+    assert(r[4].memory == first && !r[0].memory && !r[1].view && !attempts && m->bytes == prior + size);
+    assert(m->reused_images11 == 1 && m->parked_unused11 == 2 && batch == g->batch);
+    OK(restore_texture11(g, 1));
+    OK(restore_texture11(g, 3));
+    assert(r[1].view && r[3].view && r[0].memory != first && r[2].memory != first);
+    assert(r[0].memory != r[2].memory && m->bytes == prior + 3 * size && !g->tiles.error);
+    printf("idle targets: returned=%u reused=%u protected and restored both views OK\n", size, size);
+    m->bytes -= prior;
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 // Loading leaves a large transfer, a cached target and a vertex buffer.
 // Keep small updates on the smaller page, preserve outstanding transfers
 // across the entire idle interval, then reclaim only the old allocations.
@@ -2668,6 +2713,7 @@ int main(void) {
     unused_targets11(1, 0);
     unused_targets11(0, 1);
     unused_targets11(1, 1);
+    idle_targets11();
     idle_pools11();
     clear_alias11(0);
     clear_alias11(1);

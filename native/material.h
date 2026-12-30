@@ -146,7 +146,8 @@ struct Material {
     uint64_t aged_cache11, aged_uploads11;
     uint64_t host_images11, host_bytes11, host_fallback11, host_restored11;
     uint64_t deferred_clears11, replayed_clears11, parked_clears11, parked_unused11;
-    uint32_t clear_candidates11[32]; // Weak IDs plus one, revalidated before taking the allocation.
+    uint32_t unused_cursor11;
+    uint32_t idle_candidates11[2][32]; // Weak IDs plus one for unused and cleared images.
     uint64_t evictions11, evicted_bytes11, restores11, stage_bytes11, packed_reads11, overwritten11;
     PackedLayer11 *packed_index11[PACKED_SLOTS11]; // Weak references, never retain an unused upload.
     size_t packed_shared11;
@@ -643,7 +644,15 @@ static int material(Gpu *g) {
 
 static int relieve_images11(Gpu *g, size_t deficit, uint32_t keep);
 static int release_simple_images11(Gpu *g, size_t goal, uint32_t keep);
-static int reuse_clear11(Gpu *g, VkDeviceSize size, uint32_t type, VkDeviceMemory *out);
+static int reuse_idle11(Gpu *g, VkDeviceSize size, uint32_t type, VkDeviceMemory *out);
+
+static void offer_idle11(struct Material *m, const Resource *r, unsigned clear) {
+    if (r->key.kind == SAMPLED_TEXTURE && r->reusable11 >= IDLE_BLOCK11 && (r->key.attachment || r->key.storage) &&
+        !r->key.depth && r->key.layers == 1) {
+        size_t slots = sizeof(m->idle_candidates11[0]) / sizeof(uint32_t);
+        m->idle_candidates11[clear][r->source % slots] = r->source + 1;
+    }
+}
 
 // VK_NOT_READY means a fence retired work. Recheck the pool and budget.
 static int charge_resource11(Gpu *g, ResourceKey key, size_t bytes, int *drained) {
@@ -723,6 +732,7 @@ retry:
                 r->acquired_frame11 = g->frames;
             r->source = id;
             r->serial = ++m->serial;
+            offer_idle11(m, r, 0);
             return VK_SUCCESS;
         }
         // A driver allocation can fail below our byte limit. Before creating
@@ -1185,7 +1195,7 @@ static int bind_image11(Gpu *g, Resource *r) {
     r->reusable11 = g->requirements2 && !dedicated.requiresDedicatedAllocation ? req.size : 0;
     VkDeviceMemory memory = r->reusable11 ? take_image_memory11(g, req.size, r->memory_type11) : VK_NULL_HANDLE;
     if (!memory && r->reusable11 >= (1u << 20) && m->bytes >= (512u << 20))
-        CHECK(reuse_clear11(g, req.size, r->memory_type11, &memory));
+        CHECK(reuse_idle11(g, req.size, r->memory_type11, &memory));
     if (!memory) {
         VkMemoryDedicatedAllocateInfo only = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
                                                .image = r->image};
@@ -1304,7 +1314,9 @@ static int primary_view11(Gpu *g, Resource *r, uint32_t id) {
     uint32_t layers = r->key.layers;
     uint32_t dimension = r->key.depth ? VIEW_3D : r->key.cube ? (layers == 6 ? VIEW_CUBE : VIEW_CUBE_ARRAY) :
                          layers > 1 ? VIEW_ARRAY : VIEW_2D;
-    return texture_view(g, r, id, 0, r->levels, 0, layers, dimension);
+    CHECK(texture_view(g, r, id, 0, r->levels, 0, layers, dimension));
+    offer_idle11(g->material, r, 0);
+    return VK_SUCCESS;
 }
 
 // The format is a typed one. `storage` and `attachment` are zero or the format of the resource, which
@@ -1729,10 +1741,7 @@ typedef struct {
 
 static void remember_clear11(Gpu *g, Resource *r) {
     r->attachment->plain11 = 1;
-    if (r->reusable11 >= (1u << 20)) {
-        uint32_t slots = sizeof(g->material->clear_candidates11) / sizeof(uint32_t);
-        g->material->clear_candidates11[r->source % slots] = r->source + 1;
-    }
+    offer_idle11(g->material, r, 1);
 }
 
 // The contents of an image are about to change.

@@ -102,6 +102,9 @@ static int commands(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
     ID3D11DeviceContext_HSSetShaderResources(ctx, 0, 2, empty);
     ID3D11DeviceContext_DSSetShaderResources(ctx, 0, 2, empty);
     ID3D11DeviceContext_CSSetShaderResources(ctx, 0, 2, empty);
+    static ID3D11UnorderedAccessView *clear_uavs[64] = {0};
+    ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 8, 56, clear_uavs, NULL);
+    ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 64, clear_uavs, NULL);
     D3D11_VIEWPORT empty_area = {0};
     ID3D11DeviceContext_RSSetViewports(ctx, 1, &empty_area);
     ID3D11DeviceContext_IASetVertexBuffers(ctx, 0, 1, &vertex, &stride, &offset);

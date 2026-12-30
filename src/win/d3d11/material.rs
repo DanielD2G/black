@@ -1303,11 +1303,14 @@ impl Graphics {
             Method::VSSetConstantBuffers => (0, BUFFER_BASE, 14),
             Method::PSSetConstantBuffers => (1, BUFFER_BASE, 14),
             Method::CSSetConstantBuffers => (2, BUFFER_BASE, 14),
-            Method::CSSetUnorderedAccessViews => (2, STAGE_SLOTS, 8),
+            Method::CSSetUnorderedAccessViews => (2, STAGE_SLOTS, 64),
             _ => return Err("D3D11 binding method".into()),
         };
         if start > limit || count > limit - start || (count != 0 && ptr == 0) {
-            return Err("D3D11 binding range".into());
+            return Err(format!(
+                "D3D11 binding range {method:?} start={start} count={count} null={}",
+                ptr == 0
+            ));
         }
         if count == 0 {
             return Ok(());
@@ -1315,7 +1318,19 @@ impl Graphics {
         let size = count as usize * 8;
         let list = img.bytes(ptr, size)?.as_chunks::<8>().0;
         if base == STAGE_SLOTS {
-            return self.set_unordered11(UAV_OFFSET, start as usize, list);
+            // D3D11.1 permits clearing all 64 CS slots. Shaders at our
+            // feature level can only use u0..u7. Validate the whole update
+            // before changing a slot, including any out-of-profile bindings.
+            let active = list.len().min(8usize.saturating_sub(start as usize));
+            if list[active..].iter().any(|v| *v != [0; 8]) {
+                return Err(format!(
+                    "unsupported D3D11 compute UAV range start={start} count={count}"
+                ));
+            }
+            if active == 0 {
+                return Ok(());
+            }
+            return self.set_unordered11(UAV_OFFSET, start as usize, &list[..active]);
         }
         for (i, bytes) in list.iter().enumerate() {
             let mut object = u64::from_le_bytes(*bytes);
@@ -2090,6 +2105,23 @@ mod tests {
                 .set_material11(&img, Method::CSSetUnorderedAccessViews, 7, 2, addr)
                 .is_err()
         );
+        let empty = img.stack - 1024;
+        let p = img.writable(empty, 64 * 8)?;
+        img.mem[p..p + 64 * 8].fill(0);
+        img.put64(empty + 63 * 8, 3)?;
+        assert!(
+            sys.gpu
+                .set_material11(&img, Method::CSSetUnorderedAccessViews, 0, 64, empty)
+                .is_err()
+        );
+        assert!(sys.gpu.material.compute_outputs(&bindings));
+        img.put64(empty + 63 * 8, 0)?;
+        sys.gpu
+            .set_material11(&img, Method::CSSetUnorderedAccessViews, 8, 56, empty)?;
+        assert!(sys.gpu.material.compute_outputs(&bindings));
+        sys.gpu
+            .set_material11(&img, Method::CSSetUnorderedAccessViews, 0, 64, empty)?;
+        assert!(!sys.gpu.material.compute_outputs(&bindings));
         sys.gpu.clear_material11()?;
         assert!(!sys.gpu.material.compute_outputs(&bindings));
         // Descriptor resolution itself must never supply a fake output.

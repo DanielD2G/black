@@ -93,6 +93,8 @@ struct Attachment {
     refs: u32,
     face: Option<u32>,
     array_rtv: bool,
+    /// First W slice and number of slices for a volume RTV at level zero.
+    slices: Option<[u32; 2]>,
     /// The read-only flags of a depth view.
     read: u32,
 }
@@ -331,18 +333,18 @@ impl Material {
         Some((obj.id, [width, height, layers, samples]))
     }
 
-    fn attachment(&self, ptr: u64) -> Option<(u32, u32)> {
+    fn attachment(&self, ptr: u64) -> Option<(u32, u32, u32)> {
         let obj = self.objects.get(&ptr)?;
         let Texture {
             format,
-            depth: 0,
+            depth,
             bind: 0x28 | 0x48 | 0xa8,
             ..
         } = obj.kind
         else {
             return None;
         };
-        Some((obj.id, format))
+        Some((obj.id, format, depth))
     }
 }
 
@@ -664,7 +666,9 @@ impl System {
             img.put64(out, 0)?;
         }
         let m = &mut self.gpu.material;
-        let (source, base) = m.attachment(texture).ok_or("D3D11 sampled attachment")?;
+        let Some((source, base, 0)) = m.attachment(texture) else {
+            return Err("D3D11 sampled attachment".into());
+        };
         let Texture {
             levels,
             layers,
@@ -739,19 +743,35 @@ impl System {
             img.put64(out, 0)?;
         }
         let primary = texture == self.gpu.target;
-        let (id, base) = if primary {
-            (u32::MAX, self.gpu.format)
+        let (id, base, depth) = if primary {
+            (u32::MAX, self.gpu.format, 0)
         } else {
             self.gpu
                 .material
                 .attachment(texture)
                 .ok_or("unsupported D3D11 render target")?
         };
-        let (requested, array_rtv) = if desc == 0 {
-            (0, false)
+        // Compute resources may carry volume RTVs alongside the UAV.
+        // Raster binding still requires a framebuffer-capable native target.
+        let (requested, array_rtv, slices) = if depth != 0 {
+            let [format, 8, 0, first, count] = (if desc == 0 {
+                [0, 8, 0, 0, depth]
+            } else {
+                words(img, desc)?
+            }) else {
+                return Ok(dxgi::INVALID_ARG);
+            };
+            let remaining = depth.saturating_sub(first);
+            let count = if count == u32::MAX { remaining } else { count };
+            if count == 0 || count > remaining {
+                return Ok(dxgi::INVALID_ARG);
+            }
+            (format, false, Some([first, count]))
+        } else if desc == 0 {
+            (0, false, None)
         } else {
             match words::<3>(img, desc)? {
-                [format, 4, 0] => (format, false),
+                [format, 4, 0] => (format, false, None),
                 // A view of the only slice is the same attachment. Preserve its
                 // array dimension for GetDesc without widening other ranges.
                 [format, 5, 0]
@@ -767,7 +787,7 @@ impl System {
                         )
                         && words::<2>(img, desc + 12)? == [0, 1] =>
                 {
-                    (format, true)
+                    (format, true, None)
                 }
                 _ => return Ok(dxgi::INVALID_ARG),
             }
@@ -806,6 +826,7 @@ impl System {
             refs: 1,
             face: None,
             array_rtv,
+            slices,
             read: 0,
         };
         self.new_attachment_view11(img, view, out)
@@ -883,8 +904,14 @@ impl System {
                 };
                 objects::describe(img, b, &[a.format, dim, a.read, 0, 0, 0])?
             }
-            "GetDesc" if a.array_rtv => objects::describe(img, b, &[a.format, 5, 0, 0, 1])?,
-            "GetDesc" => objects::describe(img, b, &[a.format, 4, 0, 0, 0])?,
+            "GetDesc" => {
+                let desc = match a.slices {
+                    Some([first, count]) => [a.format, 8, 0, first, count],
+                    None if a.array_rtv => [a.format, 5, 0, 0, 1],
+                    None => [a.format, 4, 0, 0, 0],
+                };
+                objects::describe(img, b, &desc)?
+            }
             "GetResource" => {
                 let texture = a.texture;
                 img.put64(b, texture)?;

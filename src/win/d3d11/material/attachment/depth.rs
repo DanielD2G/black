@@ -284,6 +284,7 @@ impl System {
             refs: 1,
             face,
             array_rtv: false,
+            slices: None,
             read,
         };
         self.new_attachment_view11(img, view, out)

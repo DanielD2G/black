@@ -35,6 +35,31 @@ static UINT run(ID3D11Device *dev, ID3D11DeviceContext *ctx, int volume) {
     if (!out || !stage || FAILED(ID3D11Device_CreateComputeShader(
             dev, volume ? volume_cs : tile_cs, volume ? sizeof(volume_cs) : sizeof(tile_cs), NULL, &cs)))
         return 1;
+    if (volume == HALF_VOLUME) {
+        D3D11_RENDER_TARGET_VIEW_DESC d = {.Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                           .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE3D};
+        ID3D11RenderTargetView *rtv;
+        d.Texture3D.WSize = 17;
+        if (ID3D11Device_CreateRenderTargetView(dev, out, &d, &rtv) != E_INVALIDARG || rtv)
+            return 6;
+        d.Texture3D.WSize = ~0u;
+        if (FAILED(ID3D11Device_CreateRenderTargetView(dev, out, &d, &rtv)))
+            return 7;
+        ID3D11RenderTargetView_GetDesc(rtv, &d);
+        if (d.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE3D || d.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+            d.Texture3D.MipSlice || d.Texture3D.FirstWSlice || d.Texture3D.WSize != 16)
+            return 8;
+        ID3D11RenderTargetView_Release(rtv);
+        d.Texture3D.FirstWSlice = 15;
+        d.Texture3D.WSize = 1;
+        if (FAILED(ID3D11Device_CreateRenderTargetView(dev, out, &d, &rtv)))
+            return 9;
+        d.Texture3D.FirstWSlice = 0;
+        ID3D11RenderTargetView_GetDesc(rtv, &d);
+        if (d.Texture3D.FirstWSlice != 15 || d.Texture3D.WSize != 1)
+            return 10;
+        ID3D11RenderTargetView_Release(rtv);
+    }
     ID3D11DeviceContext_CSSetShader(ctx, cs, NULL, 0);
     ID3D11ComputeShader_Release(cs);
     for (UINT i = 0; i < 2; ++i) {

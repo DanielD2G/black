@@ -109,6 +109,9 @@ static int commands(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
     D3D11_VIEWPORT vp = {0, 0, 32, 8, 0, 1};
     ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
     ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &view, NULL);
+    ID3D11RenderTargetView *current = NULL;
+    ID3D11DeviceContext_OMGetRenderTargets(ctx, 1, &current, NULL);
+    if (current != view || ID3D11RenderTargetView_Release(current) == 0) return 45;
     D3D11_PRIMITIVE_TOPOLOGY topology;
     ID3D11DeviceContext_IAGetPrimitiveTopology(ctx, &topology);
     UINT count = 1;
@@ -118,6 +121,8 @@ static int commands(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
     const float red[4] = {1, 0, 0, 1};
     ID3D11DeviceContext_ClearRenderTargetView(ctx, view, red);
     ID3D11DeviceContext_ClearState(ctx);
+    ID3D11DeviceContext_OMGetRenderTargets(ctx, 1, &current, NULL);
+    if (current) return 46;
     ID3D11DeviceContext_IAGetPrimitiveTopology(ctx, &topology);
     ID3D11DeviceContext_RSGetViewports(ctx, &count, NULL);
     if (count || topology != D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED || ID3D11Buffer_Release(vertex))

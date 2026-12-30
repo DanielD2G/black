@@ -1697,6 +1697,7 @@ impl System {
                     img.read64(sp + 48)?,
                 );
             }
+            "OMGetRenderTargets" if ctx => g.get_outputs11(img, b as u32, c, d)?,
             "IAGetPrimitiveTopology" if ctx => {
                 let p = img.writable(b, 4)?;
                 img.mem[p..p + 4].copy_from_slice(&draw.topology.set.to_le_bytes());

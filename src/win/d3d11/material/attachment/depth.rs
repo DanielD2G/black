@@ -94,6 +94,56 @@ impl Graphics {
 }
 
 impl Graphics {
+    pub(in crate::win::d3d11) fn get_outputs11(
+        &mut self,
+        img: &mut Image,
+        count: u32,
+        colors: u64,
+        depth: u64,
+    ) -> Result<()> {
+        let state = &mut self.material.attachments;
+        if count as usize > state.slots.len() {
+            return Err("D3D11 RTV count".into());
+        }
+        if colors != 0 && count != 0 {
+            img.writable(colors, count as usize * 8)?;
+        }
+        if depth != 0 {
+            img.writable(depth, 8)?;
+        }
+        // The default view uses a separate reference count and no offscreen slot.
+        let mut slots = state.slots;
+        if self.draw.render_target && state.selected == 0 {
+            slots[0] = self.view;
+        }
+        let mut write = |out: u64, view: u64| -> Result<()> {
+            if view != 0 {
+                if view == self.view {
+                    self.target_refs.retain(true)?;
+                } else {
+                    let a = state
+                        .views
+                        .get_mut(&view)
+                        .ok_or("missing D3D11 output view")?;
+                    a.refs = a
+                        .refs
+                        .checked_add(1)
+                        .ok_or("D3D11 attachment view reference overflow")?;
+                }
+            }
+            img.put64(out, view)
+        };
+        if colors != 0 {
+            for (i, view) in slots.into_iter().take(count as usize).enumerate() {
+                write(colors + i as u64 * 8, view)?;
+            }
+        }
+        if depth != 0 {
+            write(depth, state.depth)?;
+        }
+        Ok(())
+    }
+
     pub(in crate::win::d3d11) fn set_outputs11(&mut self, views: &[u64], depth: u64) -> Result<()> {
         let kept;
         let views = if self.material.attachments.integers == 0 {

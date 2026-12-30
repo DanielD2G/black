@@ -1082,6 +1082,7 @@ impl System {
                             (53, "ClearDepthStencilView"),
                             (54, "GenerateMips"),
                             (83, "IAGetPrimitiveTopology"),
+                            (89, "OMGetRenderTargets"),
                             (91, "OMGetBlendState"),
                             (92, "OMGetDepthStencilState"),
                             (94, "RSGetState"),

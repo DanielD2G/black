@@ -246,7 +246,27 @@ static int mapped_stage(Gpu *g) {
         assert(mapped[i] == (changed ? bytes[i - 16] : 0xef));
         assert(((uint8_t *)guard->storage.mapped)[i] == 0x5a);
     }
+    // A nonzero page and row offset must both reach the copy command.
+    // Read from this slice, then write it again in the same batch. The
+    // source texture contains zeros outside its first partial write.
+    CHECK(black_gpu_texture(g, 2, SIDE, SIDE, 28, 1, 1, 0, 0));
+    StageCopy from = {.src = 0, .width = 4, .height = 2, .x = 7, .y = 3,
+                      .offset = 16, .pitch = SIDE * 4};
+    uint64_t uploaded = g->stats.frame.upload_bytes;
+    CHECK(black_gpu_stage_upload11(g, 2, &from));
+    assert(g->material->stage_bytes11 == 32 && g->stats.frame.upload_bytes == uploaded);
+    StageCopy back = {.src = 2, .width = SIDE, .height = SIDE, .pitch = SIDE * 4};
+    CHECK(black_gpu_stage_copy(g, 0, &back, NULL));
+    CHECK(black_gpu_stage_read(g, 0, mapped, SIZE, 1, &pending));
+    for (unsigned i = 0; i < SIZE; ++i) {
+        unsigned row = i / back.pitch, x = i % back.pitch;
+        int written = row >= 3 && row < 5 && x >= 28 && x < 44;
+        assert(mapped[i] == (written ? bytes[(row - 3) * back.pitch + x - 28] : 0));
+        assert(((uint8_t *)guard->storage.mapped)[i] == 0x5a);
+    }
     CHECK(black_gpu_stage_copy(g, 0, &region, NULL));
+    CHECK(black_gpu_stage_upload11(g, 2, &from));
+    CHECK(black_gpu_material_release(g, 2));
     CHECK(black_gpu_material_release(g, 0));
     assert(chunk->live == 1 && held_pages(g, chunk) == 3);
     CHECK(black_gpu_map_stage11(g, 0, SIZE, &guest, &need));

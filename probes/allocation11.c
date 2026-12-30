@@ -1555,7 +1555,54 @@ static void volume_bands(uint32_t room, int padded) {
     assert(!bytes);
 }
 
+// An image can travel through staging and back without a wait or an upload.
+// Exercise the ordinary buffer as well as the placed slice in buffer_pool12.
+static void transfer_chain(uint32_t format) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    TexelBlock block = black_gpu_load_layout11(g, format);
+    enum { width = 131, height = 135 };
+    uint32_t row = blocks(width, block.dim) * block.bytes;
+    uint32_t size = row * blocks(height, block.dim);
+    assert(size);
+    uint8_t *data = malloc(size), *out = malloc(size);
+    assert(data && out);
+    for (unsigned i = 0; i < size; ++i)
+        data[i] = (uint8_t)((i * 1337) ^ (i >> 5));
+    for (unsigned i = 0; i < 2; ++i)
+        OK(black_gpu_texture(g, i, width, height, format, 1, 1, 0, 0));
+    OK(black_gpu_stage_buffer(g, 2, size));
+    StageCopy up = {.src = 2, .width = width, .height = height, .pitch = row};
+    StageCopy read = {.src = 0, .width = width, .height = height, .pitch = row};
+    assert(black_gpu_stage_upload11(g, 1, &up) == VK_ERROR_INITIALIZATION_FAILED);
+    Pixels px = {data, size, row, 0};
+    OK(black_gpu_pixels(g, 0, 0, 1, NULL, &px));
+    OK(black_gpu_stage_copy(g, 2, &read, NULL));
+    uint64_t batch = g->batch, uploads = g->stats.frame.upload_bytes;
+    up.offset = block.bytes;
+    assert(black_gpu_stage_upload11(g, 1, &up) == VK_ERROR_INITIALIZATION_FAILED);
+    up.offset = 0;
+    for (unsigned i = 0; i < 16; ++i) {
+        OK(black_gpu_stage_upload11(g, 1, &up));
+        read.src = 1;
+        OK(black_gpu_stage_copy(g, 2, &read, NULL));
+    }
+    assert(g->batch == batch && g->recording && m->stage_bytes11 == 16 * size);
+    assert(g->stats.frame.upload_bytes == uploads);
+    int pending;
+    OK(black_gpu_stage_read(g, 2, out, size, 1, &pending));
+    assert(!pending && !memcmp(data, out, size));
+    printf("direct stage format=%u transferred=%" PRIu64 " extra upload=0 waits=0 OK\n",
+           format, m->stage_bytes11);
+    free(data);
+    free(out);
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 int main(void) {
+    transfer_chain(28);
+    transfer_chain(77);
     volume_bands(96u << 10, 1);
     volume_bands(480u << 10, 0);
     residency_levels(61, 0);

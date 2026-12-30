@@ -129,7 +129,7 @@ struct Material {
     int oom_heap11;
     size_t reclaimed11;
     uint64_t reused_images11, reused_bytes11;
-    uint64_t evictions11, evicted_bytes11, restores11;
+    uint64_t evictions11, evicted_bytes11, restores11, stage_bytes11;
     const uint32_t *pins11; // Inputs of a multi-resource operation being restored together.
     uint32_t pin_count11;
     uint64_t host_batch11; // Storage writes through this batch are visible to the CPU.
@@ -328,9 +328,11 @@ static void trace_images11(const struct Material *m) {
     }
     fprintf(stderr, "compat live_images sampled=%zu targets=%zu storage=%zu depth=%zu staging=%zu"
                     " packed=%zu/%u unbound=%zu/%u pending_views=%u reused=%" PRIu64 "/%" PRIu64
-                    " saved=%" PRIu64 " evicted=%" PRIu64 " restored=%" PRIu64 "\n",
+                    " saved=%" PRIu64 " evicted=%" PRIu64 " restored=%" PRIu64
+                    " stage_upload=%" PRIu64 "\n",
             sampled, targets, storage, depth, staging, packed, packed_count, pending, pending_count, aliases,
-            m->reused_bytes11, m->reused_images11, m->evicted_bytes11, m->evictions11, m->restores11);
+            m->reused_bytes11, m->reused_images11, m->evicted_bytes11, m->evictions11, m->restores11,
+            m->stage_bytes11);
 }
 
 // The initial budget only makes stale upload pages and cached objects go first. Windows keeps
@@ -1593,8 +1595,46 @@ static void zero_before_copy(Gpu *g, Resource *dst, VkImageMemoryBarrier barrier
 
 enum UploadBand11 { NORMAL_UPLOAD11, FIRST_BAND11, NEXT_BAND11, INITIAL_UPLOAD11 };
 
+static void record_pixels11(Gpu *g, Resource *r, uint32_t layer, uint32_t first, uint32_t count,
+                            uint32_t mask, uint32_t written_mask, int zero, enum UploadBand11 band,
+                            VkBuffer buffer, const VkBufferImageCopy *copies) {
+    int written = written_mask != 0 || band == NEXT_BAND11;
+    VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                                    .srcAccessMask = written ? VK_ACCESS_SHADER_READ_BIT : 0,
+                                    .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    .oldLayout = written ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                         : VK_IMAGE_LAYOUT_UNDEFINED,
+                                    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .image = r->image,
+                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, count, layer, 1}};
+    vkCmdPipelineBarrier(g->cmd, written ? g->adapter->shader_stages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
+    if (zero)
+        zero_before_copy(g, r, barrier);
+    vkCmdCopyBufferToImage(g->cmd, buffer, r->image, barrier.newLayout, count, copies);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, g->adapter->shader_stages,
+                         0, 0, NULL, 0, NULL, 1, &barrier);
+    if (!band)
+        mark_uploaded(r, layer, 1, mask);
+    r->referenced = g->batch;
+}
+
+static int pixels_from11(Gpu *g, uint32_t id, uint32_t base, uint32_t count, const uint32_t *box,
+                         const Pixels *src, PackedRead11 *packed, enum UploadBand11 band, Resource *stage);
+
 static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
                     const uint32_t *box, const Pixels *src, PackedRead11 *packed, enum UploadBand11 band) {
+    return pixels_from11(g, id, base, count, box, src, packed, band, NULL);
+}
+
+static int pixels_from11(Gpu *g, uint32_t id, uint32_t base, uint32_t count, const uint32_t *box,
+                         const Pixels *src, PackedRead11 *packed, enum UploadBand11 band, Resource *stage) {
     if (!g->material || id >= g->material->count || (!src && !packed) || !count || (box && count != 1))
         return VK_ERROR_INITIALIZATION_FAILED;
     Resource *r = &g->material->objects[id];
@@ -1683,8 +1723,26 @@ retry_upload:
     int zero = !band && !written_mask && box &&
                (box[2] != mip_size(r->width, first) || box[3] != mip_size(r->height, first));
     int rc = zero && dim > 1 ? zero_blocks11(g, r, first) : VK_SUCCESS;
+    if (rc == VK_SUCCESS && stage) {
+        // The source is already a coherent Vulkan buffer. Preserve its row
+        // stride and page offset. The CPU need not observe this transfer.
+        copies[0].bufferOffset = stage->uniform_offset + (src->data - (uint8_t *)stage->uniform.mapped);
+        copies[0].bufferRowLength = src->pitch / block * dim;
+        record_pixels11(g, r, layer, first, count, mask, written_mask, zero, band,
+                        stage->uniform.buffer, copies);
+        // A later readback may write this slice again in the same submission.
+        VkBufferMemoryBarrier reuse = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = stage->uniform.buffer, .offset = stage->uniform_offset, .size = stage->uniform.size};
+        vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 1, &reuse, 0, NULL);
+        stage->referenced = g->batch;
+        g->material->stage_bytes11 += bytes;
+        return VK_SUCCESS;
+    }
     Upload *u;
-    int split = !band && !zero && bytes > MIN_UPLOAD11;
+    int split = !stage && !band && !zero && bytes > MIN_UPLOAD11;
     size_t row = blocks(copies[0].imageExtent.width, dim) * block;
     // Defer pressure relief for a chain until a single level cannot fit.
     size_t minimum = !split ? bytes : count > 1 ? 0 : row;
@@ -1770,31 +1828,7 @@ retry_upload:
         }
     }
     u->cursor += bytes;
-    int written = written_mask != 0 || band == NEXT_BAND11;
-    VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                                    .srcAccessMask = written ? VK_ACCESS_SHADER_READ_BIT : 0,
-                                    .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                                    .oldLayout = written ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                                                         : VK_IMAGE_LAYOUT_UNDEFINED,
-                                    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                    .image = r->image,
-                                    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, count, layer, 1}};
-    vkCmdPipelineBarrier(g->cmd, written ? g->adapter->shader_stages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
-    if (zero)
-        zero_before_copy(g, r, barrier);
-    vkCmdCopyBufferToImage(g->cmd, u->staging.buffer, r->image, barrier.newLayout, count, copies);
-    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, g->adapter->shader_stages,
-                         0, 0, NULL, 0, NULL, 1, &barrier);
-    if (!band)
-        mark_uploaded(r, layer, 1, mask);
-    r->referenced = g->batch;
+    record_pixels11(g, r, layer, first, count, mask, written_mask, zero, band, u->staging.buffer, copies);
     return VK_SUCCESS;
 }
 
@@ -2277,7 +2311,8 @@ int black_gpu_stage_buffer(Gpu *g, uint32_t id, uint32_t size) {
     CHECK(resource(g, id, key, size, &r));
     if (r->uniform.buffer)
         return VK_SUCCESS;
-    return settle11(g, r, host_buffer(g, &r->uniform, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+    return settle11(g, r, host_buffer(g, &r->uniform, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT));
 }
 
 typedef struct {
@@ -2362,7 +2397,8 @@ int black_gpu_stage_copy(Gpu *g, uint32_t id, const StageCopy *c, const uint8_t 
     vkCmdCopyImageToBuffer(g->cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf->buffer, 1, &copy);
     VkBufferMemoryBarrier ready = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
                                    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                                   .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                                                    VK_ACCESS_TRANSFER_READ_BIT,
                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                    .buffer = buf->buffer,
@@ -2379,6 +2415,28 @@ int black_gpu_stage_copy(Gpu *g, uint32_t id, const StageCopy *c, const uint8_t 
     dst->referenced = g->batch;
     dst->initialized = 1;
     return VK_SUCCESS;
+}
+
+// Reverse a staging copy without a host stall. Here level and XY address
+// the destination, while offset and pitch locate the source buffer bytes.
+int black_gpu_stage_upload11(Gpu *g, uint32_t id, const StageCopy *c) {
+    struct Material *m = g->material;
+    if (!m || !c || id >= m->count || c->src >= m->count)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Resource *stage = &m->objects[c->src], *dst = &m->objects[id];
+    if (stage->key.kind != STAGING_BUFFER || !stage->initialized || !stage->uniform.buffer ||
+        !stage->uniform.mapped || c->offset >= stage->uniform.size || c->offset % 4 ||
+        c->pitch > stage->uniform.size || dst->key.kind != SAMPLED_TEXTURE || !dst->block_bytes || !dst->levels ||
+        c->level >= dst->levels * dst->key.layers ||
+        c->offset % dst->block_bytes || c->pitch % dst->block_bytes)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t box[] = {c->x, c->y, c->width, c->height};
+    if (dst->key.depth && (c->x || c->y || c->width != mip_size(dst->width, c->level) ||
+                           c->height != mip_size(dst->height, c->level)))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Pixels p = {.data = (const uint8_t *)stage->uniform.mapped + c->offset,
+                .size = stage->uniform.size - c->offset, .pitch = c->pitch};
+    return pixels_from11(g, id, c->level, 1, dst->key.depth ? NULL : box, &p, NULL, NORMAL_UPLOAD11, stage);
 }
 
 // One dispatch can produce records in multiple coherent buffers. Make all

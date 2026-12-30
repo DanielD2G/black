@@ -67,6 +67,7 @@ unsafe extern "C" {
         region: *const StageCopy,
         preserve: *const u8,
     ) -> i32;
+    fn black_gpu_stage_upload11(gpu: *mut c_void, id: u32, region: *const StageCopy) -> i32;
     fn black_gpu_stage_read(
         gpu: *mut c_void,
         id: u32,
@@ -947,6 +948,39 @@ impl System {
                     },
                 )?;
             } else {
+                // An unread copy still lives in the Vulkan buffer. A placed
+                // mapping stays authoritative even after a CPU map. Avoid a
+                // readback, a second transfer page and a CPU copy in both cases.
+                #[cfg(feature = "lab")]
+                let local = self.gpu.draw.remote.is_none();
+                #[cfg(not(feature = "lab"))]
+                let local = true;
+                if local
+                    && count == 1
+                    && b.mapping == 0
+                    && so % 4 == 0
+                    && let Some(r) = self.gpu.material.readback.get_mut(&(src, from))
+                    && (r.dirty || r.direct)
+                {
+                    let [width, height] = step.dst_extent;
+                    let upload = StageCopy {
+                        src: r.id,
+                        level: to,
+                        x: dx,
+                        y: dy,
+                        width,
+                        height,
+                        offset: so,
+                        pitch: sm.pitch,
+                    };
+                    check(
+                        unsafe { black_gpu_stage_upload11(self.gpu.raw, b.id, &upload) },
+                        "staging buffer to image",
+                    )?;
+                    // The next CPU writer must wait for this GPU read too.
+                    r.dirty = true;
+                    return Ok(0);
+                }
                 self.sync_stage11(img, (src, from + i), start, sm.size, true)?;
                 let source = start + u64::from(so);
                 let (row, rows) = sm.rows(w, h);

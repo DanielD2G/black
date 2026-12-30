@@ -163,6 +163,28 @@ uint64_t entry(void) {
         if (ID3D11Texture2D_Release(other) != 0)
             return 23;
     }
+    // Pending GPU data must survive a staging round trip without Map,
+    // including reuse of the original staging destination before Flush.
+    COPY(sample, write);
+    COPY(read, sample);
+    ID3D11DeviceContext_CopySubresourceRegion(ctx, RES(sample), 0, 25, 38, 0, RES(read), 0, &region);
+    COPY(read, sample);
+    COPY(sample, read);
+    COPY(read, sample);
+    if (FAILED(MAP(read, 0, D3D11_MAP_READ, &a)))
+        return 26;
+    for (unsigned y = 0; y < 64; ++y)
+        for (unsigned x = 0; x < 64; ++x) {
+            uint32_t u = x, v = y;
+            if (x >= 25 && x < 37 && y >= 38 && y < 47) {
+                u -= 18;
+                v -= 27;
+            }
+            uint32_t pixel = (u == 7 && v == 11) ? 0 : (0xff000000u | (v << 8) | u);
+            if (row(&a, y)[x] != pixel)
+                return 27;
+        }
+    UNMAP(read, 0);
     COPY(read, sample);
     ID3D11Texture2D_Release(init);
     ID3D11Texture2D_Release(read);

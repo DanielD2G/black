@@ -516,11 +516,11 @@ impl Device {
             Status::Lost => return Err(INPUT_LOST),
             Status::Held => (),
         }
-        let state = self
-            .format
-            .as_mut()
-            .ok_or(INVALID)?
-            .poll(pad.ok_or(INPUT_LOST)?, &self.axes);
+        let state = self.format.as_mut().ok_or(INVALID)?.poll(
+            pad.ok_or(INPUT_LOST)?,
+            &self.axes,
+            self.identity.is_virtual(),
+        );
         if let Some((ptr, size)) = out {
             if size != state.len() {
                 return Err(INVALID);

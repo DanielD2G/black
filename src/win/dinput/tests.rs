@@ -188,7 +188,7 @@ fn creation_errors_presence_and_com_identity() {
     words(&mut g.img, p + 64, &[580]);
     assert_eq!(g.method(dev, 15, &[p + 64]), 0);
     let info = read(&g.img, p + 64, 580).unwrap();
-    assert_eq!(&info[40..60], b"Black XInput Gamepad");
+    assert_eq!(&info[40..73], b"Controller (XBOX 360 For Windows)");
     assert_eq!(word(info, 20), 0x028e045e);
     assert_eq!(word(info, 576), 0x50001);
     assert_eq!(g.method(dev, 2, &[]), 0);
@@ -254,7 +254,7 @@ fn formats_polling_and_reconnection() {
         let state = &bytes[1..size as usize + 1];
         assert_eq!(
             [0, 4, 8, 12, 16, 20].map(|p| word(state, p)),
-            [0, 65535, 32 * 257, 65535, 32765, 65535]
+            [0, 65535, 16 * 257, 65535, 32765, 32768]
         );
         assert_eq!(&state[24..32], &[0; 8]);
         assert_eq!(&state[32..48], &[0xff; 16]);
@@ -447,7 +447,7 @@ fn state_cost() {
                     if !cache {
                         f.invalidate();
                     }
-                    bytes.copy_from_slice(f.poll(black_box(pad), &axes));
+                    bytes.copy_from_slice(f.poll(black_box(pad), &axes, true));
                     sum += word(black_box(&bytes), 0);
                 }
                 *ns = start.elapsed().as_nanos() as f64 / f64::from(N);

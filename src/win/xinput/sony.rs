@@ -209,6 +209,10 @@ fn xinput_profile(version: u16) -> (u16, u16, u16) {
 }
 
 impl Identity {
+    pub(in crate::win) fn is_virtual(self) -> bool {
+        self.device.is_none()
+    }
+
     pub(in crate::win) fn wireless(self) -> bool {
         self.device.is_some_and(|d| d.bus == HidBus::Bluetooth)
     }
@@ -222,7 +226,7 @@ impl Identity {
         if self.device.is_some() {
             "Wireless Controller"
         } else {
-            "Black XInput Gamepad"
+            "Controller (XBOX 360 For Windows)"
         }
     }
 

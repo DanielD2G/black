@@ -759,6 +759,9 @@ impl System {
         fresh: bool, // Nothing in the reservation is committed yet.
     ) -> Result<u64> {
         let mut area = self.private.areas[&base];
+        if matches!(change, Change::Decommit) && area.used == 0 {
+            return Ok(1);
+        }
         let len = end - start;
         if let Change::Commit(p) = change
             && !fresh
@@ -838,9 +841,12 @@ impl System {
                 return invalid(img, 8);
             }
         } else {
-            for w in &old {
-                let lo = start.max(w.start);
-                let hi = end.min(w.start + w.size);
+            // Protection boundaries disappear on decommit. Unmap each
+            // contiguous run once, without crossing uncommitted gaps.
+            for run in old.chunk_by(|a, b| a.start + a.size == b.start) {
+                let lo = start.max(run[0].start);
+                let last = run.last().unwrap();
+                let hi = end.min(last.start + last.size);
                 if lo < hi && !img.mem.try_unmap(lo as usize, hi as usize) {
                     return invalid(img, 8);
                 }
@@ -1324,6 +1330,52 @@ mod tests {
         let mut img = crate::tests::vm(&[0xc3]).image;
         exercise(&mut img, BASE);
         crate::wow::narrow(|| exercise(&mut img, NARROW_BASE));
+    }
+
+    #[test]
+    fn decommit_joins_protections_but_not_holes_and_preserves_both_edges() -> Result<()> {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let base = sys.virtual_alloc(&mut img, 0, 12 * PAGE, COMMIT | RESERVE, 4)?;
+        let old = img.stack - 32;
+        for i in 0..12 {
+            let p = base + i * PAGE;
+            img.put64(p, 100 + i)?;
+            if i % 2 == 1 {
+                assert_eq!(sys.protect(&mut img, p, PAGE, 2, old)?, 1);
+            }
+        }
+        assert_eq!(
+            sys.virtual_free(&mut img, base + 5 * PAGE, PAGE, 0x4000)?,
+            1
+        );
+        let stops = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = stops.clone();
+        img.mem.on_code_write = Some(std::rc::Rc::new(move || count.set(count.get() + 1)));
+        assert_eq!(
+            sys.virtual_free(&mut img, base + PAGE, 10 * PAGE, 0x4000)?,
+            1
+        );
+        assert_eq!(stops.get(), 2);
+        assert_eq!(sys.private.committed, 2 * PAGE);
+        assert_eq!(img.read64(base)?, 100);
+        assert_eq!(img.read64(base + 11 * PAGE)?, 111);
+        assert!(img.writable(base + 11 * PAGE, 1).is_err());
+        for i in 1..11 {
+            assert!(img.read64(base + i * PAGE).is_err());
+        }
+        assert_eq!(
+            sys.virtual_alloc(&mut img, base + PAGE, 10 * PAGE, COMMIT, 4)?,
+            base + PAGE
+        );
+        for i in 1..11 {
+            assert_eq!(img.read64(base + i * PAGE)?, 0);
+        }
+        stops.set(0);
+        assert_eq!(sys.virtual_free(&mut img, base, 0, 0x8000)?, 1);
+        assert_eq!(stops.get(), 1);
+        assert_eq!(sys.private.committed, 0);
+        Ok(())
     }
 
     #[test]

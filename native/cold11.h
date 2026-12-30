@@ -94,7 +94,8 @@ static int unpack_blocks11(PackedRead11 *p, uint8_t *dst, size_t size, size_t bl
 static int pack_texture11(Gpu *g, Resource *r, uint32_t layer, size_t bytes, const Pixels *src) {
     ResourceKey key = r->key;
     struct Material *m = g->material;
-    if ((!r->packed11 && m->bytes < (512u << 20) && r->bytes < (16u << 20)) ||
+    if ((!r->packed11 && m->bytes < (512u << 20) && r->bytes < (16u << 20) &&
+         r->pending_image11 < (16u << 20)) ||
         bytes < (256u << 10) || key.kind != SAMPLED_TEXTURE || key.depth ||
         key.storage || key.attachment || r->attachment || r->views || r->initialized || r->referenced ||
         (r->block_bytes != 4 && r->block_bytes != 8 && r->block_bytes != 16))
@@ -115,7 +116,7 @@ static int pack_texture11(Gpu *g, Resource *r, uint32_t layer, size_t bytes, con
         }
     }
     size_t length = cursor - p->data, charge = sizeof(*p) + length;
-    if (r->packed11 && charge > m->limit - m->bytes) {
+    if ((r->packed11 || r->pending_image11) && (m->bytes > m->limit || charge > m->limit - m->bytes)) {
         free(p);
         return 0;
     }

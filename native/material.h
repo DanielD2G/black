@@ -840,8 +840,9 @@ static int texture_view_as(Gpu *g, Resource *r, uint32_t src, uint32_t base, uin
     // These views have identity component mapping. A mip alias can have
     // a different format from the image it points into.
     r->format = format;
-    if (texture->pending_image11 && (texture != r || !texture->memory)) {
-        r->pending_image11 = texture->pending_image11;
+    if (texture->packed11 || (texture->pending_image11 && (texture != r || !texture->memory))) {
+        // For an alias this field is only a marker. The source owns the charge.
+        r->pending_image11 = texture->packed11 ? texture->bytes : texture->pending_image11;
         return VK_SUCCESS;
     }
     VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -898,10 +899,9 @@ int black_gpu_mip_view(Gpu *g, uint32_t id, uint32_t src, uint32_t base, uint32_
                        uint32_t first, uint32_t layers, uint32_t dimension, uint32_t format) {
     if (!g->material || src >= g->material->count || !count || !layers)
         return VK_ERROR_INITIALIZATION_FAILED;
-    if (g->material->objects[src].packed11)
-        CHECK(restore_texture11(g, src));
     const Resource *texture = &g->material->objects[src];
-    if (!texture->image || base >= texture->levels || count > texture->levels - base ||
+    if ((!texture->image && !texture->packed11) || base >= texture->levels ||
+        count > texture->levels - base ||
         first >= texture->key.layers || layers > texture->key.layers - first ||
         (texture->key.depth ? dimension != VIEW_3D :
          !(dimension == VIEW_ARRAY || (dimension == VIEW_2D && texture->key.layers == 1) ||
@@ -1028,6 +1028,12 @@ static int create_texture11(Gpu *g, uint32_t id, uint32_t width, uint32_t height
     int defer = (storage || attachment) && !depth && layers == 1 &&
                 bytes >= (1u << 20) && bytes <= (256u << 20) &&
                 g->material && g->material->bytes >= (1u << 30);
+    // A complete initial upload may stay packed. Avoid allocating a whole
+    // device image merely to discard it during that upload.
+    if (!storage && !attachment && !depth && layers == 1 && (block == 4 || block == 8 || block == 16) &&
+        bytes >= (256u << 10) && bytes <= (64u << 20) &&
+        (bytes >= (16u << 20) || (g->material && g->material->bytes >= (512u << 20))))
+        defer = 1;
     CHECK(resource(g, id, key, defer ? 0 : bytes * layers, &r));
     if (r->image)
         return VK_SUCCESS;
@@ -1480,8 +1486,6 @@ static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
     if (!g->material || id >= g->material->count || (!src && !packed) || !count || (box && count != 1))
         return VK_ERROR_INITIALIZATION_FAILED;
     Resource *r = &g->material->objects[id];
-    if (r->pending_image11)
-        CHECK(restore_texture11(g, id));
     // UpdateSubresource may spell out the full rectangle. Only a complete
     // layer can take the same cold path as initial data for all its mips.
     if (box && band == INITIAL_UPLOAD11 && !r->key.depth && r->levels == 1 &&
@@ -1549,6 +1553,8 @@ static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
             CHECK(restore_texture11(g, id));
         band = NORMAL_UPLOAD11;
     }
+    if (r->pending_image11)
+        CHECK(restore_texture11(g, id));
     int drained = 0;
 retry_upload:
     CHECK(begin(g));
@@ -1654,8 +1660,8 @@ retry_upload:
 
 static int attachment_views11(Gpu *g, Resource *r);
 
-// Only single-layer 2D images reach this path. Their serial and those of
-// their aliases remain stable across retries. There can be no cached set or
+// Pending images are single-layer 2D. Aliases can also name packed arrays
+// and cubes. Serials stay stable across retries. There can be no cached set or
 // command referencing an image until binding and view creation both succeed.
 static int bind_pending11(Gpu *g, uint32_t id) {
     struct Material *m = g->material;
@@ -1664,10 +1670,11 @@ static int bind_pending11(Gpu *g, uint32_t id) {
         Resource *source = &m->objects[r->source];
         if (!source->serial || source->serial > r->serial)
             return VK_ERROR_INITIALIZATION_FAILED;
-        if (source->pending_image11)
-            CHECK(bind_pending11(g, r->source));
+        CHECK(restore_texture11(g, r->source));
         ViewRange range = r->range;
-        uint32_t dimension = range.binding == UINT32_MAX ? VIEW_ARRAY : VIEW_2D;
+        uint32_t dimension = range.binding == UINT32_MAX ? VIEW_ARRAY :
+                             range.binding == UINT32_MAX - 2 ? VIEW_CUBE_ARRAY :
+                             range.binding == 6 ? VIEW_CUBE : VIEW_2D;
         CHECK(texture_view_as(g, r, r->source, __builtin_ctz(range.mask), __builtin_popcount(range.mask),
                               range.first, range.layers, dimension, r->format));
     } else {
@@ -1719,6 +1726,9 @@ static int restore_texture11(Gpu *g, uint32_t id) {
             rc = VK_ERROR_INITIALIZATION_FAILED;
     }
     if (rc == VK_SUCCESS) {
+        // Rebuilding the backing does not replace the logical texture.
+        // Aliases created before its first use still name this generation.
+        r->serial = saved.serial;
         destroy_resource(g, &saved);
     } else {
         if (r->serial) {

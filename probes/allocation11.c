@@ -599,9 +599,17 @@ static void cold_access(void) {
     OK(black_gpu_texture(g, 4, side, side, 28, 1, 1, 0, 0));
     OK(black_gpu_mip_view(g, 5, 4, 0, 1, 0, 1, VIEW_2D, 28));
     OK(black_gpu_pixels(g, 4, 0, 1, NULL, &px));
-    assert(m->objects[4].image && texture_view_ready(m, &m->objects[5], 1));
+    assert(m->objects[4].packed11 && m->objects[5].pending_image11);
     OK(black_gpu_mip_view(g, 6, 3, 0, 1, 0, 1, VIEW_2D, 28));
-    assert(m->objects[3].image && texture_view_ready(m, &m->objects[6], 1));
+    assert(m->objects[3].packed11 && m->objects[6].pending_image11);
+    for (uint32_t alias = 5; alias <= 6; ++alias) {
+        Binding binding = {.number = 0, .layers = 1};
+        DescriptorLayout *set;
+        Descriptors *entry;
+        OK(material_layout(g, &binding, 1, DRAW11, &set));
+        OK(descriptor_set(g, set, &alias, 1, &entry));
+        assert(texture_view_ready(m, &m->objects[alias], 1));
+    }
     TextureCopy copy = {.src = 0, .dst = 1, .levels = 1, .layers = 1, .dx = 8, .dy = 2,
                         .width = 16, .height = 4, .dst_width = 16, .dst_height = 4};
     OK(black_gpu_copy_texture11(g, &copy));
@@ -652,11 +660,80 @@ static void cold_access(void) {
     puts("cold use: partial copy, update, aliases, binding, reuse and fallback OK");
 }
 
+// Simulate an asset load with no free device allocations. Only the texture
+// actually used later should consume an image and a transfer.
+static void cold_views(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    const size_t prior = m->bytes = 768u << 20;
+    m->limit = prior + (32u << 20);
+    enum { side = 1024, size = side * side * 4, count = 160 };
+    uint32_t *data = malloc(size), *out = malloc(size);
+    assert(data && out);
+    for (unsigned i = 0; i < size / 4; ++i)
+        data[i] = i / side;
+    Pixels px = {.data = (uint8_t *)data, .size = size, .pitch = side * 4};
+    ceiling = bytes;
+    for (unsigned i = 0; i < count; ++i) {
+        uint32_t id = i * 2;
+        data[0] = i;
+        OK(black_gpu_texture(g, id, side, side, 28, 1, 1, 0, 0));
+        assert(!m->objects[id].memory && m->objects[id].pending_image11 == size);
+        OK(black_gpu_pixels(g, id, 0, 1, NULL, &px));
+        assert(m->objects[id].packed11);
+        OK(black_gpu_mip_view(g, id + 1, id, 0, 1, 0, 1, VIEW_2D, 28));
+        assert(m->objects[id + 1].pending_image11 && !m->objects[id + 1].view);
+    }
+    uint32_t alias = count * 2;
+    assert(black_gpu_mip_view(g, alias, 0, 1, 1, 0, 1, VIEW_2D, 28) == VK_ERROR_INITIALIZATION_FAILED);
+    OK(black_gpu_mip_view(g, alias, 0, 0, 1, 0, 1, VIEW_2D, 28));
+    size_t saved = m->bytes;
+    assert(saved - prior < size && bytes == ceiling && !m->uploads);
+    uint64_t serial = m->objects[0].serial;
+    Binding binding = {.number = 0, .layers = 1};
+    DescriptorLayout *set;
+    Descriptors *entry;
+    OK(material_layout(g, &binding, 1, DRAW11, &set));
+    assert(descriptor_set(g, set, &alias, 1, &entry) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(m->bytes == saved && m->objects[0].packed11 && m->objects[alias].pending_image11);
+    ceiling = UINT64_MAX;
+    OK(descriptor_set(g, set, &alias, 1, &entry));
+    uint32_t first = 1;
+    OK(descriptor_set(g, set, &first, 1, &entry));
+    assert(m->objects[0].serial == serial && m->objects[alias].view == m->objects[first].view);
+    for (unsigned i = 1; i < count; ++i)
+        assert(m->objects[i * 2].packed11);
+    OK(black_gpu_stage_buffer(g, alias + 1, size));
+    StageCopy copy = {.src = 0, .width = side, .height = side, .pitch = side * 4};
+    int pending = 0;
+    OK(black_gpu_stage_copy(g, alias + 1, &copy, NULL));
+    OK(black_gpu_stage_read(g, alias + 1, (uint8_t *)out, size, 1, &pending));
+    data[0] = 0;
+    assert(!pending && !memcmp(out, data, size));
+    // An older, still pending view must not access an unrelated replacement.
+    OK(black_gpu_material_release(g, 2));
+    OK(black_gpu_texture(g, 2, side, side, 28, 1, 1, 0, 0));
+    uint32_t stale = 3;
+    assert(descriptor_set(g, set, &stale, 1, &entry) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(!m->objects[2].memory);
+    printf("cold views original=%u packed=%zu initial device bytes=0 restored=1 OK\n",
+           size * count, saved - prior);
+    free(data);
+    free(out);
+    m->bytes -= prior;
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 // The application sends all mips of one layer at a time. Include more
 // than six layers to exercise the out-of-line per-layer masks as well.
 static void cold_layers(uint32_t layers, uint32_t cube, int mixed) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
+    if (cube && layers > 6 && !black_gpu_cube_array11(g)) {
+        black_gpu_destroy(g);
+        return;
+    }
     const size_t prior = m->bytes = 768u << 20;
     m->limit = prior + (32u << 20);
     enum { side = 256, size = side * side * 4 };
@@ -676,6 +753,18 @@ static void cold_layers(uint32_t layers, uint32_t cube, int mixed) {
             assert(!m->objects[0].packed11 && m->objects[0].image);
     }
     OK(black_gpu_stage_buffer(g, 1, size));
+    if (!mixed) {
+        uint32_t alias = 2;
+        uint32_t dim = !cube ? VIEW_ARRAY : layers == 6 ? VIEW_CUBE : VIEW_CUBE_ARRAY;
+        OK(black_gpu_mip_view(g, alias, 0, 0, 1, 0, layers, dim, 28));
+        assert(m->objects[0].packed11 && m->objects[alias].pending_image11);
+        Binding binding = {.number = 0, .layers = !cube ? UINT32_MAX : layers == 6 ? 6 : UINT32_MAX - 2};
+        DescriptorLayout *set;
+        Descriptors *entry;
+        OK(material_layout(g, &binding, 1, DRAW11, &set));
+        OK(descriptor_set(g, set, &alias, 1, &entry));
+        assert(texture_view_ready(m, &m->objects[alias], binding.layers));
+    }
     for (uint32_t i = 0; i < layers; ++i) {
         StageCopy read = {.src = 0, .level = i, .width = side, .height = side, .pitch = side * 4};
         int pending = 0;
@@ -1119,6 +1208,8 @@ static void adreno_profile(void) {
 int main(void) {
     if (black_adreno_profile()) {
         adreno_profile();
+        cold_views();
+        cold_access();
         return 0;
     }
     growth_headroom();
@@ -1134,6 +1225,8 @@ int main(void) {
         cold_upload(77, limited);
     }
     cold_access();
+    cold_views();
+    cold_layers(12, 1, 0);
     cold_layers(6, 1, 0);
     cold_layers(9, 0, 0);
     cold_layers(9, 0, 1);

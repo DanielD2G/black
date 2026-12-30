@@ -11,6 +11,8 @@ typedef struct Heap12 {
     VkDeviceSize offset, end;
     uint64_t batch;
     uint32_t lent; // How many geometry pages are a part of it.
+    // Inclusive byte bounds while just one page bit is set.
+    uint16_t upload_first, upload_last;
 #ifdef BLACK_SSBO_DXIL
     Gpu *owner;
 #endif
@@ -365,24 +367,41 @@ int black_heap_input12(Gpu *g, Heap12 *h, uint32_t slot, uint32_t start, uint32_
     return VK_SUCCESS;
 }
 
-// A heap can hold many unrelated buffers. Two copies into different
-// 64 KiB pages cannot overlap. Collisions in this small map simply take
-// the ordinary path, which orders all previous writes to the heap.
+// Uploads to separate pages can proceed independently. Within a single
+// page, also admit writes outside the span of all outstanding writes.
+// Aliased page bits can only enlarge that span. Once several bits are set,
+// a repeated bit takes the ordinary path and orders the entire heap.
 static void upload_dest12(Gpu *g, Heap12 *h, uint64_t to, uint64_t len) {
-    if (h->kind != DEFAULT12 || h->sparse || (to >> 16) != ((to + len - 1) >> 16) ||
-        trial_off12(TRIAL_PAGES12)) {
+    // On MoltenVK the barriers are also costly for direct readback copies.
+    // Keep them on native Vulkan where removing them hurt tail latency.
+    if ((h->kind != DEFAULT12 && !g->portability) || h->sparse ||
+        (to >> 16) != ((to + len - 1) >> 16) || trial_off12(TRIAL_PAGES12)) {
         access12(g, h, VK_ACCESS_TRANSFER_WRITE_BIT);
         return;
     }
     uint64_t bit = UINT64_C(1) << ((to >> 16) & 63);
-    if (h->upload_pages && !(h->upload_pages & bit) && h->batch == g->batch &&
-        h->access == VK_ACCESS_TRANSFER_WRITE_BIT && !h->initialize && g->tracked_writes12 &&
-        h->order + 1 == g->order12) {
-        h->order = g->order12;
-    } else {
-        access12(g, h, VK_ACCESS_TRANSFER_WRITE_BIT);
+    uint16_t first = (uint16_t)to, last = (uint16_t)(to + len - 1);
+    // On readback heaps the first access also requests host visibility at submission.
+    if (h->upload_pages && h->batch == g->batch && h->access == VK_ACCESS_TRANSFER_WRITE_BIT &&
+        !h->initialize && g->tracked_writes12 && h->order + 1 == g->order12) {
+        if (!(h->upload_pages & bit)) {
+            h->upload_pages |= bit;
+            h->order = g->order12;
+            return;
+        }
+        if (h->upload_pages == bit && (last < h->upload_first || first > h->upload_last)) {
+            if (last < h->upload_first)
+                h->upload_first = first;
+            else
+                h->upload_last = last;
+            h->order = g->order12;
+            return;
+        }
     }
-    h->upload_pages |= bit;
+    access12(g, h, VK_ACCESS_TRANSFER_WRITE_BIT);
+    h->upload_pages = bit;
+    h->upload_first = first;
+    h->upload_last = last;
 }
 
 int black_heap_copy12(Gpu *g, Heap12 *dst, uint64_t to, Heap12 *src, uint64_t from,

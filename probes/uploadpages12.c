@@ -14,7 +14,7 @@ uint64_t entry(void) {
     UINT *data;
     if (FAILED(start()) || FAILED(buffer(D3D12_HEAP_TYPE_UPLOAD, PAGE, &src)) ||
         FAILED(buffer(D3D12_HEAP_TYPE_DEFAULT, PAGES * PAGE, &dst)) ||
-        FAILED(buffer(D3D12_HEAP_TYPE_READBACK, PAGES * PAGE + SPAN, &read)) ||
+        FAILED(buffer(D3D12_HEAP_TYPE_READBACK, PAGES * PAGE + 2 * PAGE, &read)) ||
         FAILED(ID3D12Resource_Map(src, 0, NULL, (void **)&data)))
         return 1;
     for (UINT i = 0; i < PAGE / 4; ++i)
@@ -44,6 +44,17 @@ uint64_t entry(void) {
     copy(dst, BASE + overlap, src, 50000, STRIDE);
     transition(list, dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
     copy(read, 0, dst, 0, PAGES * PAGE);
+    // Direct uploads to a readback heap. Grow a run in both directions
+    // up to the page boundaries, then overwrite its interior and its ends.
+    const UINT base = (PAGES + 1) * PAGE;
+    copy(read, base + 4, src, 4, 4);
+    copy(read, base + 8, src, 8, PAGE - 12);
+    copy(read, base, src, 0, 4);
+    copy(read, base + PAGE - 4, src, PAGE - 4, 4);
+    copy(read, base + 4, src, 100, 4);
+    copy(read, base, src, 200, 4);
+    copy(read, base + PAGE - 4, src, 300, 4);
+    copy(read, base + PAGE - 4, src, 400, 4);
     const UINT *p = finish(read);
     if (!p)
         return 2;
@@ -67,6 +78,11 @@ uint64_t entry(void) {
         }
         if (p[i] != expected)
             return ((uint64_t)i << 32) | p[i];
+    }
+    for (UINT i = 0; i < PAGE / 4; ++i) {
+        UINT expected = i == 0 ? 51 : i == 1 ? 26 : i == PAGE / 4 - 1 ? 101 : i + 1;
+        if (p[base / 4 + i] != expected)
+            return ((uint64_t)(base / 4 + i) << 32) | p[base / 4 + i];
     }
     return 0x5ca70041;
 }

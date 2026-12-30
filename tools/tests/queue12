@@ -66,8 +66,9 @@ check clears 0x9a55c1ea 'n["passes"] > 0 && n["passes"] <= 136'
 # Four changes in each of twelve lists, even though each draws sixteen strips.
 check constants 0x494d4731 'n["pushes"] == 48'
 # The probe checks the intermediate read and the whole heap after both
-# permutations and the last overlapping write, including untouched bytes.
-check pages 0x5ca70041 'n["copies"] == 145 && n["copy_waits"] == 79'
+# permutations. The eight direct readback copies add three dependencies,
+# one after the full copy and two when overwriting previous destinations.
+check pages 0x5ca70041 'n["copies"] == 153 && n["copy_waits"] == 21'
 # Each partial clear shares its pass with the blit. The first source
 # may still need a pass to materialize its pending full clear.
 check read 0x2000 'n["passes"] >= 8 && n["passes"] <= 9'

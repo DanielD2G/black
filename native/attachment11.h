@@ -124,7 +124,7 @@ static int attachment_format11(Gpu *g, uint32_t id, uint32_t format, VkFormat *o
     if (!g->material || id >= g->material->count)
         return VK_ERROR_INITIALIZATION_FAILED;
     const Resource *r = &g->material->objects[id];
-    if (!r->attachment)
+    if (!r->attachment && !(r->packed11 && r->key.attachment))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     uint32_t members[3], count = color_members11(r->key.attachment, members);
     uint32_t i = 0;
@@ -143,7 +143,7 @@ int black_gpu_attachment_srv11(Gpu *g, uint32_t id, uint32_t source, uint32_t fo
     VkFormat vk;
     CHECK(attachment_format11(g, source, format, &vk));
     const Resource *texture = &g->material->objects[source];
-    if (texture->levels > 1 || texture->pending_image11) {
+    if (texture->levels > 1 || texture->pending_image11 || texture->packed11) {
         Resource *r;
         if (!count || base >= texture->levels || count > texture->levels - base)
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -237,9 +237,7 @@ int black_gpu_set_colors11(Gpu *g, const uint32_t *pairs, const uint32_t *mips, 
     }
     if (first == count)
         return VK_ERROR_INITIALIZATION_FAILED;
-    for (unsigned i = 0; i < count; ++i)
-        if (next.ids[i] != UINT32_MAX)
-            CHECK(restore_texture11(g, next.ids[i]));
+    CHECK(restore_group11(g, next.ids, count));
     next.set = color_set11(g, &next);
     if (next.set == MRT_SETS11)
         return VK_ERROR_TOO_MANY_OBJECTS;

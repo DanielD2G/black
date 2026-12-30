@@ -68,6 +68,7 @@ typedef struct {
     uint16_t uploaded[6], *arrays;
     struct Page *stage_page11; // Borrowed from the coherent pool, never a standalone buffer.
     PackedLayer11 *packed11;
+    uint64_t examined11; // Content version already considered for eviction.
     size_t pending_image11; // Charge on first use. Pending view aliases name the same source.
 } Resource;
 
@@ -128,6 +129,9 @@ struct Material {
     int oom_heap11;
     size_t reclaimed11;
     uint64_t reused_images11, reused_bytes11;
+    uint64_t evictions11, evicted_bytes11, restores11;
+    const uint32_t *pins11; // Inputs of a multi-resource operation being restored together.
+    uint32_t pin_count11;
     uint64_t host_batch11; // Storage writes through this batch are visible to the CPU.
     DescriptorLayout *layouts, *active;
     Descriptors *bound;
@@ -145,17 +149,22 @@ struct Material {
     uint32_t free12, samplers12[128], sampler_count12;
 };
 
+static void free_packed11(PackedLayer11 *p) {
+    while (p) {
+        PackedLayer11 *next = p->previous;
+        free(p);
+        p = next;
+    }
+}
+
 static void destroy_resource(Gpu *g, Resource *r) {
     ++g->draw_epoch;
     if (r->key.kind >= MIP_ALIAS)
         return;
     g->material->bytes -= r->bytes;
     if (r->packed11) {
-        while (r->packed11) {
-            PackedLayer11 *layer = r->packed11;
-            r->packed11 = layer->previous;
-            free(layer);
-        }
+        free_packed11(r->packed11);
+        r->packed11 = NULL;
         return;
     }
     free(r->arrays);
@@ -318,9 +327,10 @@ static void trace_images11(const struct Material *m) {
         }
     }
     fprintf(stderr, "compat live_images sampled=%zu targets=%zu storage=%zu depth=%zu staging=%zu"
-                    " packed=%zu/%u unbound=%zu/%u pending_views=%u reused=%" PRIu64 "/%" PRIu64 "\n",
+                    " packed=%zu/%u unbound=%zu/%u pending_views=%u reused=%" PRIu64 "/%" PRIu64
+                    " saved=%" PRIu64 " evicted=%" PRIu64 " restored=%" PRIu64 "\n",
             sampled, targets, storage, depth, staging, packed, packed_count, pending, pending_count, aliases,
-            m->reused_bytes11, m->reused_images11);
+            m->reused_bytes11, m->reused_images11, m->evicted_bytes11, m->evictions11, m->restores11);
 }
 
 // The initial budget only makes stale upload pages and cached objects go first. Windows keeps
@@ -363,7 +373,7 @@ static int reserve_bytes(Gpu *g, size_t bytes) {
     m->host_goal11 = 0;
     if (bytes > (256u << 20))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    const size_t limit = m->limit - bytes;
+    const size_t limit = bytes <= m->limit ? m->limit - bytes : 0;
     // Give the caller a chance to reuse a submitted D3D11 resource before
     // evicting cached objects or growing the budget for a second version.
     if (m->bytes > limit && held_material11(g))
@@ -385,7 +395,7 @@ static int reserve_bytes(Gpu *g, size_t bytes) {
         while (pool->count && m->bytes > limit)
             destroy_resource(g, &pool->objects[--pool->count]);
     }
-    if (m->bytes > limit && !grow_material(g, bytes)) {
+    if ((m->bytes > limit || bytes > m->limit) && !grow_material(g, bytes)) {
         fprintf(stderr, "compat material budget used=%zu request=%zu limit=%zu retired=%u\n",
                 m->bytes, bytes, m->limit, m->retired_count);
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -519,6 +529,8 @@ static int material(Gpu *g) {
     return VK_SUCCESS;
 }
 
+static int relieve_images11(Gpu *g, size_t deficit, uint32_t keep);
+
 // VK_NOT_READY means a fence retired work. Recheck the pool and budget.
 static int charge_resource11(Gpu *g, ResourceKey key, size_t bytes, int *drained) {
     struct Material *m = g->material;
@@ -534,12 +546,20 @@ static int charge_resource11(Gpu *g, ResourceKey key, size_t bytes, int *drained
     m->budget_denied11 = rc == VK_ERROR_OUT_OF_DEVICE_MEMORY;
     // Structured buffers are prepared before binding the draw or dispatch.
     // No command in progress holds a slice of the new buffer.
-    if (m->budget_denied11 && !*drained &&
+    if (m->budget_denied11 &&
         (key.kind == SAMPLED_TEXTURE || key.kind == DEPTH_STENCIL || key.kind == STAGING_BUFFER ||
          (key.kind == CONSTANT_BUFFER && key.storage))) {
-        CHECK(drain_budget11(g, drained));
-        if (*drained)
-            return VK_NOT_READY;
+        if (!*drained) {
+            CHECK(drain_budget11(g, drained));
+            if (*drained)
+                return VK_NOT_READY;
+        }
+        if (bytes && bytes <= (256u << 20) && m->bytes >= (512u << 20)) {
+            size_t before = m->bytes;
+            CHECK(relieve_images11(g, m->bytes + bytes - m->limit, UINT32_MAX));
+            if (m->bytes < before)
+                rc = reserve_bytes(g, bytes);
+        }
     }
     rc = retry_reservation11(g, rc, bytes, bytes);
     m->budget_denied11 = rc == VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -579,7 +599,7 @@ retry:
                 memset(r->arrays, 0, (key.layers + key.levels) * sizeof(*r->arrays));
             else
                 memset(r->uploaded, 0, sizeof(r->uploaded));
-            r->referenced = 0;
+            r->referenced = r->examined11 = 0;
             r->uniform_offset = r->available = r->ring_used = 0;
             r->ring_batch = r->offset_serial = 0;
             r->source = id;
@@ -1057,6 +1077,14 @@ static int bind_image11(Gpu *g, Resource *r) {
             trim_images11(g, r->heap11);
             if (m->reclaimed11)
                 rc = allocate_device_memory(g, &info, &memory);
+            if (rc == VK_ERROR_OUT_OF_DEVICE_MEMORY && m->bytes >= (512u << 20)) {
+                size_t before = m->bytes;
+                // The logical bytes are already reserved. A separate driver
+                // allocation can still fail below the material budget.
+                CHECK(relieve_images11(g, req.size, UINT32_MAX));
+                if (m->bytes < before)
+                    rc = allocate_device_memory(g, &info, &memory);
+            }
             if (recover_memory(g, rc, req.size, 0))
                 rc = allocate_device_memory(g, &info, &memory);
         }
@@ -1582,7 +1610,7 @@ static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
     if (box && band == INITIAL_UPLOAD11 && !box[0] && !box[1] &&
         box[2] == mip_size(r->width, first) && box[3] == mip_size(r->height, first))
         box = NULL;
-    if (r->packed11 && (band != INITIAL_UPLOAD11 || box ||
+    if (r->packed11 && (r->examined11 || band != INITIAL_UPLOAD11 || box ||
                         base != r->packed11->base + r->packed11->count))
         CHECK(restore_texture11(g, id));
     uint32_t mask = ((1u << count) - 1) << first;
@@ -1757,6 +1785,7 @@ static int bind_pending11(Gpu *g, uint32_t id) {
         CHECK(restore_texture11(g, r->source));
         ViewRange range = r->range;
         uint32_t dimension = range.binding == UINT32_MAX ? VIEW_ARRAY :
+                             range.binding == UINT32_MAX - 1 ? VIEW_3D :
                              range.binding == UINT32_MAX - 2 ? VIEW_CUBE_ARRAY :
                              range.binding == 6 ? VIEW_CUBE : VIEW_2D;
         CHECK(texture_view_as(g, r, r->source, __builtin_ctz(range.mask), __builtin_popcount(range.mask),
@@ -1789,6 +1818,9 @@ static int bind_pending11(Gpu *g, uint32_t id) {
     return VK_SUCCESS;
 }
 
+int black_gpu_attachment11(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uint32_t format,
+                           uint32_t levels, uint32_t storage);
+
 // Recreate through the normal allocation and transfer paths. Keep the
 // charged host copy until both operations succeed, so a failed bind,
 // readback, or update can be retried without losing the original texels.
@@ -1801,8 +1833,10 @@ static int restore_texture11(Gpu *g, uint32_t id) {
     Resource saved = *r;
     ResourceKey key = r->key;
     *r = (Resource){0};
-    int rc = create_texture11(g, id, key.width, key.height, 0, key.format, key.levels,
-                              key.layers, key.cube, 0, 0);
+    int rc = key.attachment
+                 ? black_gpu_attachment11(g, id, key.width, key.height, key.attachment, key.levels, key.storage)
+                 : create_texture11(g, id, key.width, key.height, key.depth, key.format, key.levels,
+                                    key.layers, key.cube, key.storage, 0);
     for (const PackedLayer11 *p = saved.packed11; p && rc == VK_SUCCESS; p = p->previous) {
         PackedRead11 packed = {.src = p->data, .length = p->length};
         rc = pixels11(g, id, p->base, p->count, NULL, NULL, &packed, NORMAL_UPLOAD11);
@@ -1813,6 +1847,8 @@ static int restore_texture11(Gpu *g, uint32_t id) {
         // Rebuilding the backing does not replace the logical texture.
         // Aliases created before its first use still name this generation.
         r->serial = saved.serial;
+        if (saved.examined11)
+            ++g->material->restores11;
         destroy_resource(g, &saved);
     } else {
         if (r->serial) {
@@ -1824,6 +1860,26 @@ static int restore_texture11(Gpu *g, uint32_t id) {
         }
         *r = saved;
     }
+    return rc;
+}
+
+// A later bind may need to make space. Protect both ends of a copy, all
+// render targets or the entire descriptor set, including their view owners.
+static int restore_group11(Gpu *g, const uint32_t *ids, uint32_t count) {
+    struct Material *m = g->material;
+    m->pins11 = ids;
+    m->pin_count11 = count;
+    int rc = VK_SUCCESS;
+    for (uint32_t i = 0; i < count && !rc; ++i) {
+        if (ids[i] == UINT32_MAX)
+            continue;
+        if (ids[i] >= m->count || !m->objects[ids[i]].serial)
+            rc = VK_ERROR_INITIALIZATION_FAILED;
+        else
+            rc = restore_texture11(g, ids[i]);
+    }
+    m->pins11 = NULL;
+    m->pin_count11 = 0;
     return rc;
 }
 
@@ -1858,6 +1914,8 @@ static VkImageMemoryBarrier copy_transition(const Resource *r, uint32_t layer, u
         .image = r->image,
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip, levels, layer, layers}};
 }
+
+#include "residency11.h"
 
 // Vulkan cannot clear block-compressed images. Reuse one zero mip across layers and copies.
 static int zero_blocks11(Gpu *g, const Resource *src, uint32_t mip) {
@@ -2056,10 +2114,7 @@ int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
         (c->src != UINT32_MAX && c->src >= m->count) ||
         (c->dst != UINT32_MAX && c->dst >= m->count))
         return VK_ERROR_INITIALIZATION_FAILED;
-    if (c->src != UINT32_MAX)
-        CHECK(restore_texture11(g, c->src));
-    if (c->dst != UINT32_MAX)
-        CHECK(restore_texture11(g, c->dst));
+    CHECK(restore_group11(g, (uint32_t[]){c->src, c->dst}, 2));
     Resource *src = c->src == UINT32_MAX ? NULL : &m->objects[c->src];
     Resource *dst = c->dst == UINT32_MAX ? NULL : &m->objects[c->dst];
     if (!valid_copy_range(src, c->src_layer, c->layers, c->src_mip, c->levels) ||
@@ -2673,7 +2728,7 @@ static int write_set(Gpu *g, DescriptorLayout *set, const uint32_t *ids, uint32_
         if (ids[i] >= m->count || !m->objects[ids[i]].serial)
             return VK_ERROR_INITIALIZATION_FAILED;
         if (m->objects[ids[i]].packed11 || m->objects[ids[i]].pending_image11)
-            CHECK(restore_texture11(g, ids[i]));
+            CHECK(linear ? restore_texture11(g, ids[i]) : restore_group11(g, ids, count));
         if (m->objects[ids[i]].serial > newest)
             newest = m->objects[ids[i]].serial;
         if (!set->dynamic_count && m->objects[ids[i]].offset_serial > newest)

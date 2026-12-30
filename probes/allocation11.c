@@ -1344,8 +1344,187 @@ static void adreno_profile(void) {
     puts("Adreno profile: formats, heaps, patch, local size, shared storage and bindings OK");
 }
 
+static void age_images(Gpu *g) {
+    for (int i = 0; i <= 8; ++i) {
+        OK(begin(g));
+        OK(black_gpu_submit(g));
+        OK(black_gpu_complete(g, 1));
+    }
+}
+
+// A budget denial can be resolved by paging out a completed target. Neither
+// an old descriptor nor memory left over from a failed restore may be used.
+static void residency_target(int storage) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    enum { side = 1024, size = side * side * 4 };
+    size_t prior = m->bytes = 1536u << 20;
+    m->limit = prior + (32u << 20);
+    OK(black_gpu_attachment11(g, 0, side, side, 28, 1, storage));
+    OK(black_gpu_attachment_srv11(g, 1, 0, 28, 0, 1));
+    const float red[] = {1, 0, 0, 1};
+    OK(black_gpu_clear_target11(g, 0, 28, 0, red));
+    OK(black_gpu_set_target11(g, UINT32_MAX, 0, 0));
+    assert(!idle_image11(g, 0));
+    age_images(g);
+    assert(idle_image11(g, 0));
+    OK(black_gpu_set_target11(g, 0, 28, 0));
+    assert(!idle_image11(g, 0));
+    OK(black_gpu_set_target11(g, UINT32_MAX, 0, 0));
+    Binding binding = {.number = 0, .layers = 1};
+    DescriptorLayout *set;
+    OK(material_layout(g, &binding, 1, DRAW11, &set));
+    uint32_t view = 1;
+    m->active = set;
+    OK(black_gpu_bind(g, &view, 1));
+    assert(!idle_image11(g, 0));
+    Descriptors *old = m->bound;
+    m->bound = NULL;
+    uint64_t original = m->objects[0].serial;
+    assert(idle_image11(g, 0));
+    m->limit = m->bytes;
+    size_t before = bytes;
+    ceiling = before;
+    assert(black_gpu_stage_buffer(g, 2, size / 2) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(m->objects[0].serial == original && bytes == before && !m->evictions11);
+    ceiling = UINT64_MAX;
+    OK(black_gpu_stage_buffer(g, 2, size / 2));
+    Resource *r = &m->objects[0];
+    assert(m->evictions11 == 1 && m->evicted_bytes11 == size - r->bytes && r->bytes < 256);
+    assert(r->serial > original && r->packed11 && !r->image && !r->memory && !r->attachment);
+    assert(m->objects[1].pending_image11 && !m->objects[1].view);
+    assert(m->bytes == prior + size / 2 + r->bytes && bytes < before);
+    OK(black_gpu_attachment_srv11(g, 3, 0, 28, 0, 1));
+    m->limit += 32u << 20;
+    deny_bind = 1;
+    assert(black_gpu_bind(g, &view, 1) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    deny_bind = 0;
+    assert(r->packed11 && !m->pin_count11 && !m->restores11 && !r->memory);
+    OK(black_gpu_bind(g, &view, 1));
+    assert(m->restores11 == 1 && m->bound != old && m->bound->serial >= r->serial);
+    assert(r->attachment && r->attachment->view && !r->packed11 && r->memory);
+    view = 3;
+    OK(black_gpu_bind(g, &view, 1));
+    assert(m->objects[1].view == m->objects[3].view && texture_view_ready(m, &m->objects[3], 1));
+    uint8_t blue[] = {0, 0, 255, 255};
+    Pixels pixel = {.data = blue, .size = sizeof(blue), .pitch = sizeof(blue)};
+    OK(black_gpu_pixels(g, 0, 0, 1, (uint32_t[]){0, 700, 1, 1}, &pixel));
+    OK(black_gpu_stage_buffer(g, 4, size));
+    StageCopy read = {.src = 0, .width = side, .height = side, .pitch = side * 4};
+    OK(black_gpu_stage_copy(g, 4, &read, NULL));
+    int pending;
+    uint32_t *out = malloc(size);
+    assert(out);
+    OK(black_gpu_stage_read(g, 4, (uint8_t *)out, size, 1, &pending));
+    assert(!pending);
+    for (unsigned i = 0; i < size / 4; ++i)
+        assert(out[i] == (i == 700 * side ? 0xffff0000u : 0xff0000ffu));
+    free(out);
+    printf("target residency storage=%d before=%d saved=%" PRIu64 " restored=%" PRIu64 " OK\n",
+           storage, size, m->evicted_bytes11, m->restores11);
+    m->bytes -= prior;
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
+// Read back non-uniform content across transfer bands and holes in the
+// layer/mip mask. A snapshot must not define untouched subresources.
+static void residency_levels(uint32_t format, uint32_t depth) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    m->limit = 64u << 20;
+    uint32_t width = depth ? 253 : 512, height = depth ? 158 : 512, layers = depth ? 1 : 9;
+    uint32_t planes = depth ? depth : 1;
+    uint32_t pitch = width * black_gpu_load_layout11(g, format).bytes;
+    uint32_t size = pitch * height * planes;
+    assert(pitch);
+    uint8_t *src = malloc(size), *dst = malloc(size);
+    assert(src && dst);
+    for (uint32_t i = 0; i < size; ++i)
+        src[i] = (uint8_t)((i / pitch) * 17 + (i % pitch > pitch / 2));
+    if (depth)
+        OK(black_gpu_volume11(g, 0, width, height, depth, format, 3, 0));
+    else
+        OK(black_gpu_texture(g, 0, width, height, format, 3, layers, 0, 0));
+    uint32_t base = 3 * (layers - 1);
+    Pixels data = {.data = src, .size = size, .pitch = pitch};
+    OK(black_gpu_pixels(g, 0, base, 1, NULL, &data));
+    OK(black_gpu_pixels(g, 0, base + 2, 1, NULL, &data));
+    OK(black_gpu_mip_view(g, 1, 0, 0, 1, layers - 1, 1, depth ? VIEW_3D : VIEW_ARRAY, format));
+    age_images(g);
+    Resource *r = &m->objects[0];
+    assert(uploaded_mask(r, layers - 1) == 5);
+    size_t old = r->bytes;
+    OK(relieve_images11(g, 1, UINT32_MAX));
+    assert(m->evictions11 == 1 && r->packed11 && r->bytes < old && !r->memory);
+    OK(restore_texture11(g, 1));
+    assert(m->restores11 == 1 && !r->packed11 && r->memory && r->bytes == old);
+    assert(m->objects[1].view && m->objects[1].range.binding == (depth ? UINT32_MAX - 1 : UINT32_MAX));
+    for (uint32_t i = 0; i < layers; ++i)
+        assert(uploaded_mask(r, i) == (i == layers - 1 ? 5u : 0u));
+    OK(black_gpu_stage_buffer(g, 2, size));
+    StageCopy read = {.src = 0, .level = base, .width = width, .height = height, .pitch = pitch};
+    OK(black_gpu_stage_copy(g, 2, &read, NULL));
+    int pending;
+    OK(black_gpu_stage_read(g, 2, dst, size, 1, &pending));
+    assert(!pending && !memcmp(src, dst, size));
+    printf("level residency format=%u depth=%u layers=%u saved=%" PRIu64 " OK\n",
+           format, depth, layers, m->evicted_bytes11);
+    free(dst);
+    free(src);
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
+static void residency_noise(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    m->limit = 64u << 20;
+    enum { width = 1024, size = width * width * 4 };
+    uint32_t *src = malloc(size);
+    assert(src);
+    for (uint32_t i = 0; i < size / 4; ++i)
+        src[i] = i * 0x9e3779b9;
+    OK(black_gpu_texture(g, 0, width, width, 28, 1, 1, 0, 0));
+    Pixels data = {.data = (const uint8_t *)src, .size = size, .pitch = width * 4};
+    OK(black_gpu_pixels(g, 0, 0, 1, NULL, &data));
+    age_images(g);
+    Resource *r = &m->objects[0];
+    VkImage image = r->image;
+    size_t before = bytes;
+    OK(relieve_images11(g, 1, UINT32_MAX));
+    assert(!m->evictions11 && !idle_image11(g, 0) && r->image == image && bytes == before);
+    // Recheck content only after a write, while protecting the next copy's source.
+    memset(src, 0x45, size);
+    OK(black_gpu_pixels(g, 0, 0, 1, NULL, &data));
+    age_images(g);
+    assert(idle_image11(g, 0));
+    OK(black_gpu_mip_view(g, 1, 0, 0, 1, 0, 1, VIEW_2D, 28));
+    m->pins11 = (uint32_t[]){1};
+    m->pin_count11 = 1;
+    OK(relieve_images11(g, 1, UINT32_MAX));
+    assert(!m->evictions11 && r->image == image);
+    m->pins11 = NULL;
+    m->pin_count11 = 0;
+    OK(relieve_images11(g, 1, UINT32_MAX));
+    assert(m->evictions11 == 1 && r->packed11);
+    OK(black_gpu_material_release(g, 0));
+    OK(black_gpu_texture(g, 0, width, width, 28, 1, 1, 0, 0));
+    assert(restore_texture11(g, 1) == VK_ERROR_INITIALIZATION_FAILED);
+    free(src);
+    black_gpu_destroy(g);
+    assert(!bytes);
+    puts("noise residency: skip unchanged data, pinned view and stale alias OK");
+}
+
 int main(void) {
+    residency_levels(61, 0);
+    residency_levels(54, 0);
+    residency_levels(28, 31);
+    residency_noise();
     alias_images();
+    residency_target(0);
+    residency_target(1);
     if (black_adreno_profile()) {
         adreno_profile();
         cold_views();

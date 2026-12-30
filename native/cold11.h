@@ -5,7 +5,9 @@
 // whole blocks (including BC endpoints and selectors), never decoded colors.
 // A length with the high bit set is followed by just one repeated block.
 static int same_block11(const uint8_t *a, const uint8_t *b, size_t block) {
-    return block == 4 ? !memcmp(a, b, 4) :
+    return block == 1 ? *a == *b :
+           block == 2 ? !memcmp(a, b, 2) :
+           block == 4 ? !memcmp(a, b, 4) :
            block == 8 ? !memcmp(a, b, 8) : !memcmp(a, b, 16);
 }
 
@@ -50,7 +52,7 @@ typedef struct {
 } PackedRead11;
 
 static int unpack_blocks11(PackedRead11 *p, uint8_t *dst, size_t size, size_t block) {
-    if ((block != 4 && block != 8 && block != 16) || size % block)
+    if ((!block || block > 16 || (block & (block - 1))) || size % block)
         return 0;
     while (size) {
         if (!p->left) {

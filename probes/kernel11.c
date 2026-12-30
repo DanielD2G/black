@@ -201,6 +201,27 @@ static UINT images(void) {
     return 0;
 }
 
+static UINT atomics(void) {
+    static const UINT init[LANES + 1][2] = {{0, 1}};
+    ID3D11Buffer *out = buffer(D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, 8, sizeof(init), init);
+    ID3D11UnorderedAccessView *view;
+    ID3D11ComputeShader *cs;
+    if (!out || FAILED(ID3D11Device_CreateUnorderedAccessView(dev, RES(out), NULL, &view)) ||
+        FAILED(ID3D11Device_CreateComputeShader(dev, atomic_cs, sizeof(atomic_cs), NULL, &cs)))
+        return 1;
+    dispatch(cs, NULL, view, NULL, 1, 1);
+    const UINT *data = spill(out, 8);
+    if (!data || data[0] != LANES || data[1] != 0x80000000u + LANES - 1)
+        return 2;
+    uint64_t seen = 0;
+    for (UINT i = 1; i <= LANES; ++i) {
+        if (data[2 * i] >= LANES || data[2 * i + 1])
+            return 3;
+        seen |= UINT64_C(1) << data[2 * i];
+    }
+    return seen == UINT64_MAX ? 0 : 4;
+}
+
 uint64_t entry(void) {
     if (FAILED(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, &ctx)))
         return 1;
@@ -210,6 +231,9 @@ uint64_t entry(void) {
     error = groups();
     if (error)
         return 0x20000 + error;
+    error = atomics();
+    if (error)
+        return 0x40000 + error;
     error = images();
     return error ? 0x30000 + error : 0xcc110300;
 }

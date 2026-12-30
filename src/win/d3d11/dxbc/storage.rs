@@ -1,5 +1,5 @@
 impl Builder {
-    fn pixel_memory(
+    fn structured_memory(
         &mut self,
         opcode: u32,
         src: &mut &[u32],
@@ -8,7 +8,7 @@ impl Builder {
         dimension: Option<u32>,
     ) -> Result<u32> {
         let load = opcode == 167;
-        let atomic = matches!(opcode, 173 | 180);
+        let atomic = matches!(opcode, 173 | 176 | 180);
         let dst = if load || opcode == 180 {
             let dest = target(src)?;
             if atomic && !dest.2.is_power_of_two() {
@@ -30,13 +30,14 @@ impl Builder {
         } else {
             return Err("invalid DXBC atomic target".into());
         };
-        if !(1..=7).contains(&slot) {
-            return Err("invalid DXBC pixel buffer slot".into());
+        if slot >= 8 || self.pixel && slot == 0 {
+            return Err("invalid DXBC structured buffer slot".into());
         }
+        let number = STAGE_SLOTS + slot + if self.pixel { STAGE_SLOTS } else { 0 };
         let words = self
             .bindings
             .iter()
-            .find(|b| b.number == 2 * STAGE_SLOTS + slot && b.layers == Binding::RAW)
+            .find(|b| b.number == number && b.layers == Binding::RAW && b.vectors != 0)
             .ok_or("missing DXBC structured UAV")?
             .vectors;
         let (id, pointer) = self.resources[&(STAGE_SLOTS + slot)];
@@ -113,8 +114,9 @@ impl Builder {
                 let value = self.op(81, UINT, &[data, lane]);
                 if atomic {
                     let device = self.uint(1);
-                    // D3D interlocked adds return the old bits without ordering unrelated accesses.
-                    let old = self.op(234, UINT, &[ptr, device, ZERO, value]);
+                    // Interlocked operations do not order unrelated memory accesses.
+                    let op = if opcode == 176 { 239 } else { 234 }; // AtomicUMax or AtomicIAdd
+                    let old = self.op(op, UINT, &[ptr, device, ZERO, value]);
                     values = [old; 4];
                 } else {
                     emit(&mut self.body, 62, &[ptr, value]);

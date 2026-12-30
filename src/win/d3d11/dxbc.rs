@@ -1835,7 +1835,7 @@ impl Builder {
         let pixel5 = pixel && !self.d3d12 && shading.model5;
         match opcode {
             168 | 173 | 180 if control == 0 && pixel5 => {
-                return self.pixel_memory(opcode, args, declared, label, None);
+                return self.structured_memory(opcode, args, declared, label, None);
             }
             164 if control == 0 => {
                 let (slot, id, ty) = shading.pixel_store.ok_or("missing DXBC pixel UAV")?;
@@ -1851,7 +1851,7 @@ impl Builder {
             }
             167 if control == 0 && !self.d3d12 => {
                 if pixel5 && args.len() >= 2 && args[args.len() - 2] & !0xff0 == 0x11e006 {
-                    return self.pixel_memory(opcode, args, declared, label, dimension);
+                    return self.structured_memory(opcode, args, declared, label, dimension);
                 }
                 self.structured_load(args, declared, dimension)?;
             }

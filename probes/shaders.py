@@ -768,6 +768,27 @@ def field_kernel():
     return program(5, [], [], code, model=0x50)
 
 
+def atomic_kernel():
+    """Compete for a counter and a high-bit maximum, recording each old count."""
+    index = 0x2400A
+    code = (
+        instruction(158, 0x11E000, 0, 8)
+        + instruction(95, 0x24000)
+        + instruction(104, 2)
+        + instruction(155, 64, 1, 1)
+        + instruction(30, *dst(TEMP, 0, 1), index, 0x4001, 0x80000000)
+        + instruction(176, 0x11E000, 0, 0x4002, 0, 4, 0, 0, 0x10000A, 0)
+        + instruction(180, *dst(TEMP, 0, 1), 0x11E000, 0, 0x4002, 0, 0, 0, 0, 0x4001, 1)
+        + instruction(30, *dst(TEMP, 1, 1), index, 0x4001, 1)
+        + instruction(168, *dst(30, 0, 1), 0x10000A, 1, 0x4001, 0, 0x10000A, 0)
+        # Out-of-range and unaligned words must leave the next element untouched.
+        + instruction(176, 0x11E000, 0, 0x4002, 0, 12, 0, 0, 0x4001, 0xffffffff)
+        + instruction(176, 0x11E000, 0, 0x4002, 1, 5, 0, 0, 0x4001, 0xffffffff)
+        + instruction(RET)
+    )
+    return program(5, [], [], code, model=0x50)
+
+
 def group_kernel():
     """Fills the 32 KiB of a group, passes values around it in a loop and walks them with jumps."""
     x, y, z, w = 0x10000a, 0x10001a, 0x10002a, 0x10003a
@@ -1513,6 +1534,7 @@ programs.update(arithmetic_fixtures())
 programs.update(flow_fixtures())
 programs["field_cs"] = field_kernel()
 programs["group_cs"] = group_kernel()
+programs["atomic_cs"] = atomic_kernel()
 programs["image_cs"] = image_kernel()
 programs["integer_cs"] = integer_kernel()
 programs.update({f"spill{stride}_cs": spill_kernel(stride) for stride in (8, 16, 64)})

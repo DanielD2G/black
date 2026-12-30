@@ -151,7 +151,7 @@ static bool frames(Session *s, int w, int h, Start start) {
             msg = {};
             msg.type = INPUT_READY;
             msg.connected = 1;
-            msg.slot = TAKES_VIBRATE | TAKES_NOTICE | TAKES_SCALER;
+            msg.slot = TAKES_VIBRATE | TAKES_NOTICE | TAKES_SCALER | TAKES_LATE_REGISTER;
             rc = send_packet(s->fd, &msg, fd);
             close(fd);
             if (rc) return false;
@@ -189,7 +189,7 @@ static bool frames(Session *s, int w, int h, Start start) {
         bool present = s->local ? msg.type == PRESENT_POLICY && msg.connected <= 4
                                 : msg.type == PRESENT;
         if (msg.slot >= BLACK_SLOTS || msg.slot == previous ||
-            (!present && (msg.type != REGISTER || previous >= 0 || fence >= 0))) {
+            (!present && (msg.type != REGISTER || (!s->local && previous >= 0) || fence >= 0))) {
             if (fence >= 0)
                 close(fence);
             return false;

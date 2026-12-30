@@ -7,7 +7,8 @@ enum { REGISTER = 1, PRESENT, CONNECTED, REGISTERED, COMPLETE,
        VIBRATE, NOTICE, SCALER };
 
 // What else the display understands, in the slot of INPUT_READY. One from before them says zero.
-enum { TAKES_VIBRATE = 1, TAKES_NOTICE = 2, TAKES_SCALER = 4 };
+// Window systems may allocate a new slot lazily, after the first present.
+enum { TAKES_VIBRATE = 1, TAKES_NOTICE = 2, TAKES_SCALER = 4, TAKES_LATE_REGISTER = 8 };
 // Whoever builds the display with these sources can offer to replace the upscaler of a game.
 #define BLACK_SCALER 1
 

@@ -245,8 +245,13 @@ BlackPresenter *black_present_open_local(void) {
     return p;
 }
 
-int black_present_register(BlackPresenter *p, unsigned slot, AHardwareBuffer *buffer) {
-    if (!p || !buffer || slot >= BLACK_SLOTS || p->busy || (p->registered & (1u << slot)))
+static int register_image(BlackPresenter *p, unsigned slot, AHardwareBuffer *buffer, unsigned acknowledged) {
+    if (!p || !buffer || slot >= BLACK_SLOTS || (p->registered & (1u << slot)))
+        return -EINVAL;
+    // A registration has a synchronous reply. Never mistake feedback for
+    // the reply: only the last acknowledged slot may still be on screen.
+    unsigned busy = p->busy;
+    if (busy != acknowledged || (busy && !(p->takes & TAKES_LATE_REGISTER)))
         return -EINVAL;
     Message msg = {.type = REGISTER, .slot = slot};
     pthread_mutex_lock(&input_lock);
@@ -259,6 +264,10 @@ int black_present_register(BlackPresenter *p, unsigned slot, AHardwareBuffer *bu
     if (!rc)
         p->registered |= 1u << slot;
     return rc > 0 ? -rc : rc;
+}
+
+int black_present_register(BlackPresenter *p, unsigned slot, AHardwareBuffer *buffer) {
+    return register_image(p, slot, buffer, 0);
 }
 
 int black_present_resizable(const BlackPresenter *p) { return p && p->resizable; }

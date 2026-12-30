@@ -38,6 +38,10 @@ typedef struct PackedLayer11 {
     uint8_t data[];
 } PackedLayer11;
 
+static int packable_block11(size_t block) {
+    return block && block <= 16 && !(block & (block - 1));
+}
+
 typedef struct {
     ResourceKey key;
     MipView *views;
@@ -1144,7 +1148,7 @@ static int create_texture11(Gpu *g, uint32_t id, uint32_t width, uint32_t height
                 g->material && g->material->bytes >= (1u << 30);
     // A complete initial upload may stay packed. Avoid allocating a whole
     // device image merely to discard it during that upload.
-    if (!storage && !attachment && !depth && layers == 1 && (block == 4 || block == 8 || block == 16) &&
+    if (!storage && !attachment && !depth && layers == 1 && packable_block11(block) &&
         bytes >= (256u << 10) && bytes <= (64u << 20) &&
         (bytes >= (16u << 20) || (g->material && g->material->bytes >= (512u << 20))))
         defer = 1;
@@ -1902,6 +1906,7 @@ static int restore_texture11(Gpu *g, uint32_t id) {
     for (const PackedLayer11 *p = saved.packed11; p && rc == VK_SUCCESS; p = p->previous) {
         PackedRead11 packed = {.src = p->data, .length = p->length};
         rc = pixels11(g, id, p->base, p->count, NULL, NULL, &packed, NORMAL_UPLOAD11);
+        free(packed.scratch);
         if (rc == VK_SUCCESS && (packed.left || packed.length))
             rc = VK_ERROR_INITIALIZATION_FAILED;
     }

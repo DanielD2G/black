@@ -218,6 +218,81 @@ static void guest_headroom(void) {
     assert(!bytes);
 }
 
+// Give every byte lane noise, including when compressed as separate planes.
+static uint32_t noise_word11(uint32_t i) {
+    uint32_t x = i * 0x9e3779b9u;
+    x = (x ^ (x >> 16)) * 0x85ebca6bu;
+    x = (x ^ (x >> 13)) * 0xc2b2ae35u;
+    return x ^ (x >> 16);
+}
+
+static uint8_t noise_byte11(unsigned i) {
+    return (uint8_t)(noise_word11(i / 4) >> ((i % 4) * 8));
+}
+
+static void cold_packets(void) {
+    // One literal, eight overlapping copies at distance one, five final literals.
+    uint8_t encoded[] = {0x14, 'a', 1, 0, 0x50, 't', 'a', 'i', 'l', '!'};
+    uint8_t result[14];
+    assert(lz_unpack11(encoded, sizeof(encoded), result, sizeof(result)));
+    assert(!memcmp(result, "aaaaaaaaatail!", sizeof(result)));
+    for (size_t i = 0; i < sizeof(encoded); ++i)
+        assert(!lz_unpack11(encoded, i, result, sizeof(result)));
+    encoded[2] = 0;
+    assert(!lz_unpack11(encoded, sizeof(encoded), result, sizeof(result)));
+    encoded[2] = 2;
+    assert(!lz_unpack11(encoded, sizeof(encoded), result, sizeof(result)));
+    const uint8_t bad_lengths[] = {0xf0, 255, 255};
+    assert(!lz_unpack11(bad_lengths, sizeof(bad_lengths), result, sizeof(result)));
+    const uint8_t bad_match[] = {0x1f, 1, 1, 0, 255};
+    assert(!lz_unpack11(bad_match, sizeof(bad_match), result, sizeof(result)));
+
+    // A repeated packet, a dictionary packet, noise and a short tail. Read
+    // in strips that cut through each packet instead of aligning to its end.
+    size_t size = HISTORY11 * 3 + 240;
+    uint8_t *src = malloc(size), *out = malloc(size), *buf = malloc(size + 1);
+    assert(src && out && buf);
+    memset(src, 87, HISTORY11);
+    for (size_t i = HISTORY11; i < size; ++i)
+        src[i] = i < 2 * HISTORY11 ? (uint8_t)(i % 233) : noise_byte11(i);
+    for (size_t block = 1; block <= 16; block *= 2) {
+        uint8_t *dst = buf + 1;
+        assert(pack_blocks11(&dst, buf + size, src, size, block));
+        size_t length = dst - (buf + 1);
+        assert(length < size / 2);
+        PackedRead11 p = {.src = buf + 1, .length = length};
+        size_t step = 113 * block;
+        for (size_t i = 0; i < size; i += step)
+            assert(unpack_blocks11(&p, out + i, size - i < step ? size - i : step, block));
+        assert(!p.left && !p.length && p.scratch && !memcmp(src, out, size));
+        free(p.scratch);
+        p = (PackedRead11){.src = buf + 1, .length = length - 1};
+        assert(!unpack_blocks11(&p, out, size, block));
+        free(p.scratch);
+        dst = buf + 1;
+        assert(!pack_blocks11(&dst, buf + 1 + block + 3, src, size, block));
+        // A mip with no matches still fits in one literal packet.
+        size_t noisy = HISTORY11 + 240;
+        dst = buf;
+        assert(pack_blocks11(&dst, buf + noisy + 4, src + 2 * HISTORY11, noisy, block));
+        p = (PackedRead11){.src = buf, .length = dst - buf};
+        assert(unpack_blocks11(&p, out, noisy, block));
+        assert(!p.left && !p.length && !memcmp(src + 2 * HISTORY11, out, noisy));
+        free(p.scratch);
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t header = (i << 30) | (i == 0 ? 0 : HISTORY11 + 1);
+        memcpy(buf, &header, sizeof(header));
+        PackedRead11 p = {.src = buf, .length = sizeof(header)};
+        assert(!unpack_blocks11(&p, out, 1, 1));
+        free(p.scratch);
+    }
+    free(buf);
+    free(out);
+    free(src);
+    puts("cold packets: split reads, overlap, truncation and invalid offsets OK");
+}
+
 // Preserve the old uniform and use small transfer bands when only the
 // minimum page fits, even if no full-size upload was affordable initially.
 static void guest_transfers(int has_room) {
@@ -244,7 +319,7 @@ static void guest_transfers(int has_room) {
     uint8_t *src = malloc(frame), *dst = malloc(frame);
     assert(src && dst);
     for (size_t i = 0; i < frame; ++i)
-        src[i] = (uint8_t)(i + (i >> 10));
+        src[i] = noise_byte11(i);
     const Pixels px = {.data = src, .size = frame, .pitch = 1024};
     OK(black_gpu_pixels(g, 1, 0, 1, NULL, &px));
     assert(page_calls == (has_room ? 1u : 2u) && m->uploads && m->uploads->staging.size == MIN_UPLOAD11);
@@ -670,7 +745,7 @@ static void cold_access(void) {
     }
     // Incompressible data takes the ordinary route.
     for (unsigned i = 0; i < size; ++i)
-        data[i] = (uint8_t)i;
+        data[i] = noise_byte11(i);
     OK(black_gpu_texture(g, id, side, side, 28, 1, 1, 0, 0));
     OK(black_gpu_pixels(g, id, 0, 1, NULL, &px));
     assert(!m->objects[id].packed11 && m->objects[id].image);
@@ -812,7 +887,7 @@ static void cold_layers(uint32_t layers, uint32_t cube, int mixed) {
         memset(data, 91 + i, size);
         if (mixed && i == 2)
             for (unsigned j = 0; j < size; ++j)
-                data[j] = (uint8_t)j;
+                data[j] = noise_byte11(j);
         OK(black_gpu_pixels(g, 0, i, 1, NULL, &px));
         if (!mixed || i < 2)
             assert(m->objects[0].packed11 && !m->objects[0].image);
@@ -839,7 +914,7 @@ static void cold_layers(uint32_t layers, uint32_t cube, int mixed) {
         OK(black_gpu_stage_read(g, 1, out, size, 1, &pending));
         assert(!pending);
         for (unsigned j = 0; j < size; ++j)
-            assert(out[j] == (mixed && i == 2 ? (uint8_t)j : 91 + i));
+            assert(out[j] == (mixed && i == 2 ? noise_byte11(j) : 91 + i));
     }
     assert(m->objects[0].initialized == 1);
     free(data);
@@ -1484,7 +1559,7 @@ static void residency_noise(void) {
     uint32_t *src = malloc(size);
     assert(src);
     for (uint32_t i = 0; i < size / 4; ++i)
-        src[i] = i * 0x9e3779b9;
+        src[i] = noise_word11(i);
     OK(black_gpu_texture(g, 0, width, width, 28, 1, 1, 0, 0));
     Pixels data = {.data = (const uint8_t *)src, .size = size, .pitch = width * 4};
     OK(black_gpu_pixels(g, 0, 0, 1, NULL, &data));
@@ -1601,6 +1676,7 @@ static void transfer_chain(uint32_t format) {
 }
 
 int main(void) {
+    cold_packets();
     transfer_chain(28);
     transfer_chain(77);
     volume_bands(96u << 10, 1);
@@ -1628,6 +1704,8 @@ int main(void) {
     guest_heaps12();
     for (int limited = 0; limited < 2; ++limited) {
         for (int streamed = 0; streamed < 2; ++streamed) {
+            cold_upload(61, limited, streamed);
+            cold_upload(54, limited, streamed);
             cold_upload(28, limited, streamed);
             cold_upload(72, limited, streamed);
             cold_upload(77, limited, streamed);

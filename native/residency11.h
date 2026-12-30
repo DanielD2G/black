@@ -127,7 +127,7 @@ static int idle_image11(const Gpu *g, uint32_t id) {
     const Resource *r = &m->objects[id];
     if (!r->serial || r->key.kind != SAMPLED_TEXTURE || r->source != id || !r->image || !r->memory ||
         r->pending_image11 || r->bytes < (1u << 20) || !r->changed || r->examined11 == r->changed ||
-        !r->block_bytes || r->block_bytes > 16 || (r->block_bytes & (r->block_bytes - 1)) ||
+        !packable_block11(r->block_bytes) ||
         !r->referenced || r->referenced >= g->batch || g->batch - r->referenced < 8 ||
         in_flight(g, r->referenced) || id == g->target_id11 ||
         names_image11(m, m->pins11, m->pin_count11, id) ||

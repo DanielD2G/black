@@ -592,6 +592,17 @@ impl Material {
         self.dirty = true;
     }
 
+    /// Stores to an unbound UAV are discarded. No workgroup can affect
+    /// another resource if none of the shader's outputs are bound.
+    pub(super) fn compute_outputs(&self, bindings: &[Binding]) -> bool {
+        bindings.iter().any(|b| {
+            b.number >= STAGE_SLOTS
+                && self.bound[UAV_OFFSET..OM_OFFSET]
+                    .get((b.number - STAGE_SLOTS) as usize)
+                    .is_none_or(|&view| view != 0)
+        })
+    }
+
     pub(super) fn compute_ids(
         &mut self,
         raw: *mut c_void,
@@ -2032,6 +2043,8 @@ mod tests {
             layers: 1,
         });
         let mut ids = [0; 64];
+        assert!(sys.gpu.material.compute_outputs(&bindings));
+        assert!(!sys.gpu.material.compute_outputs(&bindings[..1]));
         sys.gpu.material.compute_ids(
             std::ptr::null_mut(),
             &img,
@@ -2051,6 +2064,8 @@ mod tests {
         sys.gpu.set_pixel_uavs11(&img, 1, 1, 1, addr)?;
         assert!(sys.gpu.material.dirty);
         assert_eq!(&sys.gpu.material.bound[UAV_OFFSET..UAV_OFFSET + 2], &[0, 3]);
+        assert!(sys.gpu.material.compute_outputs(&bindings));
+        assert!(!sys.gpu.material.compute_outputs(&bindings[..2]));
         sys.gpu.material.display_bindings(&pixel, &mut ids)?;
         assert_eq!(ids[0], 4);
         sys.gpu.set_pixel_uavs11(&img, 1, 0, u32::MAX, 0)?;
@@ -2072,7 +2087,8 @@ mod tests {
                 .is_err()
         );
         sys.gpu.clear_material11()?;
-        // An empty output is still an error.
+        assert!(!sys.gpu.material.compute_outputs(&bindings));
+        // Descriptor resolution itself must never supply a fake output.
         assert!(
             sys.gpu
                 .material

@@ -78,7 +78,7 @@ impl Entry<'_> {
         self.dir.join(name)
     }
 
-    pub(crate) fn read(&self, limit: usize) -> Option<Vec<u8>> {
+    fn open(&self, limit: usize) -> Option<(fs::File, usize)> {
         let file = fs::File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -89,22 +89,45 @@ impl Entry<'_> {
         if !meta.is_file() || !(33..=limit + 32).contains(&len) {
             return None;
         }
-        let mut data = Vec::new();
-        data.try_reserve_exact(len).ok()?;
-        file.take(len as u64).read_to_end(&mut data).ok()?;
-        if data.len() != len {
-            return None;
-        }
-        let (payload, checksum) = data.split_at(len - 32);
+        Some((file, len))
+    }
+
+    fn valid(&self, data: &[u8]) -> bool {
+        let (payload, checksum) = data.split_at(data.len() - 32);
         let hash = Sha256::new()
             .chain_update(self.key)
             .chain_update(payload)
             .finalize();
-        if hash[..] != *checksum {
+        hash[..] == *checksum
+    }
+
+    pub(crate) fn read(&self, limit: usize) -> Option<Vec<u8>> {
+        let (file, len) = self.open(limit)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len).ok()?;
+        file.take(len as u64).read_to_end(&mut data).ok()?;
+        if data.len() != len || !self.valid(&data) {
             return None;
         }
         data.truncate(len - 32);
         Some(data)
+    }
+
+    // Read directly into the allocation that C will free. A shard can be
+    // 128 MiB, and multiple workers can restore different shards at once.
+    fn read_driver(&self) -> Option<(*mut u8, usize)> {
+        let (mut file, len) = self.open(128 << 20)?;
+        let ptr = unsafe { libc::calloc(len, 1).cast::<u8>() };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: calloc initialized all len bytes and we still own them.
+        let data = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+        if file.read_exact(data).is_err() || !self.valid(data) {
+            unsafe { libc::free(ptr.cast()) };
+            return None;
+        }
+        Some((ptr, len - 32))
     }
 
     pub(crate) fn write(&self, data: &[u8]) -> std::io::Result<()> {
@@ -252,10 +275,13 @@ fn decode(data: &[u8], stage: u32) -> Option<Shader> {
     })
 }
 
+type Translation = OnceLock<Result<Arc<Shader>, i32>>;
+
 /// The shaders that pipelines asked for of late. A game creates thousands of
 /// pipelines in a burst, and most of them share a stage with others.
 #[derive(Default)]
 struct Recent {
+    loading: Numbers<[u8; 32], Arc<Translation>>,
     young: Numbers<[u8; 32], Arc<Shader>>,
     old: Numbers<[u8; 32], Arc<Shader>>,
     /// Of the young ones.
@@ -304,19 +330,41 @@ pub(crate) fn frame() {
 
 pub(super) fn translate(dir: &Path, code: &[u8], stage: u32, typed: bool) -> Result<Shader, i32> {
     let entry = shader_entry(dir, code, stage, typed);
-    let key = entry.key.into();
-    if let Ok(mut recent) = RECENT.lock()
-        && let Some(shader) = recent.find(&key)
-    {
-        drop(recent);
-        return Ok(Shader::clone(&shader));
-    }
-    let shader = Arc::new(load_or_compile(&entry, code, stage, typed)?);
-    if let Ok(mut recent) = RECENT.lock() {
-        recent.keep(key, &shader);
-    }
+    let shader = shared_translation(&RECENT, entry.key.into(), || {
+        load_or_compile(&entry, code, stage, typed)
+    })?;
     // Linking changes the words, so each pipeline has its own.
     Ok(Shader::clone(&shader))
+}
+
+// A burst of PSOs can miss the same stage before the first thread finishes
+// translating it. Only wait for that key, never with the whole cache locked.
+fn shared_translation(
+    cache: &Mutex<Recent>,
+    key: [u8; 32],
+    load: impl FnOnce() -> Result<Shader, i32>,
+) -> Result<Arc<Shader>, i32> {
+    let pending = {
+        let Ok(mut recent) = cache.lock() else {
+            return load().map(Arc::new);
+        };
+        if let Some(shader) = recent.find(&key) {
+            return Ok(shader);
+        }
+        Arc::clone(recent.loading.entry(key).or_default())
+    };
+    pending
+        .get_or_init(|| {
+            let result = load().map(Arc::new);
+            if let Ok(mut recent) = cache.lock() {
+                recent.loading.remove(&key);
+                if let Ok(shader) = &result {
+                    recent.keep(key, shader);
+                }
+            }
+            result
+        })
+        .clone()
 }
 
 fn load_or_compile(entry: &Entry, code: &[u8], stage: u32, typed: bool) -> Result<Shader, i32> {
@@ -379,14 +427,10 @@ fn driver_entry<'a>(dir: &'a Path, key: &[u8; 64]) -> Entry<'a> {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn black_cache_read12(key: &[u8; 64], bytes: &mut usize) -> *mut u8 {
     *bytes = 0;
-    let Some(data) = directory().and_then(|dir| driver_entry(dir, key).read(128 << 20)) else {
+    let Some((ptr, len)) = directory().and_then(|dir| driver_entry(dir, key).read_driver()) else {
         return std::ptr::null_mut();
     };
-    let ptr = unsafe { libc::malloc(data.len()).cast::<u8>() };
-    if !ptr.is_null() {
-        unsafe { ptr.copy_from_nonoverlapping(data.as_ptr(), data.len()) };
-        *bytes = data.len();
-    }
+    *bytes = len;
     ptr
 }
 
@@ -459,14 +503,19 @@ mod tests {
         }
         let driver = driver_entry(&dir, &[0; 64]);
         driver.write(&data).unwrap();
+        let (ptr, len) = driver.read_driver().unwrap();
+        assert_eq!(unsafe { std::slice::from_raw_parts(ptr, len) }, data);
+        unsafe { libc::free(ptr.cast()) };
         for index in [0, 4, 8, 12, 16, 31, 32, 63] {
             let mut key = [0; 64];
             key[index] = 1;
             let other = driver_entry(&dir, &key);
             assert_ne!(driver.key, other.key);
             fs::copy(driver.path(), other.path()).unwrap();
-            assert!(other.read(MAX_SHADER).is_none());
+            assert!(other.read_driver().is_none());
         }
+        fs::write(driver.path(), &data[..10]).unwrap();
+        assert!(driver.read_driver().is_none());
         let mut damaged = fs::read(entry.path()).unwrap();
         damaged[12] ^= 1;
         fs::write(entry.path(), &damaged).unwrap();
@@ -476,6 +525,41 @@ mod tests {
         assert!(translate(&dir, b"bad", 0, false).is_err());
         assert!(!shader_entry(&dir, b"bad", 0, false).path().exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parallel_pipelines_share_one_translation_and_retry_errors() {
+        let cache = Mutex::<Recent>::default();
+        let start = std::sync::Barrier::new(8);
+        let calls = AtomicU32::new(0);
+        let key = [42; 32];
+        assert_eq!(shared_translation(&cache, key, || Err(-1)), Err(-1));
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        shared_translation(&cache, key, || {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            // Even an unrelated miss can finish while we compile.
+                            assert_eq!(shared_translation(&cache, [7; 32], || Err(-2)), Err(-2));
+                            Ok(Shader {
+                                words: vec![0; 32],
+                                bindings: Vec::new(),
+                                uav_components: 0,
+                            })
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            let shaders: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+            assert!(shaders.iter().all(|s| Arc::ptr_eq(s, &shaders[0])));
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let recent = cache.lock().unwrap();
+        assert!(recent.loading.is_empty());
+        assert_eq!(recent.bytes, 128);
     }
 
     #[test]

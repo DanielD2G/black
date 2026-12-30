@@ -135,6 +135,7 @@ struct Material {
     int oom_heap11;
     size_t reclaimed11;
     uint64_t reused_images11, reused_bytes11;
+    uint64_t deferred_clears11, replayed_clears11;
     uint64_t evictions11, evicted_bytes11, restores11, stage_bytes11, packed_reads11, overwritten11;
     PackedLayer11 *packed_index11[PACKED_SLOTS11]; // Weak references, never retain an unused upload.
     size_t packed_shared11;
@@ -375,8 +376,10 @@ static void trace_images11(const Gpu *g) {
             m->reused_bytes11, m->reused_images11, m->evicted_bytes11, m->evictions11, m->restores11,
             m->stage_bytes11, m->packed_shared11, m->packed_reads11, m->overwritten11);
     fprintf(stderr, "compat targets11 frame=%" PRIu64 " batch=%" PRIu64 " bytes=%zu limit=%zu"
-                    " unused=%zu recent=%zu older=%zu candidates=%zu\n",
-            (uint64_t)g->frames, (uint64_t)g->batch, m->bytes, m->limit, unused, recent, idle, candidates);
+                    " unused=%zu recent=%zu older=%zu candidates=%zu"
+                    " deferred_clears=%" PRIu64 " replayed_clears=%" PRIu64 "\n",
+            (uint64_t)g->frames, (uint64_t)g->batch, m->bytes, m->limit, unused, recent, idle, candidates,
+            m->deferred_clears11, m->replayed_clears11);
     trace_placed11(g);
 }
 
@@ -647,6 +650,8 @@ retry:
             else
                 memset(r->uploaded, 0, sizeof(r->uploaded));
             r->referenced = r->examined11 = 0;
+            if (r->attachment)
+                r->attachment->plain11 = 0;
             r->uniform_offset = r->available = r->ring_used = 0;
             r->ring_batch = r->offset_serial = 0;
             r->source = id;
@@ -1592,6 +1597,8 @@ typedef struct {
 static void touch11(Resource *r) {
     static uint64_t changes;
     r->changed = ++changes;
+    if (r->attachment)
+        r->attachment->plain11 = 0;
 }
 
 static void mark_uploaded(Resource *r, uint32_t layer, uint32_t layers, uint32_t mask) {
@@ -1766,8 +1773,12 @@ static int pixels_from11(Gpu *g, uint32_t id, uint32_t base, uint32_t count, con
             CHECK(restore_texture11(g, id));
         band = NORMAL_UPLOAD11;
     }
-    if (r->pending_image11)
+    if (r->pending_image11) {
         CHECK(restore_texture11(g, id));
+        // Replaying a deferred clear defined the backing. A subsequent
+        // partial upload must preserve every pixel outside its rectangle.
+        written_mask = uploaded_mask(r, layer) & mask;
+    }
     int drained = 0, trimmed = 0;
 retry_upload:
     CHECK(begin(g));
@@ -1887,6 +1898,7 @@ retry_upload:
 }
 
 static int attachment_views11(Gpu *g, Resource *r);
+static int initial_clear11(Gpu *g, Resource *r);
 
 // Pending images are single-layer 2D. Aliases can also name packed arrays
 // and cubes. Serials stay stable across retries. There can be no cached set or
@@ -1927,8 +1939,11 @@ static int bind_pending11(Gpu *g, uint32_t id) {
         }
         if (!r->view)
             CHECK(texture_view(g, r, id, 0, r->levels, 0, 1, VIEW_2D));
-        if (r->attachment)
+        if (r->attachment) {
             CHECK(attachment_views11(g, r));
+            if (r->attachment->plain11)
+                CHECK(initial_clear11(g, r));
+        }
     }
     r->pending_image11 = 0;
     return VK_SUCCESS;

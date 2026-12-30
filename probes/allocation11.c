@@ -169,6 +169,7 @@ static uintptr_t guest_pages(uintptr_t base, uintptr_t len, uintptr_t cursor, ui
 // physical cap, not the number of bytes submitted to the kernel.
 static void guest_headroom(void) {
     Gpu *g = open_gpu();
+    g->tiles.late_clears11 = 0; // Test an immediate clear with the deferred path disabled.
     struct Material *m = g->material;
     const size_t initial = m->limit = 2818572288ull;
     const size_t live = m->bytes = 2818385528ull;
@@ -1193,16 +1194,21 @@ static void cold_attachment(int storage) {
     assert(m->bytes == prior && !m->objects[0].memory);
     uint64_t original = m->objects[0].serial;
     ceiling = bytes;
-    assert(black_gpu_clear_target11(g, 0, 28, 0, rgba) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
-    assert(m->bytes == prior && m->objects[0].serial == original);
-    ceiling = UINT64_MAX;
+    g->tiles.late_clears11 = 1;
+    OK(black_gpu_clear_target11(g, 0, 28, 0, (float[]){0, 1, 0, 1}));
     OK(black_gpu_clear_target11(g, 0, 28, 0, rgba));
+    assert(m->deferred_clears11 == 2 && !m->replayed_clears11);
+    assert(black_gpu_clear_target11(g, 0, 28, 1, rgba) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(black_gpu_clear_target11(g, 0, 10, 0, rgba) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+    assert(black_gpu_set_target11(g, 0, 28, 0) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(m->bytes == prior && m->objects[0].serial == original && m->objects[0].attachment->plain11);
+    ceiling = UINT64_MAX;
     OK(black_gpu_stage_buffer(g, 3, size));
     StageCopy read = {.src = 0, .width = side, .height = side, .pitch = side * 4};
     OK(black_gpu_stage_copy(g, 3, &read, NULL));
     int pending = 0;
     OK(black_gpu_stage_read(g, 3, out, size, 1, &pending));
-    assert(!pending && m->objects[0].memory);
+    assert(!pending && m->objects[0].memory && m->replayed_clears11 == 1);
     for (unsigned i = 0; i < size; i += 4)
         assert(out[i] == 255 && !out[i + 1] && !out[i + 2] && out[i + 3] == 255);
     for (uint32_t id = 1; id <= 2; ++id) {
@@ -1804,6 +1810,12 @@ static void residency_target(int storage) {
     OK(black_gpu_attachment_srv11(g, 1, 0, 28, 0, 1));
     const float red[] = {1, 0, 0, 1};
     OK(black_gpu_clear_target11(g, 0, 28, 0, red));
+    // Materialize through a partial write. All other pixels must keep
+    // the deferred color, and a later eviction must snapshot the edit.
+    const uint8_t green[4] = {0, 255, 0, 255};
+    Pixels patch = {.data = green, .size = 4, .pitch = 4};
+    OK(black_gpu_pixels(g, 0, 0, 1, (uint32_t[]){13, 0, 1, 1}, &patch));
+    assert(!m->objects[0].attachment->plain11);
     OK(black_gpu_set_target11(g, UINT32_MAX, 0, 0));
     assert(!idle_image11(g, 0));
     age_images(g);
@@ -1822,7 +1834,11 @@ static void residency_target(int storage) {
     m->bound = NULL;
     uint64_t original = m->objects[0].serial;
     assert(idle_image11(g, 0));
-    m->limit = m->bytes;
+    // Return the upload page for the single-pixel change before measuring
+    // failure to allocate a snapshot. The image alone should remain.
+    m->limit = prior + size;
+    OK(reserve_bytes(g, 0));
+    assert(m->bytes == m->limit && !m->uploads);
     size_t before = bytes;
     ceiling = before;
     assert(black_gpu_stage_buffer(g, 2, size / 2) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -1858,7 +1874,7 @@ static void residency_target(int storage) {
     OK(black_gpu_stage_read(g, 4, (uint8_t *)out, size, 1, &pending));
     assert(!pending);
     for (unsigned i = 0; i < size / 4; ++i)
-        assert(out[i] == (i == 700 * side ? 0xffff0000u : 0xff0000ffu));
+        assert(out[i] == (i == 700 * side ? 0xffff0000u : i == 13 ? 0xff00ff00u : 0xff0000ffu));
     free(out);
     printf("target residency storage=%d before=%d saved=%" PRIu64 " restored=%" PRIu64 " OK\n",
            storage, size, m->evicted_bytes11, m->restores11);

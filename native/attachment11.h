@@ -1,5 +1,28 @@
 #pragma once
 
+// Replay a deferred clear using the same format conversion and device
+// workarounds as an ordinary transfer clear.
+static int initial_clear11(Gpu *g, Resource *r) {
+    CHECK(begin(g));
+    end_draw(g);
+    VkImageMemoryBarrier b = copy_transition(r, 0, 1, 0, 1, 1, 1);
+    vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, NULL, 0, NULL, 1, &b);
+    clear_image(g, r->image, r->format, r->several, 0, 0, (VkExtent3D){r->width, r->height, 1},
+                &r->attachment->clear_color11);
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, g->adapter->shader_stages,
+                         0, 0, NULL, 0, NULL, 1, &b);
+    mark_uploaded(r, 0, 1, 1);
+    r->attachment->plain11 = 1;
+    r->referenced = g->batch;
+    ++g->material->replayed_clears11;
+    return VK_SUCCESS;
+}
+
 uint32_t black_gpu_color_supported11(Gpu *g, uint32_t format) {
     if (!g || !g->adapter)
         return 0;

@@ -59,6 +59,9 @@ typedef struct {
     // The third renderable view of a typeless D3D11 RGBA8 texture.
     VkImageView snorm_view11;
     VkFramebuffer snorm_fb11;
+    // A whole single-mip target whose last write is a standalone clear.
+    VkClearColorValue clear_color11;
+    uint8_t plain11;
     // The image that a window belongs to, and the layout that its part goes back to.
     struct Surface12 *whole;
     VkImageLayout rest;
@@ -2045,6 +2048,13 @@ static int clear_target_ready11(Gpu *g, uint32_t id, uint32_t format, uint32_t m
     int rc = clear_selected11(g, color);
     if (temporary) {
         leave_draw11(g);
+        if (!rc && id != UINT32_MAX) {
+            Resource *r = &g->material->objects[id];
+            if (r->levels == 1 && g->format11 == r->format) {
+                memcpy(r->attachment->clear_color11.float32, color, sizeof(VkClearColorValue));
+                r->attachment->plain11 = 1;
+            }
+        }
         g->colors11 = colors;
         g->colors12 = colors12;
         g->target_id11 = previous;
@@ -2060,6 +2070,22 @@ static int clear_target_ready11(Gpu *g, uint32_t id, uint32_t format, uint32_t m
 int black_gpu_clear_target11(Gpu *g, uint32_t id, uint32_t format, uint32_t mip, const float *color) {
     if (!g || !color || format == UINT32_MAX || (id == UINT32_MAX && !g->current->image))
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (g->tiles.late_clears11 && g->material && id < g->material->count) {
+        Resource *r = &g->material->objects[id];
+        if (!mip && r->pending_image11 && r->attachment && !r->memory && r->levels == 1) {
+            VkFormat vk;
+            CHECK(attachment_format11(g, id, format, &vk));
+            if (vk == r->format) {
+                // The GPU has never seen this image. Retain the actual
+                // clear value, including floats outside the UNORM range.
+                touch11(r);
+                memcpy(r->attachment->clear_color11.float32, color, sizeof(VkClearColorValue));
+                r->attachment->plain11 = 1;
+                ++g->material->deferred_clears11;
+                return VK_SUCCESS;
+            }
+        }
+    }
     if (g->material && id < g->material->count && g->material->objects[id].packed11) {
         VkFormat vk;
         CHECK(attachment_format11(g, id, format, &vk));

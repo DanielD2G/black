@@ -146,18 +146,31 @@ impl Area {
     // Only edit creates private windows. Each reservation occupies one
     // sorted run in the otherwise unordered list of views. Changes to other
     // runs can shift it, so first is only a hint. Both ends must still fit.
-    fn windows(&self, views: &[Window], base: u64, size: u64) -> std::ops::Range<usize> {
+    fn cached_windows(
+        &self,
+        views: &[Window],
+        base: u64,
+        size: u64,
+    ) -> Option<std::ops::Range<usize>> {
         const { assert!(MAX_WINDOWS <= u16::MAX as usize) };
         let count = self.count as usize;
         if count == 0 {
-            return views.len()..views.len();
+            return Some(views.len()..views.len());
         }
-        let owns = |w: &Window| w.start.wrapping_sub(base) < size;
-        let mut first = self.first as usize;
-        if first + count > views.len() || !owns(&views[first]) || !owns(&views[first + count - 1]) {
-            first = views.iter().position(owns).unwrap();
-        }
-        first..first + count
+        let first = self.first as usize;
+        let run = views.get(first..first + count)?;
+        (run[0].start.wrapping_sub(base) < size && run[count - 1].start.wrapping_sub(base) < size)
+            .then_some(first..first + count)
+    }
+
+    fn windows(&self, views: &[Window], base: u64, size: u64) -> std::ops::Range<usize> {
+        self.cached_windows(views, base, size).unwrap_or_else(|| {
+            let first = views
+                .iter()
+                .position(|w| w.start.wrapping_sub(base) < size)
+                .unwrap();
+            first..first + self.count as usize
+        })
     }
 }
 
@@ -1052,7 +1065,19 @@ impl System {
         if let Some((base, size)) = library {
             region(base, size, 0x20, IMAGE);
         }
-        if let Some(w) = img.windows.at_or_after(page) {
+        // Private windows already merge adjacent pages with equal rights.
+        // After a protection change the global index may be cold. If this
+        // reservation moved, fall back to the usual shared lookup for walks.
+        let area = self.private.areas.get(&allocation);
+        let view = if let Some(run) =
+            area.and_then(|a| a.cached_windows(&img.windows, allocation, end - allocation))
+        {
+            let windows = &img.windows[run];
+            windows.get(windows.partition_point(|w| w.start + w.size <= page))
+        } else {
+            img.windows.at_or_after(page)
+        };
+        if let Some(w) = view {
             if page < w.start {
                 end = end.min(w.start);
             } else {
@@ -1072,21 +1097,8 @@ impl System {
                 };
             }
         }
-        if let Some(area) = self.private.areas.get(&allocation) {
+        if let Some(area) = area {
             original = area.original;
-            if state == COMMIT {
-                let max = allocation + self.reservations[&allocation];
-                while end < max {
-                    let Some(next) = img
-                        .windows
-                        .iter()
-                        .find(|w| w.start == end && w.protection as u32 == protection)
-                    else {
-                        break;
-                    };
-                    end += next.size;
-                }
-            }
         }
         if let Some((base, span, access)) = self.maps.region(page) {
             allocation = base;

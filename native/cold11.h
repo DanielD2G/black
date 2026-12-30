@@ -266,6 +266,26 @@ static PackedLayer11 **packed_slot11(struct Material *m, const PackedLayer11 *p,
     return smallest;
 }
 
+// Adopt a complete immutable packet. A matching link already owns its
+// predecessor, so only the incoming reference needs to be transferred.
+static PackedLayer11 *adopt_packed11(struct Material *m, PackedLayer11 *p,
+                                     PackedLayer11 **slot, int found) {
+    if (found) {
+        if (p->previous)
+            --p->previous->refs;
+        ++(*slot)->refs;
+        m->packed_shared11 += sizeof(*p) + p->length;
+        free(p);
+        return *slot;
+    }
+    p->slot = UINT16_MAX;
+    if (!*slot || (*slot)->length <= p->length) {
+        p->slot = (uint16_t)(slot - m->packed_index11);
+        *slot = p;
+    }
+    return p;
+}
+
 // Called only after pixels11 has checked the complete input layout. Keep
 // the usual path for small working sets, partial updates and mutable views.
 static int pack_texture11(Gpu *g, Resource *r, uint32_t base, uint32_t count,
@@ -305,32 +325,20 @@ static int pack_texture11(Gpu *g, Resource *r, uint32_t base, uint32_t count,
     size_t charge = sizeof(*p) + p->length;
     int found;
     PackedLayer11 **slot = packed_slot11(m, p, &found);
-    PackedLayer11 *packed = *slot;
-    if (found) {
-        // The existing link already owns this predecessor. Transfer only
-        // the resource's reference, leaving both texture identities intact.
-        if (p->previous)
-            --p->previous->refs;
-        ++packed->refs;
-        m->packed_shared11 += charge;
-        free(p);
-    } else {
+    if (!found) {
         if ((r->packed11 || r->pending_image11) && (m->bytes > m->limit || charge > m->limit - m->bytes)) {
             free(p);
             return 0;
         }
-        packed = realloc(p, charge);
+        PackedLayer11 *packed = realloc(p, charge);
         if (!packed) {
             free(p);
             return 0;
         }
-        packed->slot = UINT16_MAX;
-        if (!*slot || (*slot)->length <= packed->length) {
-            packed->slot = (uint16_t)(slot - m->packed_index11);
-            *slot = packed;
-        }
+        p = packed;
         m->bytes += charge;
     }
+    PackedLayer11 *packed = adopt_packed11(m, p, slot, found);
     if (!base) {
         Resource cold = {.key = key, .source = r->source, .serial = r->serial, .format = r->format,
                          .width = r->width, .height = r->height, .levels = r->levels,

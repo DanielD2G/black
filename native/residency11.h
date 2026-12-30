@@ -251,6 +251,31 @@ static int unused_image11(const Gpu *g, uint32_t id) {
            unbound_image11(g, id);
 }
 
+// Save builds a private chain newest first. Intern it only after every read
+// succeeded, starting with the oldest level so matching prefixes can share.
+// Keep cold.bytes logical for restore and charge only the new links.
+static size_t adopt_snapshot11(struct Material *m, Resource *cold) {
+    PackedLayer11 *levels = NULL;
+    while (cold->packed11) {
+        PackedLayer11 *p = cold->packed11;
+        cold->packed11 = p->previous;
+        p->previous = levels;
+        levels = p;
+    }
+    size_t charge = cold->bytes;
+    while (levels) {
+        PackedLayer11 *p = levels;
+        levels = p->previous;
+        p->previous = cold->packed11;
+        int found;
+        PackedLayer11 **slot = packed_slot11(m, p, &found);
+        if (found)
+            charge -= sizeof(*p) + p->length;
+        cold->packed11 = adopt_packed11(m, p, slot, found);
+    }
+    return charge;
+}
+
 // Replace the Vulkan handles only after the complete snapshot fits. Advance
 // descriptor generations for the source and its live aliases together. A
 // stale view from an earlier use of the same ID must never become valid again.
@@ -266,11 +291,12 @@ static void evict_image11(Gpu *g, Resource *r, Resource cold) {
         v->serial = ++m->serial;
     }
     m->kept11 = NULL;
-    m->evicted_bytes11 += r->bytes - cold.bytes;
+    size_t charge = adopt_snapshot11(m, &cold);
+    m->evicted_bytes11 += r->bytes - charge;
     ++m->evictions11;
     destroy_resource(g, r);
     *r = cold;
-    m->bytes += cold.bytes;
+    m->bytes += charge;
 }
 
 static int idle_clear11(const Gpu *g, uint32_t id) {

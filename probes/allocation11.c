@@ -1998,6 +1998,69 @@ static void residency_levels(uint32_t format, uint32_t depth) {
     assert(!bytes);
 }
 
+static void shared_snapshots11(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    enum { side = 512, size = side * side * 4 };
+    uint8_t *data = malloc(size), *out = malloc(size);
+    assert(data && out);
+    for (unsigned i = 0; i < size; ++i)
+        data[i] = i % 233;
+    // Two exact matches. One other target differs by one byte on level
+    // one, another on level zero. Equal later mips must keep their owners.
+    for (unsigned id = 0; id < 4; ++id) {
+        OK(black_gpu_attachment11(g, id, side, side, 28, 3, 0));
+        for (unsigned i = 0; i < 3; ++i) {
+            Pixels p = {.data = data, .size = size >> (2 * i), .pitch = side * 4 >> i};
+            data[39] = 39 + ((id == 2 && i == 1) || (id == 3 && i == 0));
+            OK(black_gpu_pixels(g, id, i, 1, NULL, &p));
+        }
+    }
+    age_images(g);
+    size_t before = m->bytes, live = 0;
+    for (unsigned i = 0; i < 4; ++i)
+        live += m->objects[i].bytes;
+    OK(relieve_images11(g, 1, UINT32_MAX));
+    Resource *r = m->objects;
+    assert(m->evictions11 == 4 && r[0].packed11 && r[0].packed11 == r[1].packed11);
+    PackedLayer11 *head = r[0].packed11, *first = head->previous->previous;
+    assert(head->refs == 2 && first->refs == 2);
+    assert(r[2].packed11 != head && r[2].packed11->previous->previous == first);
+    assert(r[3].packed11 != head && r[3].packed11->previous->previous != first);
+    size_t shared = r[0].bytes + sizeof(*first) + first->length;
+    size_t charge = r[0].bytes + r[1].bytes + r[2].bytes + r[3].bytes - shared;
+    assert(m->packed_shared11 == shared && m->bytes == before - live + charge);
+    assert(m->evicted_bytes11 == live - charge);
+    // Restoring and changing a shared image must leave its peers intact.
+    OK(black_gpu_clear_target11(g, 1, 28, 1, (float[]){0, 1, 0, 1}));
+    assert(head->refs == 1 && !r[1].packed11 && m->packed_shared11 == sizeof(*first) + first->length);
+    OK(black_gpu_stage_buffer(g, 4, size));
+    for (unsigned id = 0; id < 4; ++id) {
+        OK(restore_texture11(g, id));
+        for (unsigned i = 0; i < 3; ++i) {
+            StageCopy read = {.src = id, .level = i, .width = side >> i, .height = side >> i, .pitch = side * 4 >> i};
+            int pending;
+            OK(black_gpu_stage_copy(g, 4, &read, NULL));
+            OK(black_gpu_stage_read(g, 4, out, size, 1, &pending));
+            assert(!pending);
+            data[39] = 39 + ((id == 2 && i == 1) || (id == 3 && i == 0));
+            if (id == 1 && i == 1) {
+                for (unsigned j = 0; j < size / 4; ++j)
+                    assert(out[j] == (j % 2 ? 255 : 0));
+            } else
+                assert(!memcmp(data, out, size >> (i * 2)));
+        }
+    }
+    assert(!m->packed_shared11);
+    for (unsigned i = 0; i < PACKED_SLOTS11; ++i)
+        assert(!m->packed_index11[i]);
+    free(data);
+    free(out);
+    black_gpu_destroy(g);
+    assert(!bytes);
+    printf("shared snapshots: logical=%zu shared=%zu unique=%zu independent restore OK\n", charge + shared, shared, charge);
+}
+
 // Cross the region-count boundary in a single buffer. Leave a different
 // hole in each layer, including holes at either end of the mip chain.
 static void residency_batch11(int cube) {
@@ -2739,6 +2802,7 @@ int main(void) {
     residency_levels(61, 0);
     residency_levels(54, 0);
     residency_levels(28, 31);
+    shared_snapshots11();
     residency_batch11(0);
     residency_batch11(1);
     residency_noise();

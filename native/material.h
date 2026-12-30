@@ -1234,6 +1234,8 @@ int black_gpu_constants(Gpu *g, uint32_t id, const void *src, size_t size) {
     return VK_SUCCESS;
 }
 
+enum { MIN_UPLOAD11 = 256u << 10 };
+
 static int try_upload_space(Gpu *g, size_t size, size_t align, Upload **out) {
     struct Material *m = g->material;
     for (Upload *u = m->uploads; u; u = u->next) {
@@ -1250,7 +1252,7 @@ static int try_upload_space(Gpu *g, size_t size, size_t align, Upload **out) {
             return VK_SUCCESS;
         }
     }
-    size_t capacity = size < (256u << 10) ? (256u << 10) : size;
+    size_t capacity = size < MIN_UPLOAD11 ? MIN_UPLOAD11 : size;
     int space = reserve_bytes(g, capacity);
     m->budget_denied11 = space == VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (space != VK_SUCCESS) {
@@ -1340,8 +1342,10 @@ static void zero_before_copy(Gpu *g, Resource *dst, VkImageMemoryBarrier barrier
                          0, 0, NULL, 0, NULL, 1, &barrier);
 }
 
-int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
-                     const uint32_t box[4], const Pixels *src) {
+enum UploadBand11 { NORMAL_UPLOAD11, FIRST_BAND11, NEXT_BAND11 };
+
+static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
+                    const uint32_t box[4], const Pixels *src, enum UploadBand11 band) {
     if (!g->material || id >= g->material->count || !src || !count || (box && count != 1))
         return VK_ERROR_INITIALIZATION_FAILED;
     Resource *r = &g->material->objects[id];
@@ -1356,7 +1360,7 @@ int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
     if (written_mask && written_mask != mask) {
         // A single image barrier requires the same old layout for all levels.
         for (uint32_t i = 0; i < count; ++i)
-            CHECK(black_gpu_pixels(g, id, base + i, 1, NULL, src + i));
+            CHECK(pixels11(g, id, base + i, 1, NULL, src + i, NORMAL_UPLOAD11));
         return VK_SUCCESS;
     }
     uint32_t block = r->block_bytes, dim = sample_formats[r->key.format].block.dim;
@@ -1388,8 +1392,8 @@ int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
     }
     // A full 4096² RGBA chain is larger than a single 64 MiB host buffer.
     if (bytes > (64u << 20) && count > 1) {
-        CHECK(black_gpu_pixels(g, id, base, 1, NULL, src));
-        return black_gpu_pixels(g, id, base + 1, count - 1, NULL, src + 1);
+        CHECK(pixels11(g, id, base, 1, NULL, src, NORMAL_UPLOAD11));
+        return pixels11(g, id, base + 1, count - 1, NULL, src + 1, NORMAL_UPLOAD11);
     }
     if (bytes > (64u << 20))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -1397,7 +1401,7 @@ int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
 retry_upload:
     CHECK(begin(g));
     end_draw(g);
-    int zero = !written_mask && box &&
+    int zero = !band && !written_mask && box &&
                (box[2] != mip_size(r->width, first) || box[3] != mip_size(r->height, first));
     int rc = zero && dim > 1 ? zero_blocks11(g, r, first) : VK_SUCCESS;
     Upload *u;
@@ -1407,6 +1411,33 @@ retry_upload:
         CHECK(drain_budget11(g, &drained));
         if (drained)
             goto retry_upload;
+    }
+    // A single 2D upload can exceed even the space left after a fence.
+    // Reuse the available transfer page in block-row bands. Only split
+    // complete writes or updates of already initialized subresources.
+    struct Material *m = g->material;
+    if (rc == VK_ERROR_OUT_OF_DEVICE_MEMORY && m->budget_denied11 && !band && !zero &&
+        count == 1 && !r->key.depth && bytes > MIN_UPLOAD11) {
+        size_t room = m->limit - m->bytes;
+        for (const Upload *page = m->uploads; page; page = page->next)
+            room += page->staging.size;
+        for (uint32_t j = 0; j < m->retired_count; ++j)
+            room += m->retired[j].bytes;
+        VkExtent3D extent = copies[0].imageExtent;
+        size_t row = blocks(extent.width, dim) * block;
+        if (room >= MIN_UPLOAD11 && room >= row && room < bytes) {
+            uint32_t step = (uint32_t)(room / row) * dim;
+            for (uint32_t at = 0; at < extent.height; at += step) {
+                uint32_t h = extent.height - at;
+                uint32_t rect[4] = {x, y + at, extent.width, h < step ? h : step};
+                size_t offset = (size_t)(at / dim) * src->pitch;
+                Pixels part = {src->data + offset, src->size - offset, src->pitch, 0};
+                CHECK(pixels11(g, id, base, 1, rect, &part, at ? NEXT_BAND11 : FIRST_BAND11));
+            }
+            // Publish initialization only after every band succeeded.
+            mark_uploaded(r, layer, 1, mask);
+            return VK_SUCCESS;
+        }
     }
     if (rc != VK_SUCCESS)
         return rc;
@@ -1430,7 +1461,7 @@ retry_upload:
         }
     }
     u->cursor += bytes;
-    int written = written_mask != 0;
+    int written = written_mask != 0 || band == NEXT_BAND11;
     VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                                     .srcAccessMask = written ? VK_ACCESS_SHADER_READ_BIT : 0,
                                     .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -1452,9 +1483,15 @@ retry_upload:
     barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, g->adapter->shader_stages,
                          0, 0, NULL, 0, NULL, 1, &barrier);
-    mark_uploaded(r, layer, 1, mask);
+    if (!band)
+        mark_uploaded(r, layer, 1, mask);
     r->referenced = g->batch;
     return VK_SUCCESS;
+}
+
+int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
+                     const uint32_t box[4], const Pixels *src) {
+    return pixels11(g, id, base, count, box, src, NORMAL_UPLOAD11);
 }
 
 typedef struct {

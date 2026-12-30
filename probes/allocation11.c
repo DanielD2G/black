@@ -212,6 +212,58 @@ static void upload_pressure(int on_creation, int general) {
     assert(!bytes);
 }
 
+// The image and its readback buffer fit, but only a fraction of the
+// upload can be in flight. Exercise row padding and the last short block.
+static void large_upload(uint32_t format) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    const uint32_t width = format == 77 ? 2048 : 1024;
+    const uint32_t height = format == 77 ? 2047 : 1024;
+    const uint32_t row = format == 77 ? 8192 : 4096;
+    const uint32_t pitch = row + 16, rows = (4u << 20) / row;
+    uint8_t *data = malloc(pitch * rows), *result = malloc(row * rows);
+    assert(data && result);
+    for (unsigned y = 0; y < rows; ++y)
+        for (unsigned x = 0; x < pitch; ++x)
+            data[y * pitch + x] = (uint8_t)(x + y * 7 + (y >> 8));
+    const size_t limit = m->limit = 2 * row * rows + 1200 * 1024;
+    OK(black_gpu_texture(g, 0, width, height, format, 1, 1, 0, 0));
+    OK(black_gpu_stage_buffer(g, 1, row * rows));
+    const Pixels px = {.data = data, .size = pitch * (rows - 1) + row, .pitch = pitch};
+    const uint32_t box[] = {0, 0, width, height};
+    const uint32_t dim = format == 77 ? 4 : 1;
+    const uint32_t inner[] = {width / 4, dim, width / 2, (rows - 2) * dim};
+    OK(begin(g));
+    uint64_t first = g->batch;
+    // A first partial write still needs its untouched pixels initialized.
+    assert(black_gpu_pixels(g, 0, 0, 1, inner, &px) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(!m->objects[0].initialized && g->batch == first);
+    OK(black_gpu_pixels(g, 0, 0, 1, box, &px));
+    assert(m->limit == limit && m->bytes <= limit && g->batch == first + 3);
+    StageCopy copy = {.src = 0, .width = width, .height = height, .pitch = row};
+    OK(black_gpu_stage_copy(g, 1, &copy, NULL));
+    int pending = 0;
+    OK(black_gpu_stage_read(g, 1, result, row * rows, 1, &pending));
+    assert(!pending);
+    for (unsigned y = 0; y < rows; ++y)
+        assert(!memcmp(data + y * pitch, result + y * row, row));
+    OK(black_gpu_pixels(g, 0, 0, 1, inner, &px));
+    OK(black_gpu_stage_copy(g, 1, &copy, NULL));
+    OK(black_gpu_stage_read(g, 1, result, row * rows, 1, &pending));
+    assert(!pending && m->limit == limit && m->bytes <= limit);
+    for (unsigned y = rows; y-- > 0;) {
+        uint8_t *expected = data + y * pitch;
+        if (y && y + 1 < rows)
+            memcpy(expected + row / 4, data + (y - 1) * pitch, row / 2);
+        assert(!memcmp(expected, result + y * row, row));
+    }
+    printf("large upload format=%u limit=%zu preserved=%u bytes\n", format, limit, row * rows);
+    free(data);
+    free(result);
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 static void depth_charge(void) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
@@ -532,6 +584,8 @@ int main(void) {
         upload_pressure(0, general);
         upload_pressure(1, general);
     }
+    large_upload(28);
+    large_upload(77);
     depth_charge();
     negatives();
     abandoned();

@@ -873,7 +873,7 @@ static int create_texture11(Gpu *g, uint32_t id, uint32_t width, uint32_t height
     uint32_t dim_limit = depth ? limits->maxImageDimension3D : limits->maxImageDimension2D;
     if (layers > limits->maxImageArrayLayers || width > dim_limit || height > dim_limit ||
         (cube && (width > limits->maxImageDimensionCube || (layers > 6 && !black_gpu_cube_array11(g)))) ||
-        depth > dim_limit || (depth && format != 28 && format != 29) ||
+        depth > dim_limit || (depth && format != 10 && format != 28 && format != 29) ||
         (storage && (layers != 1 || !black_gpu_storage_format11(g, format))))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     TexelBlock layout = black_gpu_load_layout11(g, format);
@@ -956,7 +956,10 @@ int black_gpu_volume11(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uin
                        uint32_t format, uint32_t levels, uint32_t storage) {
     if (!depth)
         return VK_ERROR_INITIALIZATION_FAILED;
-    return create_texture11(g, id, width, height, depth, format, levels, 1, 0, storage ? format : 0, 0);
+    uint32_t members[5] = {format};
+    if (storage)
+        storage_members11(format, members);
+    return create_texture11(g, id, width, height, depth, members[0], levels, 1, 0, storage ? format : 0, 0);
 }
 
 static int make_sampler(Gpu *g, Resource *r, VkBorderColor border) {

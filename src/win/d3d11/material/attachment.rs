@@ -334,6 +334,7 @@ impl Material {
         let obj = self.objects.get(&ptr)?;
         let Texture {
             format,
+            depth: 0,
             bind: 0x28 | 0x48 | 0xa8,
             ..
         } = obj.kind

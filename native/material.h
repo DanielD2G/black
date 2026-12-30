@@ -51,7 +51,7 @@ typedef struct {
         ViewRange range;
         struct { uint32_t offset, bytes; } raw;
     };
-    uint64_t referenced;
+    uint64_t referenced, host_batch11;
     uint32_t initialized;
     uint64_t changed; // Told apart by touch11.
     int shadowed; // The current uniform slice is readable by seed11.h and faded11.h.
@@ -465,7 +465,7 @@ retry:
                 memset(r->arrays, 0, (key.layers + key.levels) * sizeof(*r->arrays));
             else
                 memset(r->uploaded, 0, sizeof(r->uploaded));
-            r->referenced = 0;
+            r->referenced = r->host_batch11 = 0;
             r->uniform_offset = r->available = r->ring_used = 0;
             r->ring_batch = r->offset_serial = 0;
             r->source = id;
@@ -1980,16 +1980,12 @@ int black_gpu_stage_copy(Gpu *g, uint32_t id, const StageCopy *c, const uint8_t 
     return VK_SUCCESS;
 }
 
-// Resolve only the argument record. The D3D11 draw path needs its counts
-// on the host to check index/vertex ranges and apply base-instance emulation.
-int black_gpu_arguments11(Gpu *g, uint32_t id, uint32_t offset, uint32_t size, uint32_t *out) {
-    if (!g || !g->material || id >= g->material->count || !out || (offset & 3) ||
-        (size != 12 && size != 16 && size != 20))
-        return VK_ERROR_INITIALIZATION_FAILED;
-    Resource *r = &g->material->objects[id];
-    if (r->key.kind != CONSTANT_BUFFER || r->key.format != 42 || !(r->key.storage & 0x80) || !r->initialized ||
-        !r->uniform.mapped || (uint64_t)offset + size > r->uniform.size)
-        return VK_ERROR_INITIALIZATION_FAILED;
+// A single dispatch can produce many records. Make the whole coherent
+// allocation visible once. Subsequent GPU references (including transfers)
+// must be in a later batch because the wait ends the current recording.
+static int resolve_arguments11(Gpu *g, Resource *r) {
+    if (r->host_batch11 == r->referenced)
+        return VK_SUCCESS;
     CHECK(begin(g));
     end_draw(g);
     VkBufferMemoryBarrier ready = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
@@ -1997,7 +1993,7 @@ int black_gpu_arguments11(Gpu *g, uint32_t id, uint32_t offset, uint32_t size, u
                                     .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
                                     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                    .buffer = r->uniform.buffer, .offset = offset, .size = size};
+                                    .buffer = r->uniform.buffer, .size = VK_WHOLE_SIZE};
     vkCmdPipelineBarrier(g->cmd, g->adapter->shader_stages | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &ready, 0, NULL);
     int target = 1;
@@ -2006,6 +2002,21 @@ int black_gpu_arguments11(Gpu *g, uint32_t id, uint32_t offset, uint32_t size, u
 #endif
     CHECK(black_gpu_submit12(g, target));
     CHECK(black_gpu_complete(g, 1));
+    r->host_batch11 = r->referenced;
+    return VK_SUCCESS;
+}
+
+// The draw path needs the counts to check index/vertex ranges and apply
+// base-instance emulation. Validate each record even on a repeated read.
+int black_gpu_arguments11(Gpu *g, uint32_t id, uint32_t offset, uint32_t size, uint32_t *out) {
+    if (!g || !g->material || id >= g->material->count || !out || (offset & 3) ||
+        (size != 12 && size != 16 && size != 20))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Resource *r = &g->material->objects[id];
+    if (r->key.kind != CONSTANT_BUFFER || r->key.format != 42 || !(r->key.storage & 0x80) || !r->initialized ||
+        !r->uniform.mapped || (uint64_t)offset + size > r->uniform.size)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    CHECK(resolve_arguments11(g, r));
     memcpy(out, (uint8_t *)r->uniform.mapped + offset, size);
     return VK_SUCCESS;
 }

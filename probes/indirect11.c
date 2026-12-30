@@ -18,14 +18,14 @@ uint64_t entry(void) {
     ID3D11ComputeShader *cs, *word;
     ID3D11VertexShader *vs;
     ID3D11PixelShader *ps;
-    static const UINT init[] = {1, 0, 3, 0, 0};
+    static const UINT init[] = {1, 0, 3, 0, 0, 3, 1, 0, 0, 0};
     static const UINT commands[] = {0, 1, 1, 1, 3, 1, 0, 0, 0};
     static const UINT order[] = {4, 5, 6};
     D3D11_BUFFER_DESC buf = {.ByteWidth = sizeof(init), .BindFlags = D3D11_BIND_UNORDERED_ACCESS,
         .MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, .StructureByteStride = 20};
     D3D11_SUBRESOURCE_DATA data = {.pSysMem = init};
     D3D11_UNORDERED_ACCESS_VIEW_DESC uav = {.Format = DXGI_FORMAT_R32_UINT,
-        .ViewDimension = D3D11_UAV_DIMENSION_BUFFER, .Buffer = {0, 5, 0}};
+        .ViewDimension = D3D11_UAV_DIMENSION_BUFFER, .Buffer = {0, 10, 0}};
     if (FAILED(ID3D11Device_CreateBuffer(dev, &buf, &data, &args)) ||
         FAILED(ID3D11Device_CreateUnorderedAccessView(dev, RES(args), &uav, &view)))
         return 2;
@@ -58,8 +58,6 @@ uint64_t entry(void) {
     ID3D11DeviceContext_CSSetShader(ctx, cs, NULL, 0);
     ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &view, NULL);
     ID3D11DeviceContext_DispatchIndirect(ctx, groups, 4);
-    ID3D11DeviceContext_CSSetShader(ctx, word, NULL, 0);
-    ID3D11DeviceContext_Dispatch(ctx, 1, 1, 1);
     ID3D11UnorderedAccessView *none = NULL;
     ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &none, NULL);
     ID3D11DeviceContext_VSSetShader(ctx, vs, NULL, 0);
@@ -68,12 +66,23 @@ uint64_t entry(void) {
     ID3D11DeviceContext_IASetIndexBuffer(ctx, indices, DXGI_FORMAT_R32_UINT, 0);
     D3D11_VIEWPORT vp = {0, 0, 16, 16, 0, 1};
     ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
-    for (UINT i = 0; i < 2; ++i) {
+    // Resolve two records from one dispatch, then change the first on
+    // the GPU. Its two vertices become a complete triangle only then.
+    static const UINT expected[] = {0, 0xff00ff00u, 0xff0000ffu, 0xff00ff00u};
+    for (UINT i = 0; i < 4; ++i) {
         static const FLOAT clear[4] = {0};
         ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, NULL);
         ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv, clear);
-        if (i)
+        if (i == 2) {
+            ID3D11DeviceContext_CSSetShader(ctx, word, NULL, 0);
+            ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &view, NULL);
+            ID3D11DeviceContext_Dispatch(ctx, 1, 1, 1);
+            ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &none, NULL);
+        }
+        if (i == 3)
             ID3D11DeviceContext_DrawIndexedInstancedIndirect(ctx, groups, 16);
+        else if (i == 1)
+            ID3D11DeviceContext_DrawIndexedInstancedIndirect(ctx, args, 20);
         else
             ID3D11DeviceContext_DrawInstancedIndirect(ctx, args, 0);
         ID3D11DeviceContext_CopyResource(ctx, RES(stage), RES(target));
@@ -83,7 +92,7 @@ uint64_t entry(void) {
         for (UINT y = 0; y < 16; ++y) {
             const UINT *row = (const UINT *)((BYTE *)map.pData + y * map.RowPitch);
             for (UINT x = 0; x < 16; ++x)
-                if (row[x] != (i ? 0xff00ff00u : 0xff0000ffu))
+                if (row[x] != expected[i])
                     return 0xee00000000000000ull | ((uint64_t)i << 32) | row[x];
         }
         ID3D11DeviceContext_Unmap(ctx, RES(stage), 0);

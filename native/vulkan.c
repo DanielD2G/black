@@ -1767,9 +1767,11 @@ static VkResult finish_record11(Gpu *g);
 static void clear_attachment(Gpu *g, const VkClearAttachment *clear, const VkClearRect *rect);
 static void write_stamp11(Gpu *g, VkQueryPool pool, uint32_t index);
 
-static void end_draw(Gpu *g);
+#define end_draw(g) end_draw_from(g, __func__)
+#define leave_draw11(g) leave_draw_from11(g, __func__)
+static void end_draw_from(Gpu *g, const char *caller);
 static void flush_colors11(Gpu *g);
-static void leave_draw11(Gpu *g);
+static void leave_draw_from11(Gpu *g, const char *caller);
 static void end_untiled12(Gpu *g);
 static void close_tuner12(Gpu *g);
 
@@ -1808,11 +1810,14 @@ static void settle_targets11(Gpu *g) {
                          g->adapter->shader_stages, 0, 0, NULL, 0, NULL, n, barriers);
 }
 
-static void end_pass(Gpu *g) {
+static void end_pass(Gpu *g, const char *caller) {
     // Its clears count even when nothing was drawn.
     int rc = open_pass11(g);
     if (rc)
         g->tiles.error = rc;
+    GpuTime *t = g->stats.time;
+    if (!rc && t && t->count && g->stats.frame.passes <= GPU_PASSES)
+        t->passes[t->count - 1].ended_by = caller;
     if (g->rendering == 3) {
         finish_msaa(g);
         settle_reads12(g);
@@ -1840,9 +1845,9 @@ static void end_pass(Gpu *g) {
     settle_reads12(g);
 }
 
-static void end_draw(Gpu *g) {
+static void end_draw_from(Gpu *g, const char *caller) {
     if (g->rendering)
-        end_pass(g);
+        end_pass(g, caller);
     if (g->late_count11 && !g->opening11)
         flush_colors11(g);
 }

@@ -107,12 +107,12 @@ static int postpone_pass11(Gpu *g) {
 }
 
 // Ends the pass because the program turns to another target. Clears can wait.
-static void leave_draw11(Gpu *g) {
+static void leave_draw_from11(Gpu *g, const char *caller) {
     if (postpone_pass11(g))
         return;
     const int opening = g->opening11;
     g->opening11 = 1;
-    end_draw(g);
+    end_draw_from(g, caller);
     g->opening11 = opening;
 }
 

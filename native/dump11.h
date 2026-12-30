@@ -58,21 +58,31 @@ static void dump_draw11(const Gpu *g, const DrawOp11 *d) {
     if (!dumps11() || !g->stats.time)
         return;
     const GpuTime *t = g->stats.time;
-    if (dump11.frame != t->frame) {
-        dump11.frame = t->frame;
+    if (dump11.frame != t->frame + 1) {
+        dump11.frame = t->frame + 1;
         if (dump11.open) {
             fclose(dump11.draws);
             fclose(dump11.constants);
             dump11.open = 0;
-            fclose(dump_file11("done", "wb"));
+            FILE *done = dump_file11("done", "wb");
+            if (done)
+                fclose(done);
         }
         char path[512];
         snprintf(path, sizeof(path), "%s/go", dump11.folder);
-        if (t->frame % 16 == 0 && !unlink(path)) {
+        // Keep a requested dump aligned with the sampled timing report.
+        int sample = !strcmp(gpu_ops_list(), "passes") ? t->timing_ops : t->frame % 16 == 0;
+        if (sample && !unlink(path)) {
             dump11.draws = dump_file11("draws.txt", "w");
             dump11.constants = dump_file11("constants.bin", "wb");
             memset(dump11.seen, 0, sizeof(dump11.seen));
             dump11.open = dump11.draws && dump11.constants;
+            if (!dump11.open) {
+                if (dump11.draws)
+                    fclose(dump11.draws);
+                if (dump11.constants)
+                    fclose(dump11.constants);
+            }
         }
     }
     if (!dump11.open)
@@ -102,5 +112,5 @@ static void dump_draw11(const Gpu *g, const DrawOp11 *d) {
             fprintf(f, ":%ux%u:%d", r->width, r->height, r->format);
         }
     }
-    fputc('\n', f);
+    fprintf(f, " frame=%llu\n", (unsigned long long)dump11.frame);
 }

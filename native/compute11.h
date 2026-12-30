@@ -142,6 +142,8 @@ static int compute_pipeline(Gpu *g, uint32_t program, const uint32_t *words, siz
         return VK_ERROR_TOO_MANY_OBJECTS;
     if (!compute_local_size(g, words, bytes))
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (kind == DISPATCH11 && dumps11())
+        dump_words11(program, "cs.spv", words, bytes);
     DescriptorLayout *layout;
     CHECK(material_layout(g, bindings, count, kind, &layout));
     if (!layout->pipeline)
@@ -293,6 +295,9 @@ int black_gpu_compute11(Gpu *g, uint32_t program, const uint32_t *words, size_t 
     uint32_t buffers = g->compute11->writes;
     VkImageMemoryBarrier write[MAX_BINDINGS];
     uint32_t writes = prepare_storage11(g, layout, ids, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, write);
+    uint32_t prior = gpu_pso_bound;
+    if (g->stats.time)
+        gpu_pso_bound = program;
     dispatch_compute(g, item, descriptors, NULL, x, y, z);
     // Consecutive dispatches keep the same UAVs in GENERAL until the last write.
     for (uint32_t i = 1; i < repeats; ++i) {
@@ -307,6 +312,7 @@ int black_gpu_compute11(Gpu *g, uint32_t program, const uint32_t *words, size_t 
         }
         vkCmdDispatch(g->cmd, x, y, z);
     }
+    gpu_pso_bound = prior;
     finish_storage11(g, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, write, writes);
     return VK_SUCCESS;
 }

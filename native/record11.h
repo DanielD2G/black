@@ -755,6 +755,7 @@ static int open_pass11(Gpu *g) {
     op->splits = NULL;
     op->slot = 0;
     op->mark = open_draw_pass(&g->stats, g->draw->area.extent, o->views, o->colors, o->depth, o->pass);
+    pass_formats(g, &o->layout);
     op->exam = g->stats.time ? gpu_draws_open.exam : EXAM_NONE;
     op->trial = trial;
     op->pass = o->pass;

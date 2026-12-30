@@ -1568,7 +1568,7 @@ static int legacy_clear_pass(Gpu *g, const TileLayout *layout, unsigned mask, Vk
     return VK_SUCCESS;
 }
 
-static inline void pass_formats12(const Gpu *g, const TileLayout *layout) {
+static inline void pass_formats(const Gpu *g, const TileLayout *layout) {
     GpuTime *t = g->stats.time;
     if (!t || !t->count || g->stats.frame.passes > GPU_PASSES)
         return;
@@ -1576,6 +1576,7 @@ static inline void pass_formats12(const Gpu *g, const TileLayout *layout) {
     p->colors = layout->count;
     memcpy(p->formats, layout->formats, p->colors * sizeof(VkFormat));
     p->depth = layout->depth;
+    p->depth_layout = layout->depth_layout;
 }
 
 static void begin_rendering(Gpu *g, const VkRenderingAttachmentInfoKHR *colors,
@@ -1589,7 +1590,7 @@ static void begin_rendering(Gpu *g, const VkRenderingAttachmentInfoKHR *colors,
         .pDepthAttachment = layout->depth ? depth : NULL,
         .pStencilAttachment = tile_pipeline(layout).stencilAttachmentFormat ? stencil : NULL};
     black_stats_render(g, &info);
-    pass_formats12(g, layout);
+    pass_formats(g, layout);
     ++g->pass_serial12;
     begin_rendering12(g->tiles.begin, g->cmd, &info);
 }
@@ -1692,7 +1693,7 @@ static void finish_msaa(Gpu *g) {
             .renderPass = ms->pass, .framebuffer = ms->fb, .renderArea = g->draw->area,
             .clearValueCount = 1 + !!t->depth, .pClearValues = values};
         count_draw_pass(&g->stats, g->cmd, info.renderArea.extent, t->colors, 1, t->depth, ms->pass);
-        pass_formats12(g, &t->layout);
+        pass_formats(g, &t->layout);
         ++g->pass_serial12;
         vkCmdBeginRenderPass(g->cmd, &info, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
         vkCmdExecuteCommands(g->cmd, 1, &cmd);
@@ -1893,7 +1894,7 @@ static int start_tiles12(Gpu *g, const TileTargets *targets, VkExtent3D size, Vk
             .renderPass = pass, .framebuffer = fb, .renderArea = d->area,
             .clearValueCount = mask ? used : 0, .pClearValues = packed};
         count_draw_pass(&g->stats, g->cmd, d->area.extent, targets->colors, n, targets->depth, pass);
-        pass_formats12(g, layout);
+        pass_formats(g, layout);
         ++g->pass_serial12;
         vkCmdBeginRenderPass(g->cmd, &info, g->secondary12
             ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);

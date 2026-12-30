@@ -63,22 +63,19 @@ struct Stamp {
 impl Stamp {
     fn read() -> Self {
         // libc does not export RUSAGE_THREAD on Android. Linux resource.h
-        // defines it as 1. A single call gives both CPU clocks and faults.
+        // defines it as 1. Use getrusage only for faults and switches.
+        // Its CPU counters can stay unchanged across several short spans
+        // and charge all of their work to the next one.
         #[cfg(target_os = "android")]
         {
             const RUSAGE_THREAD: libc::c_int = 1;
             let mut usage = std::mem::MaybeUninit::zeroed();
             if unsafe { libc::getrusage(RUSAGE_THREAD, usage.as_mut_ptr()) } == 0 {
                 let u = unsafe { usage.assume_init() };
-                let us = |v: libc::timeval| v.tv_sec * 1_000_000 + v.tv_usec;
+                let cpu = crate::win::load::thread_cpu().map_or(-1, |t| t.as_micros() as i64);
                 return Self {
                     at: now(),
-                    counts: [
-                        us(u.ru_utime) + us(u.ru_stime),
-                        u.ru_majflt,
-                        u.ru_nvcsw,
-                        u.ru_nivcsw,
-                    ],
+                    counts: [cpu, u.ru_majflt, u.ru_nvcsw, u.ru_nivcsw],
                 };
             }
         }

@@ -231,6 +231,12 @@ uint64_t entry(void) {
     error = groups();
     if (error)
         return 0x20000 + error;
+    const UINT *cells = run(indexed_cs, sizeof(indexed_cs), NULL, NULL, 8, LANES * 8, 1);
+    if (!cells)
+        return 0x50000;
+    for (UINT i = 0; i < LANES; ++i)
+        if (cells[2 * i] != (i & 1 ? 100 : i) || cells[2 * i + 1] != (i & 1 ? i : 101))
+            return 0x50001 + i;
     error = atomics();
     if (error)
         return 0x40000 + error;

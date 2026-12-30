@@ -786,7 +786,7 @@ impl Kernel {
             }
             if !matches!(
                 token & 2047,
-                88..=90 | 95 | 104 | 106 | 155..=158 | 160..=162
+                88..=90 | 95 | 104..=106 | 155..=158 | 160..=162
             ) {
                 break;
             }
@@ -801,6 +801,11 @@ impl Kernel {
                         return Err("DXBC compute temporary count".into());
                     }
                     self.b.temps.resize(count as usize, Register::default());
+                }
+                (105, 0) => {
+                    // An invocation owns its array across branches and loop iterations.
+                    self.b.general = true;
+                    self.b.declare_indexed(&mut args)?;
                 }
                 (106, f) if f & !0x11 == 0 => {}
                 (155, 0) if self.threads[0] == 0 => {

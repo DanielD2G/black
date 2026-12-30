@@ -1476,7 +1476,13 @@ fn check_compute() {
         write(&format!("{name}.spv"), &shader.words);
         shader
     };
-    for name in ["field_cs", "group_cs", "image_cs", "atomic_cs"] {
+    for name in [
+        "field_cs",
+        "group_cs",
+        "image_cs",
+        "atomic_cs",
+        "indexed_cs",
+    ] {
         kernel(name);
     }
     // Integer views keep their type, and only the one that is loaded from can be read.

@@ -768,6 +768,27 @@ def field_kernel():
     return program(5, [], [], code, model=0x50)
 
 
+def indexed_kernel():
+    """Store the invocation index in one of two private cells and read both cells."""
+    return program(
+        5, [], [],
+        instruction(158, 0x11E000, 0, 8)
+        + instruction(95, 0x24000)
+        + instruction(104, 2)
+        + instruction(105, 0, 2, 1)
+        + instruction(155, 64, 1, 1)
+        + instruction(MOV, 0x203012, 0, 0, 0x4001, 100)
+        + instruction(MOV, 0x203012, 0, 1, 0x4001, 101)
+        + instruction(1, *dst(TEMP, 0, 1), 0x2400A, 0x4001, 1)
+        + instruction(MOV, 0x4203012, 0, 0x10000A, 0, 0x2400A)
+        + instruction(MOV, *dst(TEMP, 1, 1), 0x20300A, 0, 0)
+        + instruction(MOV, *dst(TEMP, 1, 2), 0x20300A, 0, 1)
+        + instruction(168, *dst(30, 0, 3), 0x2400A, 0x4001, 0, *src(TEMP, 1))
+        + instruction(RET),
+        model=0x50,
+    )
+
+
 def atomic_kernel():
     """Compete for a counter and a high-bit maximum, recording each old count."""
     index = 0x2400A
@@ -1535,6 +1556,7 @@ programs.update(flow_fixtures())
 programs["field_cs"] = field_kernel()
 programs["group_cs"] = group_kernel()
 programs["atomic_cs"] = atomic_kernel()
+programs["indexed_cs"] = indexed_kernel()
 programs["image_cs"] = image_kernel()
 programs["integer_cs"] = integer_kernel()
 programs.update({f"spill{stride}_cs": spill_kernel(stride) for stride in (8, 16, 64)})

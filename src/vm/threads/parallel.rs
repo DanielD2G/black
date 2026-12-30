@@ -30,6 +30,9 @@ struct Host {
     policy: Option<crate::native::affinity::Policy>,
     // Non-null from publication under the world lock until the native return.
     running: AtomicPtr<AtomicU32>,
+    // Held across native execution so a slow join can wait on its actual owner.
+    #[cfg(target_os = "macos")]
+    flight: std::sync::Mutex<()>,
     next: AtomicU64,
     // Hosts in native code, shared by every host of the scheduler.
     natives: Arc<AtomicUsize>,
@@ -58,6 +61,11 @@ impl Host {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn flight(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.flight.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// For a thread that was told to leave a moment ago.
     fn join_jit(&self, told: Instant) {
         while !self.running.load(Ordering::Acquire).is_null() {
@@ -67,6 +75,11 @@ impl Host {
             if told.elapsed() < PATIENCE {
                 (0..16).for_each(|_| std::hint::spin_loop());
             } else {
+                // A yield on macOS can leave both threads runnable but off CPU.
+                // Always recheck running, including if the worker unwound.
+                #[cfg(target_os = "macos")]
+                drop(self.flight());
+                #[cfg(not(target_os = "macos"))]
                 thread::yield_now();
             }
         }
@@ -559,6 +572,8 @@ fn run<'scope, 'env>(
             if let Some(w) = &mut times {
                 w.request(&resume);
             }
+            #[cfg(target_os = "macos")]
+            let native;
             let outside = {
                 let requested = times.as_ref().map(|t| t.last);
                 let wait = crate::recorder::outer(61, tid.into(), "");
@@ -646,6 +661,11 @@ fn run<'scope, 'env>(
                         world.vm,
                     );
                 }
+                // Acquire before another thread can see the published invocation.
+                #[cfg(target_os = "macos")]
+                {
+                    native = matches!(action, Outside::Jit(..)).then(|| host.flight());
+                }
                 action
             };
             host.index.help();
@@ -672,6 +692,8 @@ fn run<'scope, 'env>(
                     };
                     host.next.store(next, Ordering::Relaxed);
                     host.retire();
+                    #[cfg(target_os = "macos")]
+                    drop(native);
                     drop(flight);
                     // The world may be busy, or this thread done.
                     host.index.help();

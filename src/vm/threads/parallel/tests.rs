@@ -711,3 +711,32 @@ fn sleeping_threads_stay_asleep_while_another_reads() {
     );
     assert!(!vm.sys.pending_file_io());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_slow_join_waits_for_native_return_before_reading_the_next_pc() {
+    let host = Host::default();
+    let word = AtomicU32::new(0);
+    thread::scope(|s| {
+        for next in 1..=4 {
+            let flight = host.flight();
+            word.store(0, Ordering::Relaxed);
+            host.publish(std::ptr::from_ref(&word).cast_mut());
+            let waiter = s.spawn(|| {
+                host.interrupt();
+                host.join_jit(Instant::now() - PATIENCE);
+                host.next.load(Ordering::Relaxed)
+            });
+            while word.load(Ordering::Acquire) == 0 {
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(1));
+            assert!(!waiter.is_finished());
+            host.next.store(next, Ordering::Relaxed);
+            host.retire();
+            drop(flight);
+            assert_eq!(waiter.join().unwrap(), next);
+        }
+    });
+    assert_eq!(host.natives.load(Ordering::Relaxed), 0);
+}

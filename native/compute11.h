@@ -17,7 +17,8 @@ struct Compute11 {
     uint32_t offsets[MAX_BINDINGS];
     // Ranges written since the last barrier, and whether a draw may have read
     // buffers since the last one.
-    VkDescriptorBufferInfo written[32];
+    // One D3D11.1 dispatch can write all 64 slots, even after a flush.
+    VkDescriptorBufferInfo written[MAX_BINDINGS];
     uint32_t writes, reads;
 };
 
@@ -237,7 +238,7 @@ static void order_buffers11(Gpu *g, const DescriptorLayout *layout, const uint32
                             c->written[j].offset < used[count].offset + used[count].range;
             ++count;
         }
-    if (conflict || (writes && c->reads) || c->writes + writes > 32) {
+    if (conflict || (writes && c->reads) || c->writes + writes > MAX_BINDINGS) {
         VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                                    .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
                                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |

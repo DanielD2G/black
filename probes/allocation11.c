@@ -31,6 +31,17 @@ static void image_req(VkDevice d, VkImage image, VkMemoryRequirements *out) {
         out->memoryTypeBits = 1u << ((heap + 2) % 3);
     }
 }
+static int only_image;
+static void image_req2(VkDevice d, const VkImageMemoryRequirementsInfo2 *in, VkMemoryRequirements2 *out) {
+    vkGetImageMemoryRequirements2(d, in, out);
+    if (heaps)
+        image_req(d, in->image, &out->memoryRequirements);
+    if (only_image) {
+        VkMemoryDedicatedRequirements *dedicated = out->pNext;
+        assert(dedicated && dedicated->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS);
+        dedicated->requiresDedicatedAllocation = VK_TRUE;
+    }
+}
 static VkResult alloc(VkDevice d, const VkMemoryAllocateInfo *a, const VkAllocationCallbacks *cb,
                       VkDeviceMemory *out) {
     VkMemoryAllocateInfo info = *a;
@@ -81,6 +92,7 @@ static VkResult probe_sampler(VkDevice d, const VkSamplerCreateInfo *info, const
 #define vkCreateImageView probe_view
 #define vkCreateSampler probe_sampler
 #define vkGetImageMemoryRequirements image_req
+#define vkGetImageMemoryRequirements2 image_req2
 #define vkBindImageMemory probe_bind_image
 #define vkAllocateMemory alloc
 #define vkFreeMemory drop
@@ -933,7 +945,8 @@ static void depth_charge(void) {
         uint32_t fmt = depth_formats11[id][1];
         if (!black_gpu_depth_supported11(g, fmt))
             continue;
-        size_t before = m->bytes;
+        // Two depth formats may require the same physical allocation.
+        // Include only images still in the cache in the expected total.
         OK(black_gpu_depth11(g, id, 512, 512, fmt, 0x40, 1, 1));
         Resource *r = &m->objects[id];
         VkMemoryRequirements req;
@@ -941,6 +954,9 @@ static void depth_charge(void) {
         size_t charge = 512 * 512 * 8;
         if (req.size < charge)
             charge = req.size;
+        size_t before = baseline;
+        for (unsigned i = 0; i < m->cache[DEPTH_STENCIL].count; ++i)
+            before += m->cache[DEPTH_STENCIL].objects[i].bytes;
         assert(m->bytes == before + charge && r->bytes == charge);
         VkImage handle = r->image;
         OK(black_gpu_material_release(g, id));
@@ -951,6 +967,74 @@ static void depth_charge(void) {
     }
     trim_images11(g, 0);
     assert(m->bytes == baseline);
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
+// Distinct image lifetimes can use the same physical allocation, even when
+// the new format needs different views. A pending release is never eligible.
+static void alias_images(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    enum { SIDE = 256, SIZE = SIDE * SIDE * 4 };
+    const float rgba[4] = {1, 0, 1, 1};
+    OK(black_gpu_attachment11(g, 0, SIDE, SIDE, 28, 1, 0));
+    OK(black_gpu_clear_target11(g, 0, 28, 0, rgba));
+    VkDeviceMemory memory = m->objects[0].memory;
+    assert(memory && m->objects[0].reusable11);
+    OK(black_gpu_material_release(g, 0));
+    assert(m->retired_count == 1);
+    ceiling = bytes;
+    assert(black_gpu_attachment11(g, 0, SIDE, SIDE, 41, 1, 0) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(!m->reused_images11 && !m->objects[0].serial);
+    OK(black_gpu_submit(g));
+    OK(black_gpu_complete(g, 1));
+    attempts = 0;
+    OK(black_gpu_attachment11(g, 0, SIDE, SIDE, 41, 1, 0));
+    assert(m->objects[0].memory == memory && !attempts && m->reused_images11 == 1);
+    assert(m->bytes == SIZE && !m->objects[0].initialized && !m->cache[SAMPLED_TEXTURE].count);
+    ceiling = UINT64_MAX;
+    // The first partial write cannot expose data from the old user.
+    const uint32_t box[4] = {3, 4, 1, 1};
+    float one = 1.0f;
+    Pixels px = {.data = (const uint8_t *)&one, .size = 4, .pitch = 4};
+    OK(black_gpu_pixels(g, 0, 0, 1, box, &px));
+    OK(black_gpu_stage_buffer(g, 1, SIZE));
+    StageCopy copy = {.src = 0, .width = SIDE, .height = SIDE, .pitch = SIDE * 4};
+    OK(black_gpu_stage_copy(g, 1, &copy, NULL));
+    int pending = 0;
+    float *out = malloc(SIZE);
+    assert(out);
+    OK(black_gpu_stage_read(g, 1, (uint8_t *)out, SIZE, 1, &pending));
+    for (unsigned i = 0; i < SIDE * SIDE; ++i)
+        assert(out[i] == (i == 4 * SIDE + 3 ? 1.0f : 0.0f));
+    free(out);
+    OK(black_gpu_material_release(g, 0));
+    deny_bind = 1;
+    attempts = 0;
+    assert(black_gpu_attachment11(g, 0, SIDE, SIDE, 28, 1, 0) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(!attempts && !m->objects[0].serial && !m->cache[SAMPLED_TEXTURE].count);
+    deny_bind = 0;
+    OK(black_gpu_attachment11(g, 0, SIDE, SIDE, 28, 1, 0));
+    assert(attempts == 1);
+    const unsigned changes = 100;
+    const size_t stable = m->bytes;
+    for (unsigned i = 0; i < changes; ++i) {
+        OK(black_gpu_material_release(g, 0));
+        OK(black_gpu_attachment11(g, 0, SIDE, SIDE, i % 2 ? 28 : 41, 1, 0));
+    }
+    assert(attempts == 1 && m->bytes == stable);
+    printf("cross-format image reuse=%u allocations=%u bytes=%zu OK\n", changes, attempts, m->bytes);
+    OK(black_gpu_material_release(g, 0));
+    // A dedicated allocation can neither donate to another image nor receive one.
+    only_image = 1;
+    OK(black_gpu_attachment11(g, 0, SIDE, SIDE, 41, 1, 0));
+    assert(!m->objects[0].reusable11 && attempts == 2);
+    OK(black_gpu_material_release(g, 0));
+    only_image = 0;
+    OK(black_gpu_attachment11(g, 0, SIDE, SIDE, 28, 1, 0));
+    OK(black_gpu_attachment11(g, 2, SIDE, SIDE, 26, 1, 0));
+    assert(attempts == 3);
     black_gpu_destroy(g);
     assert(!bytes);
 }
@@ -1261,6 +1345,7 @@ static void adreno_profile(void) {
 }
 
 int main(void) {
+    alias_images();
     if (black_adreno_profile()) {
         adreno_profile();
         cold_views();

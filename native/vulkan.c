@@ -1428,22 +1428,27 @@ int black_gpu_create(Gpu **out, Catalog *catalog, uint32_t index, int capabiliti
     return VK_SUCCESS;
 }
 
-#define allocate_on_heap(g, req, flags, out, heap) allocate_on_heap_for(g, req, flags, out, heap, __func__)
-static int allocate_on_heap_for(Gpu *g, VkMemoryRequirements req, VkMemoryPropertyFlags flags,
-                                VkDeviceMemory *out, uint32_t *heap, const char *who) {
+static int memory_type_for(Gpu *g, VkMemoryRequirements req, VkMemoryPropertyFlags flags,
+                           uint32_t *type, uint32_t *heap) {
     VkPhysicalDeviceMemoryProperties props;
     vkGetPhysicalDeviceMemoryProperties(g->physical, &props);
     for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
         if ((req.memoryTypeBits & (1u << i)) && (props.memoryTypes[i].propertyFlags & flags) == flags) {
-            VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                                         .allocationSize = req.size,
-                                         .memoryTypeIndex = i};
             if (heap)
                 *heap = props.memoryTypes[i].heapIndex;
-            return allocate_memory_for(g, &info, out, who);
+            *type = i;
+            return VK_SUCCESS;
         }
     }
     return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+#define allocate_on_heap(g, req, flags, out, heap) allocate_on_heap_for(g, req, flags, out, heap, __func__)
+static int allocate_on_heap_for(Gpu *g, VkMemoryRequirements req, VkMemoryPropertyFlags flags,
+                                VkDeviceMemory *out, uint32_t *heap, const char *who) {
+    VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size};
+    CHECK(memory_type_for(g, req, flags, &info.memoryTypeIndex, heap));
+    return allocate_memory_for(g, &info, out, who);
 }
 
 #define allocate(g, req, flags, out) allocate_on_heap(g, req, flags, out, NULL)

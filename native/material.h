@@ -53,7 +53,8 @@ typedef struct {
     uint32_t uniform_offset, available, ring_used;
     uint32_t width, height, levels, block_bytes;
     VkFormat format;
-    uint32_t source, next12, heap11;
+    uint32_t source, next12, heap11, memory_type11;
+    VkDeviceSize reusable11; // Physical allocation size, zero for dedicated or external images.
     union {
         ViewRange range;
         struct { uint32_t offset, bytes; } raw;
@@ -126,6 +127,7 @@ struct Material {
     int budget_denied11;
     int oom_heap11;
     size_t reclaimed11;
+    uint64_t reused_images11, reused_bytes11;
     uint64_t host_batch11; // Storage writes through this batch are visible to the CPU.
     DescriptorLayout *layouts, *active;
     Descriptors *bound;
@@ -316,8 +318,9 @@ static void trace_images11(const struct Material *m) {
         }
     }
     fprintf(stderr, "compat live_images sampled=%zu targets=%zu storage=%zu depth=%zu staging=%zu"
-                    " packed=%zu/%u unbound=%zu/%u pending_views=%u\n",
-            sampled, targets, storage, depth, staging, packed, packed_count, pending, pending_count, aliases);
+                    " packed=%zu/%u unbound=%zu/%u pending_views=%u reused=%" PRIu64 "/%" PRIu64 "\n",
+            sampled, targets, storage, depth, staging, packed, packed_count, pending, pending_count, aliases,
+            m->reused_bytes11, m->reused_images11);
 }
 
 // The initial budget only makes stale upload pages and cached objects go first. Windows keeps
@@ -1000,23 +1003,66 @@ static void trim_images11(Gpu *g, uint32_t heap) {
     m->reclaimed11 = before - m->bytes;
 }
 
+// An exact ResourceKey hit keeps the image and all its views. On a miss
+// a different image can inherit the allocation alone. Only take idle cache
+// entries, never a retired image or a live binding. Destroy every old view
+// and the image before binding at offset zero, starting from UNDEFINED.
+static VkDeviceMemory take_image_memory11(Gpu *g, VkDeviceSize size, uint32_t type) {
+    struct Material *m = g->material;
+    const uint32_t kinds[] = {SAMPLED_TEXTURE, DEPTH_STENCIL};
+    for (unsigned i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+        ResourceCache *pool = &m->cache[kinds[i]];
+        for (unsigned j = pool->count; j-- > 0;) {
+            Resource *old = &pool->objects[j];
+            if (old->reusable11 != size || old->memory_type11 != type || !old->memory)
+                continue;
+            VkDeviceMemory memory = old->memory;
+            old->memory = VK_NULL_HANDLE;
+            destroy_resource(g, old);
+            *old = pool->objects[--pool->count];
+            ++m->reused_images11;
+            m->reused_bytes11 += size;
+            return memory;
+        }
+    }
+    return VK_NULL_HANDLE;
+}
+
 static int bind_image11(Gpu *g, Resource *r) {
     struct Material *m = g->material;
+    VkMemoryDedicatedRequirements dedicated = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
     VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(g->device, r->image, &req);
-    m->required11 = req.size;
-    VkDeviceMemory memory;
-    int rc = allocate_on_heap(g, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory, &r->heap11);
-    if (rc == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
-        m->oom_heap11 = (int)r->heap11;
-        trim_images11(g, r->heap11);
-        if (m->reclaimed11)
-            rc = allocate(g, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory);
-        if (recover_memory(g, rc, req.size, 0))
-            rc = allocate(g, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory);
+    if (g->requirements2) {
+        VkImageMemoryRequirementsInfo2 in = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+                                             .image = r->image};
+        VkMemoryRequirements2 out = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &dedicated};
+        vkGetImageMemoryRequirements2(g->device, &in, &out);
+        req = out.memoryRequirements;
+    } else {
+        vkGetImageMemoryRequirements(g->device, r->image, &req);
     }
-    if (rc != VK_SUCCESS)
-        return rc;
+    m->required11 = req.size;
+    CHECK(memory_type_for(g, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &r->memory_type11, &r->heap11));
+    r->reusable11 = g->requirements2 && !dedicated.requiresDedicatedAllocation ? req.size : 0;
+    VkDeviceMemory memory = r->reusable11 ? take_image_memory11(g, req.size, r->memory_type11) : VK_NULL_HANDLE;
+    if (!memory) {
+        VkMemoryDedicatedAllocateInfo only = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+                                               .image = r->image};
+        VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                     .pNext = dedicated.requiresDedicatedAllocation ? &only : NULL,
+                                     .memoryTypeIndex = r->memory_type11, .allocationSize = req.size};
+        int rc = allocate_device_memory(g, &info, &memory);
+        if (rc == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            m->oom_heap11 = (int)r->heap11;
+            trim_images11(g, r->heap11);
+            if (m->reclaimed11)
+                rc = allocate_device_memory(g, &info, &memory);
+            if (recover_memory(g, rc, req.size, 0))
+                rc = allocate_device_memory(g, &info, &memory);
+        }
+        if (rc != VK_SUCCESS)
+            return rc;
+    }
     r->memory = memory;
     CHECK(vkBindImageMemory(g->device, r->image, memory, 0));
     // Depth reserves the widest possible depth/stencil fallback before the

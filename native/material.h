@@ -896,7 +896,14 @@ static int bind_image11(Gpu *g, Resource *r) {
     if (rc != VK_SUCCESS)
         return rc;
     r->memory = memory;
-    return vkBindImageMemory(g->device, r->image, memory, 0);
+    CHECK(vkBindImageMemory(g->device, r->image, memory, 0));
+    // Depth reserves the widest possible depth/stencil fallback before the
+    // physical format is allocated. Return only the unused reservation.
+    if (r->key.kind == DEPTH_STENCIL && req.size < r->bytes) {
+        m->bytes -= r->bytes - req.size;
+        r->bytes = req.size;
+    }
+    return VK_SUCCESS;
 }
 
 // Match the sampled and staging texture bounds in d3d11/material.rs.

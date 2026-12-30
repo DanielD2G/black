@@ -212,6 +212,36 @@ static void upload_pressure(int on_creation, int general) {
     assert(!bytes);
 }
 
+static void depth_charge(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    size_t baseline = m->bytes;
+    for (uint32_t id = 0; id < DEPTH_FORMATS11; ++id) {
+        uint32_t fmt = depth_formats11[id][1];
+        if (!black_gpu_depth_supported11(g, fmt))
+            continue;
+        size_t before = m->bytes;
+        OK(black_gpu_depth11(g, id, 512, 512, fmt, 0x40, 1, 1));
+        Resource *r = &m->objects[id];
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(g->device, r->image, &req);
+        size_t charge = 512 * 512 * 8;
+        if (req.size < charge)
+            charge = req.size;
+        assert(m->bytes == before + charge && r->bytes == charge);
+        VkImage handle = r->image;
+        OK(black_gpu_material_release(g, id));
+        OK(black_gpu_depth11(g, id, 512, 512, fmt, 0x40, 1, 1));
+        assert(r->image == handle && m->bytes == before + charge);
+        printf("depth format=%u allocation=%llu charge=%zu\n", fmt, (unsigned long long)req.size, charge);
+        OK(black_gpu_material_release(g, id));
+    }
+    trim_images11(g, 0);
+    assert(m->bytes == baseline);
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 static void three_heaps(void) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
@@ -502,6 +532,7 @@ int main(void) {
         upload_pressure(0, general);
         upload_pressure(1, general);
     }
+    depth_charge();
     negatives();
     abandoned();
     three_heaps();

@@ -156,9 +156,14 @@ impl StoreMap {
         }
     }
 
-    // A naturally aligned scalar never crosses a bitmap word, a guest page
-    // or a host page. The caller has matched the fault address to the STR.
+    // The signal handler has matched the fault address to the STR.
     pub(in crate::native) fn store(&self, va: usize, width: usize, value: u64) -> bool {
+        self.write(va, width, value, true)
+    }
+
+    // A naturally aligned scalar never crosses a bitmap word, a guest page
+    // or a host page.
+    fn write(&self, va: usize, width: usize, value: u64, fault: bool) -> bool {
         let index = va >> self.shift;
         let Some(Some(leaf)) = self.leaves.get(index / FANOUT) else {
             return false;
@@ -178,10 +183,16 @@ impl StoreMap {
         // into an unbounded stream of signals. After this, side exits feed
         // the existing mixed-page threshold and switch to entry checks.
         let retries = view.retries.load(Ordering::Relaxed);
-        if retries >= RETRIES {
+        if fault {
+            if retries >= RETRIES {
+                return false;
+            }
+            view.retries.store(retries + 1, Ordering::Relaxed);
+        } else if retries != 0 {
+            // Guest stores are faulting here too. Let the host write
+            // disarm the page instead of prolonging the run of faults.
             return false;
         }
-        view.retries.store(retries + 1, Ordering::Relaxed);
         let dst = view.alias.as_ptr().wrapping_add(offset);
         unsafe {
             match width {
@@ -193,5 +204,59 @@ impl StoreMap {
             }
         }
         true
+    }
+}
+
+impl super::CodeWatch {
+    pub(crate) fn store_data(&self, va: usize, width: usize, value: u64) -> bool {
+        self.stores.borrow().write(va, width, value, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pe::arena::page_size;
+
+    #[test]
+    fn host_data_stores_leave_the_code_and_fault_budget_intact() {
+        if page_size() < 16384 || !*RESUME {
+            return;
+        }
+        let mut v = crate::tests::vm(&[0xc3]);
+        let ip = v.image.entry;
+        let data = ip + 4096;
+        assert!(v.table.track(&v.image, ip..ip + 1));
+        assert!(v.image.code_watch().protected(data));
+        for n in 0..64u32 {
+            v.image.put32(data, n).unwrap();
+            v.image.put64(data + 8, !u64::from(n)).unwrap();
+            assert_eq!(v.image.read32(data), Ok(n));
+            assert_eq!(v.image.read64(data + 8), Ok(!u64::from(n)));
+            assert!(v.table.current(&v.image));
+        }
+        let watch = v.image.code_watch();
+        for _ in 0..RETRIES {
+            assert!(watch.stores.borrow().store(data as usize, 4, 1));
+        }
+        assert!(!watch.stores.borrow().store(data as usize, 4, 2));
+        v.image.put32(data, 3).unwrap();
+        assert!(!v.table.current(&v.image));
+        assert_eq!(v.image.read32(data), Ok(3));
+
+        // A later translation can mark a byte in the middle of a word.
+        assert!(v.table.track(&v.image, ip..ip + 1));
+        assert!(v.table.track(&v.image, data + 6..data + 7));
+        v.image.put64(data, 4).unwrap();
+        assert!(!v.table.current(&v.image));
+        assert_eq!(v.image.read64(data), Ok(4));
+        assert!(v.table.track(&v.image, ip..ip + 1));
+        v.image.put32(data + 1, 5).unwrap();
+        assert!(!v.table.current(&v.image));
+        assert!(v.table.track(&v.image, ip..ip + 1));
+        v.image.mem.on_code_write = Some(std::rc::Rc::new(|| {}));
+        v.image.put64(data, 6).unwrap();
+        assert!(!v.table.current(&v.image));
+        assert_eq!(v.image.read64(data), Ok(6));
     }
 }

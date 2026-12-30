@@ -862,12 +862,12 @@ impl Image {
     }
     pub(crate) fn put32(&mut self, va: u64, v: u32) -> Result<()> {
         let p = self.writable(va, 4)?;
-        self.mem[p..p + 4].copy_from_slice(&v.to_le_bytes());
+        self.mem.put::<4>(p, v.into());
         Ok(())
     }
     pub fn put64(&mut self, va: u64, v: u64) -> Result<()> {
         let p = self.writable(va, 8)?;
-        self.mem[p..p + 8].copy_from_slice(&v.to_le_bytes());
+        self.mem.put::<8>(p, v);
         Ok(())
     }
     /// Write an address or handle as the program stores it.

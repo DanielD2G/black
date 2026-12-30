@@ -658,13 +658,28 @@ impl Arena {
 
     #[inline]
     fn prepare_write(&self, va: usize, len: usize) {
+        self.prepare_store(va, len, None);
+    }
+
+    // Return false only if the scalar was already written through the
+    // private view. Ordinary stores need just the usual watch lookup.
+    #[inline]
+    fn prepare_store(&self, va: usize, len: usize, _scalar: Option<u64>) -> bool {
         if len == 0 {
-            return;
+            return true;
         }
         // All shared views are mixed and therefore never linked. We need
         // only check the host pages directly covered by this write.
         let range = va as u64..(va + len) as u64;
         if self.watch.overlaps(range.clone()) {
+            #[cfg(target_os = "macos")]
+            if let Some(value) = _scalar
+                && self.on_code_write.is_none()
+                && self.pages[va / PAGE] == 4
+                && self.watch.store_data(va, len, value)
+            {
+                return false;
+            }
             self.stop_jit();
             self.watch.invalidate_code(range);
         }
@@ -676,6 +691,25 @@ impl Arena {
             self.protect(range.start, range.end, RW);
             self.restore.borrow_mut().push(range);
         }
+        true
+    }
+
+    #[inline]
+    pub(super) fn put<const N: usize>(&mut self, p: usize, value: u64) {
+        if let Some(dst) = self.write_range(p..p + N, Some(value)) {
+            dst.copy_from_slice(&value.to_le_bytes()[..N]);
+        }
+    }
+
+    #[inline]
+    fn write_range(&mut self, r: Range<usize>, scalar: Option<u64>) -> Option<&mut [u8]> {
+        let va = self
+            .checked(&r)
+            .unwrap_or_else(|| panic!("invalid guest range {r:x?}"));
+        if !self.prepare_store(va, r.len(), scalar) {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts_mut(self.host(va), r.len()) })
     }
 
     pub(crate) fn end(&self, p: usize) -> usize {
@@ -785,11 +819,7 @@ impl Index<Range<usize>> for Arena {
 impl IndexMut<Range<usize>> for Arena {
     #[inline]
     fn index_mut(&mut self, r: Range<usize>) -> &mut [u8] {
-        let va = self
-            .checked(&r)
-            .unwrap_or_else(|| panic!("invalid guest range {r:x?}"));
-        self.prepare_write(va, r.len());
-        unsafe { std::slice::from_raw_parts_mut(self.host(va), r.len()) }
+        self.write_range(r, None).unwrap()
     }
 }
 impl Index<usize> for Arena {

@@ -82,6 +82,7 @@ struct Geometry {
     GeometryChunk *direct11;
     uint32_t direct_count11;
     uint64_t retry_direct11;
+    uint64_t mapped_stage11, mapped_geometry11;
     uint32_t next_free;
     size_t bytes;
     unsigned allocations;

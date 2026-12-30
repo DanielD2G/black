@@ -188,6 +188,7 @@ int black_gpu_map_stage11(Gpu *g, uint32_t id, uint32_t size, int clear, uint64_
         r->initialized = 1;
     }
     *guest = p->chunk->guest + p->offset;
+    g->geometry->mapped_stage11 += size;
     return VK_SUCCESS;
 }
 
@@ -228,5 +229,20 @@ uint64_t black_gpu_map_geometry11(Gpu *g, uint32_t id, int discard, uint64_t *ne
     p->index_generation = p->index_probe = p->read_end = 0;
     b->initialized = 1;
     b->content = b->version = ++g->geometry->version;
+    g->geometry->mapped_geometry11 += b->size;
     return p->chunk->guest + p->offset;
+}
+
+static void trace_placed11(const Gpu *g) {
+    const struct Geometry *geo = g->geometry;
+    size_t total = 0, idle = 0;
+    for (GeometryChunk *c = geo ? geo->direct11 : NULL; c; c = c->next) {
+        total += c->storage.size;
+        if (!held_pages(g, c))
+            idle += c->storage.size;
+    }
+    fprintf(stderr, "compat placed11 align=%" PRIu64 " reserved=%zu idle=%zu"
+                    " stage_mapped=%" PRIu64 " geometry_mapped=%" PRIu64 "\n",
+            (uint64_t)g->placed_align12, total, idle, geo ? geo->mapped_stage11 : 0,
+            geo ? geo->mapped_geometry11 : 0);
 }

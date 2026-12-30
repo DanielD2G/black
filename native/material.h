@@ -322,11 +322,15 @@ static uint64_t material_budget11(const AdapterInfo *info) {
     return info->dedicated ? info->dedicated / 4 : info->shared / 8;
 }
 
-// The Vulkan ledger cannot tell active render targets from sampled images,
-// or see packed host data at all. Walk the live set only at budget growth
+static int idle_image11(const Gpu *g, uint32_t id);
+static void trace_placed11(const Gpu *g);
+
+// Sample the live set at budget changes and infrequently during play, only
 // with memory tracing enabled. Pending images are uncharged logical bytes.
-static void trace_images11(const struct Material *m) {
+static void trace_images11(const Gpu *g) {
+    const struct Material *m = g->material;
     size_t sampled = 0, targets = 0, storage = 0, depth = 0, packed = 0, pending = 0, staging = 0;
+    size_t unused = 0, recent = 0, idle = 0, candidates = 0;
     uint32_t packed_count = 0, pending_count = 0, aliases = 0;
     for (uint32_t i = 0; i < m->count; ++i) {
         const Resource *r = &m->objects[i];
@@ -345,9 +349,18 @@ static void trace_images11(const struct Material *m) {
             } else if (r->pending_image11 && !r->bytes) {
                 pending += r->pending_image11;
                 ++pending_count;
-            } else if (r->key.attachment)
+            } else if (r->key.attachment) {
                 targets += r->bytes;
-            else if (r->key.storage)
+                if (!r->referenced)
+                    unused += r->bytes;
+                else if (r->referenced >= g->batch || g->batch - r->referenced < 8)
+                    recent += r->bytes;
+                else {
+                    idle += r->bytes;
+                    if (idle_image11(g, i))
+                        candidates += r->bytes;
+                }
+            } else if (r->key.storage)
                 storage += r->bytes;
             else
                 sampled += r->bytes;
@@ -361,6 +374,10 @@ static void trace_images11(const struct Material *m) {
             sampled, targets, storage, depth, staging, packed, packed_count, pending, pending_count, aliases,
             m->reused_bytes11, m->reused_images11, m->evicted_bytes11, m->evictions11, m->restores11,
             m->stage_bytes11, m->packed_shared11, m->packed_reads11, m->overwritten11);
+    fprintf(stderr, "compat targets11 frame=%" PRIu64 " batch=%" PRIu64 " bytes=%zu limit=%zu"
+                    " unused=%zu recent=%zu older=%zu candidates=%zu\n",
+            (uint64_t)g->frames, (uint64_t)g->batch, m->bytes, m->limit, unused, recent, idle, candidates);
+    trace_placed11(g);
 }
 
 // The initial budget only makes stale upload pages and cached objects go first. Windows keeps
@@ -369,7 +386,7 @@ static int grow_material(Gpu *g, size_t bytes) {
     struct Material *m = g->material;
     const AdapterInfo *info = &g->adapter->info;
     if (ledger_on())
-        trace_images11(m);
+        trace_images11(g);
     const uint64_t step = 128u << 20;
     uint64_t total, available;
     black_host_memory(&total, &available);

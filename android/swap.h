@@ -224,11 +224,7 @@ static int publish(Gpu *g, int acquire, BlackPad *pad, int *connected) {
             CHECK(feedback(g, wait, pad, connected));
         g->waiting = g->buffered ? slot : -1;
     }
-    gpu_time_present(&g->stats, g->frames + 1, submitted);
-    ++g->frames;
-    meter_frame12(g);
-    ledger_frame();
-    g->current = &g->targets[(g->current - g->targets + 1) % g->target_count];
+    advance_frame(g, submitted);
     g->timing.end = now_ns();
     return VK_SUCCESS;
 }

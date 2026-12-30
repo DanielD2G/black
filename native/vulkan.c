@@ -2604,6 +2604,16 @@ static int offscreen_submit(Gpu *g, int *fd) {
     return black_gpu_submit(g);
 }
 
+static void advance_frame(Gpu *g, uint64_t submitted) {
+    gpu_time_present(&g->stats, g->frames + 1, submitted);
+    ++g->frames;
+    meter_frame12(g);
+    ledger_frame();
+    if (!(g->frames & 255) && g->material && ledger_on())
+        trace_images11(g);
+    g->current = &g->targets[(g->current - g->targets + 1) % g->target_count];
+}
+
 static int offscreen_advance(Gpu *g, int fd, void *pad, int *connected) {
     (void)pad;
     if (g->current->layout == VK_IMAGE_LAYOUT_UNDEFINED || fd != -1)
@@ -2623,11 +2633,7 @@ static int offscreen_advance(Gpu *g, int fd, void *pad, int *connected) {
         *connected = 1;
     }
 #endif
-    gpu_time_present(&g->stats, g->frames + 1, 0);
-    ++g->frames;
-    meter_frame12(g);
-    ledger_frame();
-    g->current = &g->targets[(g->current - g->targets + 1) % g->target_count];
+    advance_frame(g, 0);
     return VK_SUCCESS;
 }
 

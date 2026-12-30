@@ -105,6 +105,49 @@ struct Mip {
 }
 
 impl Layout {
+    fn bytes(self) -> u32 {
+        let last = self.mip(self.levels - 1);
+        last.offset + last.size
+    }
+
+    fn copy_initial(self, img: &mut Image, data: u64, mapping: u64) -> Result<bool> {
+        for i in 0..self.levels {
+            let (src, pitch, slice) = Upload::Initial(data).source(img, i)?;
+            let level = self.mip(i);
+            let (row, rows) = level.rows(level.width, level.height);
+            if (pitch as usize) < row
+                || (level.depth > 1
+                    && (slice as usize) < (level.height - 1) as usize * pitch as usize + row)
+            {
+                return Ok(false);
+            }
+            if level.depth > 1 && pitch.checked_mul(level.height) != Some(slice) {
+                for z in 0..level.depth {
+                    let from = src
+                        .checked_add(u64::from(z) * u64::from(slice))
+                        .ok_or("staging slice overflow")?;
+                    let to = level.addr(mapping) + u64::from(z * level.slice);
+                    copy_rows(
+                        img,
+                        (from, pitch),
+                        (to, level.pitch),
+                        row,
+                        level.height as usize,
+                    )?;
+                }
+                continue;
+            }
+            copy_rows(
+                img,
+                (src, pitch),
+                (level.addr(mapping), level.pitch),
+                row,
+                rows,
+            )?;
+        }
+        Ok(true)
+    }
+
     fn mip(self, level: u32) -> Mip {
         let dim = self.block.dim;
         let mut offset = 0;
@@ -208,6 +251,17 @@ pub(super) struct Readback {
 }
 
 impl Material {
+    // A placed allocation owns every mip. Separate readback buffers are
+    // per level and must not inherit their neighbors' synchronization.
+    fn staging_key(&self, key: (u64, u32)) -> (u64, u32) {
+        let base = (key.0, 0);
+        if key.1 != 0 && self.readback.get(&base).is_some_and(|r| r.direct) {
+            base
+        } else {
+            key
+        }
+    }
+
     pub(in crate::win::d3d11) fn staging(&self, ptr: u64) -> bool {
         self.objects
             .get(&ptr)
@@ -323,78 +377,50 @@ impl System {
             format,
             block,
         };
-        let last = layout.mip(levels - 1);
-        // A single writable level with no initial contents needs no guest
-        // mirror. The same slice will be visible to Map and transfer reads.
+        let size = layout.bytes();
+        // The complete chain is one allocation. Each subresource keeps its
+        // aligned offset and all GPU accesses use the same retirement fence.
         let mut direct = None;
-        if data == 0 && access & WRITE != 0 && levels == 1 && block.bytes.is_power_of_two() {
+        if access != 0 && block.bytes.is_power_of_two() {
             let m = &self.gpu.material;
             let id = m.free_ids.last().copied().unwrap_or(m.next);
-            let addr = self.direct_stage11(img, id, last.size, true)?;
+            let addr = self.direct_stage11(img, id, size, true)?;
             if addr != 0 {
                 direct = Some((id, addr));
             }
         }
         let mapping = match direct {
             Some((_, addr)) => addr,
-            None => self.alloc(img, u64::from(last.offset + last.size))?,
+            None => self.alloc(img, u64::from(size))?,
         };
-        if data != 0 {
-            for i in 0..levels {
-                let (src, pitch, slice) = Upload::Initial(data).source(img, i)?;
-                let level = layout.mip(i);
-                let (row, rows) = level.rows(level.width, level.height);
-                if (pitch as usize) < row
-                    || (level.depth > 1
-                        && (slice as usize) < (level.height - 1) as usize * pitch as usize + row)
-                {
-                    self.free(mapping);
-                    return Ok(dxgi::INVALID_ARG);
-                }
-                if level.depth > 1 && pitch.checked_mul(level.height) != Some(slice) {
-                    for z in 0..level.depth {
-                        let from = src
-                            .checked_add(u64::from(z) * u64::from(slice))
-                            .ok_or("staging slice overflow")?;
-                        let to = level.addr(mapping) + u64::from(z * level.slice);
-                        copy_rows(
-                            img,
-                            (from, pitch),
-                            (to, level.pitch),
-                            row,
-                            level.height as usize,
-                        )?;
-                    }
-                    continue;
-                }
-                copy_rows(
-                    img,
-                    (src, pitch),
-                    (level.addr(mapping), level.pitch),
-                    row,
-                    rows,
-                )?;
+        let result = (|| {
+            if data != 0 && !layout.copy_initial(img, data, mapping)? {
+                return Ok(dxgi::INVALID_ARG);
             }
-        }
-        let mut object = Object::new(
-            Staging {
-                layout,
-                access,
-                locked: 0,
-            },
-            u32::MAX,
-            3,
-        );
-        object.mapping = mapping;
-        let result = self.add_material11(img, object, out);
-        if let Some((id, _)) = direct {
-            if result.is_err() {
+            let mut object = Object::new(
+                Staging {
+                    layout,
+                    access,
+                    locked: 0,
+                },
+                u32::MAX,
+                3,
+            );
+            object.mapping = mapping;
+            self.add_material11(img, object, out)
+        })();
+        if !matches!(result, Ok(0)) {
+            if let Some((id, _)) = direct {
                 check(
                     unsafe { black_gpu_material_release(self.gpu.raw, id) },
                     "staging rollback",
                 )?;
-                return result;
+            } else {
+                self.free(mapping);
             }
+            return result;
+        }
+        if let Some((id, _)) = direct {
             let ptr = img.read64(out)?;
             let m = &mut self.gpu.material;
             m.commit_id();
@@ -419,8 +445,18 @@ impl System {
         wait: bool,
     ) -> Result<bool> {
         let gpu = &mut self.gpu;
+        let key = gpu.material.staging_key(key);
         let Some(r) = gpu.material.readback.get_mut(&key).filter(|r| r.dirty) else {
             return Ok(true);
+        };
+        let (addr, size) = if r.direct {
+            let obj = &gpu.material.objects[&key.0];
+            let Staging { layout, .. } = obj.kind else {
+                unreachable!()
+            };
+            (obj.mapping, layout.bytes())
+        } else {
+            (addr, size)
         };
         let start = img.writable(addr, size as usize)?;
         #[cfg(feature = "lab")]
@@ -869,7 +905,12 @@ impl System {
         if let Some(client) = gpu.draw.remote.as_mut() {
             return transport::stage(m, client, img, key, addr, mip, region);
         }
+        let key = m.staging_key(key);
+        let mut region = region;
         let r = if let Some(existing) = m.readback.get_mut(&key) {
+            if existing.direct {
+                region.offset += mip.offset;
+            }
             existing
         } else {
             let id = m.free_ids.last().copied().unwrap_or(m.next);
@@ -996,11 +1037,12 @@ impl System {
                 let local = self.gpu.draw.remote.is_none();
                 #[cfg(not(feature = "lab"))]
                 let local = true;
+                let key = self.gpu.material.staging_key((src, from + i));
                 if local
                     && count == 1
                     && b.mapping == 0
                     && so % 4 == 0
-                    && let Some(r) = self.gpu.material.readback.get_mut(&(src, from))
+                    && let Some(r) = self.gpu.material.readback.get_mut(&key)
                     && (r.dirty || r.direct)
                 {
                     let [width, height] = step.dst_extent;
@@ -1011,7 +1053,7 @@ impl System {
                         y: dy,
                         width,
                         height,
-                        offset: so,
+                        offset: so + if r.direct { sm.offset } else { 0 },
                         pitch: sm.pitch,
                     };
                     check(

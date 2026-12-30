@@ -11,7 +11,7 @@ const IMAGE_OFFSET: usize = (PARAMS_HEADER + DIRECTORY_BYTES).next_multiple_of(8
 const COMMAND_OFFSET: usize = IMAGE_OFFSET + PATH_BYTES;
 pub(super) const ENV_OFFSET: usize = COMMAND_OFFSET + PATH_BYTES;
 const _: () = assert!(ENV_OFFSET < crate::pe::PARAMS_RESERVE);
-const VOLUME: &str = r"\\?\Volume{00000000-0000-4000-8000-000000000001}\";
+pub(super) const VOLUME: &str = r"\\?\Volume{00000000-0000-4000-8000-000000000001}\";
 
 fn is_guid_path(name: &str) -> bool {
     name.get(..VOLUME.len())

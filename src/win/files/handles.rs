@@ -207,6 +207,60 @@ pub(super) fn access_mode(desired: u32, share: u32, flags: u32) -> (u8, u8, bool
 }
 
 impl System {
+    pub(super) fn final_file_path(
+        &self,
+        image: &mut Image,
+        id: u64,
+        out: u64,
+        cap: u32,
+        flags: u32,
+        wide: bool,
+    ) -> Result<u64> {
+        let Some(h) = self.files.handles.get(&id) else {
+            return failure(image, 6, 0);
+        };
+        if matches!(h.data, Data::Stdio(_)) {
+            return failure(image, 6, 0);
+        }
+        // Use only paths in the guest namespace, never the backing file descriptor.
+        let prefix = match flags & !8 {
+            0 => r"\\?\C:\",
+            1 => paths::VOLUME,
+            2 => r"\Device\HarddiskVolume1\",
+            4 => r"\",
+            _ => return failure(image, 87, 0),
+        };
+        if out == 0 && cap != 0 {
+            return failure(image, 87, 0);
+        }
+        let path = if matches!(h.data, Data::Exe) {
+            self.files.executable()
+        } else {
+            &h.path
+        };
+        let Some(relative) = path.strip_prefix("c:").or_else(|| path.strip_prefix("C:")) else {
+            return failure(image, 1006, 0);
+        };
+        let mut text = prefix.to_owned();
+        text.push_str(relative.trim_start_matches('\\'));
+        if let Some(leaf) = self
+            .files
+            .spelling(path)
+            .or_else(|| self.spelling.get(path).cloned())
+            && let Some(i) = text.rfind('\\')
+        {
+            text.replace_range(i + 1.., &leaf);
+        }
+        let n = paths::units(&text, wide);
+        if cap as usize <= n {
+            return Ok(n as u64 + 1);
+        }
+        if paths::write(image, out, &text, wide, n).is_err() {
+            return failure(image, 998, 0);
+        }
+        Ok(n as u64)
+    }
+
     pub(super) fn open_file(
         &mut self,
         image: &mut Image,

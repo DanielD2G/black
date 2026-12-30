@@ -2660,6 +2660,8 @@ impl System {
                 | "GetFileSizeEx"
                 | "GetFileInformationByHandle"
                 | "GetFileInformationByHandleEx"
+                | "GetFinalPathNameByHandleA"
+                | "GetFinalPathNameByHandleW"
                 | "SetFilePointer"
                 | "SetFilePointerEx"
                 | "GetFileTime"

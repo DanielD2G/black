@@ -691,6 +691,9 @@ impl System {
         let arg5 = || image.read64(cpu.gpr[4] + 40);
         let wide = op.ends_with('W');
         match op {
+            "GetFinalPathNameByHandleA" | "GetFinalPathNameByHandleW" => {
+                self.final_file_path(image, a, b, c as u32, d as u32, wide)
+            }
             "GetTempFileNameA" | "GetTempFileNameW" => self.temp_file_name(image, cpu, wide),
             "GetDiskFreeSpaceExA" | "GetDiskFreeSpaceExW" => self.disk_space(image, cpu, wide),
             "CreateDirectoryA" | "CreateDirectoryW" => {
@@ -1237,6 +1240,43 @@ mod tests {
                 .unwrap();
             cpu.gpr[0]
         }
+    }
+
+    #[test]
+    fn final_paths_use_guest_volumes_and_count_the_nul_only_for_short_buffers() {
+        let mut g = Guest::new();
+        let path = g.text(0, r".\é.tmp", true);
+        let h = g.call("CreateFileW", &[path, READ | WRITE, 7, 0, 2, 0]);
+        assert_ne!(h, u64::MAX);
+        let out = g.image.stack - 1024;
+        for wide in [true, false] {
+            let op = if wide {
+                "GetFinalPathNameByHandleW"
+            } else {
+                "GetFinalPathNameByHandleA"
+            };
+            for (flags, root) in [
+                (0, r"\\?\C:\"),
+                (1, paths::VOLUME),
+                (2, r"\Device\HarddiskVolume1\"),
+                (4, r"\"),
+                (8, r"\\?\C:\"),
+            ] {
+                let expected = format!(r"{root}ship\é.tmp");
+                let n = paths::units(&expected, wide) as u64;
+                assert_eq!(g.call(op, &[h, 0, 0, flags]), n + 1);
+                g.image.put32(out, u32::MAX).unwrap();
+                assert_eq!(g.call(op, &[h, out, n, flags]), n + 1);
+                assert_eq!(g.image.read32(out), Ok(u32::MAX));
+                assert_eq!(g.call(op, &[h, out, n + 1, flags]), n);
+                assert_eq!(string(&g.image, out, wide).unwrap(), expected);
+            }
+            assert_eq!(g.call(op, &[h, out, 256, 3]), 0);
+            assert_eq!(g.call("GetLastError", &[]), 87);
+        }
+        assert_eq!(g.call("CloseHandle", &[h]), 1);
+        assert_eq!(g.call("GetFinalPathNameByHandleW", &[h, out, 256, 0]), 0);
+        assert_eq!(g.call("GetLastError", &[]), 6);
     }
 
     #[test]

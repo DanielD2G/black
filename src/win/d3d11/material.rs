@@ -106,6 +106,7 @@ unsafe extern "C" {
         anisotropy: u32,
         compare: u32,
     ) -> i32;
+    fn black_gpu_argument_buffer11(gpu: *mut c_void, id: u32, size: u32, bind: u32) -> i32;
     fn black_gpu_structured11(gpu: *mut c_void, id: u32, size: u32, stride: u32, bind: u32) -> i32;
     fn black_gpu_uniform(gpu: *mut c_void, id: u32, size: u32) -> i32;
     fn black_gpu_constants(gpu: *mut c_void, id: u32, data: *const u8, size: usize) -> i32;
@@ -516,6 +517,9 @@ impl Kind {
                 )
             },
             Uniform(size) => unsafe { black_gpu_uniform(raw, id, size) },
+            ShaderBuffer([size, _, bind @ (8 | 0x80 | 0x88), 0, buffer::INDIRECT, 4]) => unsafe {
+                black_gpu_argument_buffer11(raw, id, size, bind)
+            },
             ShaderBuffer(
                 [
                     size,

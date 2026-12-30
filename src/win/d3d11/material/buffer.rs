@@ -3,7 +3,7 @@ use super::*;
 // Read-only views own their GPU ranges. Writable buffers share one allocation across views.
 pub(super) const ID: u32 = u32::MAX - 1;
 pub(super) const RAW: u32 = 0x20;
-const INDIRECT: u32 = 0x10;
+pub(super) const INDIRECT: u32 = 0x10;
 pub(super) const STRUCTURED: u32 = 0x40;
 const OUT_OF_MEMORY: u64 = 0x8007000e;
 const MAX_OBJECTS: u32 = 4096;
@@ -318,7 +318,9 @@ impl Material {
             // element. Byte-address operations index the same words by byte
             // offset. Keep the original descriptor for API queries.
             let (stride, words, storage) = match (misc, format) {
-                (RAW | INDIRECT, 39) | (INDIRECT, 42) => (4, 0, RAW),
+                (RAW, 39) => (4, 0, RAW),
+                (INDIRECT, 39) => (4, 0, INDIRECT),
+                (INDIRECT, 42) if vectors <= 1 => (4, vectors, INDIRECT),
                 (STRUCTURED, 0) => (stride, stride / 4, STRUCTURED),
                 _ => return Err("invalid D3D11 buffer view format".into()),
             };
@@ -350,10 +352,11 @@ impl Material {
                 Some(&(id, _)) => id,
                 None => {
                     let id = self.free_ids.last().copied().unwrap_or(self.next);
+                    let physical = if storage == INDIRECT { 4 } else { words * 4 };
                     let kind = if shared {
-                        ShaderBuffer([size, 0, bind, 0, storage, words * 4])
+                        ShaderBuffer([size, 0, bind, 0, storage, physical])
                     } else {
-                        ShaderBuffer([size, 1, 8, 0, storage, words * 4])
+                        ShaderBuffer([size, 1, 8, 0, storage, physical])
                     };
                     check(
                         kind.create(
@@ -466,6 +469,47 @@ mod tests {
         }
         assert!(m.arguments::<3>(raw, &img, 0, 0).is_err());
         assert_eq!(sys.gpu.release_material11(buffer)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn indirect_views_reject_wide_elements_and_out_of_bounds_ranges() -> Result<()> {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let p = img.stack - 128;
+        sys.create_shader_buffer11(&mut img, [40, 0, 0x88, 0, INDIRECT, 20], 0, p)?;
+        let source = img.read64(p)?;
+        for desc in [[42, 1, 1, 10, 0], [41, 1, 0, 10, 0], [42, 1, 0, 10, 1]] {
+            objects::describe(&mut img, p + 32, &desc)?;
+            assert_eq!(
+                sys.shader_buffer_view11(&mut img, source, p + 32, p + 8, true)?,
+                dxgi::INVALID_ARG
+            );
+        }
+        objects::describe(&mut img, p + 32, &[42, 1, 0, 10, 0])?;
+        assert_eq!(
+            sys.shader_buffer_view11(&mut img, source, p + 32, p + 8, true)?,
+            0
+        );
+        let view = img.read64(p + 8)?;
+        let m = &mut sys.gpu.material;
+        for vectors in [2, 5, 512] {
+            assert!(
+                m.prepare_buffer(
+                    std::ptr::null_mut(),
+                    &img,
+                    vectors,
+                    view,
+                    true,
+                    #[cfg(feature = "lab")]
+                    None
+                )
+                .is_err()
+            );
+        }
+        assert!(m.structured.is_empty());
+        assert_eq!(sys.gpu.release_material11(view)?, 0);
+        assert_eq!(sys.gpu.release_material11(source)?, 0);
         Ok(())
     }
 

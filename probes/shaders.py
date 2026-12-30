@@ -1188,6 +1188,18 @@ programs = {
     "volume_cs": compute(True),
     "shared_cs": exchange(),
     "total_cs": total(),
+    # Increment just the first argument as a structured word.
+    "arg_word_cs": program(
+        5, [], [],
+        instruction(158, 0x11E000, 0, 4)
+        + instruction(104, 1)
+        + instruction(155, 1, 1, 1)
+        + instruction(167, *dst(TEMP, 0, 1), 0x4001, 0, 0x4001, 0, *src(30, 0, 0))
+        + instruction(30, *dst(TEMP, 0, 1), 0x10000A, 0, 0x4001, 1)
+        + instruction(168, *dst(30, 0, 1), 0x4001, 0, 0x4001, 0, 0x10000A, 0)
+        + instruction(RET),
+        model=0x50,
+    ),
     # Increment the three words of a dispatch argument.
     "add_cs": program(
         5, [], [],

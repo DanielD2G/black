@@ -4,7 +4,8 @@
 #include "shaders.h"
 #define RES(t) ((ID3D11Resource *)(t))
 
-// A compute shader increments the first three arguments. Only the GPU copy
+// Byte addressing adds one to the first three words and a structured
+// access increments the vertex count once more. Only the GPU copy
 // has a nonempty draw (three vertices starting at four, one instance).
 uint64_t entry(void) {
     ID3D11Device *dev;
@@ -14,14 +15,14 @@ uint64_t entry(void) {
         return 1;
     ID3D11Buffer *args, *groups, *indices;
     ID3D11UnorderedAccessView *view;
-    ID3D11ComputeShader *cs;
+    ID3D11ComputeShader *cs, *word;
     ID3D11VertexShader *vs;
     ID3D11PixelShader *ps;
-    static const UINT init[] = {2, 0, 3, 0, 0};
+    static const UINT init[] = {1, 0, 3, 0, 0};
     static const UINT commands[] = {0, 1, 1, 1, 3, 1, 0, 0, 0};
     static const UINT order[] = {4, 5, 6};
     D3D11_BUFFER_DESC buf = {.ByteWidth = sizeof(init), .BindFlags = D3D11_BIND_UNORDERED_ACCESS,
-        .MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS};
+        .MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, .StructureByteStride = 20};
     D3D11_SUBRESOURCE_DATA data = {.pSysMem = init};
     D3D11_UNORDERED_ACCESS_VIEW_DESC uav = {.Format = DXGI_FORMAT_R32_UINT,
         .ViewDimension = D3D11_UAV_DIMENSION_BUFFER, .Buffer = {0, 5, 0}};
@@ -31,13 +32,14 @@ uint64_t entry(void) {
     buf.ByteWidth = sizeof(commands);
     data.pSysMem = commands;
     if (FAILED(ID3D11Device_CreateBuffer(dev, &buf, &data, &groups)) ||
+        FAILED(ID3D11Device_CreateComputeShader(dev, arg_word_cs, sizeof(arg_word_cs), NULL, &word)) ||
         FAILED(ID3D11Device_CreateComputeShader(dev, add_cs, sizeof(add_cs), NULL, &cs)) ||
         FAILED(ID3D11Device_CreateVertexShader(dev, vertexid_vs, sizeof(vertexid_vs), NULL, &vs)) ||
         FAILED(ID3D11Device_CreatePixelShader(dev, structured_ps, sizeof(structured_ps), NULL, &ps)))
         return 3;
     buf.ByteWidth = sizeof(order);
     buf.BindFlags = D3D11_BIND_INDEX_BUFFER;
-    buf.MiscFlags = 0;
+    buf.MiscFlags = buf.StructureByteStride = 0;
     data.pSysMem = order;
     if (FAILED(ID3D11Device_CreateBuffer(dev, &buf, &data, &indices)))
         return 4;
@@ -56,6 +58,8 @@ uint64_t entry(void) {
     ID3D11DeviceContext_CSSetShader(ctx, cs, NULL, 0);
     ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &view, NULL);
     ID3D11DeviceContext_DispatchIndirect(ctx, groups, 4);
+    ID3D11DeviceContext_CSSetShader(ctx, word, NULL, 0);
+    ID3D11DeviceContext_Dispatch(ctx, 1, 1, 1);
     ID3D11UnorderedAccessView *none = NULL;
     ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &none, NULL);
     ID3D11DeviceContext_VSSetShader(ctx, vs, NULL, 0);

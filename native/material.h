@@ -1078,18 +1078,28 @@ int black_gpu_sampler(Gpu *g, uint32_t id, uint32_t filter, const uint32_t addre
     return settle11(g, r, make_sampler(g, r, VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK));
 }
 
-int black_gpu_structured11(Gpu *g, uint32_t id, uint32_t size, uint32_t stride, uint32_t bind) {
+static int storage_buffer11(Gpu *g, uint32_t id, uint32_t size, uint32_t stride,
+                            uint32_t bind, uint32_t format) {
     if (!g || !g->device || (bind != 8 && bind != 0x80 && bind != 0x88) ||
         !size || size > (64u << 20) || size % 4 || stride > 2048 ||
         stride % 4 || (stride && size % stride) || size > g->adapter->limits.maxStorageBufferRange)
         return VK_ERROR_INITIALIZATION_FAILED;
     Resource *r;
-    ResourceKey key = {.kind = CONSTANT_BUFFER, .width = size, .storage = bind, .layers = stride};
+    ResourceKey key = {.kind = CONSTANT_BUFFER, .width = size, .storage = bind,
+                       .layers = stride, .format = format};
     CHECK(resource(g, id, key, size, &r));
     if (r->uniform.buffer)
         return VK_SUCCESS;
     return settle11(g, r, host_buffer(g, &r->uniform, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                                             VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+}
+
+int black_gpu_structured11(Gpu *g, uint32_t id, uint32_t size, uint32_t stride, uint32_t bind) {
+    return storage_buffer11(g, id, size, stride, bind, 0);
+}
+
+int black_gpu_argument_buffer11(Gpu *g, uint32_t id, uint32_t size, uint32_t bind) {
+    return storage_buffer11(g, id, size, 4, bind, 42); // DXGI_FORMAT_R32_UINT
 }
 
 static int uniform_buffer11(Gpu *g, HostBuffer *b, size_t size) {
@@ -1977,7 +1987,7 @@ int black_gpu_arguments11(Gpu *g, uint32_t id, uint32_t offset, uint32_t size, u
         (size != 12 && size != 16 && size != 20))
         return VK_ERROR_INITIALIZATION_FAILED;
     Resource *r = &g->material->objects[id];
-    if (r->key.kind != CONSTANT_BUFFER || !(r->key.storage & 0x80) || !r->initialized ||
+    if (r->key.kind != CONSTANT_BUFFER || r->key.format != 42 || !(r->key.storage & 0x80) || !r->initialized ||
         !r->uniform.mapped || (uint64_t)offset + size > r->uniform.size)
         return VK_ERROR_INITIALIZATION_FAILED;
     CHECK(begin(g));
@@ -2260,8 +2270,11 @@ static int storage_range11(Gpu *g, const DescriptorLayout *set, uint32_t i, cons
         out->range = r->raw.bytes;
         return 1;
     }
+    // An indirect record has a single R32_UINT backing for byte offsets
+    // and scalar word indices. All other views require the declared stride.
+    int matches = r->key.format == 42 ? set->vectors[i] <= 1 : r->key.layers == set->vectors[i] * 4;
     if (r->key.kind != CONSTANT_BUFFER || !(r->key.storage & bind) || !r->initialized ||
-        !r->uniform.buffer || r->key.layers != set->vectors[i] * 4 || !r->uniform.size)
+        !r->uniform.buffer || !matches || !r->uniform.size)
         return 0;
     *out = (VkDescriptorBufferInfo){r->uniform.buffer, 0, r->uniform.size};
     return 1;

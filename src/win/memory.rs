@@ -121,6 +121,8 @@ struct Log {
 #[derive(Clone, Copy)]
 struct Area {
     original: u32,
+    first: u16,
+    count: u16,
     used: u64,
 }
 
@@ -140,19 +142,23 @@ pub(super) fn last_error(img: &Image) -> Result<u32> {
     Ok(img.read64(img.teb + 0x68)? as u32)
 }
 
-fn insert(regions: &mut Vec<Window>, w: Window) {
-    if w.size == 0 {
-        return;
+impl Area {
+    // Only edit creates private windows. Each reservation occupies one
+    // sorted run in the otherwise unordered list of views. Changes to other
+    // runs can shift it, so first is only a hint. Both ends must still fit.
+    fn windows(&self, views: &[Window], base: u64, size: u64) -> std::ops::Range<usize> {
+        const { assert!(MAX_WINDOWS <= u16::MAX as usize) };
+        let count = self.count as usize;
+        if count == 0 {
+            return views.len()..views.len();
+        }
+        let owns = |w: &Window| w.start.wrapping_sub(base) < size;
+        let mut first = self.first as usize;
+        if first + count > views.len() || !owns(&views[first]) || !owns(&views[first + count - 1]) {
+            first = views.iter().position(owns).unwrap();
+        }
+        first..first + count
     }
-    if let Some(last) = regions.last_mut()
-        && last.start + last.size == w.start
-        && last.offset + last.size as usize == w.offset
-        && last.protection == w.protection
-    {
-        last.size += w.size;
-        return;
-    }
-    regions.push(w)
 }
 
 fn piece(w: Window, start: u64, end: u64) -> Window {
@@ -344,7 +350,7 @@ impl System {
         let old = self.reservations[&base];
         if len < old {
             let area = (base, old);
-            if self.edit(img, area, base + len, base + old, Change::Decommit, false)? == 0 {
+            if self.edit(img, area, base + len, base + old, Change::Decommit)? == 0 {
                 return Ok(false);
             }
             self.reservations.resize(base, len);
@@ -360,7 +366,7 @@ impl System {
                 return Ok(false);
             }
             let change = Change::Commit(4);
-            if self.edit(img, (base, len), base + old, end, change, false)? == 0 {
+            if self.edit(img, (base, len), base + old, end, change)? == 0 {
                 return Ok(false);
             }
             self.reservations.resize(base, len);
@@ -397,7 +403,7 @@ impl System {
             return Ok(false);
         };
         let p = w.protection & !0x100;
-        Ok(self.edit(img, area, start, end, Change::Commit(p), false)? != 0)
+        Ok(self.edit(img, area, start, end, Change::Commit(p))? != 0)
     }
 
     pub(super) fn refused(
@@ -494,6 +500,8 @@ impl System {
                 base,
                 Area {
                     original: protect,
+                    first: 0,
+                    count: 0,
                     used: 0,
                 },
             );
@@ -518,14 +526,7 @@ impl System {
             return Ok(start);
         }
         if kind & COMMIT != 0 {
-            let ok = self.edit(
-                img,
-                (base, n),
-                start,
-                end,
-                Change::Commit(protect as u64),
-                reserve,
-            )?;
+            let ok = self.edit(img, (base, n), start, end, Change::Commit(protect as u64))?;
             if ok == 0 {
                 if reserve {
                     self.reservations.remove(&base);
@@ -570,7 +571,7 @@ impl System {
             return invalid(img, 487);
         }
         let end = if len == 0 { base + n } else { end };
-        if self.edit(img, (base, n), start, end, Change::Decommit, false)? == 0 {
+        if self.edit(img, (base, n), start, end, Change::Decommit)? == 0 {
             return Ok(0);
         }
         if kind == 0x8000 {
@@ -701,7 +702,7 @@ impl System {
             return Ok(1);
         }
         if let Some(area) = self.private.owner(&self.reservations, start, end) {
-            return self.edit(img, area, start, end, Change::Protect(prot, p), false);
+            return self.edit(img, area, start, end, Change::Protect(prot, p));
         }
         if library.is_none() {
             return invalid(img, 487);
@@ -756,30 +757,24 @@ impl System {
         start: u64,
         end: u64,
         change: Change,
-        fresh: bool, // Nothing in the reservation is committed yet.
     ) -> Result<u64> {
         let mut area = self.private.areas[&base];
         if matches!(change, Change::Decommit) && area.used == 0 {
             return Ok(1);
         }
         let len = end - start;
+        let run = area.windows(&img.windows, base, n);
+        let windows = &img.windows[run.clone()];
+        // Include the touching neighbors so equal permissions coalesce.
+        let first = windows.partition_point(|w| w.start + w.size < start);
+        let last = windows.partition_point(|w| w.start <= end);
+        let old = &windows[first..last];
+        let initial = old.iter().find(|w| start.wrapping_sub(w.start) < w.size);
         if let Change::Commit(p) = change
-            && !fresh
-            && img
-                .windows
-                .iter()
-                .any(|w| w.start <= start && end <= w.start + w.size && w.protection == p)
+            && initial.is_some_and(|w| end <= w.start + w.size && w.protection == p)
         {
             return Ok(1);
         }
-        let mut old = img
-            .windows
-            .iter()
-            .copied()
-            .take(if fresh { 0 } else { usize::MAX })
-            .filter(|w| w.start.wrapping_sub(base) < n)
-            .collect::<Vec<_>>();
-        old.sort_unstable_by_key(|w| w.start);
         let covered = old
             .iter()
             .map(|w| end.min(w.start + w.size).saturating_sub(start.max(w.start)))
@@ -795,42 +790,49 @@ impl System {
             Change::Commit(p) | Change::Protect(p, _) => Some(p),
             Change::Decommit => None,
         };
-        let mut out = Vec::with_capacity(old.len() + 2);
-        let mut previous = 0;
-        for &w in &old {
-            let hi = w.start + w.size;
-            if start >= hi || end <= w.start {
-                out.push(w);
-                continue;
+        // A single edit leaves at most two old edges and one new span.
+        let mut parts = [Window::default(); 3];
+        let mut count: usize = 0;
+        let mut append = |w: Window| {
+            if count > 0 {
+                let last = &mut parts[count - 1];
+                if last.start + last.size == w.start
+                    && last.offset + last.size as usize == w.offset
+                    && last.protection == w.protection
+                {
+                    last.size += w.size;
+                    return;
+                }
             }
-            if w.start <= start {
-                previous = w.protection;
-            }
-            if w.start < start {
-                out.push(piece(w, w.start, start));
-            }
-            if end < hi {
-                out.push(piece(w, end, hi));
-            }
+            parts[count] = w;
+            count += 1;
+        };
+        if let Some(&w) = old.first()
+            && w.start < start
+        {
+            append(piece(w, w.start, start));
         }
         if let Some(protection) = prot {
-            out.push(Window {
+            append(Window {
                 start,
                 size: len,
                 offset: img.mem.offset(start),
                 protection,
             });
         }
-        out.sort_unstable_by_key(|w| w.start);
-        let mut merged = Vec::with_capacity(out.len());
-        for w in out {
-            insert(&mut merged, w);
+        if let Some(&w) = old.last()
+            && end < w.start + w.size
+        {
+            append(piece(w, end, w.start + w.size));
         }
+        let merged = &parts[..count];
         if img.windows.len() - old.len() + merged.len() > MAX_WINDOWS {
             return invalid(img, 8);
         }
+        let unchanged = old == merged;
+        let width = old.len();
         let output = match change {
-            Change::Protect(_, p) => Some((p, previous as u32)),
+            Change::Protect(_, p) => Some((p, initial.unwrap().protection as u32)),
             _ => None,
         };
         let new_size = if prot.is_some() { len } else { 0 };
@@ -852,15 +854,15 @@ impl System {
                 }
             }
         }
+        area.first = run.start as u16;
+        area.count = (run.len() - width + merged.len()) as u16;
+        if !unchanged {
+            img.windows
+                .splice(run.start + first..run.start + last, merged.iter().copied());
+        }
         self.private.set_committed(total);
         area.used = size;
         self.private.areas.insert(base, area);
-        if old != merged {
-            if !fresh {
-                img.windows.retain(|w| w.start.wrapping_sub(base) >= n);
-            }
-            img.windows.extend(merged);
-        }
         Ok(1)
     }
 
@@ -1194,6 +1196,120 @@ mod tests {
         }
         assert_eq!(sys.query(&mut img, low, buf, 48)?, 48);
         assert_eq!(img.read64(buf + 24)?, limit - low);
+        Ok(())
+    }
+
+    #[test]
+    fn private_edits_match_pages_after_other_views_shift() -> Result<()> {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        const PAGES: usize = 32;
+        let mut pages = [[0u32; PAGES]; 6];
+        let mut bases = [0; 6];
+        let out = img.stack - 512;
+        let mut seed = 57u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize % n
+        };
+        for base in &mut bases {
+            *base = sys.virtual_alloc(&mut img, 0, PAGES as u64 * PAGE, RESERVE, 4)?;
+            assert_ne!(*base, 0);
+        }
+        for i in 0..4096 {
+            let slot = next(bases.len());
+            let base = bases[slot];
+            let first = next(PAGES);
+            let last = first + 1 + next(PAGES - first);
+            let requested = &mut pages[slot][first..last];
+            let ptr = base + first as u64 * PAGE;
+            let len = (last - first) as u64 * PAGE;
+            let prot = [1, 2, 4, 0x20, 0x104, 0x204][next(6)];
+            match next(5) {
+                0 => {
+                    assert_eq!(sys.virtual_free(&mut img, ptr + 1, len - 2, 0x4000)?, 1);
+                    requested.fill(0);
+                }
+                1 | 2 => {
+                    assert_eq!(sys.virtual_alloc(&mut img, ptr, len, COMMIT, prot)?, ptr);
+                    requested.fill(prot);
+                }
+                _ => {
+                    let valid = !requested.contains(&0);
+                    img.put32(out, 0xdeadbeef)?;
+                    assert_eq!(
+                        sys.protect(&mut img, ptr + 1, len - 2, prot.into(), out)?,
+                        valid as u64
+                    );
+                    if valid {
+                        assert_eq!(img.read32(out)?, requested[0]);
+                        requested.fill(prot);
+                    } else {
+                        assert_eq!(last_error(&img)?, 487);
+                        assert_eq!(img.read32(out)?, 0xdeadbeef);
+                    }
+                }
+            }
+            if i % 16 == 0 {
+                img.windows.order();
+            }
+            let mut committed = 0;
+            let mut count = 0;
+            for (&base, state) in bases.iter().zip(&pages) {
+                let mut addr = base;
+                for span in state.chunk_by(|a, b| a == b) {
+                    let bytes = span.len() as u64 * PAGE;
+                    if span[0] != 0 {
+                        committed += bytes;
+                        count += 1;
+                        let w = img.windows.iter().find(|w| w.start == addr).unwrap();
+                        assert_eq!(
+                            (w.size, w.offset, w.protection),
+                            (bytes, img.mem.offset(addr), span[0].into())
+                        );
+                    }
+                    assert_eq!(sys.query(&mut img, addr + 3, out, 48)?, 48);
+                    assert_eq!(img.read64(out + 8)?, base);
+                    assert_eq!(img.read64(out + 24)?, bytes);
+                    assert_eq!(
+                        img.read32(out + 32)?,
+                        if span[0] == 0 { RESERVE } else { COMMIT }
+                    );
+                    assert_eq!(img.read32(out + 36)?, span[0]);
+                    addr += bytes;
+                }
+            }
+            assert_eq!(sys.private.committed, committed);
+            assert_eq!(img.windows.len(), count);
+        }
+        for base in bases {
+            assert_eq!(sys.virtual_free(&mut img, base, 0, 0x8000)?, 1);
+        }
+        assert!(img.windows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn protection_split_checks_capacity_before_writing_old_rights() -> Result<()> {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let base = sys.virtual_alloc(&mut img, 0, 3 * PAGE, RESERVE | COMMIT, 4)?;
+        let mid = base + PAGE;
+        img.put32(mid, 123)?;
+        img.windows.resize(MAX_WINDOWS - 1, Window::default());
+        assert_eq!(sys.protect(&mut img, mid, PAGE, 2, mid)?, 0);
+        assert_eq!(last_error(&img)?, 8);
+        assert_eq!(img.read32(mid)?, 123);
+        assert!(img.writable(mid, 4).is_ok());
+        img.windows.pop();
+        assert_eq!(sys.protect(&mut img, mid, PAGE, 2, mid)?, 1);
+        assert_eq!(img.windows.len(), MAX_WINDOWS);
+        assert_eq!(img.read32(mid)?, 4);
+        assert!(img.writable(mid, 4).is_err());
+        assert_eq!(sys.protect(&mut img, mid, PAGE, 4, base)?, 1);
+        assert_eq!(img.read32(base)?, 2);
+        assert_eq!(img.windows.len(), MAX_WINDOWS - 2);
+        assert!(img.writable(base, (3 * PAGE) as usize).is_ok());
         Ok(())
     }
 

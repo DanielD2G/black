@@ -3,7 +3,6 @@
 #pragma once
 #include <stdio.h>
 #include <time.h>
-#include "bitmap_gl.h"
 
 enum { BITMAP_SLOTS = 3 };
 typedef struct {
@@ -11,7 +10,8 @@ typedef struct {
     AHardwareBuffer *images[BITMAP_SLOTS];
     int fences[BITMAP_SLOTS];
     uint32_t width, height;
-    int previous;
+    int previous, pending;
+    int64_t sent_ns;
     int stats, blit;
     uint64_t count;
 } BlackBitmap;
@@ -28,8 +28,11 @@ static void discard_images(BlackBitmap *b) {
     b->previous = -1;
 }
 
+static int bitmap_complete(BlackBitmap *b);
+
 void black_bitmap_close(BlackBitmap *b) {
     if (b) {
+        bitmap_complete(b);
         discard_images(b);
         black_present_close(b->display);
         free(b);
@@ -69,7 +72,37 @@ static int bitmap_size(BlackBitmap *b, uint32_t w, uint32_t h) {
     return 0;
 }
 
+// Do not stall the guest while the compositor displays the last GPU copy.
+// Drain its feedback before touching the next slot. This keeps at most one
+// submission outstanding and leaves the old release fence protocol intact.
+static int bitmap_complete(BlackBitmap *b) {
+    int slot = b->pending;
+    if (slot < 0)
+        return 0;
+    BlackFrame frame;
+    b->pending = -1;
+    int rc = black_present_wait(b->display, &frame, 5000);
+    if (rc)
+        return rc;
+    if (frame.shown != slot || frame.released != b->previous) {
+        if (frame.release_fd >= 0)
+            close(frame.release_fd);
+        return -EPROTO;
+    }
+    if (frame.released >= 0)
+        b->fences[frame.released] = frame.release_fd;
+    b->previous = slot;
+    if (b->stats)
+        fprintf(stderr, "compat bitmap count=%llu sent_ns=%lld present_ns=%lld\n",
+                (unsigned long long)++b->count, (long long)b->sent_ns,
+                (long long)frame.present_ns);
+    return 0;
+}
+
 static int bitmap_send(BlackBitmap *b, const uint32_t *rgba, uint32_t w, uint32_t h) {
+    int feedback = bitmap_complete(b);
+    if (feedback)
+        return feedback;
     if (w != b->width || h != b->height) {
         int rc = bitmap_size(b, w, h);
         if (rc)
@@ -117,33 +150,20 @@ static int bitmap_send(BlackBitmap *b, const uint32_t *rgba, uint32_t w, uint32_
         close(ready);
     if (rc)
         return rc;
-    BlackFrame frame;
-    rc = black_present_wait(b->display, &frame, 5000);
-    if (rc)
-        return rc;
-    if (frame.shown != slot || frame.released != b->previous) {
-        if (frame.release_fd >= 0)
-            close(frame.release_fd);
-        return -EPROTO;
-    }
-    if (frame.released >= 0)
-        b->fences[frame.released] = frame.release_fd;
-    b->previous = slot;
+    b->pending = slot;
     if (b->stats)
-        fprintf(stderr, "compat bitmap count=%llu sent_ns=%lld present_ns=%lld\n",
-                (unsigned long long)++b->count, sent.tv_sec * 1000000000LL + sent.tv_nsec,
-                (long long)frame.present_ns);
-    return 0;
+        b->sent_ns = sent.tv_sec * 1000000000LL + sent.tv_nsec;
+    return rgba ? bitmap_complete(b) : 0;
 }
 
 int black_bitmap_present(BlackBitmap **state, const uint32_t *rgba, uint32_t w, uint32_t h) {
     if (!*state) {
-        BlackBitmap *b = calloc(1, sizeof(*b));
+        BlackBitmap *b = (BlackBitmap *)calloc(1, sizeof(*b));
         if (!b)
             return -ENOMEM;
         for (int i = 0; i < BITMAP_SLOTS; ++i)
             b->fences[i] = -1;
-        b->previous = -1;
+        b->previous = b->pending = -1;
         b->blit = !rgba;
         b->display = black_present_open_local();
         if (!b->display) {
@@ -166,7 +186,7 @@ int black_bitmap_present(BlackBitmap **state, const uint32_t *rgba, uint32_t w, 
 // Valid until the next swap. Retain the image independently of the
 // presenter so a resize or teardown cannot invalidate a pending GDI read.
 AHardwareBuffer *black_bitmap_front(BlackBitmap *b) {
-    AHardwareBuffer *image = b->images[b->previous];
+    AHardwareBuffer *image = b->images[b->pending >= 0 ? b->pending : b->previous];
     AHardwareBuffer_acquire(image);
     return image;
 }

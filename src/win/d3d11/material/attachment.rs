@@ -109,7 +109,7 @@ pub(super) struct Attachments {
     depth: u64,
     writing: u64,
     writing_depth: u64,
-    /// How many views have an integer format, which no pass writes.
+    /// How many views have an integer format.
     integers: u32,
 }
 
@@ -146,7 +146,9 @@ fn color_views(base: u32) -> Option<(u32, &'static [u32])> {
         34 => (4, &[34]),
         35 => (4, &[35]),
         37 => (4, &[37]),
-        39 | 41 => (4, &[41]),
+        39 => (4, &[41, 42]),
+        41 => (4, &[41]),
+        42 => (4, &[42]),
         48 | 49 => (2, &[49]),
         51 => (2, &[51]),
         53 => (2, &[54, 56]),
@@ -353,13 +355,15 @@ impl Graphics {
         self.select_color11(view, false)
     }
 
-    /// The outputs without the integer targets. What a draw gives them is lost.
+    /// Keep renderable targets, including typed R32_UINT outputs.
     #[cold]
     pub(super) fn float_outputs11(&self, views: &[u64]) -> ([u64; 8], usize) {
         let state = &self.material.attachments;
         let mut kept = [0; 8];
         for (kept, view) in kept.iter_mut().zip(views) {
-            if !(state.views.get(view)).is_some_and(|a| storage::integer(a.format)) {
+            if !(state.views.get(view))
+                .is_some_and(|a| a.format != 42 && storage::integer(a.format))
+            {
                 *kept = *view;
             } else {
                 imports::note("D3D11 draws to integer targets are lost");
@@ -809,7 +813,7 @@ impl System {
         let Some(format) = format else {
             return Ok(dxgi::INVALID_ARG);
         };
-        if storage::integer(format) {
+        if storage::integer(format) && format != 42 {
             if unsafe { storage::black_gpu_load_layout11(self.gpu.raw, format) }.bytes == 0 {
                 return Ok(dxgi::INVALID_ARG);
             }

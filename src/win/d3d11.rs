@@ -252,7 +252,16 @@ fn format_support(format: u32, raw: *mut c_void) -> u32 {
     storage
         | match format {
             6 => vertex,
-            42 => index | vertex,
+            42 => {
+                index
+                    | vertex
+                    | (target & 0x4000)
+                    | if color != 0 {
+                        0x20 | 0x100 | 0x1000 | 0x20000
+                    } else {
+                        0
+                    }
+            }
             57 => index,
             1 | 9 | 15 | 23 | 27 | 33 | 39 | 48 | 53 | 60 | 90 if color != 0 => 0x20 | depth,
             28 => vertex | sample | target | 0x4000 | 0x80000 | 0x40,

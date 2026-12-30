@@ -302,7 +302,8 @@ fn signature(bytes: &[u8], extended: bool, role: Interface) -> Result<Vec<Parame
         };
         let mask = bytes[base + 20];
         let packed = matches!(role, Interface::PixelInput | Interface::VertexOutput) && system == 0;
-        let integer_varying = system == 0
+        let integer_varying = (system == 0
+            || system == 64 && !extended && matches!(role, Interface::PixelOutput))
             && ((!extended && matches!(ty, 1 | 2))
                 || (matches!(role, Interface::VertexInput12) && matches!(ty, 1 | 2)));
         if name < 8 + count * stride
@@ -1120,7 +1121,11 @@ fn translate(
     {
         return Err("unsupported integer DXBC vertex input".into());
     }
-    if stage == Stage::Pixel && outputs.iter().any(Parameter::integer_varying) {
+    if stage == Stage::Pixel
+        && outputs
+            .iter()
+            .any(|p| matches!(p.system, 0 | 64) && p.component != 3 && (d3d12 || p.component != 1))
+    {
         return Err("unsupported integer DXBC render target".into());
     }
     let layer = outputs.iter().any(|p| p.system == 4);
@@ -1307,8 +1312,10 @@ fn translate(
                 };
                 (30, p.register, ptr)
             }
-            0 if p.integer_varying() => {
-                emit(&mut b.annotations, 71, &[id, 14]);
+            0 | 64 if p.component != 3 => {
+                if !b.pixel {
+                    emit(&mut b.annotations, 71, &[id, 14]);
+                }
                 let (_, pointer) = b.integer_interface(p, &mut integer_pointers, 3);
                 (30, p.register, pointer)
             }
@@ -1324,7 +1331,7 @@ fn translate(
             id,
             slot: p.slot(),
             kind: match p.system {
-                0 if p.integer_varying() => Exported::Integer(p.component == 2),
+                0 | 64 if p.component != 3 => Exported::Integer(p.component == 2),
                 65 if !parts.dxil => Exported::Depth,
                 4 => Exported::Layer,
                 1 => Exported::Position,

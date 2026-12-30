@@ -135,6 +135,10 @@ static UINT check(const struct shape *shape) {
     D3D11_FEATURE_DATA_FORMAT_SUPPORT2 second = {shape->view, 0};
     ID3D11Device_CheckFormatSupport(dev, shape->view, &support);
     ID3D11Device_CheckFeatureSupport(dev, D3D11_FEATURE_FORMAT_SUPPORT2, &second, sizeof(second));
+    if (shape->view == DXGI_FORMAT_R32_UINT &&
+        (!(support & D3D11_FORMAT_SUPPORT_RENDER_TARGET) ||
+         (support & (D3D11_FORMAT_SUPPORT_BLENDABLE | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE))))
+        return 12;
     int typed = !!(support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW);
     if (typed != !!(second.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE))
         return 1;
@@ -220,5 +224,34 @@ uint64_t entry(void) {
         if (error)
             return 0x80000000u | (shapes[i].texture << 16) | (shapes[i].view << 8) | error;
     }
+    ID3D11PixelShader *uint_pixel;
+    if (FAILED(ID3D11Device_CreatePixelShader(dev, uint_target_ps, sizeof(uint_target_ps), NULL, &uint_pixel)))
+        return 50;
+    ID3D11DeviceContext_PSSetShader(ctx, uint_pixel, NULL, 0);
+    for (UINT i = 0; i < 2; ++i) {
+        ID3D11Texture2D *image = texture(i ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R32_UINT,
+                                       i ? BINDS : D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+        ID3D11Texture2D *staging = texture(i ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R32_UINT, 0);
+        ID3D11RenderTargetView *target;
+        D3D11_RENDER_TARGET_VIEW_DESC desc = {.Format = DXGI_FORMAT_R32_UINT,
+                                             .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D};
+        if (!image || !staging || FAILED(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)image,
+                                                                             &desc, &target)))
+            return 51;
+        ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &target, NULL);
+        ID3D11DeviceContext_Draw(ctx, 4, 0);
+        ID3D11DeviceContext_OMSetRenderTargets(ctx, 0, NULL, NULL);
+        UINT pitch;
+        const BYTE *data = map(staging, image, &pitch);
+        if (!data) return 52;
+        for (UINT y = 0; y < SIDE; y++)
+            for (UINT x = 0; x < SIDE; x++)
+                if (((const uint32_t *)(data + y * pitch))[x] != 0x12345678) return 53 + i;
+        ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)staging, 0);
+        ID3D11RenderTargetView_Release(target);
+        ID3D11Texture2D_Release(image);
+        ID3D11Texture2D_Release(staging);
+    }
+    ID3D11PixelShader_Release(uint_pixel);
     return 0x570a8000;
 }

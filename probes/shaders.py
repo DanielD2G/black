@@ -487,6 +487,12 @@ def arithmetic_fixtures():
     sat = 1 << 13
     nan = float("nan")
     return {
+        "uint_target_ps": program(
+            0, [], [("SV_Target", 0, 1, 14, 1)],
+            instruction(101, *dst(OUTPUT, 0, 1))
+            + instruction(MOV, *dst(OUTPUT, 0, 1), 0x4001, 0x12345678)
+            + instruction(RET),
+        ),
         "indexed_branch_ps": math_pixel(
             instruction(105, 3, 2, 4),
             instruction(MOV, 0x2030f2, 3, 1, *literal(0, 0.5, 1, 1)),

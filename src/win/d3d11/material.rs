@@ -434,7 +434,7 @@ impl Kind {
                 depth: 0,
                 bind: bind @ (0x28 | 0xa8),
                 ..
-            } if !storage::integer(format) => unsafe {
+            } if format == 42 || !storage::integer(format) => unsafe {
                 attachment::black_gpu_attachment11(
                     raw,
                     id,

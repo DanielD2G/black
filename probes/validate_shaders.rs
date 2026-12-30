@@ -638,6 +638,7 @@ fn check_arithmetic(vs: &dxbc::Shader) {
         "mask_ps",
         "indexed_ps",
         "indexed_branch_ps",
+        "uint_target_ps",
     ] {
         let blob = fs::read(format!("{name}.dxbc")).unwrap();
         let mut ps = compile(&blob, Stage::Pixel).unwrap();

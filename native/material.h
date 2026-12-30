@@ -573,7 +573,7 @@ TexelBlock black_gpu_load_layout11(Gpu *g, uint32_t format) {
 enum { TARGET11 = 1, BLEND11 = 2 };
 
 static uint32_t color_caps11(Gpu *g, uint32_t format) {
-    if (!black_gpu_sample_layout(g, format).bytes ||
+    if (!(format == 42 ? black_gpu_load_layout11(g, format) : black_gpu_sample_layout(g, format)).bytes ||
         color_index(sample_formats[format].vk) == COLOR_FORMATS ||
         (format == 10 && !g->adapter->rgba16_extent11.width))
         return 0;
@@ -591,12 +591,12 @@ static uint32_t color_caps11(Gpu *g, uint32_t format) {
     return g->color_support[format] & (TARGET11 | BLEND11);
 }
 
-// The float and normalized members of a typeless family. An image lists only
+// The renderable members of a typeless family. An image lists only
 // these views, so the driver can keep it compressed.
 static uint32_t color_members11(uint32_t format, uint32_t out[2]) {
     static const uint8_t families[][3] = {
         {1, 2}, {9, 10, 11}, {15, 16}, {23, 24}, {27, 28, 29}, {33, 34, 35},
-        {39, 41}, {48, 49}, {53, 54, 56}, {60, 61}, {90, 87, 91}};
+        {39, 41, 42}, {48, 49}, {53, 54, 56}, {60, 61}, {90, 87, 91}};
     for (unsigned i = 0; i < sizeof(families) / sizeof(*families); ++i) {
         if (families[i][0] != format)
             continue;

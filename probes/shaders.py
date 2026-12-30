@@ -172,8 +172,9 @@ texcoord = ("TEXCOORD", 0, 3)
 cb1 = (0x208E46, 1)
 
 
-def packed_pair(split=False):
-    fields = [("RG", 3, 0), ("BLUE", 4, int(split)), ("ALPHA", 8, 0)]
+def packed_pair(split=False, wide=False):
+    fields = ([("RG", 1, 0), ("BLUE", 14, 0)] if wide else
+              [("RG", 3, 0), ("BLUE", 4, int(split)), ("ALPHA", 8, 0)])
     inputs = [(name, 0, mask, None, 3, reg) for name, mask, reg in fields]
     outputs = [(name, 0, mask, None, 3, reg + 1) for name, mask, reg in fields]
     half_pi = 1.57079632679
@@ -1762,6 +1763,7 @@ if len(sys.argv) > 2:
     programs["loop_ps"] = counted_pixel(True)
     programs["loop_immediate"] = counted_pixel(False)
     programs["split_vs"], programs["split_ps"] = packed_pair(True)
+    programs["wide_vs"], programs["wide_ps"] = packed_pair(wide=True)
     programs["cube_gradient"] = sample_mode(True, 6)
     programs["volume_gradient"] = sample_mode(True, 5)
     programs["line_bias_ps"] = line_sample(74)

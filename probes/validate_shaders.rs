@@ -605,6 +605,17 @@ fn check_packed_varyings() {
     write("split_vs.spv", &split_vs.words);
     write("split_ps.spv", &split_ps.words);
 
+    // A full register is not enough. Neighbouring semantics own y and w
+    // in the narrow producer, while the wide consumer needs all of yzw.
+    let wide_vs = compile(&fs::read("wide_vs.dxbc").unwrap(), Stage::Vertex).unwrap();
+    let mut wide_ps = compile(&fs::read("wide_ps.dxbc").unwrap(), Stage::Pixel).unwrap();
+    let reason = wide_ps.link(&vs).unwrap_err();
+    assert!(reason.contains("unmatched DXBC varying BLUE0:t3.e"));
+    assert!(reason.contains("BLUE0:t3.4"));
+    wide_ps.link(&wide_vs).unwrap();
+    write("wide_vs.spv", &wide_vs.words);
+    write("wide_ps.spv", &wide_ps.words);
+
     let second_input = pixel.windows(4).position(|w| w == b"ISGN").unwrap() + 16 + 24;
     for (field, bad) in [(20, 2), (20, 5), (12, 1)] {
         let mut invalid = pixel.clone();

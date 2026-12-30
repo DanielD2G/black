@@ -184,8 +184,8 @@ impl CodeWatch {
         }
         let writes = page.writes.get().saturating_add(1);
         page.writes.set(writes);
-        // A burst of writes to neighbouring data should not disable links
-        // for the lifetime of the image. Back off from 16 to 4096 track
+        // A burst of writes to neighbouring data or newly generated code
+        // should not disable links permanently. Back off from 16 to 4096 track
         // attempts if the data stays hot. Every retry still requires the
         // usual source validation and mprotect before publication.
         if writes >= MIXED_AFTER && page.retry_in.get().is_some() {
@@ -251,12 +251,13 @@ impl CodeWatch {
                 }
                 page.address = address;
                 page.protection = protection;
-                page.retry_in.set(
-                    (size > 4096
-                        && protection & libc::PROT_WRITE != 0
-                        && image.separate_code_and_data(va))
-                    .then_some(0),
-                );
+                // Generated code often stays RWX after the compiler stops
+                // writing it. A retry still arms the page before sharing any
+                // translation, and does not cache a digest of writable code.
+                let retry = protection & libc::PROT_WRITE != 0
+                    && (image.mem.page_span(va as usize, size).contains(&0x40)
+                        || size > 4096 && image.separate_code_and_data(va));
+                page.retry_in.set(retry.then_some(0));
                 let i = va as usize >> self.shift;
                 self.armed[i >> 6].fetch_or(1 << (i & 63), Ordering::Release);
                 page.armed.set(true);
@@ -462,6 +463,29 @@ mod tests {
                 assert!(!vm.image.code_watch().protected(vm.image.entry));
             }
         }
+    }
+
+    #[test]
+    fn generated_code_relinks_after_patching_stops_and_tracks_the_next_change() {
+        let mut vm = crate::tests::vm(&[
+            0xb9, 9, 0, 0, 0, // mov ecx, 9
+            0xb8, 1, 0, 0, 0, // patch: mov eax, 1
+            0xfe, 0x05, 0xf6, 0xff, 0xff, 0xff, // inc byte [rip - 10]
+            0xff, 0xc9, 0x75, 0xf1, // dec ecx; jnz patch
+            0xb9, 0, 0x08, 0, 0, // mov ecx, 2048
+            0xff, 0xc9, 0x75, 0xfc, // dec ecx; jnz
+            0xc3,
+        ]);
+        vm.tier2 = None;
+        vm.image.mem.on_code_write = Some(std::rc::Rc::new(|| {}));
+        let ip = vm.image.entry;
+        assert_eq!(vm.run(), Ok(9));
+        assert!(vm.image.code_watch().protected(ip));
+        assert!(vm.returns < 256, "{} host returns", vm.returns);
+        let changed = (vm.image.read64(ip + 6).unwrap() & !0xff) | 42;
+        vm.image.put64(ip + 6, changed).unwrap();
+        assert!(!vm.image.code_watch().protected(ip));
+        assert_eq!(vm.run(), Ok(50));
     }
 
     #[test]

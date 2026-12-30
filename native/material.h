@@ -341,6 +341,23 @@ int black_gpu_material_pressure11(const Gpu *g, char *out, size_t capacity) {
            retired + uploads >= m->bytes - (m->limit - m->request11);
 }
 
+int black_gpu_submit(Gpu *g);
+int black_gpu_complete(Gpu *g, int wait);
+
+// Only retry at operation boundaries, before recording barriers or holding
+// upload pointers. A present-style resume can append to the very same batch,
+// so wait for the fence here before reusing any pages.
+static int drain_budget11(Gpu *g, int *drained) {
+    char detail[384];
+    if (!black_gpu_material_pressure11(g, detail, sizeof(detail)))
+        return VK_SUCCESS;
+    fprintf(stderr, "compat material drain %s\n", detail);
+    CHECK(black_gpu_submit(g));
+    CHECK(black_gpu_complete(g, 1));
+    *drained = 1;
+    return VK_SUCCESS;
+}
+
 static void free_material(Gpu *g) {
     struct Material *m = g->material;
     if (!m)
@@ -408,6 +425,7 @@ static int resource(Gpu *g, uint32_t id, ResourceKey key, size_t bytes, Resource
     }
     if (id == m->count)
         ++m->count;
+    int drained = 0;
     Resource *r = *out = &m->objects[id];
     *r = (Resource){0};
 retry:
@@ -449,6 +467,12 @@ retry:
         goto retry;
     }
     m->budget_denied11 = rc == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (m->budget_denied11 && !drained && (key.kind == SAMPLED_TEXTURE ||
+                                          key.kind == DEPTH_STENCIL || key.kind == STAGING_BUFFER)) {
+        CHECK(drain_budget11(g, &drained));
+        if (drained)
+            goto retry;
+    }
     if (rc != VK_SUCCESS)
         return rc;
     r->key = key;
@@ -1208,7 +1232,15 @@ static int try_upload_space(Gpu *g, size_t size, size_t align, Upload **out) {
         }
     }
     size_t capacity = size < (256u << 10) ? (256u << 10) : size;
-    CHECK(reserve_bytes(g, capacity));
+    int space = reserve_bytes(g, capacity);
+    m->budget_denied11 = space == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (space != VK_SUCCESS) {
+        m->request11 = capacity;
+        m->required11 = 0;
+        m->oom_heap11 = -1;
+        m->reclaimed11 = 0;
+        return space;
+    }
     Upload *u = calloc(1, sizeof(*u));
     int rc = u ? host_buffer(g, &u->staging, capacity,
                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)
@@ -1342,14 +1374,23 @@ int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
     }
     if (bytes > (64u << 20))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    int drained = 0;
+retry_upload:
     CHECK(begin(g));
     end_draw(g);
     int zero = !written_mask && box &&
                (box[2] != mip_size(r->width, first) || box[3] != mip_size(r->height, first));
-    if (zero && dim > 1)
-        CHECK(zero_blocks11(g, r, first));
+    int rc = zero && dim > 1 ? zero_blocks11(g, r, first) : VK_SUCCESS;
     Upload *u;
-    CHECK(upload_space(g, bytes, align, &u));
+    if (rc == VK_SUCCESS)
+        rc = upload_space(g, bytes, align, &u);
+    if (rc == VK_ERROR_OUT_OF_DEVICE_MEMORY && !drained) {
+        CHECK(drain_budget11(g, &drained));
+        if (drained)
+            goto retry_upload;
+    }
+    if (rc != VK_SUCCESS)
+        return rc;
     for (uint32_t i = 0; i < count; ++i) {
         VkBufferImageCopy *copy = &copies[i];
         copy->bufferOffset += u->cursor;
@@ -1852,9 +1893,6 @@ int black_gpu_stage_copy(Gpu *g, uint32_t id, const StageCopy *c, const uint8_t 
     dst->initialized = 1;
     return VK_SUCCESS;
 }
-
-int black_gpu_submit(Gpu *g);
-int black_gpu_complete(Gpu *g, int wait);
 
 int black_gpu_stage_read(Gpu *g, uint32_t id, uint8_t *dst, size_t size, int wait, int *pending) {
     struct Material *m = g->material;

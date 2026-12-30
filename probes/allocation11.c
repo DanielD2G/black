@@ -165,6 +165,45 @@ static void scenario(int kind, int submit) {
     black_gpu_destroy(g);
     assert(!bytes);
 }
+// Two complete uploads fit one at a time. Keep the images live but
+// recycle the submission's transfer pages without changing the budget.
+static void upload_pressure(int on_creation) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    static uint8_t rgba[256 * 256 * 4], result[sizeof(rgba)];
+    const Pixels px = {.data = rgba, .size = sizeof(rgba), .pitch = 1024};
+    const size_t limit = m->limit = 3 * sizeof(rgba);
+    OK(black_gpu_texture(g, 0, 256, 256, 28, 1, 1, 0, 0));
+    OK(black_gpu_texture(g, 1, 256, 256, 28, 1, 1, 0, 0));
+    memset(rgba, 0x31, sizeof(rgba));
+    OK(black_gpu_pixels(g, 0, 0, 1, NULL, &px));
+    uint64_t first = g->batch;
+    assert(m->bytes == limit);
+    if (on_creation) {
+        OK(black_gpu_texture(g, 2, 256, 256, 28, 1, 1, 0, 0));
+        assert(m->bytes == limit && m->limit == limit);
+        OK(black_gpu_material_release(g, 2));
+    }
+    memset(rgba, 0x92, sizeof(rgba));
+    OK(black_gpu_pixels(g, 1, 0, 1, NULL, &px));
+    assert(g->batch == first + 1 && m->limit == limit && m->bytes == limit);
+    // A request larger than all reclaimable pages still fails without a stall.
+    assert(black_gpu_texture(g, 2, 512, 256, 28, 1, 1, 0, 0) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(g->batch == first + 1 && g->recording && !g->pending);
+    OK(black_gpu_stage_buffer(g, 2, sizeof(rgba)));
+    for (unsigned i = 0; i < 2; ++i) {
+        StageCopy copy = {.src = i, .width = 256, .height = 256, .pitch = 1024};
+        OK(black_gpu_stage_copy(g, 2, &copy, NULL));
+        int pending = 0;
+        OK(black_gpu_stage_read(g, 2, result, sizeof(result), 1, &pending));
+        memset(rgba, i ? 0x92 : 0x31, sizeof(rgba));
+        assert(!pending && !memcmp(rgba, result, sizeof(rgba)));
+    }
+    printf("pressure creation=%d limit=%zu preserved=131072px\n", on_creation, limit);
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 static void three_heaps(void) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
@@ -451,6 +490,8 @@ int main(void) {
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 2; j++)
             scenario(i, j);
+    upload_pressure(0);
+    upload_pressure(1);
     negatives();
     abandoned();
     three_heaps();

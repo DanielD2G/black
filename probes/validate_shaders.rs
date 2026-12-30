@@ -1197,6 +1197,9 @@ fn check_volume_sampling() {
     let cs = dxbc::compile_compute(&fs::read("depth_compare_cs.dxbc").unwrap()).unwrap();
     assert_eq!(cs.bindings.len(), 3);
     write("depth_compare_cs.spv", &cs.words);
+    let cs = dxbc::compile_compute(&fs::read("resinfo_cs.dxbc").unwrap()).unwrap();
+    assert_eq!(cs.bindings.len(), 2);
+    write("resinfo_cs.spv", &cs.words);
 }
 
 fn check_heap_compute() {

@@ -173,8 +173,8 @@ static UINT check(const struct shape *shape) {
     return error;
 }
 
-static UINT depth_comparison(void) {
-    ID3D11ComputeShader *cs;
+static UINT depth_queries(void) {
+    ID3D11ComputeShader *cs, *query;
     ID3D11SamplerState *sampler;
     ID3D11Texture2D *depth = texture(DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE);
     ID3D11Texture2D *output = texture(DXGI_FORMAT_R8G8B8A8_UNORM, BINDS);
@@ -196,9 +196,11 @@ static UINT depth_comparison(void) {
         FAILED(ID3D11Device_CreateSamplerState(dev, &compare, &sampler)) ||
         FAILED(ID3D11Device_CreateComputeShader(dev, depth_compare_cs, sizeof(depth_compare_cs), NULL, &cs)))
         return 60;
-    ID3D11DeviceContext_CSSetShader(ctx, cs, NULL, 0);
+    if (FAILED(ID3D11Device_CreateComputeShader(dev, resinfo_cs, sizeof(resinfo_cs), NULL, &query)))
+        return 64;
     ID3D11DeviceContext_CSSetSamplers(ctx, 2, 1, &sampler);
-    for (UINT pass = 0; pass < 2; ++pass) {
+    for (UINT pass = 0; pass < 3; ++pass) {
+        ID3D11DeviceContext_CSSetShader(ctx, pass == 2 ? query : cs, NULL, 0);
         ID3D11DeviceContext_ClearDepthStencilView(ctx, dsv, D3D11_CLEAR_DEPTH, pass ? 0.25f : 0.75f, 0);
         ID3D11DeviceContext_CSSetShaderResources(ctx, 0, 1, &srv);
         ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &uav, NULL);
@@ -210,12 +212,15 @@ static UINT depth_comparison(void) {
         UINT pitch;
         const BYTE *data = map(staging, output, &pitch);
         if (!data) return 61;
+        // Width, height, width at a missing mip, and number of levels.
+        UINT expected = pass == 2 ? (1u << 24) | (SIDE << 8) | SIDE : (pass ? 0 : ~0u);
         for (UINT y = 0; y < SIDE; ++y)
             for (UINT x = 0; x < SIDE; ++x)
-                if (((const uint32_t *)(data + y * pitch))[x] != (pass ? 0 : ~0u)) return 62 + pass;
+                if (((const uint32_t *)(data + y * pitch))[x] != expected) return 62 + pass;
         ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)staging, 0);
     }
     ID3D11DeviceContext_ClearState(ctx);
+    ID3D11ComputeShader_Release(query);
     ID3D11ComputeShader_Release(cs);
     ID3D11SamplerState_Release(sampler);
     ID3D11ShaderResourceView_Release(srv);
@@ -307,6 +312,6 @@ uint64_t entry(void) {
         ID3D11Texture2D_Release(staging);
     }
     ID3D11PixelShader_Release(uint_pixel);
-    UINT error = depth_comparison();
+    UINT error = depth_queries();
     return error ? error : 0x570a8000;
 }

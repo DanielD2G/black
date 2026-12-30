@@ -161,6 +161,11 @@ impl Kernel {
         match (op, flags) {
             (78, 0) if args.get(2) != Some(&0xd000) => self.b.paired(op, args, 0),
             (30 | 32 | 43 | 78, 0) => self.b.integer(op, args),
+            (61, 0 | 2) => {
+                // The kernel predeclares uint2. Reuse it for OpImageQuerySizeLod.
+                self.b.math.fetch = U2;
+                self.b.resinfo_2d(args, 0, flags == 2, dimension)
+            }
             (163, 0) => self.image_load(args, dimension),
             (164, 0) => self.image_store(args),
             (33..=37 | 39..=40 | 42 | 79..=80 | 83..=85 | 134..=141, 0) => {
@@ -212,7 +217,7 @@ impl Kernel {
         }
         let lanes = match (op, self.b.group_lanes) {
             // These mix the lanes of their operands.
-            (15..=17 | 45 | 71..=72 | 165 | 167, lanes) if lanes != 15 => 0,
+            (15..=17 | 45 | 61 | 71..=72 | 165 | 167, lanes) if lanes != 15 => 0,
             (_, lanes) => lanes,
         };
         for (file, reg, mask) in destinations(op, args)?.into_iter().flatten() {

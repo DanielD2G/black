@@ -1414,6 +1414,21 @@ programs = {
     "bias_ps": sample_mode(False),
     "gradient_ps": sample_mode(True),
     "cube_ps": textured(cube=True),
+    "resinfo_cs": program(
+        5, [], [],
+        instruction(88 | (3 << 11), 0x107000, 0, 0x5555)
+        + instruction(156 | (3 << 11), 0x11E000, 0, 0x5555)
+        + instruction(95, 0x20072)
+        + instruction(104, 1)
+        + instruction(155, 8, 8, 1)
+        + instruction(61 | (2 << 11), *dst(TEMP, 0), 0x4001, 0, *src(7, 0))
+        + instruction(86, *dst(TEMP, 0), *src(TEMP, 0))
+        + instruction(61, *dst(TEMP, 0, 4), 0x4001, 1, *src(7, 0, 0))
+        + instruction(MUL, *dst(TEMP, 0), *src(TEMP, 0), *literal(*([1/255] * 4)))
+        + instruction(164, *dst(30, 0), 0x20A46, *src(TEMP, 0))
+        + instruction(RET),
+        model=0x50,
+    ),
     "depth_compare_cs": program(
         5, [], [],
         instruction(90 | (1 << 11), 0x106000, 2)

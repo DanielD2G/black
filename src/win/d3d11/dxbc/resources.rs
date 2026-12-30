@@ -615,7 +615,7 @@ impl Builder {
         fetch
     }
 
-    fn resinfo_2d(
+    pub(super) fn resinfo_2d(
         &mut self,
         src: &mut &[u32],
         declared: u64,

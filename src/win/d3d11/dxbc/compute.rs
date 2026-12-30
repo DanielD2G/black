@@ -757,6 +757,8 @@ impl Kernel {
         };
         // Compute modules always declare the signed types.
         b.math.signed = SIGNED;
+        // Array fetch coordinates share the existing three-component thread ID type.
+        b.math.array_fetch = U3;
         Kernel {
             b,
             threads: [0; 3],
@@ -797,7 +799,7 @@ impl Kernel {
             let (op, flags, _, mut args) = instruction(stream)?;
             match (op, flags) {
                 (156, 3 | 5 | 0x23 | 0x25) => self.storage_image(flags, &mut args)?,
-                (88, 3 | 5) | (89..=90, _) => self.b.declare(op, flags, &mut args)?,
+                (88, 3 | 5 | 8) | (89..=90, _) => self.b.declare(op, flags, &mut args)?,
                 (95, 0) => self.thread_id(take(&mut args)?)?,
                 (104, 0) if self.b.temps.is_empty() => {
                     let count = take(&mut args)?;
@@ -966,11 +968,11 @@ impl Kernel {
         emit(&mut words, 23, &[VECTOR, FLOAT, 4]);
         emit(&mut words, 33, &[FUNCTION, VOID]);
         b.math.masks = true;
-        b.math.declare(&mut words, true, b.volumes != 0);
+        b.math.declare(&mut words, true, b.volumes | b.arrays != 0);
         resource_types(
             &mut words,
             false,
-            false,
+            b.arrays != 0,
             b.volumes != 0,
             b.comparison_samplers != 0,
         );

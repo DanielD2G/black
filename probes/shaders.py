@@ -939,6 +939,20 @@ def group_kernel():
     return program(5, [], [], code, model=0x50)
 
 
+def array_kernel():
+    """Load two different slices and the first slice outside the view."""
+    code = (
+        instruction(88 | (8 << 11), 0x107000, 0, 0x5555)
+        + instruction(158, 0x11E000, 0, 16)
+        + instruction(104, 1)
+        + instruction(155, 1, 1, 1)
+    )
+    for layer in range(3):
+        code += instruction(45, *dst(TEMP, 0), 0x4002, 0, 0, layer, 0, *src(7, 0))
+        code += instruction(168, *dst(30, 0), 0x4001, layer, 0x4001, 0, *src(TEMP, 0))
+    return program(5, [], [], code + instruction(RET), model=0x50)
+
+
 def image_kernel():
     """Reads texels of a typed view, a few of them outside it, into a buffer."""
     code = (
@@ -1615,6 +1629,7 @@ programs.update(flow_fixtures())
 programs["field_cs"] = field_kernel()
 programs["group_cs"] = group_kernel()
 programs["atomic_cs"] = atomic_kernel()
+programs["array_cs"] = array_kernel()
 programs["indexed_cs"] = indexed_kernel()
 programs["raw_group_cs"] = raw_group_kernel()
 programs["image_atomic_cs"] = image_atomic_kernel()

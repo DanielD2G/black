@@ -174,6 +174,25 @@ static UINT groups(void) {
     return 0;
 }
 
+static UINT array_reads(void) {
+    const UINT pixels[] = {0xff0000ff, 0xff00ff00};
+    D3D11_SUBRESOURCE_DATA data[2] = {{&pixels[0], 4, 0}, {&pixels[1], 4, 0}};
+    D3D11_TEXTURE2D_DESC desc = {.Width = 1, .Height = 1, .MipLevels = 1, .ArraySize = 2,
+        .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+    ID3D11Texture2D *texture;
+    ID3D11ShaderResourceView *view;
+    if (FAILED(ID3D11Device_CreateTexture2D(dev, &desc, data, &texture)) ||
+        FAILED(ID3D11Device_CreateShaderResourceView(dev, RES(texture), NULL, &view)))
+        return 1;
+    const float *out = run(array_cs, sizeof(array_cs), view, NULL, 16, 48, 1);
+    if (!out)
+        return 2;
+    for (UINT i = 0; i < 12; ++i)
+        if (out[i] != (float)(i == 0 || i == 3 || i == 5 || i == 7))
+            return 3 + i;
+    return 0;
+}
+
 static UINT images(void) {
     D3D11_TEXTURE2D_DESC desc = {.Width = SIDE, .Height = SIDE, .MipLevels = 1, .ArraySize = 1,
         .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_UNORDERED_ACCESS};
@@ -246,7 +265,10 @@ static UINT atomics(void) {
 uint64_t entry(void) {
     if (FAILED(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, &ctx)))
         return 1;
-    UINT error = fields();
+    UINT error = array_reads();
+    if (error)
+        return 0x70000 + error;
+    error = fields();
     if (error)
         return 0x10000 + error;
     error = groups();

@@ -2139,6 +2139,7 @@ static int material_layout(Gpu *g, const Binding *bindings, uint32_t count, Layo
             type = 4;
         } else if (compute && (slot < 128 || slot >= 160) && bindings[i].layers != 1 &&
                    bindings[i].layers != COMPARISON11 &&
+                   !(kind == DISPATCH11 && slot < 128 && bindings[i].layers == UINT32_MAX) &&
                    (bindings[i].layers != UINT32_MAX - 1 || (kind != DISPATCH11 && slot >= 160))) {
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }

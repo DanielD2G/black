@@ -868,6 +868,71 @@ static void cold_shared(void) {
     puts("shared uploads: hard budget, collision, mip fork, failed restore and independent edit OK");
 }
 
+static void cold_copy(int streamed) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    const size_t prior = m->bytes = 768u << 20;
+    m->limit = prior + (32u << 20);
+    enum { side = 512, size = side * side * 4 };
+    uint8_t *data = malloc(size * 2), *out = malloc(size);
+    assert(data && out);
+    for (unsigned id = 0; id < 3; ++id)
+        OK(black_gpu_texture(g, id, side, side, 28, 2, 1, 0, 0));
+    OK(black_gpu_mip_view(g, 3, 1, 0, 2, 0, 1, VIEW_2D, 28));
+    Pixels px[] = {{.data = data, .pitch = side * 4, .size = size},
+                   {.data = data + size, .pitch = side * 2, .size = size / 4}};
+    memset(data, 12, size * 2);
+    OK(black_gpu_pixels(g, 2, 0, 2, NULL, px));
+    memset(data, 53, size);
+    memset(data + size, 90, size / 4);
+    if (streamed) {
+        OK(black_gpu_pixels(g, 0, 0, 1, NULL, px));
+        OK(black_gpu_pixels(g, 0, 1, 1, NULL, px + 1));
+    } else {
+        OK(black_gpu_pixels(g, 0, 0, 2, NULL, px));
+    }
+    TextureCopy copy = {.src = 0, .dst = 1, .levels = 2, .layers = 1,
+                        .width = side, .height = side, .dst_width = side, .dst_height = side};
+    size_t charge = m->objects[0].bytes;
+    uint64_t dst_serial = m->objects[1].serial;
+    ceiling = bytes;
+    copy.src_mip = 1;
+    assert(black_gpu_copy_texture11(g, &copy) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(!m->objects[1].packed11);
+    copy.src_mip = 0;
+    OK(black_gpu_copy_texture11(g, &copy));
+    assert(m->objects[1].serial == dst_serial && m->objects[3].pending_image11);
+    copy.dst = 2;
+    OK(black_gpu_copy_texture11(g, &copy));
+    OK(black_gpu_copy_texture11(g, &copy));
+    assert(m->bytes == prior + charge && !m->uploads && bytes == ceiling);
+    assert(m->objects[1].packed11 == m->objects[0].packed11 && m->objects[0].packed11->refs == 3);
+    assert(m->packed_shared11 == 2 * charge);
+    assert(restore_texture11(g, 3) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    OK(black_gpu_material_release(g, 0));
+    assert(m->packed_shared11 == charge);
+    ceiling = UINT64_MAX;
+    OK(restore_texture11(g, 3));
+    assert(m->objects[3].view && !m->packed_shared11 && m->objects[2].packed11);
+    OK(black_gpu_stage_buffer(g, 4, size));
+    for (unsigned id = 1; id <= 2; ++id) {
+        for (unsigned level = 0; level < 2; ++level) {
+            StageCopy read = {.src = id, .level = level, .width = side >> level,
+                              .height = side >> level, .pitch = px[level].pitch};
+            int pending = 0;
+            OK(black_gpu_stage_copy(g, 4, &read, NULL));
+            OK(black_gpu_stage_read(g, 4, out, size, 1, &pending));
+            assert(!pending && !memcmp(out, px[level].data, px[level].size));
+        }
+    }
+    m->bytes -= prior;
+    free(out);
+    free(data);
+    black_gpu_destroy(g);
+    assert(!bytes);
+    printf("cold CopyResource: streamed=%d, pending view, release and first use OK\n", streamed);
+}
+
 static void cold_collisions(void) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
@@ -1781,6 +1846,8 @@ int main(void) {
     cold_packets();
     cold_shared();
     cold_collisions();
+    cold_copy(0);
+    cold_copy(1);
     transfer_chain(28);
     transfer_chain(77);
     volume_bands(96u << 10, 1);

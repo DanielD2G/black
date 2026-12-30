@@ -1987,8 +1987,31 @@ static int valid_copy_range(const Resource *r, uint32_t layer, uint32_t layers,
                             uint32_t mip, uint32_t levels) {
     if (!r)
         return !layer && !mip && layers == 1 && levels == 1;
-    return r->image && layer < r->key.layers && layers <= r->key.layers - layer &&
+    return r->serial && (r->image || r->packed11) && layer < r->key.layers && layers <= r->key.layers - layer &&
            mip < r->levels && levels <= r->levels - mip;
+}
+
+// A full CopyResource can share an immutable upload until either side
+// needs hardware storage. Never share the mutable resource or its views.
+// Initial uploads are consecutive from zero. Evicted snapshots may have
+// holes and must use the ordinary copy path to define missing levels.
+static int copy_packed11(Gpu *g, const TextureCopy *c, const Resource *src, Resource *dst) {
+    if (!src || !dst || !src->packed11 || src->examined11 || src->key.depth ||
+        (!dst->packed11 && !dst->pending_image11) || dst->memory ||
+        memcmp(&src->key, &dst->key, sizeof(src->key)) ||
+        c->sx || c->sy || c->dx || c->dy || c->levels != src->levels || c->layers != src->key.layers ||
+        c->width != src->width || c->height != src->height ||
+        c->dst_width != c->width || c->dst_height != c->height ||
+        src->packed11->base + src->packed11->count != src->levels * src->key.layers)
+        return 0;
+    uint64_t serial = dst->serial;
+    ++src->packed11->refs;
+    g->material->packed_shared11 += src->bytes;
+    destroy_resource(g, dst);
+    *dst = (Resource){.key = src->key, .source = c->dst, .serial = serial, .format = src->format,
+                      .width = src->width, .height = src->height, .levels = src->levels,
+                      .block_bytes = src->block_bytes, .packed11 = src->packed11, .bytes = src->bytes};
+    return 1;
 }
 
 static VkImageMemoryBarrier copy_transition(const Resource *r, uint32_t layer, uint32_t layers,
@@ -2204,7 +2227,6 @@ int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
         (c->src != UINT32_MAX && c->src >= m->count) ||
         (c->dst != UINT32_MAX && c->dst >= m->count))
         return VK_ERROR_INITIALIZATION_FAILED;
-    CHECK(restore_group11(g, (uint32_t[]){c->src, c->dst}, 2));
     Resource *src = c->src == UINT32_MAX ? NULL : &m->objects[c->src];
     Resource *dst = c->dst == UINT32_MAX ? NULL : &m->objects[c->dst];
     if (!valid_copy_range(src, c->src_layer, c->layers, c->src_mip, c->levels) ||
@@ -2213,6 +2235,9 @@ int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
                        (c->src_mip == c->dst_mip && c->src_layer == c->dst_layer))) ||
         ((!src || !dst) && !g->current->image))
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (copy_packed11(g, c, src, dst))
+        return VK_SUCCESS;
+    CHECK(restore_group11(g, (uint32_t[]){c->src, c->dst}, 2));
     uint32_t depth = 1;
     if ((src && src->key.depth) || (dst && dst->key.depth)) {
         if (!src || !dst || !src->key.depth || !dst->key.depth || c->sx || c->sy || c->dx || c->dy ||

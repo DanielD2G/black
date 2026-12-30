@@ -107,13 +107,18 @@ static void release_stage_page11(Gpu *g, Resource *r) {
     release_geometry_page(g, r->stage_page11);
 }
 
-// A complete texture readback may write directly to an unoccupied slice.
+// A staging texture can live in an unoccupied slice. Zero a new CPU
+// mapping before exposing it. A full GPU readback overwrites every byte.
 // Zero in both outputs leaves the ordinary staging path available. Only the
 // dispatcher can supply a new reservation when the pool needs to grow.
-int black_gpu_map_stage11(Gpu *g, uint32_t id, uint32_t size, uint64_t *guest, uint64_t *need) {
+int black_gpu_map_stage11(Gpu *g, uint32_t id, uint32_t size, int clear, uint64_t *guest, uint64_t *need) {
     *guest = *need = 0;
     if (!g || !g->placed_align12 || g->pending || size < DIRECT_UNIT11 || size > DIRECT_BLOCK11 ||
         ensure_geometry(g))
+        return VK_SUCCESS;
+    // Do not evict a resident image to optimize an optional CPU allocation.
+    struct Material *m = g->material;
+    if (clear && m && (m->bytes > m->limit || size > m->limit - m->bytes))
         return VK_SUCCESS;
     Page *p = direct_page11(g, size);
     if (!p) {
@@ -135,6 +140,10 @@ int black_gpu_map_stage11(Gpu *g, uint32_t id, uint32_t size, uint64_t *guest, u
     r->uniform.size = size;
     r->uniform_offset = p->offset;
     r->stage_page11 = p;
+    if (clear) {
+        memset(r->uniform.mapped, 0, size);
+        r->initialized = 1;
+    }
     *guest = p->chunk->guest + p->offset;
     return VK_SUCCESS;
 }

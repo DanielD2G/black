@@ -202,12 +202,12 @@ static int mapped_stage(Gpu *g) {
     enum { SIDE = 64, SIZE = SIDE * SIDE * 4 };
     uint64_t guest, need;
     g->placed_align12 = 0;
-    CHECK(black_gpu_map_stage11(g, 0, SIZE, &guest, &need));
+    CHECK(black_gpu_map_stage11(g, 0, SIZE, 0, &guest, &need));
     assert(!guest && !need);
     g->placed_align12 = 65536;
-    CHECK(black_gpu_map_stage11(g, 0, DIRECT_BLOCK11 + 1, &guest, &need));
+    CHECK(black_gpu_map_stage11(g, 0, DIRECT_BLOCK11 + 1, 0, &guest, &need));
     assert(!guest && !need);
-    CHECK(black_gpu_map_stage11(g, 0, SIZE, &guest, &need));
+    CHECK(black_gpu_map_stage11(g, 0, SIZE, 0, &guest, &need));
     assert(!guest && need == DIRECT_BLOCK11);
     Heap12 *heap;
     CHECK(black_heap_create12(g, UPLOAD12, need, 0, &heap));
@@ -219,7 +219,7 @@ static int mapped_stage(Gpu *g) {
     memset(guard->storage.mapped, 0x5a, SIZE);
     CHECK(black_gpu_stage_buffer(g, 0, SIZE));
     CHECK(black_gpu_material_release(g, 0));
-    CHECK(black_gpu_map_stage11(g, 0, SIZE, &guest, &need));
+    CHECK(black_gpu_map_stage11(g, 0, SIZE, 0, &guest, &need));
     assert(guest == base + SIZE && !need && chunk->live == 3);
     uint8_t *mapped = (uint8_t *)heap->storage.mapped + SIZE;
     assert(mapped == g->material->objects[0].uniform.mapped);
@@ -269,10 +269,33 @@ static int mapped_stage(Gpu *g) {
     CHECK(black_gpu_material_release(g, 2));
     CHECK(black_gpu_material_release(g, 0));
     assert(chunk->live == 1 && held_pages(g, chunk) == 3);
-    CHECK(black_gpu_map_stage11(g, 0, SIZE, &guest, &need));
+    CHECK(black_gpu_map_stage11(g, 0, SIZE, 0, &guest, &need));
     assert(guest == base + 2 * SIZE);
     CHECK(black_gpu_submit(g));
     CHECK(black_gpu_complete(g, 1));
+    CHECK(black_gpu_material_release(g, 0));
+    // Reuse the dirty first slice for a CPU-written staging texture. It
+    // starts zeroed and may go directly to an image on the first Unmap.
+    size_t limit = g->material->limit;
+    g->material->limit = g->material->bytes;
+    CHECK(black_gpu_map_stage11(g, 0, SIZE, 1, &guest, &need));
+    assert(!guest && !need && chunk->live == 1);
+    g->material->limit = limit;
+    CHECK(black_gpu_map_stage11(g, 0, SIZE, 1, &guest, &need));
+    assert(guest == base + SIZE && !need);
+    for (unsigned i = 0; i < SIZE; ++i) {
+        assert(!mapped[i] && ((uint8_t *)guard->storage.mapped)[i] == 0x5a);
+        mapped[i] = (uint8_t)~bytes[i];
+    }
+    StageCopy fill = {.src = 0, .width = SIDE, .height = SIDE, .pitch = SIDE * 4};
+    CHECK(black_gpu_stage_upload11(g, 1, &fill));
+    assert(in_flight(g, g->material->objects[0].referenced));
+    back.src = 1;
+    CHECK(black_gpu_stage_copy(g, 0, &back, NULL));
+    CHECK(black_gpu_stage_read(g, 0, mapped, SIZE, 1, &pending));
+    assert(!pending && g->material->stage_bytes11 == 64 + SIZE);
+    for (unsigned i = 0; i < SIZE; ++i)
+        assert(mapped[i] == (uint8_t)~bytes[i]);
     CHECK(black_gpu_material_release(g, 0));
     CHECK(black_gpu_material_release(g, 1));
     release_geometry_page(g, guard);

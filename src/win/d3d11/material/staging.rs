@@ -58,6 +58,7 @@ unsafe extern "C" {
         gpu: *mut c_void,
         id: u32,
         size: u32,
+        clear: i32,
         guest: *mut u64,
         need: *mut u64,
     ) -> i32;
@@ -323,7 +324,21 @@ impl System {
             block,
         };
         let last = layout.mip(levels - 1);
-        let mapping = self.alloc(img, u64::from(last.offset + last.size))?;
+        // A single writable level with no initial contents needs no guest
+        // mirror. The same slice will be visible to Map and transfer reads.
+        let mut direct = None;
+        if data == 0 && access & WRITE != 0 && levels == 1 && block.bytes.is_power_of_two() {
+            let m = &self.gpu.material;
+            let id = m.free_ids.last().copied().unwrap_or(m.next);
+            let addr = self.direct_stage11(img, id, last.size, true)?;
+            if addr != 0 {
+                direct = Some((id, addr));
+            }
+        }
+        let mapping = match direct {
+            Some((_, addr)) => addr,
+            None => self.alloc(img, u64::from(last.offset + last.size))?,
+        };
         if data != 0 {
             for i in 0..levels {
                 let (src, pitch, slice) = Upload::Initial(data).source(img, i)?;
@@ -371,8 +386,30 @@ impl System {
             3,
         );
         object.mapping = mapping;
-        self.add_material11(img, object, out)
+        let result = self.add_material11(img, object, out);
+        if let Some((id, _)) = direct {
+            if result.is_err() {
+                check(
+                    unsafe { black_gpu_material_release(self.gpu.raw, id) },
+                    "staging rollback",
+                )?;
+                return result;
+            }
+            let ptr = img.read64(out)?;
+            let m = &mut self.gpu.material;
+            m.commit_id();
+            m.readback.insert(
+                (ptr, 0),
+                Readback {
+                    id,
+                    dirty: false,
+                    direct: true,
+                },
+            );
+        }
+        result
     }
+
     fn sync_stage11(
         &mut self,
         img: &mut Image,
@@ -797,12 +834,16 @@ fn family(format: u32) -> u32 {
 }
 
 impl System {
-    fn direct_stage11(&mut self, img: &mut Image, id: u32, size: u32) -> Result<u64> {
+    fn direct_stage11(&mut self, img: &mut Image, id: u32, size: u32, clear: bool) -> Result<u64> {
+        #[cfg(feature = "lab")]
+        if self.gpu.draw.remote.is_some() {
+            return Ok(0);
+        }
         let raw = self.gpu.raw;
         let (mut addr, mut need) = (0, 0);
         let map = |addr: &mut u64, need: &mut u64| {
             check(
-                unsafe { black_gpu_map_stage11(raw, id, size, addr, need) },
+                unsafe { black_gpu_map_stage11(raw, id, size, clear.into(), addr, need) },
                 "direct staging buffer",
             )
         };
@@ -838,7 +879,7 @@ impl System {
                 && (region.width, region.height) == (mip.width, mip.height)
                 && matches!(m.objects[&key.0].kind, Staging { layout, .. } if layout.levels == 1)
             {
-                self.direct_stage11(img, id, mip.size)?
+                self.direct_stage11(img, id, mip.size, false)?
             } else {
                 0
             };

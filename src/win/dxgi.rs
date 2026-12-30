@@ -53,6 +53,26 @@ struct Info {
     driver: u32,
 }
 
+#[cfg(target_os = "android")]
+pub(super) fn guest_memory(gpu: *mut c_void, image: &Image) {
+    unsafe extern "C" {
+        fn black_gpu_guest(
+            gpu: *mut c_void,
+            base: usize,
+            len: usize,
+            pageout: extern "C" fn(usize, usize, usize, u64) -> usize,
+        );
+    }
+    unsafe {
+        black_gpu_guest(
+            gpu,
+            image.jit_base() as usize,
+            image.jit_len(),
+            memory::pressure::pageout,
+        );
+    }
+}
+
 unsafe extern "C" {
     fn black_catalog_open(catalog: *mut *mut c_void, count: *mut u32) -> i32;
     fn black_catalog_release(catalog: *mut c_void);

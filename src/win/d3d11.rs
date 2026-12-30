@@ -1002,6 +1002,10 @@ impl System {
                     if !self.dxgi.open_adapter(this, &mut self.gpu.raw, remote)? {
                         return Ok(dxgi::INVALID_ARG);
                     }
+                    #[cfg(target_os = "android")]
+                    if !remote {
+                        dxgi::guest_memory(self.gpu.raw, image);
+                    }
                     self.gpu.device = self.interface11(
                         image,
                         &[

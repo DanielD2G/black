@@ -7,6 +7,8 @@
 #include <vulkan/vulkan.h>
 #include "adreno_profile.h"
 
+enum { UMA12 = 2 }; // shared with d3d12/features.rs
+
 // DXGI resource format, typed default, family, and physical block layout.
 // A family root with a different primary is typeless. Depth overrides for
 // R16/R32 are selected from the resource flags at image creation.
@@ -636,7 +638,7 @@ static void adapter_info(Adapter *adapter, const VkPhysicalDeviceProperties *pro
                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
         for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
             if ((memory.memoryTypes[i].propertyFlags & shared) == shared)
-                adapter->d3d12 |= 2;
+                adapter->d3d12 |= UMA12;
     }
     // Physical prerequisites for the opt-in creation path only, not a D3D feature level.
     if (v >= VK_API_VERSION_1_1 && (adapter->d3d12 & 1) &&

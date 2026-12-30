@@ -211,9 +211,14 @@ typedef struct {
     int shared; // Other buffers come from this pool too.
 } Commands12;
 
+typedef uintptr_t (*GuestPageout)(uintptr_t base, uintptr_t len, uintptr_t cursor, uint64_t goal);
+
 typedef struct Gpu {
     TileDevice tiles;
     PrimeDevice11 prime11;
+    GuestPageout pageout;
+    uintptr_t guest_base, guest_len, guest_cursor;
+    uint64_t retry_pageout;
     int local_gpu;
     GpuStats stats;
     struct Upscale *upscale;
@@ -475,6 +480,35 @@ static int idle(const Gpu *g) { return !g->recording && !g->pending && !g->held1
 
 #include "pools12.h"
 #include "driver_stats12.h"
+
+void black_host_memory(uint64_t *total, uint64_t *available);
+
+#define HOST_RESERVE (1ull << 30)
+
+// Only after cheaper retries have failed. Advice never counts as free
+// space. A real driver OOM may also mean fragmentation or a heap limit,
+// so retry only if measured host pressure has actually cleared.
+static int recover_memory(Gpu *g, int rc, uint64_t bytes, uint64_t goal) {
+    if (rc != VK_ERROR_OUT_OF_DEVICE_MEMORY || !g->pageout || g->batch < g->retry_pageout ||
+        !bytes || bytes > g->adapter->info.shared / 2 ||
+        (g->adapter->max_allocation_size && bytes > g->adapter->max_allocation_size))
+        return 0;
+    uint64_t total, available;
+    black_host_memory(&total, &available);
+    if (!available || bytes > total / 2)
+        return 0;
+    // A smaller transfer may already fit. A real driver failure with
+    // sufficient host memory is not a reason to page out or retry.
+    if (available >= HOST_RESERVE + bytes)
+        return goal != 0;
+    g->guest_cursor = g->pageout(g->guest_base, g->guest_len, g->guest_cursor,
+                                 goal ? goal : HOST_RESERVE + bytes);
+    black_host_memory(&total, &available);
+    if (bytes <= total / 2 && available >= HOST_RESERVE + bytes)
+        return 1;
+    g->retry_pageout = g->batch + 60;
+    return 0;
+}
 
 // Both limits apply to a VkDevice, including buffers, images, sparse pages
 // and imported display images. The device lane serializes these calls.
@@ -824,6 +858,15 @@ int black_gpu_local(void) {
 #else
     return 0; // APK renderer and pattern clients use the original display protocol.
 #endif
+}
+
+// Only a local UMA device can ask its own guest to relieve pressure.
+// No guest pointers or mapped bytes travel to the display receiver.
+void black_gpu_guest(Gpu *g, uintptr_t base, uintptr_t len, GuestPageout pageout) {
+    g->pageout = (g->adapter->d3d12 & UMA12) ? pageout : NULL;
+    g->guest_base = base;
+    g->guest_len = len;
+    g->guest_cursor = g->retry_pageout = 0;
 }
 
 int black_gpu_create(Gpu **out, Catalog *catalog, uint32_t index, int capabilities_only) {

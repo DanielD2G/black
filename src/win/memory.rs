@@ -2,6 +2,8 @@ use super::*;
 
 pub(super) mod counters;
 mod extended;
+#[cfg(any(target_os = "android", test))]
+pub(super) mod pressure;
 
 const IMAGE: u32 = 0x1000000;
 const PRIVATE: u32 = 0x20000;

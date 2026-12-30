@@ -120,6 +120,7 @@ struct Material {
     uint32_t count, capacity, retired_count, retired_capacity;
     size_t bytes, limit;
     size_t request11;
+    uint64_t host_goal11;
     VkDeviceSize required11;
     int budget_denied11;
     int oom_heap11;
@@ -275,8 +276,6 @@ static uint64_t material_budget11(const AdapterInfo *info) {
     return info->dedicated ? info->dedicated / 4 : info->shared / 8;
 }
 
-void black_host_memory(uint64_t *total, uint64_t *available);
-
 // The initial budget only makes stale upload pages and cached objects go first. Windows keeps
 // serving allocations until memory runs out, so grow while the host still has room to spare.
 static int grow_material(Gpu *g, size_t bytes) {
@@ -294,9 +293,14 @@ static int grow_material(Gpu *g, size_t bytes) {
         next = cap;
     // The step amortizes host queries. Its unused tail is optional, unlike
     // the host reserve and both physical caps.
-    const uint64_t reserve = 1ull << 30;
-    if (next < needed || available < reserve + bytes)
+    const uint64_t reserve = HOST_RESERVE;
+    if (next < needed)
         return 0;
+    if (available < reserve + bytes) {
+        if (available)
+            m->host_goal11 = reserve + (next - m->bytes);
+        return 0;
+    }
     if (next - m->bytes > available - reserve)
         next = m->bytes + (available - reserve);
     fprintf(stderr, "compat material growth used=%zu limit=%zu next=%" PRIu64 " available=%" PRIu64
@@ -307,6 +311,7 @@ static int grow_material(Gpu *g, size_t bytes) {
 
 static int reserve_bytes(Gpu *g, size_t bytes) {
     struct Material *m = g->material;
+    m->host_goal11 = 0;
     if (bytes > (256u << 20))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     const size_t limit = m->limit - bytes;
@@ -338,6 +343,20 @@ static int reserve_bytes(Gpu *g, size_t bytes) {
     }
     m->bytes += bytes;
     return VK_SUCCESS;
+}
+
+// After fence reuse, pool trimming and any affordable smaller transfers,
+// try the host only when its reserve was the last obstacle. If only one
+// band fits after recovery, let pixels11 split it without double charging.
+static int retry_reservation11(Gpu *g, int rc, size_t bytes, size_t minimum) {
+    struct Material *m = g->material;
+    if (rc != VK_ERROR_OUT_OF_DEVICE_MEMORY || !m->host_goal11 ||
+        !recover_memory(g, rc, minimum, m->host_goal11))
+        return rc;
+    rc = reserve_bytes(g, bytes);
+    if (rc != VK_SUCCESS && minimum < bytes)
+        grow_material(g, minimum);
+    return rc;
 }
 
 static int material_pressure11(const Gpu *g, char *out, size_t capacity) {
@@ -473,6 +492,8 @@ static int charge_resource11(Gpu *g, ResourceKey key, size_t bytes, int *drained
         if (*drained)
             return VK_NOT_READY;
     }
+    rc = retry_reservation11(g, rc, bytes, bytes);
+    m->budget_denied11 = rc == VK_ERROR_OUT_OF_DEVICE_MEMORY;
     return rc;
 }
 
@@ -945,6 +966,8 @@ static int bind_image11(Gpu *g, Resource *r) {
         trim_images11(g, r->heap11);
         if (m->reclaimed11)
             rc = allocate(g, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory);
+        if (recover_memory(g, rc, req.size, 0))
+            rc = allocate(g, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory);
     }
     if (rc != VK_SUCCESS)
         return rc;
@@ -1178,7 +1201,8 @@ static int resize_uniform11(Gpu *g, Resource *r, size_t range, size_t capacity, 
     struct Material *m = g->material;
     if (g->pending || range > 65536 || range < r->key.width || capacity < range)
         return VK_ERROR_INITIALIZATION_FAILED;
-    CHECK(reserve_bytes(g, capacity));
+    int space = reserve_bytes(g, capacity);
+    CHECK(retry_reservation11(g, space, capacity, capacity));
     HostBuffer next = {0};
     int busy = in_flight(g, r->referenced);
     int rc = uniform_buffer11(g, &next, capacity);
@@ -1307,7 +1331,16 @@ int black_gpu_constants(Gpu *g, uint32_t id, const void *src, size_t size) {
 
 enum { UPLOAD_PAGE11 = 256u << 10, MIN_UPLOAD11 = 64u << 10 };
 
-static int try_upload_space(Gpu *g, size_t size, size_t align, Upload **out) {
+static size_t upload_room11(const struct Material *m) {
+    size_t room = m->limit - m->bytes;
+    for (const Upload *page = m->uploads; page; page = page->next)
+        room += page->staging.size;
+    for (uint32_t j = 0; j < m->retired_count; ++j)
+        room += m->retired[j].bytes;
+    return room;
+}
+
+static int try_upload_space(Gpu *g, size_t size, size_t align, size_t minimum, Upload **out) {
     struct Material *m = g->material;
     for (Upload *u = m->uploads; u; u = u->next) {
         if (is_held12(g, u->batch))
@@ -1331,6 +1364,12 @@ static int try_upload_space(Gpu *g, size_t size, size_t align, Upload **out) {
         capacity = size < MIN_UPLOAD11 ? MIN_UPLOAD11 : size;
         if (capacity <= m->limit - m->bytes)
             space = reserve_bytes(g, capacity);
+    }
+    if (space == VK_ERROR_OUT_OF_DEVICE_MEMORY && minimum && g->pageout && m->host_goal11) {
+        if (minimum < MIN_UPLOAD11)
+            minimum = MIN_UPLOAD11;
+        if (upload_room11(m) < minimum)
+            space = retry_reservation11(g, space, capacity, minimum);
     }
     m->budget_denied11 = space == VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (space != VK_SUCCESS) {
@@ -1358,12 +1397,16 @@ static int try_upload_space(Gpu *g, size_t size, size_t align, Upload **out) {
     return VK_SUCCESS;
 }
 
-static int upload_space(Gpu *g, size_t size, size_t align, Upload **out) {
-    int rc = try_upload_space(g, size, align, out);
+static int upload_space_min11(Gpu *g, size_t size, size_t align, size_t minimum, Upload **out) {
+    int rc = try_upload_space(g, size, align, minimum, out);
     if (!retry_material11(g, rc))
         return rc;
     CHECK(black_gpu_prior12(g, 1));
-    return try_upload_space(g, size, align, out);
+    return try_upload_space(g, size, align, minimum, out);
+}
+
+static int upload_space(Gpu *g, size_t size, size_t align, Upload **out) {
+    return upload_space_min11(g, size, align, size, out);
 }
 
 typedef struct {
@@ -1506,8 +1549,12 @@ retry_upload:
                (box[2] != mip_size(r->width, first) || box[3] != mip_size(r->height, first));
     int rc = zero && dim > 1 ? zero_blocks11(g, r, first) : VK_SUCCESS;
     Upload *u;
+    int split = !band && !zero && !r->key.depth && bytes > MIN_UPLOAD11;
+    size_t row = blocks(copies[0].imageExtent.width, dim) * block;
+    // Defer pressure relief for a chain until a single level cannot fit.
+    size_t minimum = !split ? bytes : count > 1 ? 0 : row;
     if (rc == VK_SUCCESS)
-        rc = upload_space(g, bytes, align, &u);
+        rc = upload_space_min11(g, bytes, align, minimum, &u);
     if (rc == VK_ERROR_OUT_OF_DEVICE_MEMORY && !drained) {
         CHECK(drain_budget11(g, &drained));
         if (drained)
@@ -1517,19 +1564,13 @@ retry_upload:
     // Reuse the available transfer page in block-row bands. Only split
     // complete writes or updates of already initialized subresources.
     struct Material *m = g->material;
-    if (rc == VK_ERROR_OUT_OF_DEVICE_MEMORY && m->budget_denied11 && !band && !zero &&
-        !r->key.depth && bytes > MIN_UPLOAD11) {
+    if (rc == VK_ERROR_OUT_OF_DEVICE_MEMORY && m->budget_denied11 && split) {
         if (count > 1) {
             CHECK(pixels11(g, id, base, 1, NULL, src, packed, NORMAL_UPLOAD11));
             return pixels11(g, id, base + 1, count - 1, NULL, src ? src + 1 : NULL, packed, NORMAL_UPLOAD11);
         }
-        size_t room = m->limit - m->bytes;
-        for (const Upload *page = m->uploads; page; page = page->next)
-            room += page->staging.size;
-        for (uint32_t j = 0; j < m->retired_count; ++j)
-            room += m->retired[j].bytes;
+        size_t room = upload_room11(m);
         VkExtent3D extent = copies[0].imageExtent;
-        size_t row = blocks(extent.width, dim) * block;
         if (room >= MIN_UPLOAD11 && room >= row && room < bytes) {
             uint32_t step = (uint32_t)(room / row) * dim;
             for (uint32_t at = 0; at < extent.height; at += step) {

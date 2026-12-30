@@ -140,6 +140,170 @@ static void growth_headroom(void) {
     assert(!bytes);
 }
 
+static uint64_t recovered, requested;
+static unsigned page_calls;
+static uintptr_t guest_pages(uintptr_t base, uintptr_t len, uintptr_t cursor, uint64_t goal) {
+    assert(base == 0 && len == (192ull << 30) && cursor == (page_calls ? (2u << 20) : 0));
+    ++page_calls;
+    requested = goal;
+    free_bytes += recovered;
+    if (ceiling != UINT64_MAX)
+        ceiling += recovered;
+    return 2u << 20;
+}
+
+// Growth for a real target has to wait for actual host headroom. Advice
+// may succeed but reclaim nothing. The next decision must still use the
+// physical cap, not the number of bytes submitted to the kernel.
+static void guest_headroom(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    const size_t initial = m->limit = 2818572288ull;
+    const size_t live = m->bytes = 2818385528ull;
+    const size_t request = 3040u * 1904 * 4;
+    physical = 11763838976ull;
+    free_bytes = 662245376;
+    const float rgba[] = {0, 1, 0, 1};
+    OK(black_gpu_attachment11(g, 0, 3040, 1904, 28, 1, 0));
+    OK(black_gpu_attachment_srv11(g, 1, 0, 28, 0, 1));
+    uint64_t serial = m->objects[0].serial;
+    assert(black_gpu_clear_target11(g, 0, 28, 0, rgba) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(m->limit == initial && m->bytes == live && !m->objects[0].memory);
+    black_gpu_guest(g, 0, 192ull << 30, guest_pages);
+    int drained = 0;
+    ResourceKey key = {.kind = SAMPLED_TEXTURE};
+    assert(charge_resource11(g, key, 257u << 20, &drained) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    physical = 2 * live;
+    assert(black_gpu_clear_target11(g, 0, 28, 0, rgba) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(!page_calls);
+    physical = 11763838976ull;
+    assert(black_gpu_clear_target11(g, 0, 28, 0, rgba) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(page_calls == 1 && requested >= (1ull << 30) + request);
+    assert(m->limit == initial && m->bytes == live && !m->objects[0].memory);
+    assert(black_gpu_clear_target11(g, 0, 28, 0, rgba) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(page_calls == 1 && serial == m->objects[0].serial);
+    g->batch += 120;
+    recovered = (1ull << 30) + request - free_bytes;
+    OK(black_gpu_clear_target11(g, 0, 28, 0, rgba));
+    assert(page_calls == 2 && m->limit == live + request && m->bytes == m->limit);
+    assert(!drained && !m->budget_denied11 && m->objects[0].serial == serial);
+    free_bytes = 2ull << 30;
+    OK(black_gpu_stage_buffer(g, 2, request));
+    StageCopy copy = {.src = 0, .width = 3040, .height = 1904, .pitch = 3040 * 4};
+    OK(black_gpu_stage_copy(g, 2, &copy, NULL));
+    int pending = 0;
+    uint8_t *out = malloc(request);
+    assert(out);
+    OK(black_gpu_stage_read(g, 2, out, request, 1, &pending));
+    assert(!pending && page_calls == 2);
+    for (size_t i = 0; i < request; i += 4)
+        assert(!out[i] && out[i+1] == 255 && !out[i+2] && out[i+3] == 255);
+    free(out);
+    printf("guest headroom preserved %zu pixels with %u requests\n", request / 4, page_calls);
+    m->bytes -= live;
+    physical = free_bytes = recovered = page_calls = 0;
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
+// Preserve the old uniform and use small transfer bands when only the
+// minimum page fits, even if no full-size upload was affordable initially.
+static void guest_transfers(int has_room) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    black_gpu_guest(g, 0, 192ull << 30, guest_pages);
+    physical = 8ull << 30;
+    const size_t frame = 256u * 256u * 4;
+    OK(black_gpu_uniform(g, 0, 256));
+    OK(black_gpu_texture(g, 1, 256, 256, 28, 1, 1, 0, 0));
+    OK(black_gpu_stage_buffer(g, 2, frame));
+    const size_t live = m->limit - m->bytes;
+    m->bytes += live;
+    free_bytes = 512u << 20;
+    recovered = HOST_RESERVE + 512 - free_bytes;
+    Resource *r = &m->objects[0];
+    memset(uniform_slice11(r), 0x6e, 256);
+    OK(resize_uniform11(g, r, 512, 512, 1));
+    assert(page_calls == 1);
+    for (unsigned i = 0; i < 512; ++i)
+        assert(uniform_slice11(r)[i] == (i < 256 ? 0x6e : 0));
+    free_bytes = has_room ? HOST_RESERVE + MIN_UPLOAD11 : 512u << 20;
+    recovered = HOST_RESERVE + MIN_UPLOAD11 - free_bytes;
+    uint8_t *src = malloc(frame), *dst = malloc(frame);
+    assert(src && dst);
+    for (size_t i = 0; i < frame; ++i)
+        src[i] = (uint8_t)(i + (i >> 10));
+    const Pixels px = {.data = src, .size = frame, .pitch = 1024};
+    OK(black_gpu_pixels(g, 1, 0, 1, NULL, &px));
+    assert(page_calls == (has_room ? 1u : 2u) && m->uploads && m->uploads->staging.size == MIN_UPLOAD11);
+    StageCopy copy = {.src = 1, .width = 256, .height = 256, .pitch = 1024};
+    OK(black_gpu_stage_copy(g, 2, &copy, NULL));
+    int pending = 0;
+    OK(black_gpu_stage_read(g, 2, dst, frame, 1, &pending));
+    assert(!pending && !memcmp(dst, src, frame));
+    free(src);
+    free(dst);
+    m->bytes -= live;
+    physical = free_bytes = recovered = page_calls = 0;
+    black_gpu_destroy(g);
+    assert(!bytes);
+    puts("uniform and banded transfer under shared pressure OK");
+}
+
+static void guest_heaps12(void) {
+    Gpu *g = open_gpu();
+    uint64_t initial = bytes;
+    physical = 8ull << 30;
+    free_bytes = 512u << 20;
+    recovered = 768u << 20;
+    Heap12 *h;
+    Surface12 *image;
+    // Even at low available RAM, a smaller allocation takes priority.
+    black_gpu_guest(g, 0, 192ull << 30, guest_pages);
+    ceiling = bytes + (1u << 20);
+    OK(black_heap_create12(g, DEFAULT12, 65536, 0, &h));
+    black_heap_release12(g, h);
+    OK(create_image12(g, 3, 32, 32, 1, 1, 28, 0, 1, &image));
+    assert(!image->block && image->target.texture && !page_calls);
+    black_surface_release12(g, image);
+    assert(bytes == initial);
+    ceiling = bytes;
+    forced = VK_ERROR_DEVICE_LOST;
+    assert(black_heap_create12(g, DEFAULT12, 65536, 0, &h) == VK_ERROR_DEVICE_LOST);
+    forced = VK_SUCCESS;
+    uint64_t flags = g->adapter->d3d12;
+    g->adapter->d3d12 &= ~(uint64_t)UMA12;
+    black_gpu_guest(g, 0, 192ull << 30, guest_pages);
+    assert(black_heap_create12(g, DEFAULT12, 65536, 0, &h) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(!page_calls && bytes == initial);
+    g->adapter->d3d12 = flags;
+    black_gpu_guest(g, 0, 192ull << 30, guest_pages);
+    free_bytes = 2ull << 30;
+    assert(black_heap_create12(g, DEFAULT12, 65536, 0, &h) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(!page_calls);
+    free_bytes = 512u << 20;
+    OK(black_heap_create12(g, DEFAULT12, 65536, 0, &h));
+    assert(page_calls == 1 && h->pool->size == 65536);
+    black_heap_release12(g, h);
+    free_bytes = 512u << 20;
+    ceiling = bytes;
+    OK(create_image12(g, 3, 2048, 1024, 1, 1, 28, 0, 1, &image));
+    assert(page_calls == 2 && image->target.texture);
+    black_surface_release12(g, image);
+    assert(bytes == initial);
+    free_bytes = 512u << 20;
+    ceiling = bytes;
+    recovered = 0;
+    assert(black_heap_create12(g, DEFAULT12, 65536, 0, &h) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(black_heap_create12(g, DEFAULT12, 65536, 0, &h) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(page_calls == 3 && bytes == initial);
+    physical = free_bytes = page_calls = 0;
+    ceiling = UINT64_MAX;
+    black_gpu_destroy(g);
+    assert(!bytes);
+    puts("D3D12 recovery, exact allocation, UMA and error checks OK");
+}
+
 static void scenario(int kind, int submit) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
@@ -275,7 +439,12 @@ static void large_upload(uint32_t format, size_t transfer) {
     // A first partial write still needs its untouched pixels initialized.
     assert(black_gpu_pixels(g, 0, 0, 1, inner, &px) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
     assert(!m->objects[0].initialized && g->batch == first);
+    black_gpu_guest(g, 0, 192ull << 30, guest_pages);
+    physical = 8ull << 30;
+    free_bytes = 512u << 20;
     OK(black_gpu_pixels(g, 0, 0, 1, box, &px));
+    assert(!page_calls);
+    physical = free_bytes = 0;
     assert(m->limit == limit && m->bytes <= limit && g->batch == first + (rows - 1) / (transfer / row));
     StageCopy copy = {.src = 0, .width = width, .height = height, .pitch = row};
     OK(black_gpu_stage_copy(g, 1, &copy, NULL));
@@ -914,6 +1083,10 @@ int main(void) {
     }
     growth_headroom();
     mapped_gaps12();
+    guest_headroom();
+    guest_transfers(0);
+    guest_transfers(1);
+    guest_heaps12();
     for (int limited = 0; limited < 2; ++limited) {
         cold_upload(28, limited);
         cold_upload(72, limited);

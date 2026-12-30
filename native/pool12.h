@@ -266,10 +266,15 @@ static int bind_pool12(Gpu *g, Heap12 *h, int mapped) {
     if (only || !reuse_pool12(g, h, req, mapped, size)) {
         Pool12 *p;
         int rc = new_pool12(g, h, req, mapped, only, size, &p);
-        if (!rc)
+        if (rc == VK_SUCCESS) {
             reserve_range12(p, h, req);
-        else if (only || rc == VK_ERROR_DEVICE_LOST || !reuse_pool12(g, h, req, mapped, 0))
-            return rc;
+        } else if (only || rc == VK_ERROR_DEVICE_LOST || !reuse_pool12(g, h, req, mapped, 0)) {
+            // All allowed types, smaller allocations and gaps were tried.
+            if (!recover_memory(g, rc, req.size, 0))
+                return rc;
+            CHECK(new_pool12(g, h, req, mapped, only, req.size, &p));
+            reserve_range12(p, h, req);
+        }
     }
     Pool12 *p = h->pool;
     h->priority = NORMAL_PRIORITY12;

@@ -150,6 +150,7 @@ pub(super) struct Context {
     pub native: cgl::Context,
     pub drawing: bool,
     pub bound: u32,
+    guest: super::program::Program,
     error: u32,
     pack: usize,
     unpack: usize,
@@ -161,6 +162,7 @@ impl Context {
             native,
             drawing: false,
             bound: 0,
+            guest: Default::default(),
             error: 0,
             pack: 4,
             unpack: 4,
@@ -260,6 +262,14 @@ impl Context {
         }
         let [a, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         let key = a as u32;
+        if !self.drawing
+            && (super::program::extension(op) || matches!(op, "glDrawArrays" | "glDrawElements"))
+        {
+            if matches!(op, "glDrawArrays" | "glDrawElements") && self.guest.current == 0 {
+                return Err(INVALID_OPERATION);
+            }
+            return self.guest.call(op, cpu, img, frame.id);
+        }
         let vertex = op.starts_with("glVertex");
         let color = op.starts_with("glColor") && op != "glColorMask";
         if !color && self.drawing != (vertex || op == "glEnd") {

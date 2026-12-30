@@ -28,6 +28,11 @@ mod pixels;
     any(target_os = "macos", target_os = "android"),
     target_arch = "aarch64"
 ))]
+mod program;
+#[cfg(all(
+    any(target_os = "macos", target_os = "android"),
+    target_arch = "aarch64"
+))]
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(super) use bridge::{EXTENSIONS, State, exports};
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]

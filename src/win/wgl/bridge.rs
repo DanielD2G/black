@@ -273,7 +273,7 @@ impl System {
     fn wgl_proc(&mut self, img: &Image, ptr: u64) -> Option<u64> {
         self.wgl.current.get(&img.tid)?;
         let name = std::str::from_utf8(byte_string(img, ptr, 128, None).ok()?).ok()?;
-        if !EXTENSIONS.contains(&name) {
+        if !EXTENSIONS.contains(&name) && !super::program::extension(name) {
             return None;
         }
         // Extension thunks must not become opengl32.dll exports.
@@ -299,7 +299,11 @@ impl System {
             0x1f01 => b"Black EGL / GLES2\0",
             #[cfg(target_os = "macos")]
             0x1f01 => b"Black CGL\0",
+            #[cfg(target_os = "android")]
+            0x1f02 => b"2.0 Black (GLES2 subset)\0",
+            #[cfg(target_os = "macos")]
             0x1f02 => b"1.1 Black (fixed-function subset)\0",
+            0x8b8c => b"1.20 Black (subset)\0",
             0x1f03 => b"GL_EXT_blend_color GL_EXT_blend_minmax GL_EXT_blend_subtract GL_EXT_blend_func_separate\0",
             0 => b"WGL_ARB_extensions_string WGL_EXT_extensions_string\0",
             _ => return Err(gl::INVALID_ENUM),

@@ -49,7 +49,7 @@ uint64_t entry(void) {
     D3D11_TEXTURE2D_DESC desc = {.Width = SIDE * DIM, .Height = SIDE * DIM, .MipLevels = LEVELS,
         .ArraySize = 1, .Format = format, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
     ID3D11Texture2D *src, *blank, *dst, *stage;
-    D3D11_SUBRESOURCE_DATA initial[LEVELS];
+    D3D11_SUBRESOURCE_DATA initial[3 * LEVELS];
     // Prefill the destination so a skipped level cannot masquerade as a zero copy.
     for (UINT y = 0; y < SIDE; ++y)
         for (UINT x = 0; x < SIDE; ++x)
@@ -109,6 +109,26 @@ uint64_t entry(void) {
         }
         ID3D11DeviceContext_CopySubresourceRegion(ctx, RES(stage), WRITTEN, 0, 0, 0, RES(dst), WRITTEN, NULL);
         error = verify(ctx, stage, WRITTEN, 2 + pass, tiles);
+        if (error) return error;
+        checked += WIDTH * WIDTH;
+    }
+    // Initial data is ordered by layer. The middle layer uses a different
+    // pitch for one mip, including when each row holds compressed blocks.
+    ID3D11Texture2D_Release(dst);
+    sampled.ArraySize = 3;
+    for (UINT i = LEVELS; i < 3 * LEVELS; ++i)
+        initial[i] = initial[i % LEVELS];
+    initial[LEVELS + WRITTEN] = (D3D11_SUBRESOURCE_DATA){pattern, sizeof(pattern[0]), 0};
+    if (FAILED(ID3D11Device_CreateTexture2D(dev, &sampled, initial, &dst)))
+        return 5;
+    for (UINT layer = 0; layer < 3; ++layer) {
+        ID3D11DeviceContext_CopySubresourceRegion(ctx, RES(stage), WRITTEN, 0, 0, 0,
+                                                RES(dst), layer * LEVELS + WRITTEN, NULL);
+        Block solid[WIDTH][WIDTH];
+        for (UINT y = 0; y < WIDTH; ++y)
+            for (UINT x = 0; x < WIDTH; ++x)
+                solid[y][x] = fill;
+        error = verify(ctx, stage, WRITTEN, 4 + layer, layer == 1 ? pattern : solid);
         if (error) return error;
         checked += WIDTH * WIDTH;
     }

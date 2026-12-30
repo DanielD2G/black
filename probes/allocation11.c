@@ -301,6 +301,139 @@ static void large_upload(uint32_t format, size_t transfer) {
     assert(!bytes);
 }
 
+// A large collection of sampled textures need not occupy its full device
+// allocation before first use. The application can recycle its source at once.
+static void cold_upload(uint32_t format) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    const uint32_t side = 1024, levels = 11;
+    const TexelBlock block = black_gpu_load_layout11(g, format);
+    size_t size = 0;
+    Pixels px[11];
+    for (unsigned i = 0; i < levels; ++i) {
+        unsigned n = blocks(side >> i, block.dim);
+        px[i] = (Pixels){.pitch = n * block.bytes, .size = n * n * block.bytes};
+        size += px[i].size;
+    }
+    uint8_t *data = malloc(size), *expected = malloc(size), *out = malloc(px[0].size);
+    assert(data && expected && out);
+    size_t pos = 0;
+    for (unsigned i = 0; i < levels; ++i) {
+        px[i].data = data + pos;
+        for (size_t j = 0; j < px[i].size; ++j)
+            data[pos + j] = (uint8_t)(i + (j % 1024 < 97 ? j : j % block.bytes));
+        data[pos + px[i].size - 1] = 220 + i;
+        pos += px[i].size;
+    }
+    memcpy(expected, data, size);
+    const size_t prior = m->bytes = 768u << 20;
+    m->limit = prior + 3 * size;
+    OK(black_gpu_texture(g, 0, side, side, format, levels, 1, 0, 0));
+    OK(black_gpu_pixels(g, 0, 0, levels, NULL, px));
+    memset(data, 0x23, size);
+    assert(m->bytes > prior && m->bytes - prior < size / 2 && !m->uploads);
+    size_t saved = m->bytes;
+    OK(black_gpu_stage_buffer(g, 1, px[0].size));
+    // A failed device allocation must leave all the subresources retryable.
+    ceiling = bytes;
+    StageCopy copy = {.src = 0, .width = side, .height = side, .pitch = px[0].pitch};
+    assert(black_gpu_stage_copy(g, 1, &copy, NULL) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(m->bytes == saved + px[0].size);
+    ceiling = UINT64_MAX;
+    for (unsigned i = 0; i < levels; ++i) {
+        copy.level = i;
+        copy.width = copy.height = side >> i;
+        copy.pitch = px[i].pitch;
+        OK(black_gpu_stage_copy(g, 1, &copy, NULL));
+        int pending = 0;
+        OK(black_gpu_stage_read(g, 1, out, px[0].size, 1, &pending));
+        assert(!pending && !memcmp(out, expected + (px[i].data - data), px[i].size));
+    }
+    printf("cold upload format=%u levels=%u original=%zu packed=%zu\n", format, levels, size, saved - prior);
+    free(out);
+    free(expected);
+    free(data);
+    m->bytes -= prior;
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
+// Exercise the first use on each distinct path and reuse the same descriptor
+// IDs. A subregion write must preserve the rest of the image.
+static void cold_access(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    const size_t prior = m->bytes = 768u << 20;
+    m->limit = prior + (32u << 20);
+    enum { side = 256, size = side * side * 4 };
+    uint8_t *data = malloc(size), *out = malloc(size);
+    assert(data && out);
+    Pixels px = {.data = data, .size = size, .pitch = side * 4};
+    for (unsigned i = 0; i < 5; ++i) {
+        memset(data, 41 + i, size);
+        OK(black_gpu_texture(g, i, side, side, 28, 1, 1, 0, 0));
+        OK(black_gpu_pixels(g, i, 0, 1, NULL, &px));
+        assert(m->objects[i].packed11 && !m->objects[i].image);
+    }
+    // Release with no Vulkan work. Reuse with an alias predating the upload.
+    OK(black_gpu_material_release(g, 4));
+    assert(!m->objects[4].serial && !m->objects[4].packed11);
+    OK(black_gpu_texture(g, 4, side, side, 28, 1, 1, 0, 0));
+    OK(black_gpu_mip_view(g, 5, 4, 0, 1, 0, 1, VIEW_2D, 28));
+    OK(black_gpu_pixels(g, 4, 0, 1, NULL, &px));
+    assert(m->objects[4].image && texture_view_ready(m, &m->objects[5], 1));
+    OK(black_gpu_mip_view(g, 6, 3, 0, 1, 0, 1, VIEW_2D, 28));
+    assert(m->objects[3].image && texture_view_ready(m, &m->objects[6], 1));
+    TextureCopy copy = {.src = 0, .dst = 1, .levels = 1, .layers = 1, .dx = 8, .dy = 2,
+                        .width = 16, .height = 4, .dst_width = 16, .dst_height = 4};
+    OK(black_gpu_copy_texture11(g, &copy));
+    OK(black_gpu_stage_buffer(g, 7, size));
+    StageCopy read = {.src = 1, .width = side, .height = side, .pitch = side * 4};
+    int pending = 0;
+    OK(black_gpu_stage_copy(g, 7, &read, NULL));
+    OK(black_gpu_stage_read(g, 7, out, size, 1, &pending));
+    memset(data, 42, size);
+    for (int y = 2; y < 6; ++y)
+        memset(data + y * px.pitch + 8 * 4, 41, 16 * 4);
+    assert(!pending && !memcmp(data, out, size));
+    uint32_t box[] = {3, 2, 1, 1};
+    OK(black_gpu_pixels(g, 2, 0, 1, box, &px));
+    read.src = 2;
+    OK(black_gpu_stage_copy(g, 7, &read, NULL));
+    OK(black_gpu_stage_read(g, 7, out, size, 1, &pending));
+    memset(data, 43, size);
+    memset(data + 2 * px.pitch + 3 * 4, 42, 4);
+    assert(!pending && !memcmp(data, out, size));
+    Binding binding = {.number = 0, .layers = 1};
+    uint32_t id = 8;
+    for (int kind = DRAW11; kind <= DISPATCH11; ++kind) {
+        DescriptorLayout *set;
+        OK(material_layout(g, &binding, 1, kind, &set));
+        for (int pass = 0; pass < 2; ++pass) {
+            memset(data, pass + 33, size);
+            OK(black_gpu_texture(g, id, side, side, 28, 1, 1, 0, 0));
+            OK(black_gpu_pixels(g, id, 0, 1, NULL, &px));
+            assert(m->objects[id].packed11);
+            Descriptors *entry;
+            OK(descriptor_set(g, set, &id, 1, &entry));
+            assert(m->objects[id].image && entry->serial >= m->objects[id].serial);
+            OK(black_gpu_material_release(g, id));
+        }
+    }
+    // Incompressible data takes the ordinary route.
+    for (unsigned i = 0; i < size; ++i)
+        data[i] = (uint8_t)i;
+    OK(black_gpu_texture(g, id, side, side, 28, 1, 1, 0, 0));
+    OK(black_gpu_pixels(g, id, 0, 1, NULL, &px));
+    assert(!m->objects[id].packed11 && m->objects[id].image);
+    free(out);
+    free(data);
+    m->bytes -= prior;
+    black_gpu_destroy(g);
+    assert(!bytes);
+    puts("cold use: partial copy, update, aliases, binding, reuse and fallback OK");
+}
+
 static void depth_charge(void) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
@@ -613,6 +746,10 @@ int main(void) {
         return 0;
     }
     growth_headroom();
+    cold_upload(28);
+    cold_upload(72);
+    cold_upload(77);
+    cold_access();
     buffer_pool12();
     printf("sizeof(Resource)=%zu sizeof(Material)=%zu\n", sizeof(Resource), sizeof(struct Material));
     for (int i = 0; i < 3; i++)

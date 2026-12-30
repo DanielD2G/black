@@ -58,6 +58,7 @@ typedef struct {
     int several; // The image may have views of several formats.
     VkImageLayout depth_layout;
     uint16_t uploaded[6], *arrays;
+    uint8_t *packed11;
 } Resource;
 
 typedef struct Upload {
@@ -136,6 +137,10 @@ static void destroy_resource(Gpu *g, Resource *r) {
     if (r->key.kind >= MIP_ALIAS)
         return;
     g->material->bytes -= r->bytes;
+    if (r->packed11) {
+        free(r->packed11);
+        return;
+    }
     free(r->arrays);
     if (g->depth_pairs && r->view && r->key.kind == DEPTH_STENCIL)
         discard_depth_pairs(g, r->view, VK_NULL_HANDLE);
@@ -241,7 +246,9 @@ int black_gpu_material_release(Gpu *g, uint32_t id) {
         g->format11 = VK_FORMAT_UNDEFINED;
     }
     // A subrange view is owned by its source image or buffer, including during GPU retirement.
-    if (r->key.kind < MIP_ALIAS) {
+    if (r->packed11) {
+        destroy_resource(g, r);
+    } else if (r->key.kind < MIP_ALIAS) {
         if (in_flight(g, r->referenced)) {
             CHECK(retire_resource(g, r));
         } else {
@@ -827,10 +834,13 @@ static int texture_view(Gpu *g, Resource *r, uint32_t src, uint32_t base, uint32
                            g->material->objects[src].format);
 }
 
+static int restore_texture11(Gpu *g, uint32_t id);
+
 int black_gpu_mip_view(Gpu *g, uint32_t id, uint32_t src, uint32_t base, uint32_t count,
                        uint32_t first, uint32_t layers, uint32_t dimension, uint32_t format) {
     if (!g->material || src >= g->material->count || !count || !layers)
         return VK_ERROR_INITIALIZATION_FAILED;
+    CHECK(restore_texture11(g, src));
     const Resource *texture = &g->material->objects[src];
     if (!texture->image || base >= texture->levels || count > texture->levels - base ||
         first >= texture->key.layers || layers > texture->key.layers - first ||
@@ -1372,7 +1382,9 @@ static void zero_before_copy(Gpu *g, Resource *dst, VkImageMemoryBarrier barrier
                          0, 0, NULL, 0, NULL, 1, &barrier);
 }
 
-enum UploadBand11 { NORMAL_UPLOAD11, FIRST_BAND11, NEXT_BAND11 };
+#include "cold11.h"
+
+enum UploadBand11 { NORMAL_UPLOAD11, FIRST_BAND11, NEXT_BAND11, INITIAL_UPLOAD11 };
 
 static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
                     const uint32_t box[4], const Pixels *src, enum UploadBand11 band) {
@@ -1427,6 +1439,11 @@ static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
     }
     if (bytes > (64u << 20))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (band == INITIAL_UPLOAD11) {
+        if (!box && !base && count == r->levels && pack_texture11(g, r, src))
+            return VK_SUCCESS;
+        band = NORMAL_UPLOAD11;
+    }
     int drained = 0;
 retry_upload:
     CHECK(begin(g));
@@ -1519,9 +1536,61 @@ retry_upload:
     return VK_SUCCESS;
 }
 
+// Recreate through the normal allocation and transfer paths. Keep the
+// charged host copy until both operations succeed, so a failed bind,
+// readback, or update can be retried without losing the original texels.
+static int restore_texture11(Gpu *g, uint32_t id) {
+    Resource *r = &g->material->objects[id];
+    if (!r->packed11)
+        return VK_SUCCESS;
+    Resource saved = *r;
+    ResourceKey key = r->key;
+    Pixels src[TEXTURE_LEVELS11];
+    uint32_t dim = sample_formats[key.format].block.dim;
+    size_t bytes = 0;
+    for (uint32_t i = 0; i < key.levels; ++i) {
+        uint32_t row = blocks(mip_size(key.width, i), dim) * r->block_bytes;
+        size_t size = (size_t)row * blocks(mip_size(key.height, i), dim);
+        src[i] = (Pixels){.pitch = row, .size = size};
+        bytes += size;
+    }
+    uint8_t *data = malloc(bytes);
+    if (!data)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (!unpack_blocks11(saved.packed11, saved.bytes, data, bytes, saved.block_bytes)) {
+        free(data);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    size_t offset = 0;
+    for (uint32_t i = 0; i < key.levels; ++i) {
+        src[i].data = data + offset;
+        offset += src[i].size;
+    }
+    *r = (Resource){0};
+    int rc = create_texture11(g, id, key.width, key.height, 0, key.format, key.levels, 1, 0, 0, 0);
+    if (rc == VK_SUCCESS)
+        rc = pixels11(g, id, 0, key.levels, NULL, src, NORMAL_UPLOAD11);
+    free(data);
+    if (rc == VK_SUCCESS) {
+        destroy_resource(g, &saved);
+    } else {
+        if (r->serial) {
+            int release = black_gpu_material_release(g, id);
+            if (release != VK_SUCCESS) {
+                destroy_resource(g, &saved);
+                return release;
+            }
+        }
+        *r = saved;
+    }
+    return rc;
+}
+
 int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
                      const uint32_t box[4], const Pixels *src) {
-    return pixels11(g, id, base, count, box, src, NORMAL_UPLOAD11);
+    if (g->material && id < g->material->count)
+        CHECK(restore_texture11(g, id));
+    return pixels11(g, id, base, count, box, src, INITIAL_UPLOAD11);
 }
 
 typedef struct {
@@ -1687,7 +1756,10 @@ static int blits11(Gpu *g, VkFormat format, VkFilter *filter) {
 // Fills the smaller levels of a view, each one from the level above.
 int black_gpu_mips11(Gpu *g, uint32_t id) {
     struct Material *m = g->material;
-    if (!m || id >= m->count || !m->objects[id].view)
+    if (!m || id >= m->count)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    CHECK(restore_texture11(g, id));
+    if (!m->objects[id].view)
         return VK_ERROR_INITIALIZATION_FAILED;
     const ViewRange range = m->objects[id].range;
     Resource *image = &m->objects[m->objects[id].source];
@@ -1744,6 +1816,10 @@ int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
         (c->src != UINT32_MAX && c->src >= m->count) ||
         (c->dst != UINT32_MAX && c->dst >= m->count))
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (c->src != UINT32_MAX)
+        CHECK(restore_texture11(g, c->src));
+    if (c->dst != UINT32_MAX)
+        CHECK(restore_texture11(g, c->dst));
     Resource *src = c->src == UINT32_MAX ? NULL : &m->objects[c->src];
     Resource *dst = c->dst == UINT32_MAX ? NULL : &m->objects[c->dst];
     if (!valid_copy_range(src, c->src_layer, c->layers, c->src_mip, c->levels) ||
@@ -1898,6 +1974,7 @@ int black_gpu_stage_copy(Gpu *g, uint32_t id, const StageCopy *c, const uint8_t 
     if (c->src != UINT32_MAX) {
         if (c->src >= m->count)
             return VK_ERROR_INITIALIZATION_FAILED;
+        CHECK(restore_texture11(g, c->src));
         src = &m->objects[c->src];
         if (!src->image || level >= src->levels * src->key.layers)
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -2353,6 +2430,8 @@ static int write_set(Gpu *g, DescriptorLayout *set, const uint32_t *ids, uint32_
             continue;
         if (ids[i] >= m->count || !m->objects[ids[i]].serial)
             return VK_ERROR_INITIALIZATION_FAILED;
+        if (m->objects[ids[i]].packed11)
+            CHECK(restore_texture11(g, ids[i]));
         if (m->objects[ids[i]].serial > newest)
             newest = m->objects[ids[i]].serial;
         if (!set->dynamic_count && m->objects[ids[i]].offset_serial > newest)

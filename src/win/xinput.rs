@@ -221,6 +221,8 @@ impl Slot {
 #[derive(Default)]
 pub(super) struct Input {
     revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    pub(super) display_sample: Option<Option<BlackPad>>,
     disabled: bool,
     slots: [Slot; 4],
     hid: hid::Devices,
@@ -255,6 +257,24 @@ impl System {
         let mut sample = BlackPad::default();
         let connected = unsafe { black_local_input(&mut sample) };
         (connected >= 0).then_some((connected != 0).then_some(sample))
+    }
+
+    /// A worker may have sampled the controller before a newer guest poll.
+    /// Check changes against the display before publishing a packet or a
+    /// connection event. Without shared input the frame is authoritative.
+    #[cfg(any(target_os = "android", black_mac_vulkan, test))]
+    pub(super) fn present_pad(&mut self, pad: Option<BlackPad>) {
+        #[cfg(any(target_os = "android", test))]
+        let pad = if self.input.slots[0].raw != pad {
+            #[cfg(test)]
+            let live = self.input.display_sample;
+            #[cfg(not(test))]
+            let live = Self::local_sample();
+            live.unwrap_or(pad)
+        } else {
+            pad
+        };
+        self.update_pad(0, pad);
     }
 
     #[cfg_attr(
@@ -531,6 +551,28 @@ mod tests {
         let image = crate::tests::vm(&[0xc3]).image;
         let system = System::new(&image);
         (image, system)
+    }
+
+    #[test]
+    fn delayed_frames_respect_live_connections_and_frame_only_input() {
+        let (_, mut sys) = setup();
+        let pad = Some(BlackPad::default());
+        sys.present_pad(pad);
+        let packet = sys.input.slots[0].state;
+        sys.input.display_sample = Some(pad);
+        sys.present_pad(None);
+        assert!(sys.input.slots[0].raw.is_some());
+        assert_eq!(sys.input.slots[0].state, packet);
+        sys.input.display_sample = Some(None);
+        sys.present_pad(None);
+        sys.present_pad(pad);
+        assert!(sys.input.slots[0].raw.is_none());
+        sys.input.display_sample = None;
+        sys.present_pad(pad);
+        assert!(sys.input.slots[0].raw.is_some());
+        assert_ne!(sys.input.slots[0].state, packet);
+        sys.present_pad(None);
+        assert!(sys.input.slots[0].raw.is_none());
     }
 
     #[test]

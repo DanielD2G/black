@@ -435,7 +435,7 @@ impl System {
             let pad = flip.run(interval, flags);
             move |sys: &mut System| {
                 flip.restore(&mut sys.gpu);
-                sys.update_pad(0, pad?);
+                sys.present_pad(pad?);
                 sys.finish_present11(started);
                 Ok(())
             }
@@ -456,7 +456,7 @@ impl System {
         let mut flip = Flip::take(&mut self.gpu)?;
         let pad = flip.run(interval, flags);
         flip.restore(&mut self.gpu);
-        self.update_pad(0, pad?);
+        self.present_pad(pad?);
         self.finish_present11(started);
         Ok(0)
     }

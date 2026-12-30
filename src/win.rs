@@ -1623,6 +1623,10 @@ impl System {
             ) => self.secure_environment(image, cpu, function)?,
             (
                 "api-ms-win-crt-environment-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
+                "_putenv" | "_wputenv",
+            ) => self.put_environment(image, a, function == "_wputenv")?,
+            (
+                "api-ms-win-crt-environment-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
                 "getenv" | "_wgetenv",
             ) => self.crt_variable(image, a, function == "_wgetenv")?,
             (

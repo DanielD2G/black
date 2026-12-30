@@ -269,24 +269,58 @@ impl System {
             set_error(image, 87)?;
             return Ok(0);
         }
-        let k = name.to_uppercase();
-        let mut replacement = if value == 0 {
-            if !self.environment.contains_key(&k) {
-                return Ok(1);
-            }
+        let data = if value == 0 {
             None
         } else {
-            let data = string(image, value, wide)?;
+            Some(string(image, value, wide)?)
+        };
+        self.replace_variable(image, name, data)
+    }
+
+    pub(super) fn put_environment(
+        &mut self,
+        image: &mut Image,
+        ptr: u64,
+        wide: bool,
+    ) -> Result<u64> {
+        let line = if ptr == 0 {
+            String::new()
+        } else {
+            string(image, ptr, wide)?
+        };
+        let Some((name, value)) = line.split_once('=').filter(|(name, _)| !name.is_empty()) else {
+            convert::errno(image, 22)?;
+            return Ok(u32::MAX.into());
+        };
+        let data = (!value.is_empty()).then(|| value.to_owned());
+        match self.replace_variable(image, name.to_owned(), data) {
+            Ok(1) => return Ok(0),
+            Ok(_) => (),
+            Err(e) if matches!(e.as_str(), "guest heap exhausted" | "heap extension failed") => (),
+            Err(e) => return Err(e),
+        }
+        convert::errno(image, 12)?;
+        Ok(u32::MAX.into())
+    }
+
+    fn replace_variable(
+        &mut self,
+        image: &mut Image,
+        name: String,
+        data: Option<String>,
+    ) -> Result<u64> {
+        let k = name.to_uppercase();
+        let mut replacement = if let Some(data) = data {
             if self.environment.len() >= 4096 && !self.environment.contains_key(&k) {
                 set_error(image, 8)?;
                 return Ok(0);
             }
-            Some(Value {
-                name,
-                data,
-                cached: [0; 2],
-                offset: 0,
-            })
+            Some(Value::fresh(name, data))
+        } else {
+            if !self.environment.contains_key(&k) {
+                return Ok(1);
+            }
+            None
         };
         if self.launch.env.start != 0 {
             let offset = self.edit_environment(image, &k, replacement.as_ref())?;
@@ -689,5 +723,43 @@ fn crt_vectors_keep_initial_entries_and_update_both_pointer_slots() {
                 assert_eq!(img.read_word(table + 8), Ok(0));
             }
         }
+    }
+}
+
+#[test]
+fn putenv_splits_only_the_first_separator_and_removes_empty_values() {
+    let mut img = crate::tests::vm(&[0xc3]).image;
+    let mut sys = System::new(&img);
+    sys.init_process_params(&mut img).unwrap();
+    let p = img.stack - 512;
+    let mut cpu = Cpu::default();
+    cpu.gpr[4] = img.stack - 128;
+    cpu.gpr[1] = p;
+    for (wide, line, expected) in [
+        (false, "probe=x=y", Some("x=y")),
+        (true, "Probe=λ", Some("λ")),
+        (false, "PROBE=", None),
+    ] {
+        let op = if wide { "_wputenv" } else { "_putenv" };
+        paths::write(&mut img, p, line, wide, paths::units(line, wide)).unwrap();
+        sys.call(
+            &format!("api-ms-win-crt-environment-l1-1-0.dll!{op}"),
+            &mut cpu,
+            &mut img,
+            false,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(cpu.gpr[0], 0);
+        assert_eq!(string(&img, p, wide).unwrap(), line);
+        assert_eq!(
+            sys.environment.get("PROBE").map(|v| v.data.as_str()),
+            expected
+        );
+    }
+    for line in ["", "key", "=value"] {
+        paths::write(&mut img, p, line, false, line.len()).unwrap();
+        assert_eq!(sys.put_environment(&mut img, p, false).unwrap() as i32, -1);
+        assert_eq!(img.read32(img.teb + 0x6050), Ok(22));
     }
 }

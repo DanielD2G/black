@@ -3,21 +3,27 @@
 uint32_t black_gpu_color_supported11(Gpu *g, uint32_t format) {
     if (!g || !g->adapter)
         return 0;
-    uint32_t members[2], count = color_members11(format, members), caps = color_caps11(g, members[0]);
+    uint32_t members[3], count = color_members11(format, members), caps = color_caps11(g, members[0]);
     // The linear and sRGB views of one image are interchangeable to a program.
-    if (count == 2 && (format == 27 || format == 90))
+    if (count >= 2 && (format == 27 || format == 90))
         caps &= color_caps11(g, members[1]);
     return caps;
 }
 
 // Whether the levels of a color texture can be made from its first one.
 uint32_t black_gpu_mips_supported11(Gpu *g, uint32_t format) {
-    uint32_t members[2];
+    uint32_t members[3];
     if (!black_gpu_color_supported11(g, format))
         return 0;
     color_members11(format, members);
     VkFilter filter;
     return blits11(g, sample_formats[members[0]].vk, &filter) && filter == VK_FILTER_LINEAR;
+}
+
+static VkImageView *attachment_view11(const Resource *r, VkFormat format) {
+    if (format == r->format)
+        return &r->attachment->view;
+    return format == VK_FORMAT_R8G8B8A8_SNORM ? &r->attachment->snorm_view11 : &r->attachment->alternate_view;
 }
 
 int black_gpu_attachment11(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uint32_t format,
@@ -27,7 +33,7 @@ int black_gpu_attachment11(Gpu *g, uint32_t id, uint32_t width, uint32_t height,
     if (!black_gpu_color_supported11(g, format) || width > g->adapter->limits.maxFramebufferWidth ||
         height > g->adapter->limits.maxFramebufferHeight)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    uint32_t members[2], count = color_members11(format, members);
+    uint32_t members[3], count = color_members11(format, members);
     VkExtent2D max = g->adapter->rgba16_extent11;
     if (members[0] == 10 && (width > max.width || height > max.height))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -42,8 +48,10 @@ int black_gpu_attachment11(Gpu *g, uint32_t id, uint32_t width, uint32_t height,
             r->attachment->image = r->image;
             // With several levels, the first draw makes a view of level zero alone.
             r->attachment->view = levels == 1 ? r->view : VK_NULL_HANDLE;
-            if (storage && count == 2 && color_caps11(g, members[1])) {
-                VkFormat other = sample_formats[members[1]].vk;
+            for (uint32_t i = 1; storage && i < count && rc == VK_SUCCESS; ++i) {
+                if (!color_caps11(g, members[i]))
+                    continue;
+                VkFormat other = sample_formats[members[i]].vk;
                 VkImageViewUsageCreateInfo usage = view_usage11(g, other, 1);
                 VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                                               .pNext = &usage,
@@ -51,7 +59,7 @@ int black_gpu_attachment11(Gpu *g, uint32_t id, uint32_t width, uint32_t height,
                                               .viewType = VK_IMAGE_VIEW_TYPE_2D,
                                               .format = other,
                                               .subresourceRange = rgba};
-                rc = vkCreateImageView(g->device, &view, NULL, &r->attachment->alternate_view);
+                rc = vkCreateImageView(g->device, &view, NULL, attachment_view11(r, other));
             }
         } else {
             rc = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -86,8 +94,11 @@ static int attachment_format11(Gpu *g, uint32_t id, uint32_t format, VkFormat *o
     const Resource *r = &g->material->objects[id];
     if (!r->attachment)
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    uint32_t members[2], count = color_members11(r->key.attachment, members);
-    if ((format != members[0] && (count == 1 || format != members[1])) || !color_caps11(g, format))
+    uint32_t members[3], count = color_members11(r->key.attachment, members);
+    uint32_t i = 0;
+    while (i < count && members[i] != format)
+        ++i;
+    if (i == count || !color_caps11(g, format))
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     *out = sample_formats[format].vk;
     return VK_SUCCESS;
@@ -109,8 +120,9 @@ int black_gpu_attachment_srv11(Gpu *g, uint32_t id, uint32_t source, uint32_t fo
     }
     VkImageView view = texture->view;
     if (texture->format != vk) {
-        CHECK(color_view(g, texture->image, vk, &texture->attachment->alternate_view));
-        view = texture->attachment->alternate_view;
+        VkImageView *slot = attachment_view11(texture, vk);
+        CHECK(color_view(g, texture->image, vk, slot));
+        view = *slot;
     }
     Resource *r;
     CHECK(resource(g, id, (ResourceKey){.kind = MIP_ALIAS}, 0, &r));

@@ -1293,7 +1293,7 @@ static int open_colors11(Gpu *g, VkRenderPass pass, const VkClearValue *color, u
         if (!format)
             continue;
         Resource *r = &objects[colors->ids[j]];
-        VkImageView *v = format == r->format ? &r->attachment->view : &r->attachment->alternate_view;
+        VkImageView *v = attachment_view11(r, format);
         CHECK(color_view(g, r->image, format, v));
         views[j] = *v;
     }
@@ -2020,6 +2020,10 @@ static int open_draw11(Gpu *g, const VkClearValue *color) {
     int alternate = r ? format != r->format : !surface && format != g->target_format;
     VkFramebuffer *fb = alternate ? &target->alternate_fb : &target->fb;
     VkImageView *view = alternate ? &target->alternate_view : &target->view;
+    if (r && alternate && format == VK_FORMAT_R8G8B8A8_SNORM) {
+        view = &target->snorm_view11;
+        fb = &target->snorm_fb11;
+    }
     if (g->depth_id11 != UINT32_MAX) {
         Resource *depth = &g->material->objects[g->depth_id11];
         if (depth->width != size.width || depth->height != size.height)

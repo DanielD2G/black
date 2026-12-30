@@ -1390,11 +1390,11 @@ mod receiver {
                 };
                 assert!(!r.get(0)?.matches_binding(&b));
                 assert!(r.view(&packet(&[2, 0, 0, 1, 0, 1, 4, 0])).is_err());
-                for format in [0, 9, 10, 11, 27, 28, 29, 87] {
+                for format in [0, 9, 10, 11, 27, 28, 29, 31, 87] {
                     let valid = if matches!(base, 9 | 10) {
                         format == 10 || (base, format) == (9, 11)
                     } else {
-                        matches!(format, 28 | 29) && (base == 27 || base == format)
+                        matches!(format, 28 | 29 | 31) && (base == 27 || base == format)
                     };
                     assert_eq!(r.color_texture(0, format).is_ok(), valid);
                     if !valid {

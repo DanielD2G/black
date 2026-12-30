@@ -141,6 +141,12 @@ static void destroy_resource(Gpu *g, Resource *r) {
         discard_depth_pairs(g, r->attachment ? r->attachment->view : r->view,
                             r->attachment ? r->attachment->alternate_view : VK_NULL_HANDLE);
     if (r->attachment) {
+        if (r->attachment->snorm_view11) {
+            discard_depth_pairs(g, r->attachment->snorm_view11, VK_NULL_HANDLE);
+            vkDestroyFramebuffer(g->device, r->attachment->snorm_fb11, NULL);
+            expire12(g, (uint64_t)r->attachment->snorm_view11);
+            vkDestroyImageView(g->device, r->attachment->snorm_view11, NULL);
+        }
         vkDestroyFramebuffer(g->device, r->attachment->fb, NULL);
         vkDestroyFramebuffer(g->device, r->attachment->alternate_fb, NULL);
         expire12(g, (uint64_t)r->attachment->alternate_view);
@@ -593,16 +599,17 @@ static uint32_t color_caps11(Gpu *g, uint32_t format) {
 
 // The renderable members of a typeless family. An image lists only
 // these views, so the driver can keep it compressed.
-static uint32_t color_members11(uint32_t format, uint32_t out[2]) {
-    static const uint8_t families[][3] = {
-        {1, 2}, {9, 10, 11}, {15, 16}, {23, 24}, {27, 28, 29}, {33, 34, 35},
+static uint32_t color_members11(uint32_t format, uint32_t out[3]) {
+    static const uint8_t families[][4] = {
+        {1, 2}, {9, 10, 11}, {15, 16}, {23, 24}, {27, 28, 29, 31}, {33, 34, 35},
         {39, 41, 42}, {48, 49}, {53, 54, 56}, {60, 61}, {90, 87, 91}};
     for (unsigned i = 0; i < sizeof(families) / sizeof(*families); ++i) {
         if (families[i][0] != format)
             continue;
         out[0] = families[i][1];
         out[1] = families[i][2];
-        return out[1] ? 2 : 1;
+        out[2] = families[i][3];
+        return out[2] ? 3 : out[1] ? 2 : 1;
     }
     out[0] = format;
     out[1] = 0;

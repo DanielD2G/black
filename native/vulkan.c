@@ -56,6 +56,9 @@ typedef struct {
     VkDeviceMemory texture;
     VkImageView view, alternate_view;
     VkFramebuffer fb, alternate_fb;
+    // The third renderable view of a typeless D3D11 RGBA8 texture.
+    VkImageView snorm_view11;
+    VkFramebuffer snorm_fb11;
     // The image that a window belongs to, and the layout that its part goes back to.
     struct Surface12 *whole;
     VkImageLayout rest;

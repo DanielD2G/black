@@ -958,6 +958,7 @@ build mips11 -Itarget -Wl,--entry,entry,--no-insert-timestamp probes/mips11.c -l
 build samplemodes11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp -DBLACK_SAMPLE_MODES probes/mips11.c -ld3d11
 build volume11 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/volume11.c -ld3d11
 build volume11-srgb -DBLACK_VOLUME_SRGB -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/volume11.c -ld3d11
+build volume11-r8 -DBLACK_VOLUME_R8 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/volume11.c -ld3d11
 build volume11-short -DBLACK_BAD_SLICE -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/volume11.c -ld3d11
 build stage11 -Wl,--entry,entry,--no-insert-timestamp probes/stage11.c -ld3d11
 build formats11 -Wl,--entry,entry,--no-insert-timestamp probes/formats11.c -ld3d11

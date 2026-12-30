@@ -315,7 +315,7 @@ mod receiver {
             || !(1..=width.max(height).max(depth).ilog2() + 1).contains(&levels)
             || !matches!(bind, 8 | 0x80 | 0x88)
             || ((depth != 0 || bind & 0x80 != 0) && (layers != 1 || misc != 0))
-            || (depth != 0 && !matches!(format, 28 | 29))
+            || (depth != 0 && !matches!(format, 28 | 29 | 61))
             || (bind & 0x80 != 0 && format != 28)
             || (depth != 0 && !valid_volume(width, height, depth, levels))
         {

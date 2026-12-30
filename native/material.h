@@ -869,7 +869,7 @@ static int create_texture11(Gpu *g, uint32_t id, uint32_t width, uint32_t height
     uint32_t dim_limit = depth ? limits->maxImageDimension3D : limits->maxImageDimension2D;
     if (layers > limits->maxImageArrayLayers || width > dim_limit || height > dim_limit ||
         (cube && (width > limits->maxImageDimensionCube || (layers > 6 && !black_gpu_cube_array11(g)))) ||
-        depth > dim_limit || (depth && format != 28 && format != 29) ||
+        depth > dim_limit || (depth && format != 28 && format != 29 && format != 61) ||
         (storage && (layers != 1 || !black_gpu_storage_format11(g, format))))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     TexelBlock layout = black_gpu_load_layout11(g, format);

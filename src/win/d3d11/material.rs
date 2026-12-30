@@ -1538,7 +1538,7 @@ impl System {
                     height,
                     depth,
                     levels,
-                    format @ (28 | 29),
+                    format @ (28 | 29 | 61),
                     usage @ (0 | 1),
                     bind @ (8 | 0x80 | 0x88),
                     0,

@@ -6,11 +6,22 @@
 #define H 21u
 #define D 25u
 #define LEVELS 5u
-static UINT pixels[LEVELS][(W + 4) * (H + 1) * D];
+#ifdef BLACK_VOLUME_R8
+typedef BYTE Texel;
+#define FORMAT DXGI_FORMAT_R8_UNORM
+#else
+typedef UINT Texel;
+#define FORMAT DXGI_FORMAT_R8G8B8A8_UNORM
+#endif
+static Texel pixels[LEVELS][(W + 4) * (H + 1) * D];
 static D3D11_SUBRESOURCE_DATA source[LEVELS];
 
-static UINT value(UINT pass, UINT level, UINT x, UINT y, UINT z) {
+static Texel value(UINT pass, UINT level, UINT x, UINT y, UINT z) {
+#ifdef BLACK_VOLUME_R8
+    return (Texel)(pass * 73 + level * 43 + x + y * 5 + z * 11);
+#else
     return 0xb0000000u | (pass << 26) | (level << 21) | (z << 14) | (y << 7) | x;
+#endif
 }
 
 static void fill(UINT pass) {
@@ -19,12 +30,12 @@ static void fill(UINT pass) {
         UINT pitch = w + (i % 2 ? 0 : 3);
         UINT slice = pitch * h + (i == 2 ? 0 : 7);
         for (UINT j = 0; j < d * slice; ++j)
-            pixels[i][j] = 0xdeadc0de;
+            pixels[i][j] = (Texel)(0xdeadc0de ^ j);
         for (UINT z = 0; z < d; ++z)
             for (UINT y = 0; y < h; ++y)
                 for (UINT x = 0; x < w; ++x)
                     pixels[i][z * slice + y * pitch + x] = value(pass, i, x, y, z);
-        source[i] = (D3D11_SUBRESOURCE_DATA){pixels[i], pitch * 4, slice * 4};
+        source[i] = (D3D11_SUBRESOURCE_DATA){pixels[i], pitch * sizeof(Texel), slice * sizeof(Texel)};
     }
 }
 
@@ -33,13 +44,13 @@ static int verify(ID3D11DeviceContext *ctx, ID3D11Texture3D *stage, UINT pass) {
         D3D11_MAPPED_SUBRESOURCE m;
         if (FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)stage, i, D3D11_MAP_READ, 0, &m)))
             return 0;
-        if (m.RowPitch < (W >> i) * 4 || m.DepthPitch < (H >> i) * m.RowPitch)
+        if (m.RowPitch < (W >> i) * sizeof(Texel) || m.DepthPitch < (H >> i) * m.RowPitch)
             return 0;
         for (UINT z = 0; z < (D >> i); ++z) {
             for (UINT y = 0; y < (H >> i); ++y) {
                 const BYTE *row = (const BYTE *)m.pData + z * m.DepthPitch + y * m.RowPitch;
                 for (UINT x = 0; x < (W >> i); ++x)
-                    if (((const UINT *)row)[x] != value(pass, i, x, y, z))
+                    if (((const Texel *)row)[x] != value(pass, i, x, y, z))
                         return 0;
             }
         }
@@ -57,14 +68,14 @@ uint64_t entry(void) {
                                  &dev, NULL, &ctx)))
         return 1;
     ID3D11Texture3D *a, *b, *stage, *cpu;
-    D3D11_TEXTURE3D_DESC desc = {W, H, D, LEVELS, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT,
+    D3D11_TEXTURE3D_DESC desc = {W, H, D, LEVELS, FORMAT, D3D11_USAGE_DEFAULT,
                                  D3D11_BIND_SHADER_RESOURCE, 0, 0};
 #ifdef BLACK_VOLUME_SRGB
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
 #endif
     fill(0);
 #ifdef BLACK_BAD_SLICE
-    source[0].SysMemSlicePitch = (H - 1) * source[0].SysMemPitch + W * 4 - 1;
+    source[0].SysMemSlicePitch = (H - 1) * source[0].SysMemPitch + W * sizeof(Texel) - 1;
 #endif
     if (FAILED(ID3D11Device_CreateTexture3D(dev, &desc, source, &a)) ||
         FAILED(ID3D11Device_CreateTexture3D(dev, &desc, NULL, &b)))

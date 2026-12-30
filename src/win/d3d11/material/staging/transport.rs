@@ -79,8 +79,7 @@ pub(in crate::win::d3d11::material) mod receiver {
             || !matches!(block.bytes, 1 | 2 | 4 | 8 | 16)
             || !matches!(block.dim, 1 | 4)
             || (depth != 0
-                && (!matches!(format, 28 | 29)
-                    || block.bytes != 4
+                && (!matches!((format, block.bytes), (28 | 29, 4) | (61, 1))
                     || block.dim != 1
                     || !valid_volume(width, height, depth, 1)))
         {
@@ -221,7 +220,7 @@ pub(in crate::win::d3d11::material) mod receiver {
                 ..
             } if depth == 0
                 || (layers == 1
-                    && matches!(format, 28 | 29)
+                    && matches!(format, 28 | 29 | 61)
                     && valid_volume(width, height, depth, levels)) =>
             {
                 Ok((

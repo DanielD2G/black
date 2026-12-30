@@ -511,6 +511,7 @@ PROBES = {
         "mips11": "0x4d495053",
         "samplemodes11": "0x534d1106",
         "volume11": "0x564f4c31",
+        "volume11-r8": "0x564f4c31",
         "volume11-srgb": "0x564f4c31",
         "stage11": "0x53544731",
         "formats11": "0x464d5431",

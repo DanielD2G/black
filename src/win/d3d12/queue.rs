@@ -1211,6 +1211,9 @@ impl Graphics {
         }
         if self.idle_batch() && unsafe { black_gpu_long_pass12(self.raw) != 0 } {
             self.flush_open()?;
+            // Reuse a completed slot before allocating another set of
+            // command pools and uploads. Never wait for a busy slot here.
+            self.retire_prior(false)?;
         }
         Ok(true)
     }

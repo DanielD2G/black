@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+sdk=${ANDROID_HOME:-"$HOME/Library/Android/sdk"}
+ndk=${ANDROID_NDK_HOME:-"$sdk/ndk/27.3.13750724"}
+lib=${BLACK_MOLTENVK_DIR:-"$sdk/emulator/lib64/vulkan"}
+out=${BLACK_TEST_DIR:-target}
+mkdir -p "$out"
+clang -std=c11 -Wall -Wextra -Werror -O2 -g "$@" -idirafter "${BLACK_VULKAN_HEADERS:-$ndk/toolchains/llvm/prebuilt/darwin-x86_64/sysroot/usr/include}" \
+    tools/tests/resident-runs12.c -framework IOSurface -L"$lib" -lMoltenVK -Wl,-rpath,"$lib" -Wl,-dead_strip -o "$out/resident-runs12"
+exec "$out/resident-runs12"

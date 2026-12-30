@@ -1114,12 +1114,15 @@ static void fill_images12(Gpu *g, Resident12 *r, unsigned which) {
 }
 
 static void flush_resident12(Gpu *g, Resident12 *r, unsigned which) {
-    enum { CHUNK = 64 };
+    enum { CHUNK = 64, BUFFERS = 2 * CHUNK };
     VkWriteDescriptorSet writes[CHUNK];
     VkDescriptorImageInfo images[CHUNK]; // those of the direct array, which come in runs
-    uint32_t n = 0, held = 0;
-    for (uint32_t i = 0; i < r->queue[which].count; ++i) {
-        uint32_t kind = r->queue[which].list[i] >> 24, dense = r->queue[which].list[i] & 0xffffff;
+    VkDescriptorBufferInfo buffers[BUFFERS];
+    uint32_t n = 0, held = 0, used = 0;
+    const uint32_t *list = r->queue[which].list;
+    const uint32_t count = r->queue[which].count;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t item = list[i], kind = item >> 24, dense = item & 0xffffff;
         Element12 *e;
         if (kind == RESIDENT_CLASSES12) {
             kind = IMAGE_CLASS12;
@@ -1152,7 +1155,7 @@ static void flush_resident12(Gpu *g, Resident12 *r, unsigned which) {
                 if (++last->descriptorCount && held < CHUNK)
                     continue;
                 vkUpdateDescriptorSets(g->device, n, writes, 0, NULL);
-                n = held = 0;
+                n = held = used = 0;
                 continue;
             }
         }
@@ -1164,11 +1167,27 @@ static void flush_resident12(Gpu *g, Resident12 *r, unsigned which) {
             w->pImageInfo = direct ? &images[held - 1] : &e->image;
         else if (type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
             w->pTexelBufferView = &e->view;
-        else
+        else if (i + 1 < count && list[i + 1] == item + 1) {
+            // Consecutive slots in a table can share one Vulkan write. Stop
+            // at the first gap or skipped null, preserving the queue order.
+            const uint32_t start = used;
+            w->pBufferInfo = &buffers[start];
+            buffers[used++] = e->buffer;
+            while (used < BUFFERS && i + 1 < count && list[i + 1] == item + 1) {
+                ++e;
+                if (!g->null12 && !e->buffer.buffer)
+                    break;
+                e->queued &= ~(1u << which);
+                buffers[used++] = e->buffer;
+                ++i;
+                ++item;
+            }
+            w->descriptorCount = used - start;
+        } else
             w->pBufferInfo = &e->buffer;
-        if (n == CHUNK || held == CHUNK) {
+        if (n == CHUNK || held == CHUNK || used == BUFFERS) {
             vkUpdateDescriptorSets(g->device, n, writes, 0, NULL);
-            n = held = 0;
+            n = held = used = 0;
         }
     }
     if (n)

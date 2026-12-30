@@ -23,6 +23,7 @@ fn interface(name: &CStr) -> Option<Interface> {
         b"STEAMAPPS_INTERFACE_VERSION" => Interface::Apps,
         b"SteamController"
         | b"SteamInput"
+        | b"SteamMatchGameSearch"
         | b"SteamMatchMaking"
         | b"SteamMatchMakingServers"
         | b"SteamNetworking"
@@ -34,6 +35,7 @@ fn interface(name: &CStr) -> Option<Interface> {
         | b"STEAMHTTP_INTERFACE_VERSION"
         | b"STEAMINVENTORY_INTERFACE_V"
         | b"STEAMMUSIC_INTERFACE_VERSION"
+        | b"STEAMMUSICREMOTE_INTERFACE_VERSION"
         | b"STEAMPARENTALSETTINGS_INTERFACE_VERSION"
         | b"STEAMREMOTEPLAY_INTERFACE_VERSION"
         | b"STEAMREMOTESTORAGE_INTERFACE_VERSION"
@@ -169,6 +171,39 @@ mod tests {
         assert!(byte_string(&img, out, 1024, None).unwrap().is_empty());
         assert_eq!(init(Some(&mut session), &mut img, 0, 0), Ok(0));
         assert_eq!(session.calls, 3);
+    }
+
+    #[test]
+    fn game_search_and_music_remote_require_native_support() {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut client = Probe {
+            connected: true,
+            ..Default::default()
+        };
+        let mut names = Vec::new();
+        for export in [
+            "SteamAPI_SteamGameSearch_v001",
+            "SteamAPI_SteamMusicRemote_v001",
+        ] {
+            let Some(steam_flat::Export::Interface(version)) = steam_flat::lookup(export) else {
+                panic!("missing interface for {export}");
+            };
+            names.extend_from_slice(version.as_bytes());
+            names.push(0);
+        }
+        names.push(0);
+        let ptr = list(&mut img, &names);
+        assert_eq!(init(Some(&mut client), &mut img, ptr, 0), Ok(0));
+        assert_eq!(*client.checks.borrow(), [Interface::Generic; 2]);
+        for unavailable in [
+            &b"SteamMatchGameSearch999\0\0"[..],
+            b"STEAMMUSICREMOTE_INTERFACE_VERSION999\0\0",
+        ] {
+            let ptr = list(&mut img, unavailable);
+            assert_eq!(init(Some(&mut client), &mut img, ptr, 0), Ok(3));
+        }
+        assert_eq!(client.checks.borrow().len(), 4);
+        assert_eq!(client.calls, 1);
     }
 
     #[test]

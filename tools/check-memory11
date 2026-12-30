@@ -7,7 +7,31 @@ inc=${BLACK_VULKAN_HEADERS:-"$ndk/toolchains/llvm/prebuilt/darwin-x86_64/sysroot
 molten=${BLACK_MOLTENVK_DIR:-"$sdk/emulator/lib64/vulkan"}
 mkdir -p target
 tmp=$(mktemp -d target/memory11.XXXXXXXX)
-trap 'rm -f "$tmp/check"; rmdir "$tmp"' EXIT
+trap 'rm -f "$tmp/check" "$tmp/icd.json" "$tmp/check.log"; rmdir "$tmp"' EXIT
+if [ "${1:-}" = --validation ]; then
+    test -f "$molten/layers/VkLayer_khronos_validation.json"
+    clang -arch arm64 -idirafter "$inc" -std=c11 -O2 -Wall -Wextra -Werror probes/allocation11.c \
+        -L"$molten" -lvulkan -lMoltenVK -framework IOSurface -o "$tmp/check"
+    install_name_tool -change @rpath/libvulkan.1.dylib @rpath/libvulkan.dylib "$tmp/check"
+    codesign --force --sign - "$tmp/check"
+    for icd in MoltenVK lvp; do
+        if [ "$icd" = lvp ] && [ ! -f "$molten/lvp_icd.json" ]; then continue; fi
+        sed "s|\\./lib|$molten/lib|;s/\"is_portability_driver\" *: *true/\"is_portability_driver\": false/" \
+            "$molten/${icd}_icd.json" >"$tmp/icd.json"
+        if ! env DYLD_LIBRARY_PATH="$molten" VK_ICD_FILENAMES="$tmp/icd.json" VK_LAYER_PATH="$molten/layers" \
+                VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LOADER_DEBUG=layer VK_LAYER_VALIDATE_SYNC=1 \
+                BLACK_VULKAN_PROFILE= BLACK_OFFSCREEN=1 BLACK_VULKAN_SOFTWARE=1 \
+                "$tmp/check" >"$tmp/check.log" 2>&1 ||
+           ! grep -q 'Insert instance layer "VK_LAYER_KHRONOS_validation"' "$tmp/check.log" ||
+           grep -Eq 'VUID-|SYNC-HAZARD|Validation Error' "$tmp/check.log"; then
+            cat "$tmp/check.log" >&2
+            exit 1
+        fi
+        printf '%s synchronization validation OK\n' "$icd"
+        grep -E '^BC cube |^pressure bands |^idle pools:' "$tmp/check.log"
+    done
+    exit 0
+fi
 clang -arch arm64 -idirafter "$inc" -std=c11 -O2 -Wall -Wextra -Werror probes/allocation11.c \
     -L"$molten" -lMoltenVK -framework IOSurface -Wl,-rpath,"$molten" -o "$tmp/check"
 BLACK_VULKAN_PROFILE= "$tmp/check"

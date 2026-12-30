@@ -164,6 +164,16 @@ static uintptr_t guest_pages(uintptr_t base, uintptr_t len, uintptr_t cursor, ui
     return 2u << 20;
 }
 
+// The policy under test depends on the guest's UMA flag. Exercise both
+// branches even on CPU Vulkan devices, which don't identify as integrated.
+static void guest_memory11(Gpu *g, int shared) {
+    uint64_t flags = g->adapter->d3d12;
+    g->adapter->d3d12 = shared ? flags | UMA12 : flags & ~(uint64_t)UMA12;
+    black_gpu_guest(g, 0, 192ull << 30, guest_pages);
+    g->adapter->d3d12 = flags;
+    assert(g->pageout == (shared ? guest_pages : NULL));
+}
+
 // Growth for a real target has to wait for actual host headroom. Advice
 // may succeed but reclaim nothing. The next decision must still use the
 // physical cap, not the number of bytes submitted to the kernel.
@@ -182,7 +192,7 @@ static void guest_headroom(void) {
     uint64_t serial = m->objects[0].serial;
     assert(black_gpu_clear_target11(g, 0, 28, 0, rgba) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
     assert(m->limit == initial && m->bytes == live && !m->objects[0].memory);
-    black_gpu_guest(g, 0, 192ull << 30, guest_pages);
+    guest_memory11(g, 1);
     int drained = 0;
     ResourceKey key = {.kind = SAMPLED_TEXTURE};
     assert(charge_resource11(g, key, 257u << 20, &drained) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -313,7 +323,7 @@ static void cold_packets(void) {
 static void guest_transfers(int has_room) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
-    black_gpu_guest(g, 0, 192ull << 30, guest_pages);
+    guest_memory11(g, 1);
     physical = 8ull << 30;
     const size_t frame = 256u * 256u * 4;
     OK(black_gpu_uniform(g, 0, 256));
@@ -361,7 +371,7 @@ static void guest_heaps12(void) {
     Heap12 *h;
     Surface12 *image;
     // Even at low available RAM, a smaller allocation takes priority.
-    black_gpu_guest(g, 0, 192ull << 30, guest_pages);
+    guest_memory11(g, 1);
     ceiling = bytes + (1u << 20);
     OK(black_heap_create12(g, DEFAULT12, 65536, 0, &h));
     black_heap_release12(g, h);
@@ -373,13 +383,10 @@ static void guest_heaps12(void) {
     forced = VK_ERROR_DEVICE_LOST;
     assert(black_heap_create12(g, DEFAULT12, 65536, 0, &h) == VK_ERROR_DEVICE_LOST);
     forced = VK_SUCCESS;
-    uint64_t flags = g->adapter->d3d12;
-    g->adapter->d3d12 &= ~(uint64_t)UMA12;
-    black_gpu_guest(g, 0, 192ull << 30, guest_pages);
+    guest_memory11(g, 0);
     assert(black_heap_create12(g, DEFAULT12, 65536, 0, &h) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
     assert(!page_calls && bytes == initial);
-    g->adapter->d3d12 = flags;
-    black_gpu_guest(g, 0, 192ull << 30, guest_pages);
+    guest_memory11(g, 1);
     free_bytes = 2ull << 30;
     assert(black_heap_create12(g, DEFAULT12, 65536, 0, &h) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
     assert(!page_calls);
@@ -2123,6 +2130,105 @@ static void transfer_levels(uint32_t format) {
     printf("staging levels format=%u mixed layouts, pitches, validation and reuse OK\n", format);
 }
 
+#ifdef VK_EXT_host_image_copy
+static VkResult VKAPI_CALL host_denied11(VkDevice device, const VkCopyMemoryToImageInfoEXT *copy) {
+    (void)device;
+    assert(copy->dstImage && copy->regionCount && copy->pRegions[0].pHostPointer);
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+#endif
+
+// One BC1 cube of this shape is 6 x 11,184,824 bytes. Include row padding
+// and sub-block edge mips. Mutate the source immediately after every face.
+static void host_cube11(int fail) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    enum { side = 4096, levels = 13, face = 11184824, count = 6, block = 8 };
+    OK(black_gpu_texture(g, 0, side, side, 71, levels, count, 1, 0));
+    assert(m->bytes == face * count);
+    int supported = m->objects[0].host_next11 != 0;
+    if (!supported || fail) {
+        // Leave enough room for one large level on the fallback path.
+        m->limit = m->bytes + (8u << 20);
+    } else {
+        m->limit = m->bytes;
+    }
+#ifdef VK_EXT_host_image_copy
+    if (fail)
+        g->host_copy11 = host_denied11;
+#endif
+    Pixels src[levels];
+    size_t length = 0;
+    for (uint32_t i = 0; i < levels; ++i) {
+        uint32_t blocks = ((side >> i) + 3) / 4;
+        uint32_t pitch = (blocks + 2) * block;
+        size_t span = (size_t)pitch * blocks;
+        src[i] = (Pixels){.size = span - 2 * block, .pitch = pitch};
+        length += span;
+    }
+    uint8_t *input = malloc(length), *out = malloc(face);
+    assert(input && out);
+    OK(begin(g));
+    uint64_t first = g->batch;
+    for (uint32_t layer = 0; layer < count; ++layer) {
+        for (size_t j = 0; j < length; ++j)
+            input[j] = (uint8_t)((j * 31u + (j >> 11)) ^ (layer * 37u));
+        uint8_t *p = input;
+        for (uint32_t i = 0; i < levels; ++i) {
+            src[i].data = p;
+            p += src[i].size + 2 * block;
+        }
+        if (!layer) {
+            --src[levels - 1].size;
+            assert(black_gpu_pixels(g, 0, 0, levels, NULL, src) == VK_ERROR_INITIALIZATION_FAILED);
+            assert(!m->host_bytes11 && !m->objects[0].initialized);
+            ++src[levels - 1].size;
+        }
+        OK(black_gpu_pixels(g, 0, layer * levels, levels, NULL, src));
+        memset(input, 0xcc, length);
+    }
+    uint64_t extra = g->batch - first;
+    assert(m->objects[0].initialized == (1u << levels) - 1);
+    assert(m->host_fallback11 == (supported && fail));
+    if (supported && !fail) {
+        assert(!m->uploads && !extra && m->host_bytes11 == face * count);
+    } else {
+        assert(m->uploads && extra && !m->host_bytes11);
+    }
+    size_t upload = m->bytes - face * count;
+    m->limit += face;
+    OK(black_gpu_stage_buffer(g, 1, face));
+    for (uint32_t layer = 0; layer < count; ++layer) {
+        uint32_t start = 0;
+        for (uint32_t i = 0; i < levels; ++i) {
+            uint32_t width = side >> i, blocks = (width + 3) / 4;
+            StageCopy copy = {.src = 0, .level = layer * levels + i, .width = width, .height = width,
+                              .offset = start, .pitch = blocks * block};
+            OK(black_gpu_stage_copy(g, 1, &copy, NULL));
+            start += blocks * blocks * block;
+        }
+        int pending;
+        OK(black_gpu_stage_read(g, 1, out, face, 1, &pending));
+        assert(start == face && !pending);
+        size_t j = 0, k = 0;
+        for (uint32_t i = 0; i < levels; ++i) {
+            uint32_t blocks = ((side >> i) + 3) / 4;
+            for (uint32_t y = 0; y < blocks; ++y) {
+                for (uint32_t x = 0; x < blocks * block; ++x, ++j)
+                    assert(out[k++] == (uint8_t)((j * 31u + (j >> 11)) ^ (layer * 37u)));
+                j += 2 * block;
+            }
+        }
+        assert(j == length && k == face);
+    }
+    printf("BC cube supported=%d fail=%d host=%" PRIu64 " transfer=%zu extra_batches=%" PRIu64
+           " bytes=%u verified\n", supported, fail, m->host_bytes11, upload, extra, face * count);
+    free(input);
+    free(out);
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 // A target with views but no contents needs neither a copy nor a fence.
 // Cover attachment-only, storage-only and mixed images with several mips.
 static void unused_targets11(int target, int storage) {
@@ -2322,7 +2428,7 @@ static void clear_alias11(int dedicated) {
 // A screen-sized replacement with only a few rows of transfer space.
 // A cold attachment can make room for a single upload. If it is still
 // bound, the transfer has to work with that small budget, without loss.
-static void pressure_bands11(int pinned) {
+static void pressure_bands11(int pinned, int fresh) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
     enum { width = 3040, height = 1904, pitch = width * 4, size = pitch * height, room = 156 * pitch };
@@ -2338,6 +2444,13 @@ static void pressure_bands11(int pinned) {
         OK(black_gpu_set_target11(g, 0, 28, 0));
     OK(black_gpu_texture(g, 1, width, height, 28, 1, 1, 0, 0));
     OK(restore_texture11(g, 1));
+    if (!fresh) {
+        assert(black_gpu_fill_view11(g, 1) == 1);
+        OK(black_gpu_submit(g));
+        OK(black_gpu_complete(g, 1));
+    }
+    int host = m->objects[1].host_next11 != 0;
+    assert(!host || fresh);
     uint8_t *src = malloc(size), *out = malloc(size);
     assert(src && out);
     for (uint32_t i = 0; i < size; ++i)
@@ -2348,11 +2461,12 @@ static void pressure_bands11(int pinned) {
     OK(pixels11(g, 1, 0, 1, NULL, &p, NULL, NORMAL_UPLOAD11));
     assert(m->bytes <= limit && m->limit == limit);
     uint64_t waits = g->batch - batch - 1;
-    printf("pressure bands pinned=%d bytes=%u room=%u extra_batches=%" PRIu64 " evictions=%" PRIu64 "\n",
-           pinned, size, room, waits, m->evictions11);
+    printf("pressure bands pinned=%d fresh=%d host=%d bytes=%u room=%u extra_batches=%" PRIu64
+           " evictions=%" PRIu64 "\n", pinned, fresh, host, size, room, waits, m->evictions11);
     fflush(stdout);
-    assert(waits == (pinned ? 12 : 0) && m->evictions11 == !pinned);
-    assert(m->parked_clears11 == !pinned);
+    assert(waits == (pinned && !host ? 12 : 0) && m->evictions11 == (!pinned && !host));
+    assert(m->parked_clears11 == (!pinned && !host));
+    assert(m->host_bytes11 == (host ? size : 0) && (!host || !m->uploads));
     m->limit = prior + (120u << 20);
     OK(black_gpu_set_target11(g, UINT32_MAX, 0, 0));
     OK(black_gpu_stage_buffer(g, 2, size));
@@ -2374,14 +2488,18 @@ static void pressure_bands11(int pinned) {
 }
 
 int main(void) {
+    host_cube11(0);
+    host_cube11(1);
     unused_targets11(1, 0);
     unused_targets11(0, 1);
     unused_targets11(1, 1);
     idle_pools11();
     clear_alias11(0);
     clear_alias11(1);
-    pressure_bands11(0);
-    pressure_bands11(1);
+    pressure_bands11(0, 0);
+    pressure_bands11(1, 0);
+    pressure_bands11(0, 1);
+    pressure_bands11(1, 1);
     cold_packets();
     cold_shared();
     cold_collisions();

@@ -71,6 +71,7 @@ typedef struct {
     };
     uint64_t referenced;
     uint32_t initialized;
+    uint32_t host_next11; // One plus the next untouched subresource in an initial upload.
     uint64_t changed; // Told apart by touch11.
     int shadowed; // The current uniform slice is readable by seed11.h and faded11.h.
     int several; // The image may have views of several formats.
@@ -143,6 +144,7 @@ struct Material {
     size_t reclaimed11;
     uint64_t reused_images11, reused_bytes11;
     uint64_t aged_cache11, aged_uploads11;
+    uint64_t host_images11, host_bytes11, host_fallback11;
     uint64_t deferred_clears11, replayed_clears11, parked_clears11, parked_unused11;
     uint32_t clear_candidates11[32]; // Weak IDs plus one, revalidated before taking the allocation.
     uint64_t evictions11, evicted_bytes11, restores11, stage_bytes11, packed_reads11, overwritten11;
@@ -402,8 +404,10 @@ static void trace_images11(const Gpu *g) {
         for (uint32_t j = 0; j < m->cache[i].count; ++j)
             cached += m->cache[i].objects[j].bytes;
     fprintf(stderr, "compat pools11 uploads=%zu idle_uploads=%zu cached=%zu"
-                    " aged_uploads=%" PRIu64 " aged_cache=%" PRIu64 "\n",
-            uploads, free_uploads, cached, m->aged_uploads11, m->aged_cache11);
+                    " aged_uploads=%" PRIu64 " aged_cache=%" PRIu64
+                    " host_images=%" PRIu64 " host_bytes=%" PRIu64 " host_fallback=%" PRIu64 "\n",
+            uploads, free_uploads, cached, m->aged_uploads11, m->aged_cache11,
+            m->host_images11, m->host_bytes11, m->host_fallback11);
     trace_placed11(g);
 }
 
@@ -702,6 +706,7 @@ retry:
             *r = pool->objects[i];
             pool->objects[i] = pool->objects[--pool->count];
             r->initialized = 0;
+            r->host_next11 = 0;
             r->shadowed = 0;
             r->depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
             if (r->arrays)
@@ -1222,6 +1227,10 @@ static int bind_image11(Gpu *g, Resource *r) {
 // Match the sampled and staging texture bounds in d3d11/material.rs.
 enum { TEXTURE_LEVELS11 = 14, TEXTURE_SIDE11 = 1 << (TEXTURE_LEVELS11 - 1) };
 
+#ifdef VK_EXT_host_image_copy
+static int host_format11(Gpu *g, const Resource *r, const VkImageCreateInfo *image);
+#endif
+
 // Build the image description in one place for both creation and
 // returning an unused or reproducible target to the unbound state.
 static int texture_image11(Gpu *g, Resource *r) {
@@ -1260,6 +1269,22 @@ static int texture_image11(Gpu *g, Resource *r) {
         if (g->format_list12)
             image.pNext = &list;
     }
+#ifdef VK_EXT_host_image_copy
+    if (!storage && !attachment && !depth && host_format11(g, r, &image)) {
+        image.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+        VkImage candidate;
+        int rc = black_create_image(g->physical, g->device, &image, &candidate);
+        if (!rc) {
+            r->image = candidate;
+            r->host_next11 = 1;
+            ++g->material->host_images11;
+            return VK_SUCCESS;
+        }
+        if (rc != VK_ERROR_FORMAT_NOT_SUPPORTED && rc != VK_ERROR_FEATURE_NOT_PRESENT)
+            return rc;
+        image.usage &= ~VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+    }
+#endif
     return black_create_image(g->physical, g->device, &image, &r->image);
 }
 
@@ -1603,7 +1628,7 @@ static size_t upload_room11(const struct Material *m) {
     return room;
 }
 
-static int try_upload_space(Gpu *g, size_t size, size_t align, size_t minimum, Upload **out) {
+static Upload *reuse_upload11(Gpu *g, size_t size, size_t align) {
     struct Material *m = g->material;
     // A small update shouldn't pin a whole screen-sized page when the
     // batch has space left elsewhere. Keep the first ordinary fit cheap.
@@ -1626,9 +1651,15 @@ static int try_upload_space(Gpu *g, size_t size, size_t align, size_t minimum, U
         best->batch = g->batch;
         best->frame = g->frames;
         best->cursor = at;
-        *out = best;
-        return VK_SUCCESS;
     }
+    return best;
+}
+
+static int try_upload_space(Gpu *g, size_t size, size_t align, size_t minimum, Upload **out) {
+    struct Material *m = g->material;
+    *out = reuse_upload11(g, size, align);
+    if (*out)
+        return VK_SUCCESS;
     size_t capacity = size < UPLOAD_PAGE11 ? UPLOAD_PAGE11 : size;
     int space = reserve_bytes(g, capacity);
     // Keep normal pooling until the budget is tight. Report the smaller
@@ -1701,6 +1732,7 @@ static void remember_clear11(Gpu *g, Resource *r) {
 static void touch11(Resource *r) {
     static uint64_t changes;
     r->changed = ++changes;
+    r->host_next11 = 0;
     if (r->attachment)
         r->attachment->plain11 = 0;
 }
@@ -1748,6 +1780,7 @@ static void zero_before_copy(Gpu *g, Resource *dst, VkImageMemoryBarrier barrier
 }
 
 #include "cold11.h"
+#include "host_image11.h"
 
 enum UploadBand11 { NORMAL_UPLOAD11, FIRST_BAND11, NEXT_BAND11, INITIAL_UPLOAD11 };
 
@@ -1883,6 +1916,10 @@ static int pixels_from11(Gpu *g, uint32_t id, uint32_t base, uint32_t count, con
         // partial upload must preserve every pixel outside its rectangle.
         written_mask = uploaded_mask(r, layer) & mask;
     }
+    uint32_t next = r->host_next11 == base + 1 && !band && !box && !written_mask && src && !stage
+                  ? base + count + 1 : 0;
+    // Also close the sequence on a banded or failed partial write.
+    r->host_next11 = 0;
     int drained = 0, trimmed = 0;
 retry_upload:
     CHECK(begin(g));
@@ -1910,12 +1947,28 @@ retry_upload:
         g->material->stage_bytes11 += bytes;
         return VK_SUCCESS;
     }
-    Upload *u;
+    Upload *u = NULL;
+#ifdef VK_EXT_host_image_copy
+    // Keep batched transfers when an existing page or the current budget
+    // covers them. Otherwise avoid growing the pool, waiting or splitting.
+    if (next && bytes > g->material->limit - g->material->bytes &&
+        !(u = reuse_upload11(g, bytes, align))) {
+        int host = host_upload11(g, r, src, copies, count, bytes);
+        if (!host) {
+            mark_uploaded(r, layer, 1, mask);
+            r->host_next11 = next;
+            return VK_SUCCESS;
+        }
+        if (host != VK_NOT_READY)
+            return host;
+        next = 0;
+    }
+#endif
     int split = !stage && !band && !zero && bytes > MIN_UPLOAD11;
     size_t row = blocks(copies[0].imageExtent.width, dim) * block;
     // Defer pressure relief for a chain until a single level cannot fit.
     size_t minimum = !split ? bytes : count > 1 ? 0 : row;
-    if (rc == VK_SUCCESS)
+    if (rc == VK_SUCCESS && !u)
         rc = upload_space_min11(g, bytes, align, minimum, &u);
     if (rc == VK_ERROR_OUT_OF_DEVICE_MEMORY && !drained) {
         CHECK(drain_budget11(g, &drained));
@@ -2007,6 +2060,7 @@ retry_upload:
     }
     u->cursor += bytes;
     record_pixels11(g, r, layer, first, count, mask, written_mask, zero, band, u->staging.buffer, copies);
+    r->host_next11 = next;
     return VK_SUCCESS;
 }
 

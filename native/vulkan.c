@@ -325,6 +325,11 @@ typedef struct Gpu {
     uint32_t pool_count12;
     Surface12 *surfaces12, *retired_surfaces12, *draw_surface, *draw_depth12, *resolve_bgra12;
     int requirements2, host_write12, depth_read12;
+#ifdef VK_EXT_host_image_copy
+    unsigned host_extensions11;
+    PFN_vkCopyMemoryToImageEXT host_copy11;
+    PFN_vkTransitionImageLayoutEXT host_layout11;
+#endif
     struct Draw *draw;
     struct Direct12 *direct;
     uint64_t draw_epoch;
@@ -712,6 +717,38 @@ typedef struct {
 } VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR;
 #endif
 
+#ifdef VK_EXT_host_image_copy
+// The instance requests at most Vulkan 1.2. Even on newer devices enable
+// the extension dependencies explicitly, or retain the transfer path.
+enum { HOST_IMAGE11 = 1, HOST_COMMANDS11 = 2, HOST_FORMAT11 = 4 };
+
+static int open_device11(Gpu *g, VkDeviceCreateInfo *device, const char **extensions, uint32_t version) {
+    if (!g->catalog->api11 || version < VK_API_VERSION_1_1 ||
+        g->host_extensions11 != (HOST_IMAGE11 | HOST_COMMANDS11 | HOST_FORMAT11))
+        return vkCreateDevice(g->physical, device, NULL, &g->device);
+    VkPhysicalDeviceHostImageCopyFeaturesEXT host = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT};
+    VkPhysicalDeviceFeatures2 f = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &host};
+    vkGetPhysicalDeviceFeatures2(g->physical, &f);
+    if (!host.hostImageCopy)
+        return vkCreateDevice(g->physical, device, NULL, &g->device);
+    VkDeviceCreateInfo extra = *device;
+    extensions[extra.enabledExtensionCount++] = VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME;
+    extensions[extra.enabledExtensionCount++] = VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME;
+    extensions[extra.enabledExtensionCount++] = VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME;
+    host.pNext = (void *)extra.pNext;
+    extra.pNext = &host;
+    VkResult rc = vkCreateDevice(g->physical, &extra, NULL, &g->device);
+    if (rc == VK_ERROR_FEATURE_NOT_PRESENT || rc == VK_ERROR_EXTENSION_NOT_PRESENT)
+        return vkCreateDevice(g->physical, device, NULL, &g->device);
+    if (!rc) {
+        g->host_copy11 = (PFN_vkCopyMemoryToImageEXT)vkGetDeviceProcAddr(g->device, "vkCopyMemoryToImageEXT");
+        g->host_layout11 = (PFN_vkTransitionImageLayoutEXT)vkGetDeviceProcAddr(g->device, "vkTransitionImageLayoutEXT");
+    }
+    return rc;
+}
+#endif
+
 static const char *input_features(Gpu *g) {
     VkPhysicalDevice physical = g->physical;
     uint32_t count = 0;
@@ -723,6 +760,14 @@ static const char *input_features(Gpu *g) {
     int divisor = 0, khr = 0;
     if (vkEnumerateDeviceExtensionProperties(physical, NULL, &count, props) == VK_SUCCESS) {
         for (uint32_t i = 0; i < count; ++i) {
+#ifdef VK_EXT_host_image_copy
+            if (!strcmp(props[i].extensionName, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME))
+                g->host_extensions11 |= HOST_IMAGE11;
+            if (!strcmp(props[i].extensionName, VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME))
+                g->host_extensions11 |= HOST_COMMANDS11;
+            if (!strcmp(props[i].extensionName, VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME))
+                g->host_extensions11 |= HOST_FORMAT11;
+#endif
 #ifdef BLACK_DISPLAY
             if (g->display && g->catalog->api11) {
                 if (!strcmp(props[i].extensionName, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME))
@@ -1003,7 +1048,7 @@ int black_gpu_create(Gpu **out, Catalog *catalog, uint32_t index, int capabiliti
                                  .pEnabledFeatures = &enabled,
                                  .queueCreateInfoCount = 1,
                                  .pQueueCreateInfos = &q};
-    const char *extensions[41];
+    const char *extensions[44];
     g->filter_cubic &= g->catalog->api11 && sparse_props.apiVersion >= VK_API_VERSION_1_1;
     if (g->filter_cubic)
         extensions[device.enabledExtensionCount++] = VK_EXT_FILTER_CUBIC_EXTENSION_NAME;
@@ -1381,7 +1426,11 @@ int black_gpu_create(Gpu **out, Catalog *catalog, uint32_t index, int capabiliti
             device.pNext = &reports;
         }
     }
+#ifdef VK_EXT_host_image_copy
+    CHECK(open_device11(g, &device, extensions, props.apiVersion));
+#else
     CHECK(vkCreateDevice(g->physical, &device, NULL, &g->device));
+#endif
     barrier_device(1);
     if (g->placed_align12) {
         g->map_placed12 = vkGetDeviceProcAddr(g->device, "vkMapMemory2KHR");

@@ -694,6 +694,11 @@ static void cold_upload(uint32_t format, int limited, int streamed) {
     // staging page. Runs and literals must survive both row and mip splits.
     if (limited)
         m->limit = m->bytes + size + (160u << 10);
+#ifdef VK_EXT_host_image_copy
+    // Always test split transfers even on adapters with host copies.
+    if (limited == 1)
+        g->host_copy11 = NULL;
+#endif
     OK(begin(g));
     uint64_t first = g->batch;
     OK(restore_texture11(g, 0));
@@ -702,7 +707,13 @@ static void cold_upload(uint32_t format, int limited, int streamed) {
         copy.width = copy.height = side >> i;
         copy.pitch = px[i].pitch;
         OK(black_gpu_stage_copy(g, 1, &copy, NULL));
-        assert(m->bytes <= m->limit && (!limited || g->batch > first));
+        assert(m->bytes <= m->limit);
+        if (limited && !i) {
+            if (limited == 2 && m->host_restored11)
+                assert(g->batch == first && m->host_restored11 <= size && (streamed || m->host_restored11 == size));
+            else
+                assert(g->batch > first);
+        }
         int pending = 0;
         OK(black_gpu_stage_read(g, 1, out, px[0].size, 1, &pending));
         assert(!pending && !memcmp(out, expected + (px[i].data - data), px[i].size));
@@ -2198,16 +2209,51 @@ static void transfer_levels(uint32_t format) {
 }
 
 #ifdef VK_EXT_host_image_copy
+static PFN_vkCopyMemoryToImageEXT copy_first11;
+static unsigned copied_first11;
 static VkResult VKAPI_CALL host_denied11(VkDevice device, const VkCopyMemoryToImageInfoEXT *copy) {
-    (void)device;
     assert(copy->dstImage && copy->regionCount && copy->pRegions[0].pHostPointer);
+    if (copy_first11 && !copied_first11++)
+        return copy_first11(device, copy);
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+static VkResult VKAPI_CALL host_lost11(VkDevice device, const VkCopyMemoryToImageInfoEXT *copy) {
+    (void)device;
+    assert(copy->regionCount && copy->pRegions[0].pHostPointer);
+    return VK_ERROR_DEVICE_LOST;
+}
+
+static void host_restore_fault11(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    enum { side = 2048, size = side * side / 2 };
+    m->limit = 800u << 20;
+    size_t prior = m->bytes = 768u << 20;
+    OK(black_gpu_texture(g, 0, side, side, 71, 1, 1, 0, 0));
+    if (m->objects[0].host_next11) {
+        uint8_t *data = calloc(1, size);
+        assert(data);
+        Pixels src = {.data = data, .size = size, .pitch = side * 2};
+        OK(black_gpu_pixels(g, 0, 0, 1, NULL, &src));
+        free(data);
+        PackedLayer11 *packet = m->objects[0].packed11;
+        assert(packet);
+        m->limit = m->bytes + size;
+        g->host_copy11 = host_lost11;
+        assert(restore_texture11(g, 0) == VK_ERROR_DEVICE_LOST);
+        assert(!m->uploads && !m->host_fallback11 && !m->host_bytes11 && !m->host_restored11);
+        assert(m->objects[0].packed11 == packet && !m->objects[0].image && packet->refs == 1);
+    }
+    m->bytes -= prior;
+    black_gpu_destroy(g);
+    assert(!bytes);
 }
 #endif
 
 // One BC1 cube of this shape is 6 x 11,184,824 bytes. Include row padding
 // and sub-block edge mips. Mutate the source immediately after every face.
-static void host_cube11(int fail) {
+static void host_cube11(int fail, int packed) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
     enum { side = 4096, levels = 13, face = 11184824, count = 6, block = 8 };
@@ -2221,16 +2267,20 @@ static void host_cube11(int fail) {
         m->limit = face * count;
     }
 #ifdef VK_EXT_host_image_copy
-    if (fail)
+    if (fail) {
+        copy_first11 = packed ? g->host_copy11 : NULL;
+        copied_first11 = 0;
         g->host_copy11 = host_denied11;
+    }
 #endif
+    uint32_t padding = packed ? 0 : 2;
     Pixels src[levels];
     size_t length = 0;
     for (uint32_t i = 0; i < levels; ++i) {
         uint32_t blocks = ((side >> i) + 3) / 4;
-        uint32_t pitch = (blocks + 2) * block;
+        uint32_t pitch = (blocks + padding) * block;
         size_t span = (size_t)pitch * blocks;
-        src[i] = (Pixels){.size = span - 2 * block, .pitch = pitch};
+        src[i] = (Pixels){.size = span - padding * block, .pitch = pitch};
         length += span;
     }
     uint8_t *input = malloc(length), *out = malloc(face);
@@ -2243,7 +2293,7 @@ static void host_cube11(int fail) {
         uint8_t *p = input;
         for (uint32_t i = 0; i < levels; ++i) {
             src[i].data = p;
-            p += src[i].size + 2 * block;
+            p += src[i].size + padding * block;
         }
         if (!layer) {
             --src[levels - 1].size;
@@ -2254,9 +2304,19 @@ static void host_cube11(int fail) {
         OK(black_gpu_pixels(g, 0, layer * levels, levels, NULL, src));
         memset(input, 0xcc, length);
     }
+    if (packed) {
+        assert(m->objects[0].packed11 && !m->objects[0].image && !m->uploads);
+        m->limit += m->bytes;
+        OK(restore_texture11(g, 0));
+#ifdef VK_EXT_host_image_copy
+        if (supported && fail)
+            assert(copied_first11 == 2);
+#endif
+    }
     uint64_t extra = g->batch - first;
     assert(m->objects[0].initialized == (1u << levels) - 1);
     assert(m->host_fallback11 == (supported && fail));
+    assert(m->host_restored11 == (packed && supported && !fail ? face * count : 0));
     if (supported && !fail) {
         assert(!m->uploads && !extra && m->host_bytes11 == face * count);
     } else {
@@ -2283,13 +2343,13 @@ static void host_cube11(int fail) {
             for (uint32_t y = 0; y < blocks; ++y) {
                 for (uint32_t x = 0; x < blocks * block; ++x, ++j)
                     assert(out[k++] == (uint8_t)((j * 31u + (j >> 11)) ^ (layer * 37u)));
-                j += 2 * block;
+                j += padding * block;
             }
         }
         assert(j == length && k == face);
     }
-    printf("BC cube supported=%d fail=%d host=%" PRIu64 " transfer=%zu extra_batches=%" PRIu64
-           " bytes=%u verified\n", supported, fail, m->host_bytes11, upload, extra, face * count);
+    printf("BC cube supported=%d fail=%d packed=%d host=%" PRIu64 " transfer=%zu extra_batches=%" PRIu64
+           " bytes=%u verified\n", supported, fail, packed, m->host_bytes11, upload, extra, face * count);
     free(input);
     free(out);
     black_gpu_destroy(g);
@@ -2555,8 +2615,13 @@ static void pressure_bands11(int pinned, int fresh) {
 }
 
 int main(void) {
-    host_cube11(0);
-    host_cube11(1);
+    host_cube11(0, 0);
+    host_cube11(1, 0);
+    host_cube11(0, 1);
+    host_cube11(1, 1);
+#ifdef VK_EXT_host_image_copy
+    host_restore_fault11();
+#endif
     unused_targets11(1, 0);
     unused_targets11(0, 1);
     unused_targets11(1, 1);
@@ -2604,7 +2669,7 @@ int main(void) {
     guest_transfers(0);
     guest_transfers(1);
     guest_heaps12();
-    for (int limited = 0; limited < 2; ++limited) {
+    for (int limited = 0; limited < 3; ++limited) {
         for (int streamed = 0; streamed < 2; ++streamed) {
             cold_upload(61, limited, streamed);
             cold_upload(54, limited, streamed);

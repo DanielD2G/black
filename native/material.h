@@ -71,7 +71,7 @@ typedef struct {
     };
     uint64_t referenced;
     uint32_t initialized;
-    uint32_t host_next11; // One plus the next untouched subresource in an initial upload.
+    uint32_t host_next11; // Next initial upload plus one, or UINT32_MAX during a disjoint restore.
     uint64_t changed; // Told apart by touch11.
     int shadowed; // The current uniform slice is readable by seed11.h and faded11.h.
     int several; // The image may have views of several formats.
@@ -144,7 +144,7 @@ struct Material {
     size_t reclaimed11;
     uint64_t reused_images11, reused_bytes11;
     uint64_t aged_cache11, aged_uploads11;
-    uint64_t host_images11, host_bytes11, host_fallback11;
+    uint64_t host_images11, host_bytes11, host_fallback11, host_restored11;
     uint64_t deferred_clears11, replayed_clears11, parked_clears11, parked_unused11;
     uint32_t clear_candidates11[32]; // Weak IDs plus one, revalidated before taking the allocation.
     uint64_t evictions11, evicted_bytes11, restores11, stage_bytes11, packed_reads11, overwritten11;
@@ -405,9 +405,10 @@ static void trace_images11(const Gpu *g) {
             cached += m->cache[i].objects[j].bytes;
     fprintf(stderr, "compat pools11 uploads=%zu idle_uploads=%zu cached=%zu"
                     " aged_uploads=%" PRIu64 " aged_cache=%" PRIu64
-                    " host_images=%" PRIu64 " host_bytes=%" PRIu64 " host_fallback=%" PRIu64 "\n",
+                    " host_images=%" PRIu64 " host_bytes=%" PRIu64 " host_fallback=%" PRIu64
+                    " host_restored=%" PRIu64 "\n",
             uploads, free_uploads, cached, m->aged_uploads11, m->aged_cache11,
-            m->host_images11, m->host_bytes11, m->host_fallback11);
+            m->host_images11, m->host_bytes11, m->host_fallback11, m->host_restored11);
     trace_placed11(g);
 }
 
@@ -1922,8 +1923,15 @@ static int pixels_from11(Gpu *g, uint32_t id, uint32_t base, uint32_t count, con
         // partial upload must preserve every pixel outside its rectangle.
         written_mask = uploaded_mask(r, layer) & mask;
     }
-    uint32_t next = r->host_next11 == base + 1 && !band && !box && !written_mask && src && !stage
-                  ? base + count + 1 : 0;
+    // Restores traverse disjoint packets in reverse order on a new image.
+    // Keep that sequence separate from public, consecutive first uploads.
+    uint32_t next = 0;
+    if (r->host_next11 && !band && !box && !written_mask && !stage) {
+        if (packed)
+            next = UINT32_MAX;
+        else if (r->host_next11 == base + 1)
+            next = base + count + 1;
+    }
     // Also close the sequence on a banded or failed partial write.
     r->host_next11 = 0;
     int drained = 0, trimmed = 0;
@@ -1957,9 +1965,9 @@ retry_upload:
 #ifdef VK_EXT_host_image_copy
     // Keep batched transfers when an existing page or the current budget
     // covers them. Otherwise avoid growing the pool, waiting or splitting.
-    if (next && bytes > g->material->limit - g->material->bytes &&
+    if (next && (g->material->bytes >= g->material->limit || bytes > g->material->limit - g->material->bytes) &&
         !(u = reuse_upload11(g, bytes, align))) {
-        int host = host_upload11(g, r, src, copies, count, bytes);
+        int host = host_upload11(g, r, src, packed, copies, count, bytes);
         if (!host) {
             mark_uploaded(r, layer, 1, mask);
             r->host_next11 = next;

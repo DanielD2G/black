@@ -2156,7 +2156,55 @@ def faded_shaders():
     }
 
 
+def patch_shaders():
+    # A three-point triangle. HS b0 supplies four factors and DS b0 scales
+    # interpolated positions. Identical register numbers must stay independent.
+    point = [("CONTROL", 0)]
+    vertex = program(
+        1, [position], point,
+        instruction(95, *dst(INPUT, 0)) + instruction(101, *dst(OUTPUT, 0))
+        + instruction(MOV, *dst(OUTPUT, 0), *src(INPUT, 0)) + instruction(RET), 0x50,
+    )
+    def patch(stage, outputs, code):
+        usage = 14 if stage == 3 else 0
+        factors = [("SV_TessFactor", 13, 1, usage)] * 3 + [("SV_InsideTessFactor", 14, 1, usage)]
+        constants = bytearray(signature(factors, stage == 4))
+        for index in range(3):
+            constants[12 + 24 * index:16 + 24 * index] = words(index)
+        return container([
+            (b"ISGN", signature(point, True)),
+            (b"OSGN", signature(outputs, False)),
+            (b"PCSG", constants),
+            (b"SHEX", words(stage << 16 | 0x50, 2 + len(code) // 4) + code),
+        ])
+
+    count = instruction(147 | (3 << 11))
+    triangle = instruction(149 | (2 << 11))
+    buffer = instruction(89, 0x208e46, 0, 1)
+    hull = patch(
+        3, point,
+        instruction(113) + count + instruction(148 | (3 << 11)) + triangle
+        + instruction(150 | (1 << 11)) + instruction(151 | (3 << 11))
+        + instruction(152, 0x42800000) + buffer + instruction(115)
+        + b"".join(instruction(103, *dst(OUTPUT, i, 1), 17 + i) for i in range(4))
+        + b"".join(instruction(MOV, *dst(OUTPUT, i, 1), 0x20800a + 16 * i, 0, 0) for i in range(4))
+        + instruction(RET),
+    )
+    domain = patch(
+        4, [("SV_Position", 1)],
+        count + triangle + buffer + instruction(95, 0x1c072) + instruction(95, 0x2190f2, 3, 0)
+        + instruction(103, *dst(OUTPUT, 0), 1) + instruction(104, 1)
+        + instruction(MUL, *dst(TEMP, 0), 0x1c006, 0x219e46, 0, 0)
+        + instruction(50, *dst(TEMP, 0), 0x1c556, 0x219e46, 1, 0, *src(TEMP, 0))
+        + instruction(50, *dst(TEMP, 0), 0x1caa6, 0x219e46, 2, 0, *src(TEMP, 0))
+        + instruction(MUL, *dst(OUTPUT, 0), *src(TEMP, 0), 0x208e46, 0, 0)
+        + instruction(RET),
+    )
+    return {"patch_vs": vertex, "patch_hs": hull, "patch_ds": domain}
+
+
 if not only12:
+    programs.update(patch_shaders())
     programs.update(deferred_shaders())
     programs.update(primed_shaders())
     programs.update(crowd_shaders())

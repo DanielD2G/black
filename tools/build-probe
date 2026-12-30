@@ -842,6 +842,7 @@ build blank12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp prob
 build again12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/again12.c -ld3d12 -ldxgi -luser32 -lkernel32
 build blank12-open -DLEFT_OPEN -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/blank12.c -ld3d12 -ldxgi -luser32 -lkernel32
 build colors11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/colors11.c -ld3d11
+build patch11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/patch11.c -ld3d11
 build late11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/late11.c -ld3d11
 build reclear11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/reclear11.c -ld3d11
 build faded11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/faded11.c -ld3d11

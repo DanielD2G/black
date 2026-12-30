@@ -222,7 +222,17 @@ impl System {
             img.put64(out, 0)?;
         }
         let (width, height, depth, n, format, access) = if volume {
-            let [w, h, depth, n, format @ (28 | 29 | 61), 3, 0, access, 0] = words(img, desc)?
+            let [
+                w,
+                h,
+                depth,
+                n,
+                format @ (9 | 10 | 27..=29 | 61),
+                3,
+                0,
+                access,
+                0,
+            ] = words(img, desc)?
             else {
                 return Ok(dxgi::INVALID_ARG);
             };

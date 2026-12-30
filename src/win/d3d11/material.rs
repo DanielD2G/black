@@ -62,7 +62,6 @@ unsafe extern "C" {
         cube: u32,
         storage: u32,
     ) -> i32;
-    pub(super) fn black_gpu_storage11(gpu: *mut c_void) -> u32;
     fn black_gpu_cube_array11(gpu: *mut c_void) -> u32;
     fn black_gpu_volume11(
         gpu: *mut c_void,
@@ -439,6 +438,7 @@ impl Kind {
                 height,
                 format,
                 levels,
+                depth: 0,
                 bind: bind @ (0x28 | 0xa8),
                 ..
             } if !storage::integer(format) => unsafe {
@@ -1543,9 +1543,9 @@ impl System {
                     height,
                     depth,
                     levels,
-                    format @ (28 | 29 | 61),
+                    format @ (9 | 10 | 27..=29 | 61),
                     usage @ (0 | 1),
-                    bind @ (8 | 0x80 | 0x88),
+                    bind @ (8 | 0x80 | 0x88 | 0xa8),
                     0,
                     0,
                 ] = words(img, b)?
@@ -1560,10 +1560,11 @@ impl System {
                     }
                     return Ok(dxgi::INVALID_ARG);
                 };
-                let storage = u32::from(bind & 0x80 != 0);
+                let writable = bind & 0x80 != 0;
                 if !valid_volume(width, height, depth, levels)
-                    || (storage != 0 && format != 28)
-                    || (usage == 1 && (storage != 0 || c == 0))
+                    || (writable && matches!(format, 29 | 61))
+                    || (!writable && matches!(format, 9 | 27))
+                    || (usage == 1 && (writable || c == 0))
                 {
                     return Ok(dxgi::INVALID_ARG);
                 }
@@ -1572,9 +1573,13 @@ impl System {
                 } else {
                     levels
                 };
-                let block = unsafe { black_gpu_sample_layout(raw, format) };
-                if block.bytes == 0 || (storage != 0 && unsafe { black_gpu_storage11(raw) } == 0) {
+                let block =
+                    unsafe { storage::black_gpu_load_layout11(raw, image_format(bind, format)) };
+                if block.bytes == 0 || (writable && !storage::writable(raw, format)) {
                     return Ok(0x887a0004);
+                }
+                if u64::from(width * height * depth) * u64::from(block.bytes) > 64 << 20 {
+                    return Ok(0x8007000e);
                 }
                 if d == 0 {
                     return Ok(1);
@@ -1672,6 +1677,14 @@ impl System {
                 let Some(view) = view else {
                     return Ok(dxgi::INVALID_ARG);
                 };
+                // The remote volume protocol uses the format of the backing image.
+                #[cfg(feature = "lab")]
+                if depth != 0
+                    && self.gpu.draw.remote.is_some()
+                    && view != image_format(bind, format)
+                {
+                    return Ok(0x887a0004);
+                }
                 if unordered && !storage::writable(raw, view)
                     || unsafe { storage::black_gpu_load_layout11(raw, view) }.bytes == 0
                 {

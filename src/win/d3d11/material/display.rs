@@ -74,6 +74,13 @@ pub(super) fn create(client: &mut lab::Client, id: u32, source: u32, kind: Kind)
             samples,
             ..
         } => {
+            // A 3D UAV remains a volume even if the caller also requested
+            // render-target access. Only 2D attachments use that flag here.
+            let (format, bind) = if depth != 0 {
+                (image_format(bind, format), bind & !0x20)
+            } else {
+                (format, bind)
+            };
             let args = [
                 id, width, height, format, levels, layers, misc, depth, bind, samples,
             ];
@@ -315,8 +322,8 @@ mod receiver {
             || !(1..=width.max(height).max(depth).ilog2() + 1).contains(&levels)
             || !matches!(bind, 8 | 0x80 | 0x88)
             || ((depth != 0 || bind & 0x80 != 0) && (layers != 1 || misc != 0))
-            || (depth != 0 && !matches!(format, 28 | 29 | 61))
-            || (bind & 0x80 != 0 && format != 28)
+            || (depth != 0 && !matches!(format, 10 | 28 | 29 | 61))
+            || (bind & 0x80 != 0 && format != 28 && !(depth != 0 && format == 10))
             || (depth != 0 && !valid_volume(width, height, depth, levels))
         {
             return Err("invalid D3D11 display texture extent".into());
@@ -325,7 +332,7 @@ mod receiver {
         if block.bytes == 0
             || !matches!(block.dim, 1 | 4)
             || (misc == 4 && layers > 6 && unsafe { black_gpu_cube_array11(raw) } == 0)
-            || (bind & 0x80 != 0 && unsafe { black_gpu_storage11(raw) } == 0)
+            || (bind & 0x80 != 0 && !storage::writable(raw, format))
         {
             return Err("unsupported D3D11 display texture format".into());
         }

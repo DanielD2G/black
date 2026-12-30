@@ -261,7 +261,7 @@ fn format_support(format: u32, raw: *mut c_void) -> u32 {
                 let mut flags = vertex | depth;
                 if unsafe { material::black_gpu_sample_layout(raw, format) }.bytes != 0 {
                     flags |= sample | target;
-                    if format == 29 {
+                    if matches!(format, 10 | 29) {
                         flags |= 0x40;
                     }
                 }

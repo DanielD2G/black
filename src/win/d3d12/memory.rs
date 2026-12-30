@@ -1578,6 +1578,18 @@ impl System {
         if raw.is_null() {
             // Without room for a mapping the block keeps separate storage.
             let status = self.map_host12(img, desc.props[0], guest, desc.size, &mut raw);
+            if status == MAP_FAILED {
+                // A failed placed map leaves the address range undefined.
+                // Only retry with independent storage and a fresh reservation.
+                if self.virtual_free(img, guest, 0, 0x8000)? != 1 {
+                    return Ok(None);
+                }
+                let separate = desc.create(self.gpu12.raw);
+                if separate.is_null() {
+                    return Ok(None);
+                }
+                return self.guest_storage12(img, desc, separate, bytes);
+            }
             raw = self
                 .gpu12
                 .memory

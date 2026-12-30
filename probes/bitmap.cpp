@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <initializer_list>
 #include <poll.h>
 #include <unistd.h>
 #define TEMP_FAILURE_RETRY(expr) (expr)
@@ -31,7 +32,7 @@ struct AHardwareBuffer {
 };
 struct BlackPresenter {
     int shown = -1, pending = -1;
-    AHardwareBuffer *slots[3]{};
+    AHardwareBuffer *slots[6]{};
 };
 struct BlackFrame {
     int shown, released, release_fd;
@@ -129,4 +130,27 @@ int main() {
     assert(!black_bitmap_present(&b, nullptr, 4, 4));
     black_bitmap_close(b);
     assert(completed == 13 && !allocated);
+
+    // The window producer can own slots outside the CPU ring. Exactly one
+    // feedback is due per swap. Switching to a CPU front retires the source.
+    b = nullptr;
+    assert(!bitmap_open(&b, 1));
+    static int released = -1, retired = 0;
+    BitmapSource source{
+        [](BitmapSource *, int i, int fd) { assert(fd == -1); released = i; },
+        [](BitmapSource *) { ++retired; }
+    };
+    AHardwareBuffer image{};
+    b->source = &source;
+    b->width = b->height = 4;
+    for (int i : {5, 3}) {
+        assert(!black_present_register(b->display, i, &image));
+        assert(!bitmap_submit(b, i, -1));
+        assert(!bitmap_complete(b));
+    }
+    assert(released == 5 && !retired);
+    assert(!black_bitmap_present(&b, cpu, 4, 4));
+    assert(retired == 1 && !b->source);
+    black_bitmap_close(b);
+    assert(!allocated && retired == 1);
 }

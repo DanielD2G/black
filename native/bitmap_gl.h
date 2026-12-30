@@ -62,11 +62,19 @@ static int bitmap_blit(AHardwareBuffer *image, int w, int h) {
     return glGetError() == GL_NO_ERROR && copied;
 }
 
-int black_bitmap_read(AHardwareBuffer *image, uint32_t *rgba, uint32_t w, uint32_t h) {
+int black_bitmap_read(AHardwareBuffer *image, uint32_t *rgba, uint32_t w, uint32_t h, int fence) {
     AHardwareBuffer_Desc desc;
     AHardwareBuffer_describe(image, &desc);
     if (desc.width != w || desc.height != h || desc.stride < w)
         return -EINVAL;
+    // The front keeps its acquire fence for a possible retry. Only a GDI read
+    // waits here. Ordinary display submissions pass the fence to Android.
+    if (fence >= 0) {
+        struct pollfd wait = {.fd = fence, .events = POLLIN};
+        int n = TEMP_FAILURE_RETRY(poll(&wait, 1, 3000));
+        if (n != 1 || wait.revents != POLLIN)
+            return n < 0 ? -errno : n == 0 ? -ETIMEDOUT : -EIO;
+    }
     void *ptr;
     int rc = AHardwareBuffer_lock(image, AHARDWAREBUFFER_USAGE_CPU_READ_RARELY, -1, NULL, &ptr);
     if (rc)

@@ -92,6 +92,8 @@ struct Attachment {
     format: u32,
     refs: u32,
     face: Option<u32>,
+    /// First W slice and number of slices for a volume RTV at level zero.
+    slices: Option<[u32; 2]>,
     /// The read-only flags of a depth view.
     read: u32,
 }
@@ -330,18 +332,18 @@ impl Material {
         Some((obj.id, [width, height, layers, samples]))
     }
 
-    fn attachment(&self, ptr: u64) -> Option<(u32, u32)> {
+    fn attachment(&self, ptr: u64) -> Option<(u32, u32, u32)> {
         let obj = self.objects.get(&ptr)?;
         let Texture {
             format,
-            depth: 0,
+            depth,
             bind: 0x28 | 0x48 | 0xa8,
             ..
         } = obj.kind
         else {
             return None;
         };
-        Some((obj.id, format))
+        Some((obj.id, format, depth))
     }
 }
 
@@ -663,7 +665,9 @@ impl System {
             img.put64(out, 0)?;
         }
         let m = &mut self.gpu.material;
-        let (source, base) = m.attachment(texture).ok_or("D3D11 sampled attachment")?;
+        let Some((source, base, 0)) = m.attachment(texture) else {
+            return Err("D3D11 sampled attachment".into());
+        };
         let Texture {
             levels,
             layers,
@@ -738,21 +742,37 @@ impl System {
             img.put64(out, 0)?;
         }
         let primary = texture == self.gpu.target;
-        let (id, base) = if primary {
-            (u32::MAX, self.gpu.format)
+        let (id, base, depth) = if primary {
+            (u32::MAX, self.gpu.format, 0)
         } else {
             self.gpu
                 .material
                 .attachment(texture)
                 .ok_or("unsupported D3D11 render target")?
         };
-        let requested = if desc == 0 {
-            0
+        // Compute resources may carry volume RTVs alongside the UAV.
+        // Raster binding still requires a framebuffer-capable native target.
+        let (requested, slices) = if depth != 0 {
+            let [format, 8, 0, first, count] = (if desc == 0 {
+                [0, 8, 0, 0, depth]
+            } else {
+                words(img, desc)?
+            }) else {
+                return Ok(dxgi::INVALID_ARG);
+            };
+            let remaining = depth.saturating_sub(first);
+            let count = if count == u32::MAX { remaining } else { count };
+            if count == 0 || count > remaining {
+                return Ok(dxgi::INVALID_ARG);
+            }
+            (format, Some([first, count]))
+        } else if desc == 0 {
+            (0, None)
         } else {
             let [format, 4, 0] = words(img, desc)? else {
                 return Ok(dxgi::INVALID_ARG);
             };
-            format
+            (format, None)
         };
         if primary && (requested == 0 || requested == base) {
             return self.create_target_view11(img, desc, out);
@@ -787,6 +807,7 @@ impl System {
             format,
             refs: 1,
             face: None,
+            slices,
             read: 0,
         };
         self.new_attachment_view11(img, view, out)
@@ -864,7 +885,13 @@ impl System {
                 };
                 objects::describe(img, b, &[a.format, dim, a.read, 0, 0, 0])?
             }
-            "GetDesc" => objects::describe(img, b, &[a.format, 4, 0, 0, 0])?,
+            "GetDesc" => {
+                let desc = match a.slices {
+                    Some([first, count]) => [a.format, 8, 0, first, count],
+                    None => [a.format, 4, 0, 0, 0],
+                };
+                objects::describe(img, b, &desc)?
+            }
             "GetResource" => {
                 let texture = a.texture;
                 img.put64(b, texture)?;

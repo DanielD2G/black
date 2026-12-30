@@ -33,7 +33,9 @@ impl Buffer {
 
 const REGIONS: usize = 256;
 const REGION: u64 = 64 << 20;
-const ENTRIES: usize = 512;
+// Two recent placements per set. Vertex streams and indices often alternate
+// between colliding pages. Keep the table private and allocate it off the stack.
+const SETS: usize = 2048;
 
 /// The buffers by GPU address, for threads that do not have the device.
 pub(in crate::win::d3d12) struct Addresses {
@@ -64,7 +66,7 @@ struct Entry {
 
 struct Cache {
     regions: Arc<[AtomicU64; REGIONS]>,
-    entries: Box<[Cell<Entry>; ENTRIES]>,
+    entries: Box<[[Cell<Entry>; 2]]>,
 }
 
 /// Private to the thread converting lists. The device itself never allocates it.
@@ -83,21 +85,32 @@ impl Inputs {
     ) -> Option<(u64, u32, Reference)> {
         let cache = self.0.get_or_init(|| Cache {
             regions: addresses.regions.clone(),
-            entries: Box::new(std::array::from_fn(|_| Cell::default())),
+            entries: vec![[Cell::default(), Cell::default()]; SETS].into_boxed_slice(),
         });
         let same = Arc::ptr_eq(&cache.regions, &addresses.regions);
         let probe = if common { end - 1 } else { start };
-        let cell = &cache.entries[bucket(start)];
-        let hit = cell.get();
-        if same
-            && start >= hit.base
-            && probe <= hit.last
-            && end <= hit.end
-            && local == hit.local
-            && hit.generation != u64::MAX
-            && hit.generation == addresses.generation(hit.base)
-        {
-            return Some((hit.base, hit.slot, hit.binding));
+        // Probe the page used by the tree search. For a shared view that is
+        // the last byte, often also in the page of the preceding index view.
+        let pair = &cache.entries[bucket(probe)];
+        for cell in pair {
+            let hit = cell.get();
+            if same
+                && probe >= hit.base
+                && probe <= hit.last
+                && (common || end <= hit.end)
+                && local == hit.local
+                && hit.generation != u64::MAX
+                && hit.generation == addresses.generation(hit.base)
+            {
+                // Only a first candidate is cached. If the shared view starts
+                // before it or runs out of room, the tree would reject it too.
+                // A single view can still fit an older, longer alias.
+                return (start >= hit.base && end <= hit.end).then_some((
+                    hit.base,
+                    hit.slot,
+                    hit.binding,
+                ));
+            }
         }
         let buffers = addresses
             .buffers
@@ -126,7 +139,8 @@ impl Inputs {
                 } else {
                     probe
                 };
-                cell.set(Entry {
+                pair[1].set(pair[0].get());
+                pair[0].set(Entry {
                     base,
                     end: base + buffer.len,
                     last,
@@ -178,7 +192,7 @@ impl Inputs {
 }
 
 fn bucket(address: u64) -> usize {
-    ((address / ALIGN).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - ENTRIES.ilog2())) as usize
+    ((address / ALIGN).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SETS.ilog2())) as usize
 }
 
 impl Addresses {
@@ -378,4 +392,87 @@ fn converters_observe_each_published_owner() {
             barrier.wait();
         }
     });
+}
+
+#[test]
+fn colliding_input_pages_keep_independent_owners() {
+    let mut m = Memory::uav_fixture();
+    let buffers = Addresses::default();
+    let inputs = Inputs::default();
+    let base = m.blocks[&1].gpu;
+    let other = (2..)
+        .map(|page| page * ALIGN)
+        .find(|&addr| bucket(addr) == bucket(base) && addr / REGION != base / REGION)
+        .unwrap();
+    m.blocks.get_mut(&4).unwrap().gpu = other;
+    buffers.add(base, 1, &m.blocks[&1], &m.regions[&1], 0);
+    buffers.add(other, 4, &m.blocks[&4], &m.regions[&4], 7);
+    let read = |addr| inputs.input(&buffers, addr, 4, 4, 42).unwrap();
+    assert_eq!(read(base).2.handle, 1);
+    assert_eq!(read(other).0, 7);
+    let pair = &inputs.0.get().unwrap().entries[bucket(base)];
+    assert_eq!(pair[1].get().base, base);
+    assert_eq!(read(base).2.handle, 1);
+
+    // The second entry must see removal, a new serial and a shorter alias.
+    buffers.remove(base, 1);
+    assert!(inputs.input(&buffers, base, 4, 4, 42).is_none());
+    m.regions.get_mut(&1).unwrap().serial += 1;
+    buffers.add(base, 1, &m.blocks[&1], &m.regions[&1], 0);
+    assert_eq!(read(base).2.serial, m.regions[&1].serial);
+    buffers.add(base + 128, 2, &m.blocks[&1], &m.regions[&2], 0);
+    assert_eq!(read(base + 128).2.handle, 2);
+    assert!(
+        inputs
+            .common_input(&buffers, base, base + 132, 42)
+            .is_none()
+    );
+    assert_eq!(
+        inputs
+            .input(&buffers, base + 128, 5000, 4, 42)
+            .unwrap()
+            .2
+            .handle,
+        1
+    );
+    assert_eq!(read(other).0, 7);
+}
+
+#[test]
+fn shared_views_probe_the_last_page_and_respect_its_aliases() {
+    let mut m = Memory::uav_fixture();
+    let buffers = Addresses::default();
+    let inputs = Inputs::default();
+    let block = m.blocks.get_mut(&1).unwrap();
+    block.desc.size = 2 * ALIGN;
+    let base = block.gpu;
+    let last = base + 2 * ALIGN;
+    let region = m.regions.get_mut(&1).unwrap();
+    region.len = 2 * ALIGN;
+    buffers.add(base, 1, block, region, 0);
+    let shared = || inputs.common_input(&buffers, base, last, 42);
+    assert_eq!(shared().unwrap().2.handle, 1);
+    assert_eq!(
+        inputs.0.get().unwrap().entries[bucket(last - 1)][0]
+            .get()
+            .base,
+        base
+    );
+    buffers.add(base + ALIGN, 2, block, &m.regions[&2], 0);
+    assert_eq!(
+        inputs
+            .input(&buffers, base + ALIGN, 4, 4, 42)
+            .unwrap()
+            .2
+            .handle,
+        2
+    );
+    assert!(shared().is_none());
+    assert_eq!(
+        inputs.input(&buffers, last - 4, 4, 4, 42).unwrap().2.handle,
+        1
+    );
+    buffers.remove(base + ALIGN, 2);
+    assert_eq!(shared().unwrap().2.handle, 1);
+    assert!(inputs.common_input(&buffers, base, last + 1, 42).is_none());
 }

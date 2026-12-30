@@ -1,6 +1,8 @@
 //! Keeps the program's memory in place while a thread of Black's own reads it.
 //! Threads that run translated code stop for the same changes, see `stop`.
 use crate::vm::fast::Context;
+#[cfg(target_os = "macos")]
+use crate::win::sync::Parker;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -9,6 +11,8 @@ use std::time::{Duration, Instant};
 pub(crate) struct Gate {
     closed: AtomicBool,
     inside: AtomicU32,
+    #[cfg(target_os = "macos")]
+    drained: Parker,
     ended: AtomicBool,
     evictions: AtomicU32,
     // Who waits for a turn, and who has one and does not know it yet.
@@ -23,7 +27,16 @@ pub(crate) struct Inside<'a>(&'a Gate);
 
 impl Drop for Inside<'_> {
     fn drop(&mut self) {
+        #[cfg(not(target_os = "macos"))]
         self.0.inside.fetch_sub(1, Ordering::Release);
+
+        // Pair with close's store then load. Either it sees the final
+        // decrement or this reader sees the closure and leaves a token.
+        #[cfg(target_os = "macos")]
+        if self.0.inside.fetch_sub(1, Ordering::SeqCst) == 1 && self.0.closed.load(Ordering::SeqCst)
+        {
+            self.0.drained.notify();
+        }
     }
 }
 
@@ -36,8 +49,30 @@ impl Gate {
     /// before the lock changes hands.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        #[cfg(not(target_os = "macos"))]
         while self.inside.load(Ordering::SeqCst) != 0 {
             std::thread::yield_now();
+        }
+        #[cfg(target_os = "macos")]
+        if self.inside.load(Ordering::SeqCst) != 0 {
+            self.wait_for_readers();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[cold]
+    fn wait_for_readers(&self) {
+        // A reader may already be leaving. Avoid a kernel round trip then.
+        for _ in 0..384 {
+            std::hint::spin_loop();
+            if self.inside.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+        }
+        // The sole closer holds the world lock. A token can be left over
+        // from an earlier close, so only the reader count permits progress.
+        while self.inside.load(Ordering::SeqCst) != 0 {
+            self.drained.park(None);
         }
     }
 
@@ -213,6 +248,9 @@ fn a_closed_gate_waits_for_every_reader() {
     let (first, _) = gate.enter().unwrap();
     let (second, _) = gate.enter().unwrap();
     drop(first);
+    // A delayed signal from the previous close must not release this one.
+    #[cfg(target_os = "macos")]
+    gate.drained.notify();
     std::thread::scope(|scope| {
         let close = scope.spawn(|| gate.close());
         while !gate.closing() {

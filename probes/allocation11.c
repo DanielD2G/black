@@ -167,7 +167,7 @@ static void scenario(int kind, int submit) {
 }
 // Two complete uploads fit one at a time. Keep the images live but
 // recycle the submission's transfer pages without changing the budget.
-static void upload_pressure(int on_creation) {
+static void upload_pressure(int on_creation, int general) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
     static uint8_t rgba[256 * 256 * 4], result[sizeof(rgba)];
@@ -178,6 +178,10 @@ static void upload_pressure(int on_creation) {
     memset(rgba, 0x31, sizeof(rgba));
     OK(black_gpu_pixels(g, 0, 0, 1, NULL, &px));
     uint64_t first = g->batch;
+    VkImageLayout layout = g->current->layout;
+    // No command in this batch references the window image.
+    if (general)
+        g->current->layout = VK_IMAGE_LAYOUT_GENERAL;
     assert(m->bytes == limit);
     if (on_creation) {
         OK(black_gpu_texture(g, 2, 256, 256, 28, 1, 1, 0, 0));
@@ -191,6 +195,10 @@ static void upload_pressure(int on_creation) {
     assert(black_gpu_texture(g, 2, 512, 256, 28, 1, 1, 0, 0) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
     assert(g->batch == first + 1 && g->recording && !g->pending);
     OK(black_gpu_stage_buffer(g, 2, sizeof(rgba)));
+    if (general) {
+        assert(g->current->layout == VK_IMAGE_LAYOUT_GENERAL);
+        g->current->layout = layout;
+    }
     for (unsigned i = 0; i < 2; ++i) {
         StageCopy copy = {.src = i, .width = 256, .height = 256, .pitch = 1024};
         OK(black_gpu_stage_copy(g, 2, &copy, NULL));
@@ -490,8 +498,10 @@ int main(void) {
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 2; j++)
             scenario(i, j);
-    upload_pressure(0);
-    upload_pressure(1);
+    for (int general = 0; general < 2; ++general) {
+        upload_pressure(0, general);
+        upload_pressure(1, general);
+    }
     negatives();
     abandoned();
     three_heaps();

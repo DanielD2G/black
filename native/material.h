@@ -311,7 +311,7 @@ static int reserve_bytes(Gpu *g, size_t bytes) {
     return VK_SUCCESS;
 }
 
-int black_gpu_material_pressure11(const Gpu *g, char *out, size_t capacity) {
+static int material_pressure11(const Gpu *g, char *out, size_t capacity) {
     const struct Material *m = g->material;
     if (!m)
         return 0;
@@ -336,11 +336,16 @@ int black_gpu_material_pressure11(const Gpu *g, char *out, size_t capacity) {
              retired, uploads, cached, g->recording, g->pending, m->oom_heap11, m->reclaimed11);
     // After a budget denial only the current batch can still own upload pages.
     return m->budget_denied11 && !oversize && g->recording && !g->pending &&
-           g->current && g->current->layout != VK_IMAGE_LAYOUT_GENERAL &&
-           m->request11 <= m->limit && m->bytes > m->limit - m->request11 &&
+           g->current && m->request11 <= m->limit && m->bytes > m->limit - m->request11 &&
            retired + uploads >= m->bytes - (m->limit - m->request11);
 }
 
+int black_gpu_material_pressure11(const Gpu *g, char *out, size_t capacity) {
+    // The display receiver uses the regular window flush.
+    return material_pressure11(g, out, capacity) && g->current->layout != VK_IMAGE_LAYOUT_GENERAL;
+}
+
+int black_gpu_submit12(Gpu *g, int target);
 int black_gpu_submit(Gpu *g);
 int black_gpu_complete(Gpu *g, int wait);
 
@@ -349,10 +354,17 @@ int black_gpu_complete(Gpu *g, int wait);
 // so wait for the fence here before reusing any pages.
 static int drain_budget11(Gpu *g, int *drained) {
     char detail[384];
-    if (!black_gpu_material_pressure11(g, detail, sizeof(detail)))
+    if (!material_pressure11(g, detail, sizeof(detail)))
         return VK_SUCCESS;
-    fprintf(stderr, "compat material drain %s\n", detail);
-    CHECK(black_gpu_submit(g));
+    // An exported image stays foreign until the first operation that
+    // acquires it. A batch of private uploads must leave its release fence
+    // for that operation. GENERAL alone does not imply foreign ownership.
+    int target = 1;
+#ifdef BLACK_DISPLAY
+    target = !g->current->foreign;
+#endif
+    fprintf(stderr, "compat material drain target=%d %s\n", target, detail);
+    CHECK(black_gpu_submit12(g, target));
     CHECK(black_gpu_complete(g, 1));
     *drained = 1;
     return VK_SUCCESS;

@@ -1431,6 +1431,11 @@ static int pixels11(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
     Resource *r = &g->material->objects[id];
     if (r->pending_image11)
         CHECK(restore_texture11(g, id));
+    // UpdateSubresource may spell out the full rectangle. Only a complete
+    // layer can take the same cold path as initial data for all its mips.
+    if (box && band == INITIAL_UPLOAD11 && !r->key.depth && r->levels == 1 &&
+        !box[0] && !box[1] && box[2] == r->width && box[3] == r->height)
+        box = NULL;
     if (r->packed11 && (band != INITIAL_UPLOAD11 || box || count != r->levels ||
                         base != (r->packed11->layer + 1) * r->levels))
         CHECK(restore_texture11(g, id));

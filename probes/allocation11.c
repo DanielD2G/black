@@ -376,10 +376,12 @@ static void cold_access(void) {
     uint8_t *data = malloc(size), *out = malloc(size);
     assert(data && out);
     Pixels px = {.data = data, .size = size, .pitch = side * 4};
+    const uint32_t whole[] = {0, 0, side, side};
     for (unsigned i = 0; i < 5; ++i) {
         memset(data, 41 + i, size);
         OK(black_gpu_texture(g, i, side, side, 28, 1, 1, 0, 0));
-        OK(black_gpu_pixels(g, i, 0, 1, NULL, &px));
+        // Explicit full-resource boxes are common for UpdateSubresource.
+        OK(black_gpu_pixels(g, i, 0, 1, i == 1 || i == 2 ? whole : NULL, &px));
         assert(m->objects[i].packed11 && !m->objects[i].image);
     }
     // Release with no Vulkan work. Reuse with an alias predating the upload.

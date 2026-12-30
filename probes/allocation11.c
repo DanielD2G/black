@@ -1939,6 +1939,68 @@ static void residency_levels(uint32_t format, uint32_t depth) {
     assert(!bytes);
 }
 
+// Cross the region-count boundary in a single buffer. Leave a different
+// hole in each layer, including holes at either end of the mip chain.
+static void residency_batch11(int cube) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    uint32_t width = cube ? 512 : 525, height = cube ? 512 : 493, layers = cube ? 6 : 4;
+    uint32_t dim = cube ? 4 : 1, block = cube ? 8 : 1;
+    enum { levels = 10 };
+    OK(black_gpu_texture(g, 0, width, height, cube ? 71 : 61, levels, layers, cube, 0));
+    Resource *r = &m->objects[0];
+    uint8_t *data = malloc(packed_span11(r, 0, 1));
+    assert(data);
+    size_t total = 0;
+    for (uint32_t i = 0; i < layers * levels; ++i) {
+        if (i % levels == (i / levels * 3) % levels)
+            continue;
+        size_t bytes = packed_span11(r, i, 1);
+        total += bytes;
+        memset(data, 1 + i, bytes);
+        Pixels p = {.data = data, .size = bytes, .pitch = blocks(mip_size(width, i % levels), dim) * block};
+        OK(pixels11(g, 0, i, 1, NULL, &p, NULL, NORMAL_UPLOAD11));
+    }
+    age_images(g);
+    Spill11 s = {0};
+    Resource cold;
+    OK(open_spill11(g, &s));
+    ceiling = bytes;
+    OK(grow_spill11(g, &s));
+    ceiling = UINT64_MAX;
+    assert(s.buffer.size == (2u << 20) && total < s.buffer.size);
+    OK(save_image11(g, &s, r, &cold));
+    assert(s.reads == 2 && s.bytes == total && s.next == s.count);
+    uint64_t seen = 0;
+    for (PackedLayer11 *p = cold.packed11; p; p = p->previous) {
+        uint32_t i = p->base;
+        assert(i < levels * layers && p->count == 1 && !(seen & (UINT64_C(1) << i)));
+        assert(i % levels != (i / levels * 3) % levels);
+        seen |= UINT64_C(1) << i;
+        PackedRead11 read = {.src = p->data, .length = p->length};
+        size_t size = packed_span11(r, i, 1);
+        assert(unpack_blocks11(&read, data, size, block) && !read.left && !read.length);
+        free(read.scratch);
+        for (size_t j = 0; j < size; ++j)
+            assert(data[j] == 1 + i);
+    }
+    assert((uint32_t)__builtin_popcountll(seen) == layers * (levels - 1));
+    assert(free_packed11(m, cold.packed11) == cold.bytes);
+    OK(grow_spill11(g, &s));
+    assert(s.buffer.size == (8u << 20));
+    OK(save_image11(g, &s, r, &cold));
+    assert(s.reads == 4 && s.bytes == 2 * total);
+    close_spill11(g, &s);
+    evict_image11(g, r, cold);
+    OK(restore_texture11(g, 0));
+    for (uint32_t layer = 0; layer < layers; ++layer)
+        assert(uploaded_mask(r, layer) == (((1u << levels) - 1) ^ (1u << (layer * 3 % levels))));
+    printf("residency batch cube=%d subresources=%u reads=2 bytes=%zu OK\n", cube, layers * (levels - 1), total);
+    free(data);
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 static void residency_noise(void) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
@@ -2517,6 +2579,8 @@ int main(void) {
     residency_levels(61, 0);
     residency_levels(54, 0);
     residency_levels(28, 31);
+    residency_batch11(0);
+    residency_batch11(1);
     residency_noise();
     alias_images();
     residency_target(0);

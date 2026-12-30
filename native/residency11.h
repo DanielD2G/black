@@ -3,12 +3,15 @@
 // Only an actual allocation failure after pool and fence reuse may evict
 // images. A separate pool keeps the open batch (and any render pass) intact.
 // Copy only completed contents. On failure the original image stays usable.
+enum { SPILL_REGIONS11 = 32 };
 typedef struct {
     VkCommandPool pool;
     VkCommandBuffer cmd;
     VkFence fence;
     HostBuffer buffer;
     uint64_t reads, bytes, wait_ns;
+    VkBufferImageCopy regions[SPILL_REGIONS11];
+    uint32_t next, count;
 } Spill11;
 
 static int open_spill11(Gpu *g, Spill11 *s) {
@@ -21,27 +24,59 @@ static int open_spill11(Gpu *g, Spill11 *s) {
     return host_buffer(g, &s->buffer, 2u << 20, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
 }
 
-static int read_band11(Gpu *g, const Resource *r, Spill11 *s, const VkBufferImageCopy *region) {
+static void close_spill11(Gpu *g, Spill11 *s) {
+    if (s->fence) {
+        await_fence12(g->driver12, s->fence);
+        vkDestroyFence(g->device, s->fence, NULL);
+    }
+    if (s->pool)
+        vkDestroyCommandPool(g->device, s->pool, NULL);
+    if (s->buffer.buffer)
+        free_host_buffer(g, &s->buffer);
+}
+
+// Grow only out of memory already released by this eviction pass. Keep
+// the smaller allocation until its replacement is mapped successfully.
+static int grow_spill11(Gpu *g, Spill11 *s) {
+    HostBuffer large = {0};
+    int rc = host_buffer(g, &large, 8u << 20, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    if (rc == VK_SUCCESS) {
+        free_host_buffer(g, &s->buffer);
+        s->buffer = large;
+    } else if (large.buffer) {
+        free_host_buffer(g, &large);
+    }
+    return rc == VK_ERROR_OUT_OF_HOST_MEMORY || rc == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+           rc == VK_ERROR_TOO_MANY_OBJECTS || rc == VK_ERROR_MEMORY_MAP_FAILED ? VK_SUCCESS : rc;
+}
+
+static int read_regions11(Gpu *g, const Resource *r, Spill11 *s, const VkBufferImageCopy *regions,
+                          uint32_t count) {
     VkCommandBufferBeginInfo start = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     CHECK(vkResetCommandPool(g->device, s->pool, 0));
     CHECK(vkResetFences(g->device, 1, &s->fence));
     CHECK(vkBeginCommandBuffer(s->cmd, &start));
-    VkImageMemoryBarrier turn = copy_transition(r, region->imageSubresource.baseArrayLayer, 1,
-                                                region->imageSubresource.mipLevel, 1, 0, 0);
-    turn.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+    VkImageMemoryBarrier turns[SPILL_REGIONS11];
+    for (uint32_t i = 0; i < count; ++i) {
+        VkImageSubresourceLayers sub = regions[i].imageSubresource;
+        turns[i] = copy_transition(r, sub.baseArrayLayer, 1, sub.mipLevel, 1, 0, 0);
+        turns[i].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+    }
     vkCmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         0, 0, NULL, 0, NULL, 1, &turn);
-    vkCmdCopyImageToBuffer(s->cmd, r->image, turn.newLayout, s->buffer.buffer, 1, region);
-    turn.oldLayout = turn.newLayout;
-    turn.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    turn.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    turn.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                         0, 0, NULL, 0, NULL, count, turns);
+    vkCmdCopyImageToBuffer(s->cmd, r->image, turns[0].newLayout, s->buffer.buffer, count, regions);
+    for (uint32_t i = 0; i < count; ++i) {
+        turns[i].oldLayout = turns[i].newLayout;
+        turns[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        turns[i].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        turns[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    }
     VkMemoryBarrier host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
     vkCmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          g->adapter->shader_stages | VK_PIPELINE_STAGE_HOST_BIT,
-                         0, 1, &host, 0, NULL, 1, &turn);
+                         0, 1, &host, 0, NULL, count, turns);
     CHECK(vkEndCommandBuffer(s->cmd));
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                            .commandBufferCount = 1, .pCommandBuffers = &s->cmd};
@@ -54,6 +89,36 @@ static int read_band11(Gpu *g, const Resource *r, Spill11 *s, const VkBufferImag
     return VK_SUCCESS;
 }
 
+// Gather a prefix in exactly the order used by save_image11. Leave holes
+// untouched, including their layouts. Never step over a large level that
+// must be copied in bands. Each level still gets its own restore packet.
+static int read_levels11(Gpu *g, const Resource *r, Spill11 *s, uint32_t layer, uint32_t level) {
+    uint32_t dim = sample_formats[r->key.format].block.dim;
+    size_t at = 0, align = r->block_bytes < 4 ? 4 : r->block_bytes;
+    s->count = s->next = 0;
+    for (uint32_t i = layer; i < r->key.layers; ++i) {
+        uint32_t mask = uploaded_mask(r, i) & (i == layer ? UINT32_MAX << level : UINT32_MAX);
+        for (; mask; mask &= mask - 1) {
+            uint32_t mip = __builtin_ctz(mask);
+            uint32_t w = mip_size(r->width, mip), h = mip_size(r->height, mip);
+            uint32_t d = mip_size(r->key.depth, mip);
+            size_t bytes = (size_t)blocks(w, dim) * blocks(h, dim) * d * r->block_bytes;
+            at = (at + align - 1) & ~(align - 1);
+            if (at > s->buffer.size || bytes > s->buffer.size - at)
+                goto full;
+            s->regions[s->count++] = (VkBufferImageCopy){
+                .bufferOffset = at, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, i, 1},
+                .imageExtent = {w, h, d}};
+            at += bytes;
+            s->bytes += bytes;
+            if (s->count == SPILL_REGIONS11)
+                goto full;
+        }
+    }
+full:
+    return read_regions11(g, r, s, s->regions, s->count);
+}
+
 // Preserve exactly the written subresources. For volumes copy as many
 // complete Z slices as fit, or one part of a single slice if necessary.
 static int pack_level11(Gpu *g, const Resource *r, Spill11 *s, uint32_t layer, uint32_t level,
@@ -63,6 +128,13 @@ static int pack_level11(Gpu *g, const Resource *r, Spill11 *s, uint32_t layer, u
     size_t row = (size_t)blocks(w, dim) * r->block_bytes, plane = row * blocks(h, dim);
     if (plane * d > (64u << 20) || row > s->buffer.size)
         return VK_INCOMPLETE; // The regular upload path must be able to restore this level.
+    if (plane * d <= s->buffer.size) {
+        if (s->next == s->count)
+            CHECK(read_levels11(g, r, s, layer, level));
+        const VkBufferImageCopy *part = &s->regions[s->next++];
+        const uint8_t *data = (const uint8_t *)s->buffer.mapped + part->bufferOffset;
+        return pack_content11(dst, end, data, plane * d, r->block_bytes, 1) ? VK_SUCCESS : VK_INCOMPLETE;
+    }
     uint32_t step = (uint32_t)(s->buffer.size / row) * dim;
     uint32_t slices = plane > s->buffer.size ? 1 : (uint32_t)(s->buffer.size / plane);
     for (uint32_t z = 0; z < d; z += slices) {
@@ -72,7 +144,7 @@ static int pack_level11(Gpu *g, const Resource *r, Spill11 *s, uint32_t layer, u
             VkBufferImageCopy part = {
                 .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1},
                 .imageOffset = {0, (int32_t)y, (int32_t)z}, .imageExtent = {w, height, depth}};
-            CHECK(read_band11(g, r, s, &part));
+            CHECK(read_regions11(g, r, s, &part, 1));
             size_t bytes = row * blocks(height, dim) * depth;
             s->bytes += bytes;
             if (!pack_content11(dst, end, s->buffer.mapped, bytes, r->block_bytes, 1))
@@ -83,6 +155,7 @@ static int pack_level11(Gpu *g, const Resource *r, Spill11 *s, uint32_t layer, u
 }
 
 static int save_image11(Gpu *g, Spill11 *s, const Resource *r, Resource *cold) {
+    s->next = s->count = 0;
     size_t limit = r->bytes - r->bytes / 4;
     if (limit > (16u << 20))
         limit = 16u << 20;
@@ -96,6 +169,14 @@ static int save_image11(Gpu *g, Spill11 *s, const Resource *r, Resource *cold) {
             if (limit - cold->bytes <= sizeof(PackedLayer11))
                 return VK_INCOMPLETE;
             size_t capacity = limit - cold->bytes;
+            // Small tail mips must not reserve the rest of a large array's
+            // allowance each. A single chunk can always fall back to a
+            // literal. Tiny run-only levels need at most one header per block.
+            size_t raw = packed_span11(r, level, 1);
+            size_t bound = sizeof(PackedLayer11) + raw +
+                           sizeof(uint32_t) * (raw < MIN_DICTIONARY11 ? raw / r->block_bytes : 1);
+            if (raw <= s->buffer.size && bound < capacity)
+                capacity = bound;
             PackedLayer11 *p = malloc(capacity);
             if (!p)
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -270,7 +351,7 @@ static int relieve_images11(Gpu *g, size_t deficit, uint32_t keep) {
         return VK_SUCCESS;
     goal = goal > (64u << 20) ? goal - (64u << 20) : 0;
     Spill11 s = {0};
-    int rc = VK_SUCCESS;
+    int rc = VK_SUCCESS, tried_growth = 0;
     int64_t start_ns = ledger_on() ? gpu_clock_ns() : 0;
     while (m->bytes > goal) {
         Resource *r = NULL;
@@ -284,8 +365,19 @@ static int relieve_images11(Gpu *g, size_t deficit, uint32_t keep) {
             break;
         if (!s.pool && (rc = open_spill11(g, &s)) != VK_SUCCESS)
             break;
+        if (!tried_growth && before - m->bytes >= (10u << 20) && r->bytes >= (8u << 20)) {
+            tried_growth = 1;
+            if ((rc = grow_spill11(g, &s)) != VK_SUCCESS)
+                break;
+        }
         Resource cold;
+        uint64_t reads = s.reads, bytes = s.bytes;
         rc = save_image11(g, &s, r, &cold);
+        if (start_ns && (s.bytes - bytes >= (8u << 20) || s.reads - reads >= 8))
+            fprintf(stderr, "compat snapshot11 fmt=%u w=%u h=%u d=%u levels=%u layers=%u target=%d storage=%u"
+                            " reads=%" PRIu64 " bytes=%" PRIu64 " packed=%zu rc=%d\n",
+                    r->key.format, r->width, r->height, r->key.depth, r->levels, r->key.layers,
+                    !!r->attachment, r->key.storage, s.reads - reads, s.bytes - bytes, cold.bytes, rc);
         if (!rc) {
             evict_image11(g, r, cold);
             continue;
@@ -296,14 +388,7 @@ static int relieve_images11(Gpu *g, size_t deficit, uint32_t keep) {
         r->examined11 = r->changed;
         rc = VK_SUCCESS;
     }
-    if (s.fence) {
-        await_fence12(g->driver12, s.fence);
-        vkDestroyFence(g->device, s.fence, NULL);
-    }
-    if (s.pool)
-        vkDestroyCommandPool(g->device, s.pool, NULL);
-    if (s.buffer.buffer)
-        free_host_buffer(g, &s.buffer);
+    close_spill11(g, &s);
     if (start_ns && s.pool)
         fprintf(stderr, "compat residency11 saved=%zu total=%" PRIu64 " evicted=%" PRIu64
                         " restored=%" PRIu64 " deficit=%zu rc=%d frame=%" PRIu64

@@ -235,8 +235,8 @@ impl System {
             };
             (w, h, 0, n, format, access)
         };
-        if !(1..=4096).contains(&width)
-            || !(1..=4096).contains(&height)
+        if !(1..=TEXTURE_SIDE).contains(&width)
+            || !(1..=TEXTURE_SIDE).contains(&height)
             || access & !(WRITE | READ) != 0
         {
             return Ok(dxgi::INVALID_ARG);
@@ -783,7 +783,7 @@ impl System {
         if self.gpu.submitted && (a.mapping == 0 || b.mapping == 0) {
             self.gpu.resume(false)?;
         }
-        let mut pixels = [Pixels::default(); 13];
+        let mut pixels = [Pixels::default(); TEXTURE_LEVELS];
         let mut rect = [0; 4];
         for i in 0..count {
             let Some(step) = copy.step(img, i)? else {

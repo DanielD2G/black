@@ -307,8 +307,8 @@ mod receiver {
                 bind,
             });
         }
-        if !(1..=4096).contains(&width)
-            || !(1..=4096).contains(&height)
+        if !(1..=TEXTURE_SIDE).contains(&width)
+            || !(1..=TEXTURE_SIDE).contains(&height)
             || !(1..=2048).contains(&layers)
             || !matches!(misc, 0 | 4)
             || (misc == 4 && (width != height || !layers.is_multiple_of(6)))

@@ -74,8 +74,8 @@ pub(in crate::win::d3d11::material) mod receiver {
         format: u32,
         block: TexelBlock,
     ) -> Result<Layout> {
-        if !(1..=4096).contains(&width)
-            || !(1..=4096).contains(&height)
+        if !(1..=TEXTURE_SIDE).contains(&width)
+            || !(1..=TEXTURE_SIDE).contains(&height)
             || !matches!(block.bytes, 1 | 2 | 4 | 8 | 16)
             || !matches!(block.dim, 1 | 4)
             || (depth != 0

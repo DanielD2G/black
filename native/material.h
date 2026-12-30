@@ -856,13 +856,17 @@ static int bind_image11(Gpu *g, Resource *r) {
     return vkBindImageMemory(g->device, r->image, memory, 0);
 }
 
+// Match the sampled and staging texture bounds in d3d11/material.rs.
+enum { TEXTURE_LEVELS11 = 14, TEXTURE_SIDE11 = 1 << (TEXTURE_LEVELS11 - 1) };
+
 // The format is a typed one. `storage` and `attachment` are zero or the format of the resource, which
 // may be typeless.
 static int create_texture11(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uint32_t depth,
                             uint32_t format, uint32_t levels, uint32_t layers, uint32_t cube,
                             uint32_t storage, uint32_t attachment) {
     if (!layers || layers > 2048 || (cube && (layers % 6 || width != height || depth)) ||
-        !width || !height || width > 4096 || height > 4096 || !levels || levels > 13 ||
+        !width || !height || width > TEXTURE_SIDE11 || height > TEXTURE_SIDE11 ||
+        !levels || levels > TEXTURE_LEVELS11 ||
         !((width | height | depth) >> (levels - 1)))
         return VK_ERROR_INITIALIZATION_FAILED;
     const VkPhysicalDeviceLimits *limits = &g->adapter->limits;
@@ -1288,7 +1292,7 @@ int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
     uint32_t block = r->block_bytes, dim = sample_formats[r->key.format].block.dim;
     size_t align = block < 4 ? 4 : block;
     uint32_t x = box ? box[0] : 0, y = box ? box[1] : 0;
-    VkBufferImageCopy copies[13];
+    VkBufferImageCopy copies[TEXTURE_LEVELS11];
     size_t bytes = 0;
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t width = mip_size(r->width, first + i), height = mip_size(r->height, first + i);
@@ -1587,7 +1591,7 @@ int black_gpu_mips11(Gpu *g, uint32_t id) {
 
 int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
     struct Material *m = g->material;
-    if (!m || !c || !c->width || !c->height || !c->layers || !c->levels || c->levels > 13 ||
+    if (!m || !c || !c->width || !c->height || !c->layers || !c->levels || c->levels > TEXTURE_LEVELS11 ||
         (c->src != UINT32_MAX && c->src >= m->count) ||
         (c->dst != UINT32_MAX && c->dst >= m->count))
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -1640,7 +1644,7 @@ int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
     }
     if (missing)
         CHECK(prepare_copy_source11(g, src, c, missing));
-    VkImageCopy copies[13];
+    VkImageCopy copies[TEXTURE_LEVELS11];
     for (uint32_t i = 0; i < c->levels; ++i) {
         copies[i] = (VkImageCopy){
             .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, c->src_mip + i, c->src_layer, c->layers},

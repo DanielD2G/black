@@ -516,6 +516,7 @@ PROBES = {
         "formats11": "0x464d5431",
         "blankmips11-bc1": "0xd11c0165",
         "blankmips11": "0xd11c0165",
+        "large-mips11": "0xd110000e",
         "copy11": "0x407e",
         "copy11-bgra": "0x407e",
         "copycube": "0x43554245",

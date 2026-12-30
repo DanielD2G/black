@@ -12,6 +12,11 @@ pub(super) mod objects;
 mod staging;
 pub(super) mod storage;
 
+// Sampled and staging textures share a mip chain. The 64 MiB upload
+// limit applies per level, so an 8192-square BC3 image fits exactly.
+const TEXTURE_SIDE: u32 = 8192;
+const TEXTURE_LEVELS: usize = TEXTURE_SIDE.ilog2() as usize + 1;
+
 const CS_OFFSET: usize = 2 * STAGE_SLOTS as usize;
 const UAV_OFFSET: usize = CS_OFFSET + STAGE_SLOTS as usize;
 const OM_OFFSET: usize = UAV_OFFSET + 8;
@@ -261,7 +266,7 @@ impl Object {
                 let mip = if layers == 1 { base } else { base % levels };
                 for face in 0..faces {
                     let mut rect = [0; 4];
-                    let mut sources = [Pixels::default(); 13];
+                    let mut sources = [Pixels::default(); TEXTURE_LEVELS];
                     for i in 0..count {
                         let (data, pitch, slice) = upload.source(img, face * levels + i)?;
                         let mut w = (width >> (mip + i)).max(1);
@@ -1462,8 +1467,8 @@ impl System {
                     || (misc == attachment::GENERATE_MIPS && !target)
                     || !(1..=2048).contains(&layers)
                     || (misc == 4 && (!layers.is_multiple_of(6) || w != h))
-                    || !(1..=4096).contains(&w)
-                    || !(1..=4096).contains(&h)
+                    || !(1..=TEXTURE_SIDE).contains(&w)
+                    || !(1..=TEXTURE_SIDE).contains(&h)
                     || (usage == 1 && c == 0)
                 {
                     return Ok(dxgi::INVALID_ARG);

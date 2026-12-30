@@ -1202,6 +1202,9 @@ impl System {
                 "api-ms-win-crt-convert-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
                 "mbstowcs" | "wcstombs",
             ) => crt_convert(image, a, b, cpu.gpr[8] as usize, function == "mbstowcs")?,
+            ("api-ms-win-crt-convert-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll", "wcrtomb") => {
+                self.wide_to_multibyte(image, a, b as u16, cpu.gpr[8])?
+            }
             ("api-ms-win-crt-convert-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll", "mbrtowc") => {
                 crt_character(image, a, b, cpu.gpr[8])?
             }

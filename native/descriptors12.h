@@ -29,6 +29,8 @@ typedef struct {
 // use would be evicted.
 enum { SET_WAYS12 = 8, MIN_SETS12 = 16, MAX_SETS12 = 1024, MAX_SET_POOLS12 = 64 };
 
+enum { SETS_PER_POOL12 = 32, FIRST_SETS12 = 4 };
+
 typedef struct SetCache12 {
     SetEntry12 *entries, *last;
     DescriptorKey12 *scratch;
@@ -47,11 +49,10 @@ struct DescriptorBatch12 {
     struct DescriptorBatch12 *next;
     uint64_t batch, resets;
     VkDescriptorPool pool;
-    uint32_t used, capacity, views, allocated;
+    uint32_t used, capacity, filled, views, allocated;
     VkBufferView *texels;
-    // Allocated with the pool and kept when it is recycled, or NULL. Only for
-    // sets without arrays: those are written whole each time, so nothing of
-    // their former use remains.
+    // The first filled handles survive recycling. Only sets without arrays
+    // can do this since every write replaces all of their descriptors.
     VkDescriptorSet *sets;
 };
 
@@ -92,19 +93,16 @@ static int lasting_set12(const Pipeline12 *p, unsigned index) {
     return !index && p->gpu->lasting_sets12;
 }
 
-static int fill_pool12(Pipeline12 *p, unsigned index, DescriptorBatch12 *b) {
-    VkDescriptorSetLayout *layouts = malloc(b->capacity * sizeof(*layouts));
-    b->sets = malloc(b->capacity * sizeof(*b->sets));
-    int rc = VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (layouts && b->sets) {
-        for (uint32_t i = 0; i < b->capacity; ++i)
-            layouts[i] = p->layout->sets[index];
-        const VkDescriptorSetAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            .descriptorPool = b->pool, .descriptorSetCount = b->capacity, .pSetLayouts = layouts};
-        rc = vkAllocateDescriptorSets(p->gpu->device, &alloc, b->sets);
-    }
-    free(layouts);
-    return rc;
+static int fill_pool12(Pipeline12 *p, unsigned index, DescriptorBatch12 *b, uint32_t end) {
+    VkDescriptorSetLayout layouts[SETS_PER_POOL12];
+    uint32_t count = end - b->filled;
+    for (uint32_t i = 0; i < count; ++i)
+        layouts[i] = p->layout->sets[index];
+    const VkDescriptorSetAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = b->pool, .descriptorSetCount = count, .pSetLayouts = layouts};
+    CHECK(vkAllocateDescriptorSets(p->gpu->device, &alloc, b->sets + b->filled));
+    b->filled = end;
+    return VK_SUCCESS;
 }
 
 static int next_set12(Pipeline12 *p, unsigned index, DescriptorBatch12 **out, VkDescriptorSet *set) {
@@ -136,7 +134,7 @@ static int next_set12(Pipeline12 *p, unsigned index, DescriptorBatch12 **out, Vk
             arrays |= l->capacity[i] != 1;
             counts[layout_type12(l, i)] += l->capacity[i];
         }
-        uint32_t capacity = indexed ? 1 : 32;
+        uint32_t capacity = indexed ? 1 : SETS_PER_POOL12;
         VkDescriptorPoolSize sizes[9];
         for (uint32_t i = 0; i < 9; ++i)
             if (counts[i])
@@ -150,8 +148,13 @@ static int next_set12(Pipeline12 *p, unsigned index, DescriptorBatch12 **out, Vk
         b->capacity = capacity;
         const int64_t held = ledger_pooled();
         int rc = vkCreateDescriptorPool(g->device, &pool, NULL, &b->pool);
-        if (!rc && !arrays && g->pool_sets12)
-            rc = fill_pool12(p, index, b);
+        if (!rc && !arrays && g->pool_sets12) {
+            // Most layouts use only a few sets. Keep the full pool capacity
+            // but defer the rest of the first allocation until the fifth miss.
+            uint32_t first = !own->batches && capacity > FIRST_SETS12 ? FIRST_SETS12 : capacity;
+            b->sets = malloc(capacity * sizeof(*b->sets));
+            rc = b->sets ? fill_pool12(p, index, b, first) : VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
         if (rc) {
             vkDestroyDescriptorPool(g->device, b->pool, NULL);
             free(b->sets);
@@ -175,12 +178,15 @@ static int next_set12(Pipeline12 *p, unsigned index, DescriptorBatch12 **out, Vk
         c->scan_held = g->held12;
         c->unscanned = next;
     }
-    VkDescriptorSetAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = b->pool, .descriptorSetCount = 1, .pSetLayouts = &l->sets[index]};
-    if (b->sets)
+    if (b->sets) {
+        if (b->used == b->filled)
+            CHECK(fill_pool12(p, index, b, b->capacity));
         *set = b->sets[b->used];
-    else
+    } else {
+        VkDescriptorSetAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = b->pool, .descriptorSetCount = 1, .pSetLayouts = &l->sets[index]};
         CHECK(vkAllocateDescriptorSets(g->device, &alloc, set));
+    }
     b->batch = g->batch;
     ++b->used;
     if (lasting && b->used == b->capacity)

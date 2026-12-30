@@ -47,6 +47,10 @@ pub(super) struct Reservations {
     ranges: BTreeMap<u64, u64>,
     // No free granule lies between BASE and this address.
     full: std::cell::Cell<u64>,
+    // (size, start) of a first fit from either end. No earlier aligned
+    // start can fit this size or larger. The start itself must be checked.
+    bottom: std::cell::Cell<(u64, u64)>,
+    top: std::cell::Cell<(u64, u64)>,
 }
 
 impl std::ops::Deref for Reservations {
@@ -60,19 +64,40 @@ impl std::ops::Deref for Reservations {
 impl Reservations {
     pub(super) fn insert(&mut self, base: u64, len: u64) {
         self.ranges.insert(base, len);
+        // Sequential reservations can start beyond the one just placed.
+        if self.full.get() == base {
+            self.full.set((base + len).next_multiple_of(GRANULARITY));
+        }
     }
 
     pub(super) fn remove(&mut self, base: &u64) -> Option<u64> {
         let len = self.ranges.remove(base)?;
-        let first = base & !(GRANULARITY - 1);
-        self.full.set(self.full.get().min(first));
+        self.freed(*base, *base + len);
         Some(len)
     }
 
     fn resize(&mut self, base: u64, len: u64) {
-        self.ranges.insert(base, len);
-        let end = (base + len).next_multiple_of(GRANULARITY);
-        self.full.set(self.full.get().min(end));
+        let old = self.ranges.insert(base, len).unwrap();
+        if len < old {
+            self.freed(base + len, base + old);
+        }
+    }
+
+    fn freed(&self, start: u64, end: u64) {
+        self.full
+            .set(self.full.get().min(start & !(GRANULARITY - 1)));
+        // A new fit must touch the bytes just freed. From below it can
+        // begin in a smaller gap immediately before them. From above the
+        // last possible start is the last byte freed, rounded down later.
+        let (size, p) = self.bottom.get();
+        if size != 0 && p + size > start {
+            let first = start.saturating_sub(size - 1).next_multiple_of(GRANULARITY);
+            self.bottom.set((size, first));
+        }
+        let (size, p) = self.top.get();
+        if size != 0 && end > p {
+            self.top.set((size, end - 1));
+        }
     }
 }
 
@@ -231,10 +256,21 @@ impl System {
             let mut full = first == base;
             if full {
                 p = p.max(self.reservations.full.get());
+                let (size, at) = self.reservations.bottom.get();
+                if n >= size && at > p {
+                    p = at;
+                    full = false;
+                }
             }
+            let mut following = None;
             while p + n <= limit {
                 let taken = if p < img.base + img.main_len as u64 && p + n > img.base {
+                    following = None;
                     Some((img.base, img.main_len as u64))
+                } else if let Some(ref mut iter) = following {
+                    Iterator::next(iter)
+                        .map(|(&start, &len)| (start, len))
+                        .filter(|&(start, _)| start < p + n)
                 } else {
                     let below = self.reservations.range(..p + n).next_back();
                     below
@@ -245,10 +281,21 @@ impl System {
                     self.reservations.full.set(p);
                 }
                 let Some((start, len)) = taken else {
+                    if first == base && !full && n > GRANULARITY {
+                        self.reservations.bottom.set((n, p));
+                    }
                     return Some((p, n));
                 };
                 // The range below another one can still be free for a smaller request.
                 full &= start <= p;
+                // Once a small request skips a gap, walk the following
+                // reservations in order. Large probes can jump over many
+                // small reservations with a single predecessor lookup.
+                if n > 8 * len.max(GRANULARITY) {
+                    following = None;
+                } else if !full && following.is_none() {
+                    following = Some(self.reservations.range(start + len..));
+                }
                 p = (start + len).next_multiple_of(GRANULARITY);
             }
         }
@@ -256,6 +303,11 @@ impl System {
     }
 
     fn find_top(&self, img: &Image, low: u64, mut end: u64, size: u64, align: u64) -> Option<u64> {
+        let standard = align == GRANULARITY && end == self.memory_end();
+        let (previous, at) = self.reservations.top.get();
+        if standard && previous != 0 && size >= previous {
+            end = end.min(at + size);
+        }
         while let Some(last) = end.checked_sub(size) {
             let start = last & !(align - 1);
             if start < low {
@@ -268,6 +320,9 @@ impl System {
             {
                 end = p;
             } else {
+                if standard {
+                    self.reservations.top.set((size, start));
+                }
                 return Some(start);
             }
         }
@@ -1208,6 +1263,67 @@ mod tests {
         assert_eq!(sys.virtual_free(&mut image, base, 0, 0x8000), Ok(0));
         assert_eq!(sys.private.committed, 0);
         assert!(sys.reservations.is_empty());
+    }
+
+    #[test]
+    fn reservation_search_matches_aligned_first_fit_after_mixed_edits() {
+        fn exercise(img: &mut Image, base: u64) {
+            const G: u64 = GRANULARITY;
+            let mut sys = System::new(img);
+            let limit = base + 96 * G;
+            sys.module_base = limit + if crate::wow::enabled() { 0 } else { G };
+            // Only the search uses these bounds. Leave a fallback below
+            // the preferred base and put the image inside the search space.
+            img.base = base + 41 * G + PAGE;
+            let mut seed = 42u64;
+            let mut roll = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                seed >> 32
+            };
+            for _ in 0..4096 {
+                let size = (1 + roll() % 128) * PAGE;
+                let fits = |&p: &u64| {
+                    p + size <= limit
+                        && (p + size <= img.base || p >= img.base + img.main_len as u64)
+                        && sys
+                            .reservations
+                            .iter()
+                            .all(|(&a, &n)| p + size <= a || a + n <= p)
+                };
+                let starts = (0..96).map(|i| base + i * G);
+                let first = starts.clone().find(fits).unwrap_or(G);
+                assert_eq!(sys.address(img, 0, size - 1), Some((first, size)));
+                let last = starts.clone().rev().find(fits);
+                assert_eq!(sys.find_top(img, base, limit, size, G), last);
+                let align = G << (roll() % 4);
+                let end = limit - (roll() % 256) * PAGE;
+                let bounded = starts
+                    .rev()
+                    .filter(|p| p % align == 0 && p + size <= end)
+                    .find(fits);
+                assert_eq!(sys.find_top(img, base, end, size, align), bounded);
+
+                let map = &mut sys.reservations;
+                match roll() % 5 {
+                    0 | 1 if !map.is_empty() => {
+                        let index = roll() as usize % map.len();
+                        let (&p, &n) = map.iter().nth(index).unwrap();
+                        if n > PAGE && roll() % 3 == 0 {
+                            map.resize(p, n - PAGE);
+                        } else {
+                            map.remove(&p);
+                        }
+                    }
+                    2 if last.is_some() => map.insert(last.unwrap(), size),
+                    _ if first >= base => map.insert(first, size),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        exercise(&mut img, BASE);
+        crate::wow::narrow(|| exercise(&mut img, NARROW_BASE));
     }
 
     #[test]

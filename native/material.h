@@ -74,14 +74,17 @@ typedef struct {
     uint16_t uploaded[6], *arrays;
     struct Page *stage_page11; // Borrowed from the coherent pool, never a standalone buffer.
     PackedLayer11 *packed11;
-    uint64_t examined11; // Content version already considered for eviction.
+    union {
+        uint64_t examined11; // Content version already considered for eviction.
+        uint64_t recycled11; // Frame returned to the cache, only in ResourceCache.
+    };
     size_t pending_image11; // Charge on first use. Pending view aliases name the same source.
 } Resource;
 
 typedef struct Upload {
     HostBuffer staging;
     size_t cursor;
-    uint64_t batch;
+    uint64_t batch, frame;
     struct Upload *next;
 } Upload;
 
@@ -135,6 +138,7 @@ struct Material {
     int oom_heap11;
     size_t reclaimed11;
     uint64_t reused_images11, reused_bytes11;
+    uint64_t aged_cache11, aged_uploads11;
     uint64_t deferred_clears11, replayed_clears11, parked_clears11;
     uint32_t clear_candidates11[32]; // Weak IDs plus one, revalidated before taking the allocation.
     uint64_t evictions11, evicted_bytes11, restores11, stage_bytes11, packed_reads11, overwritten11;
@@ -255,13 +259,15 @@ static int settle11(Gpu *g, Resource *r, int rc) {
 
 static void recycle_resource(Gpu *g, const Resource *r) {
     ResourceCache *pool = &g->material->cache[r->key.kind];
-    if (pool->count < RECYCLED_PER_KIND) {
-        pool->objects[pool->count++] = *r;
-    } else {
-        uint32_t slot = pool->replace++ % RECYCLED_PER_KIND;
+    uint32_t slot;
+    if (pool->count < RECYCLED_PER_KIND)
+        slot = pool->count++;
+    else {
+        slot = pool->replace++ % RECYCLED_PER_KIND;
         destroy_resource(g, &pool->objects[slot]);
-        pool->objects[slot] = *r;
     }
+    pool->objects[slot] = *r;
+    pool->objects[slot].recycled11 = g->frames;
 }
 
 static void collect_material(Gpu *g) {
@@ -381,6 +387,18 @@ static void trace_images11(const Gpu *g) {
                     " deferred_clears=%" PRIu64 " replayed_clears=%" PRIu64 " parked_clears=%" PRIu64 "\n",
             (uint64_t)g->frames, (uint64_t)g->batch, m->bytes, m->limit, unused, recent, idle, candidates,
             m->deferred_clears11, m->replayed_clears11, m->parked_clears11);
+    size_t uploads = 0, free_uploads = 0, cached = 0;
+    for (const Upload *u = m->uploads; u; u = u->next) {
+        uploads += u->staging.size;
+        if (!in_flight(g, u->batch))
+            free_uploads += u->staging.size;
+    }
+    for (unsigned i = 0; i < SAMPLER_STATE; ++i)
+        for (uint32_t j = 0; j < m->cache[i].count; ++j)
+            cached += m->cache[i].objects[j].bytes;
+    fprintf(stderr, "compat pools11 uploads=%zu idle_uploads=%zu cached=%zu"
+                    " aged_uploads=%" PRIu64 " aged_cache=%" PRIu64 "\n",
+            uploads, free_uploads, cached, m->aged_uploads11, m->aged_cache11);
     trace_placed11(g);
 }
 
@@ -419,6 +437,46 @@ static int grow_material(Gpu *g, size_t bytes) {
     return 1;
 }
 
+static void free_upload11(Gpu *g, Upload **link) {
+    Upload *u = *link;
+    *link = u->next;
+    g->material->bytes -= u->staging.size;
+    free_host_buffer(g, &u->staging);
+    free(u);
+}
+
+// Use presented frames, not batch numbers. A loading screen can submit
+// hundreds of transfers between presents. Release one large idle block
+// at a time, without a fence wait or a host-memory query.
+enum { IDLE_FRAMES11 = 240, IDLE_BLOCK11 = 1 << 20 };
+
+static void age_uploads11(Gpu *g) {
+    for (Upload **link = &g->material->uploads; *link; link = &(*link)->next) {
+        Upload *u = *link;
+        if (u->staging.size >= IDLE_BLOCK11 && g->frames - u->frame >= IDLE_FRAMES11 &&
+            !in_flight(g, u->batch)) {
+            g->material->aged_uploads11 += u->staging.size;
+            free_upload11(g, link);
+            return;
+        }
+    }
+}
+
+static void age_cache11(Gpu *g) {
+    for (unsigned i = 0; i < SAMPLER_STATE; ++i) {
+        ResourceCache *pool = &g->material->cache[i];
+        for (uint32_t j = 0; j < pool->count; ++j) {
+            Resource *r = &pool->objects[j];
+            if (r->bytes >= IDLE_BLOCK11 && g->frames - r->recycled11 >= IDLE_FRAMES11) {
+                g->material->aged_cache11 += r->bytes;
+                destroy_resource(g, r);
+                *r = pool->objects[--pool->count];
+                return;
+            }
+        }
+    }
+}
+
 static int reserve_bytes(Gpu *g, size_t bytes) {
     struct Material *m = g->material;
     m->host_goal11 = 0;
@@ -436,10 +494,7 @@ static int reserve_bytes(Gpu *g, size_t bytes) {
             link = &u->next;
             continue;
         }
-        *link = u->next;
-        m->bytes -= u->staging.size;
-        free_host_buffer(g, &u->staging);
-        free(u);
+        free_upload11(g, link);
     }
     for (unsigned i = 0; i < SAMPLER_STATE && m->bytes > limit; i++) {
         ResourceCache *pool = &m->cache[i];
@@ -545,12 +600,8 @@ static void free_material(Gpu *g) {
         vkDestroyDescriptorSetLayout(g->device, set->layout, NULL);
         free(set);
     }
-    while (m->uploads) {
-        Upload *u = m->uploads;
-        m->uploads = u->next;
-        free_host_buffer(g, &u->staging);
-        free(u);
-    }
+    while (m->uploads)
+        free_upload11(g, &m->uploads);
     for (uint32_t i = 0; i < m->count; ++i)
         destroy_resource(g, &m->objects[i]);
     for (uint32_t i = 0; i < m->retired_count; ++i)
@@ -1534,19 +1585,29 @@ static size_t upload_room11(const struct Material *m) {
 
 static int try_upload_space(Gpu *g, size_t size, size_t align, size_t minimum, Upload **out) {
     struct Material *m = g->material;
+    // A small update shouldn't pin a whole screen-sized page when the
+    // batch has space left elsewhere. Keep the first ordinary fit cheap.
+    Upload *best = NULL;
+    size_t at = 0;
     for (Upload *u = m->uploads; u; u = u->next) {
         if (is_held12(g, u->batch))
             continue;
-        if (u->batch != g->batch) {
-            u->batch = g->batch;
-            u->cursor = 0;
-        }
-        size_t offset = (u->cursor + align - 1) & ~(align - 1);
-        if (offset + size <= u->staging.size) {
-            u->cursor = offset;
-            *out = u;
-            return VK_SUCCESS;
-        }
+        size_t offset = u->batch == g->batch ? (u->cursor + align - 1) & ~(align - 1) : 0;
+        if (offset > u->staging.size || size > u->staging.size - offset)
+            continue;
+        if (best && best->staging.size - at <= u->staging.size - offset)
+            continue;
+        best = u;
+        at = offset;
+        if (offset || u->staging.size <= IDLE_BLOCK11 || u->staging.size / 2 <= size)
+            break;
+    }
+    if (best) {
+        best->batch = g->batch;
+        best->frame = g->frames;
+        best->cursor = at;
+        *out = best;
+        return VK_SUCCESS;
     }
     size_t capacity = size < UPLOAD_PAGE11 ? UPLOAD_PAGE11 : size;
     int space = reserve_bytes(g, capacity);
@@ -1584,6 +1645,7 @@ static int try_upload_space(Gpu *g, size_t size, size_t align, size_t minimum, U
         return rc;
     }
     u->batch = g->batch;
+    u->frame = g->frames;
     u->next = m->uploads;
     m->uploads = *out = u;
     return VK_SUCCESS;

@@ -2633,6 +2633,14 @@ static int offscreen_submit(Gpu *g, int *fd) {
 static void advance_frame(Gpu *g, uint64_t submitted) {
     gpu_time_present(&g->stats, g->frames + 1, submitted);
     ++g->frames;
+    if (g->frames >= IDLE_FRAMES11) {
+        switch (g->frames & 15) {
+        case 0: if (g->material) age_uploads11(g); break;
+        case 4: if (g->geometry) age_geometry11(g); break;
+        case 8: release_direct11(g, 1); break;
+        case 12: if (g->material) age_cache11(g); break;
+        }
+    }
     meter_frame12(g);
     ledger_frame();
     if (!(g->frames & 255) && g->material && ledger_on())

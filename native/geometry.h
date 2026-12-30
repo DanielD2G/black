@@ -32,6 +32,7 @@ typedef struct GeometryChunk {
     HostBuffer storage;
     size_t stride;
     uint64_t mask, live;
+    uint64_t last_release11; // Only meaningful when no live page remains.
     uint64_t guest; // Zero for ordinary host buffers.
     uint64_t pristine11; // Guest slices never used since placement.
     struct Heap12 *backing11;
@@ -83,6 +84,7 @@ struct Geometry {
     uint32_t direct_count11;
     uint64_t retry_direct11;
     uint64_t mapped_stage11, mapped_geometry11;
+    uint64_t aged_direct11, aged_geometry11;
     uint32_t next_free;
     size_t bytes;
     unsigned allocations;
@@ -224,6 +226,8 @@ static void release_geometry_page(Gpu *g, Page *page) {
     GeometryChunk *chunk = page->chunk;
     uint64_t bit = chunk->guest ? page->slices : UINT64_C(1) << (page - chunk->pages);
     chunk->live &= ~bit;
+    if (!chunk->live)
+        chunk->last_release11 = g->frames;
     chunk->pristine11 &= ~bit;
     // Recorded or submitted draws can still read a released slice.
     if (in_flight(g, page->used)) {
@@ -250,6 +254,25 @@ static void drop_upload12(Gpu *g, GeometryBuffer *b) {
     release_geometry_page(g, b->page);
     b->page = NULL;
     b->held = 0;
+}
+
+static int aged_chunk11(const Gpu *g, const GeometryChunk *c) {
+    return c->storage.size >= IDLE_BLOCK11 && !c->live &&
+           g->frames - c->last_release11 >= IDLE_FRAMES11 && !held_pages(g, c);
+}
+
+static void age_geometry11(Gpu *g) {
+    for (unsigned i = 0; i <= DEDICATED_GEOMETRY; ++i) {
+        GeometryChunk **link = &g->geometry->chunks[i];
+        while (*link) {
+            if (aged_chunk11(g, *link)) {
+                g->geometry->aged_geometry11 += (*link)->storage.size;
+                free_chunk(g, link);
+                return;
+            }
+            link = &(*link)->next;
+        }
+    }
 }
 
 static void trim_geometry(Gpu *g, size_t stride, size_t limit) {

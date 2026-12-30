@@ -352,6 +352,8 @@ static int mapped_large(Gpu *g) {
     CHECK(black_gpu_material_release(g, 0));
     assert(!chunk->live && held_pages(g, chunk) == UINT64_MAX && !direct_page11(g, SIZE));
     CHECK(black_gpu_submit12(g, 0));
+    g->frames += IDLE_FRAMES11;
+    assert(!release_direct11(g, 1));
     assert(!trim_direct11(g) && !direct_page11(g, SIZE));
     CHECK(black_gpu_complete(g, 1));
     CHECK(black_gpu_map_stage11(g, 0, SIZE, 0, &guest, &need));
@@ -373,8 +375,14 @@ static int mapped_large(Gpu *g) {
     assert(black_gpu_map_geometry11(g, id, 1, &need) == base && !need);
     assert(g->geometry->bytes == initial + SIZE);
     assert(geometry_buffer(g, id)->page->storage.mapped == mapped);
+    g->frames += IDLE_FRAMES11;
+    assert(!release_direct11(g, 1));
     black_gpu_buffer_release(g, id);
-    assert(trim_direct11(g) && g->geometry->bytes == initial && !g->geometry->direct11);
+    g->frames += IDLE_FRAMES11 - 1;
+    assert(!release_direct11(g, 1));
+    ++g->frames;
+    assert(release_direct11(g, 1) && g->geometry->bytes == initial && !g->geometry->direct11);
+    assert(can_grow_direct11(g, SIZE));
     g->placed_align12 = alignment;
     puts("large mapped staging: 4 MiB round trip, fences, geometry reuse and trim OK");
     return 0;

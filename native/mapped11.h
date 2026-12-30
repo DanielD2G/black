@@ -35,6 +35,7 @@ static void link_direct11(Gpu *g, GeometryChunk *chunk, Heap12 *heap, uint64_t g
     chunk->backing11 = heap;
     chunk->storage = heap->storage;
     chunk->guest = guest;
+    chunk->last_release11 = g->frames;
     chunk->next = geo->direct11;
     geo->direct11 = chunk;
     ++geo->direct_count11;
@@ -44,7 +45,7 @@ static void link_direct11(Gpu *g, GeometryChunk *chunk, Heap12 *heap, uint64_t g
 
 // Release idle blocks before evicting unrelated guest pages. An open or
 // submitted draw owns its slices even if the last COM handle is gone.
-static int trim_direct11(Gpu *g) {
+static int release_direct11(Gpu *g, int aged) {
     struct Geometry *geo = g->geometry;
     if (!geo || !geo->direct11 || g->parked12)
         return 0;
@@ -52,7 +53,7 @@ static int trim_direct11(Gpu *g) {
     GeometryChunk **link = &geo->direct11;
     while (*link && g->returned_count11 < DIRECT_LIMIT11) {
         GeometryChunk *c = *link;
-        if (held_pages(g, c)) {
+        if (aged ? !aged_chunk11(g, c) : held_pages(g, c) != 0) {
             link = &c->next;
             continue;
         }
@@ -60,16 +61,24 @@ static int trim_direct11(Gpu *g) {
         --geo->direct_count11;
         --geo->allocations;
         geo->bytes -= c->storage.size;
+        if (aged)
+            geo->aged_direct11 += c->storage.size;
         black_heap_release12(g, c->backing11);
         Pool12 *p = take_parked12(g, c->storage.size);
         if (p && !free_placed12(g, p))
             g->returned11[g->returned_count11++] = c->guest;
         free(c);
         released = 1;
+        if (aged)
+            return 1; // Normal retirement must not inhibit new placements.
     }
     if (released && geo->retry_direct11 < g->frames + 60)
         geo->retry_direct11 = g->frames + 60;
     return released;
+}
+
+static int trim_direct11(Gpu *g) {
+    return release_direct11(g, 0);
 }
 
 // Reached only on the dispatcher, with a new, exclusively owned reservation.
@@ -241,8 +250,15 @@ static void trace_placed11(const Gpu *g) {
         if (!held_pages(g, c))
             idle += c->storage.size;
     }
+    size_t idle_geometry = 0;
+    for (unsigned i = 0; geo && i <= DEDICATED_GEOMETRY; ++i)
+        for (GeometryChunk *c = geo->chunks[i]; c; c = c->next)
+            if (!held_pages(g, c))
+                idle_geometry += c->storage.size;
     fprintf(stderr, "compat placed11 align=%" PRIu64 " reserved=%zu idle=%zu"
-                    " stage_mapped=%" PRIu64 " geometry_mapped=%" PRIu64 "\n",
+                    " stage_mapped=%" PRIu64 " geometry_mapped=%" PRIu64
+                    " idle_geometry=%zu aged_direct=%" PRIu64 " aged_geometry=%" PRIu64 "\n",
             (uint64_t)g->placed_align12, total, idle, geo ? geo->mapped_stage11 : 0,
-            geo ? geo->mapped_geometry11 : 0);
+            geo ? geo->mapped_geometry11 : 0, idle_geometry, geo ? geo->aged_direct11 : 0,
+            geo ? geo->aged_geometry11 : 0);
 }

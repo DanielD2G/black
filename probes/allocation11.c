@@ -2123,6 +2123,70 @@ static void transfer_levels(uint32_t format) {
     printf("staging levels format=%u mixed layouts, pitches, validation and reuse OK\n", format);
 }
 
+// Loading leaves a large transfer, a cached target and a vertex buffer.
+// Keep small updates on the smaller page, preserve outstanding transfers
+// across the entire idle interval, then reclaim only the old allocations.
+static void idle_pools11(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    enum { large = 8 << 20, side = 1024, texture = side * side * 4 };
+    OK(black_gpu_attachment11(g, 0, side, side, 28, 1, 0));
+    OK(black_gpu_material_release(g, 0));
+    uint32_t id;
+    OK(black_gpu_buffer_create(g, 3, large, NULL, &id));
+    OK(begin(g));
+    Page *page = geometry_buffer(g, id)->page;
+    vkCmdFillBuffer(g->cmd, page->storage.buffer, page->offset, large, 0x11223344);
+    page->used = g->batch;
+    black_gpu_buffer_release(g, id);
+    Upload *small, *big, *again;
+    OK(upload_space(g, 4096, 16, &small));
+    small->cursor += 4096;
+    OK(upload_space(g, large, 16, &big));
+    vkCmdFillBuffer(g->cmd, big->staging.buffer, big->cursor, large, 0x55667788);
+    big->cursor += large;
+    assert(big != small && m->uploads == big && g->geometry->bytes == large);
+    size_t baseline = m->bytes;
+    OK(black_gpu_submit(g));
+    g->frames += IDLE_FRAMES11 - 1;
+    age_cache11(g);
+    assert(m->cache[SAMPLED_TEXTURE].count == 1 && m->bytes == baseline);
+    ++g->frames;
+    age_geometry11(g);
+    age_uploads11(g);
+    assert(g->geometry->bytes == large && m->bytes == baseline && m->uploads == big);
+    OK(black_gpu_complete(g, 1));
+    OK(begin(g));
+    OK(upload_space(g, 4096, 16, &again));
+    assert(again == small && !again->cursor && again->frame == g->frames);
+    again->cursor += 4096;
+    age_uploads11(g);
+    age_cache11(g);
+    age_geometry11(g);
+    assert(m->uploads == small && !small->next && m->bytes == baseline - large - texture);
+    assert(!m->cache[SAMPLED_TEXTURE].count && !g->geometry->bytes);
+    OK(upload_space(g, large, 16, &big));
+    big->cursor += large;
+    OK(black_gpu_submit(g));
+    OK(black_gpu_complete(g, 1));
+    g->frames += IDLE_FRAMES11 - 1;
+    age_uploads11(g);
+    assert(m->uploads == big);
+    OK(begin(g));
+    OK(upload_space(g, large / 2, 16, &again));
+    assert(again == big);
+    again->cursor += large / 2;
+    OK(black_gpu_submit(g));
+    OK(black_gpu_complete(g, 1));
+    ++g->frames;
+    age_uploads11(g);
+    assert(m->uploads == big);
+    printf("idle pools: released=%u small=%zu pending protected, recent reuse OK\n",
+           2 * large + texture, (size_t)small->staging.size);
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 // A completed plain image may donate its allocation. Both its SRV and
 // the new owner must still produce their own pixels across bind failures.
 static void clear_alias11(int dedicated) {
@@ -2241,6 +2305,7 @@ static void pressure_bands11(int pinned) {
 }
 
 int main(void) {
+    idle_pools11();
     clear_alias11(0);
     clear_alias11(1);
     pressure_bands11(0);

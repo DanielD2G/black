@@ -964,6 +964,7 @@ build stage11 -Wl,--entry,entry,--no-insert-timestamp probes/stage11.c -ld3d11
 build formats11 -Wl,--entry,entry,--no-insert-timestamp probes/formats11.c -ld3d11
 build blankmips11-bc1 -DBLACK_BC1 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/blankmips11.c -ld3d11
 build blankmips11 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/blankmips11.c -ld3d11
+build large-mips11 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/large-mips11.c -ld3d11 -lkernel32
 build copy11 -DBLACK_GPU_COPY -Wl,--entry,entry,--no-insert-timestamp probes/clear.c -ld3d11
 build copy11-bgra -DBLACK_GPU_COPY -DTEST_BGRA -Wl,--entry,entry,--no-insert-timestamp probes/clear.c -ld3d11
 build copy11-oob -DBLACK_GPU_COPY -DBLACK_COPY_OOB -Wl,--entry,entry,--no-insert-timestamp probes/clear.c -ld3d11

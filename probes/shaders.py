@@ -768,6 +768,28 @@ def field_kernel():
     return program(5, [], [], code, model=0x50)
 
 
+def raw_group_kernel():
+    """Use byte addresses in group memory to reverse a block of words."""
+    index = 0x2400A
+    return program(
+        5, [], [],
+        instruction(158, 0x11E000, 0, 8)
+        + instruction(95, 0x24000)
+        + instruction(104, 2)
+        + instruction(159, 0x11F000, 0, 256)
+        + instruction(155, 64, 1, 1)
+        + instruction(41, *dst(TEMP, 0, 1), index, 0x4001, 2)
+        + instruction(166, *dst(31, 0, 1), 0x10000A, 0, index)
+        + instruction(190 | (3 << 11))
+        + instruction(87, *dst(TEMP, 0, 1), 0x10000A, 0, 0x4001, 252)
+        + instruction(165, *dst(TEMP, 1, 1), 0x10000A, 0, 0x11F006, 0)
+        + instruction(165, *dst(TEMP, 1, 2), 0x4001, 256, 0x11F006, 0)
+        + instruction(168, *dst(30, 0, 3), index, 0x4001, 0, *src(TEMP, 1))
+        + instruction(RET),
+        model=0x50,
+    )
+
+
 def indexed_kernel():
     """Store the invocation index in one of two private cells and read both cells."""
     return program(
@@ -1570,6 +1592,7 @@ programs["field_cs"] = field_kernel()
 programs["group_cs"] = group_kernel()
 programs["atomic_cs"] = atomic_kernel()
 programs["indexed_cs"] = indexed_kernel()
+programs["raw_group_cs"] = raw_group_kernel()
 programs["image_cs"] = image_kernel()
 programs["integer_cs"] = integer_kernel()
 programs.update({f"spill{stride}_cs": spill_kernel(stride) for stride in (8, 16, 64)})

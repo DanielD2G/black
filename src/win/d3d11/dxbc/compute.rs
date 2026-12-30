@@ -786,7 +786,7 @@ impl Kernel {
             }
             if !matches!(
                 token & 2047,
-                88..=90 | 95 | 104..=106 | 155..=158 | 160..=162
+                88..=90 | 95 | 104..=106 | 155..=162
             ) {
                 break;
             }
@@ -819,7 +819,7 @@ impl Kernel {
                     }
                     self.threads = [x, y, z];
                 }
-                (160, 0) => self.group_array(&mut args)?,
+                (159 | 160, 0) => self.group_array(op == 159, &mut args)?,
                 (161 | 162, 0) => {
                     let slot = resource_slot(0x107000, &mut args)?;
                     let stride = if op == 162 {

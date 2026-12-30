@@ -1482,6 +1482,7 @@ fn check_compute() {
         "image_cs",
         "atomic_cs",
         "indexed_cs",
+        "raw_group_cs",
         "arg_word_cs",
     ] {
         kernel(name);

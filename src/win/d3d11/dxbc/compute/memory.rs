@@ -188,11 +188,18 @@ impl Kernel {
         Ok(())
     }
 
-    pub(super) fn group_array(&mut self, args: &mut &[u32]) -> Result<()> {
+    pub(super) fn group_array(&mut self, raw: bool, args: &mut &[u32]) -> Result<()> {
         let token = take(args)?;
         let slot = take(args)? as usize;
-        let stride = take(args)?;
-        let count = take(args)?;
+        let (stride, count) = if raw {
+            let bytes = take(args)?;
+            if !bytes.is_multiple_of(4) {
+                return Err("unaligned DXBC raw group memory".into());
+            }
+            (4, bytes / 4)
+        } else {
+            (take(args)?, take(args)?)
+        };
         // Direct3D 11 gives a group 32 KiB, twice the least that Vulkan does.
         if token != 0x11f000
             || !(4..=2048).contains(&stride)
@@ -218,7 +225,7 @@ impl Kernel {
             id,
             length,
             count,
-            words,
+            words: if raw { 0 } else { words },
         };
         Ok(())
     }
@@ -239,13 +246,16 @@ impl Kernel {
             args.len().checked_sub(2).map(|i| &args[i])
         };
         let group = match (operand.map(|token| token >> 12 & 255), structured) {
-            (Some(31), true) => {
+            (Some(31), _) => {
                 let at = if store { 1 } else { args.len() - 1 };
                 let array = args
                     .get(at)
                     .and_then(|&slot| self.shared.get(slot as usize))
                     .filter(|array| array.id != 0)
                     .ok_or("undeclared DXBC shared array")?;
+                if (array.words != 0) != structured {
+                    return Err("DXBC group memory access does not match its declaration".into());
+                }
                 if array.words == 1 {
                     return self.shared_access(store, args);
                 }

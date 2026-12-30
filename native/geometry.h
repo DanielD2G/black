@@ -662,7 +662,33 @@ static uint32_t strip_highest(const uint8_t *data, uint32_t count, uint32_t widt
 
 typedef struct { uint16_t min, max; } Bounds16;
 
+static uint16_t highest16(const uint8_t *data, size_t count) {
+    uint16_t hi = 0;
+    for (size_t i = 0; i < count; ++i) {
+        uint16_t v;
+        memcpy(&v, data + i * 2, sizeof(v));
+        hi = v > hi ? v : hi;
+    }
+    return hi;
+}
+
 static Bounds16 scan16(const uint8_t *data, uint32_t count) {
+    // Meshes often start by referencing vertex zero. Once seen, only
+    // the maximum can change. Overlap the last vectors instead of scanning
+    // a scalar tail, staying entirely inside the draw's index range.
+    if (count >= 32) {
+        uint16_t first = UINT16_MAX;
+        for (unsigned i = 0; i < 8; ++i) {
+            uint16_t v;
+            memcpy(&v, data + i * 2, sizeof(v));
+            first = v < first ? v : first;
+        }
+        if (!first) {
+            uint16_t body = highest16(data, (count - 1) & ~31u);
+            uint16_t tail = highest16(data + (size_t)(count - 32) * 2, 32);
+            return (Bounds16){0, body > tail ? body : tail};
+        }
+    }
     // Keep eight 16-bit indices in each vector until the reduction.
     uint16_t lo = UINT16_MAX, hi = 0;
     for (uint32_t i = 0; i < count; ++i) {

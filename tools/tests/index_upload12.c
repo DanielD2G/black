@@ -75,6 +75,30 @@ static void check_lanes(Gpu *g) {
     b->page = NULL;
 }
 
+// A zero in the first vector fixes only the minimum. The maximum may
+// be anywhere, including a strip cut or the overlap of the last vectors.
+static void check_zero_prefix(void) {
+    uint16_t data[8 + 257];
+    for (unsigned i = 0; i < sizeof(data) / sizeof(*data); ++i)
+        data[i] = 1;
+    for (unsigned first = 0; first < 8; ++first) {
+        for (unsigned count = 31; count <= 257; ++count) {
+            uint16_t *values = data + first;
+            unsigned zero = count % 9;
+            values[zero] = 0;
+            for (unsigned i = 0; i < count; ++i) {
+                if (i == zero)
+                    continue;
+                values[i] = i % 2 ? UINT16_MAX : 0x8000;
+                Bounds16 range = scan16((const uint8_t *)values, count);
+                assert(!range.min && range.max == values[i]);
+                values[i] = 1;
+            }
+            values[zero] = 1;
+        }
+    }
+}
+
 int main(void) {
     Gpu *g = calloc(1, sizeof(*g));
     GeometryBuffer b = {0};
@@ -85,6 +109,7 @@ int main(void) {
             for (int strip = 0; strip <= 1; ++strip)
                 check_indices(g, width, upload, strip);
     check_lanes(g);
+    check_zero_prefix();
     free(g->geometry);
     free(g);
     return 0;

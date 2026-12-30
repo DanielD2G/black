@@ -116,6 +116,11 @@ int main(void) {
     CHECK(black_heap_create12(g, UPLOAD12, mb, 0, &small));
     memset(small->storage.mapped, 0x5a, mb);
     CHECK(black_heap_create12(g, UPLOAD12, 12 * mb, 0, &large));
+    // A medium transfer can use a smaller pool when the gap fits.
+    assert(large->pool == small->pool && large->offset >= mb);
+    black_heap_release12(g, large);
+    // Force a separate pool, then check that its remaining space is reused.
+    CHECK(black_heap_create12(g, UPLOAD12, 16 * mb, 0, &large));
     CHECK(black_heap_create12(g, UPLOAD12, 9 * mb, 0, &other));
     assert(small->pool != large->pool && other->pool == large->pool);
     assert(small->pool->size == 16 * mb && large->pool->size == 64 * mb);

@@ -76,6 +76,24 @@ fn aliases_require_their_real_host() {
 }
 
 #[test]
+fn crt_contracts_load_as_distinct_modules() {
+    let mut img = crate::tests::vm(&[0xc3]).image;
+    let mut g = Guest {
+        sys: System::new(&img),
+        img: &mut img,
+    };
+    let mut handles = std::collections::BTreeSet::new();
+    for name in super::super::CRT {
+        assert_eq!(g.presence(name), 0xffff_ffff_ffff_0101, "{name}");
+        let p = g.text(name, false);
+        let module = g.call("kernel32.dll!LoadLibraryA", &[p]);
+        assert_ne!(module, 0, "{name}");
+        assert!(handles.insert(module), "{name}");
+        assert_eq!(Some(module), g.sys.module(name));
+    }
+}
+
+#[test]
 fn missing_contracts_do_not_borrow_a_loaded_host() {
     let mut img = crate::tests::vm(&[0xc3]).image;
     let mut g = Guest {
@@ -84,7 +102,7 @@ fn missing_contracts_do_not_borrow_a_loaded_host() {
     };
     for name in [
         "api-ms-win-core-largeinteger-l1-1-1.dll",
-        "api-ms-win-crt-process-l1-1-0.dll",
+        "api-ms-win-crt-process-l1-1-1.dll",
         "api-ms-win-mm-joystick-l1-1-0.dll",
         "api-ms-win-dwmapi-l1-1-0.dll",
         "ext-ms-win-ntuser-dialogbox-l1-1-0.dll",

@@ -20,10 +20,11 @@ uint32_t black_gpu_mips_supported11(Gpu *g, uint32_t format) {
     return blits11(g, sample_formats[members[0]].vk, &filter) && filter == VK_FILTER_LINEAR;
 }
 
-static VkImageView *attachment_view11(const Resource *r, VkFormat format) {
+static VkImageView *attachment_view11(const Resource *r, uint32_t mip, VkFormat format) {
+    Target *target = &r->attachment[mip];
     if (format == r->format)
-        return &r->attachment->view;
-    return format == VK_FORMAT_R8G8B8A8_SNORM ? &r->attachment->snorm_view11 : &r->attachment->alternate_view;
+        return &target->view;
+    return format == VK_FORMAT_R8G8B8A8_SNORM ? &target->snorm_view11 : &target->alternate_view;
 }
 
 int black_gpu_attachment11(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uint32_t format,
@@ -43,9 +44,12 @@ int black_gpu_attachment11(Gpu *g, uint32_t id, uint32_t width, uint32_t height,
         return rc;
     Resource *r = &g->material->objects[id];
     if (rc == VK_SUCCESS && !r->attachment) {
-        r->attachment = calloc(1, sizeof(Target));
+        r->attachment = calloc(levels, sizeof(Target));
         if (r->attachment) {
-            r->attachment->image = r->image;
+            for (uint32_t i = 0; i < levels; ++i) {
+                r->attachment[i].image = r->image;
+                r->attachment[i].mip = i;
+            }
             // With several levels, the first draw makes a view of level zero alone.
             r->attachment->view = levels == 1 ? r->view : VK_NULL_HANDLE;
             for (uint32_t i = 1; storage && i < count && rc == VK_SUCCESS; ++i) {
@@ -59,7 +63,7 @@ int black_gpu_attachment11(Gpu *g, uint32_t id, uint32_t width, uint32_t height,
                                               .viewType = VK_IMAGE_VIEW_TYPE_2D,
                                               .format = other,
                                               .subresourceRange = rgba};
-                rc = vkCreateImageView(g->device, &view, NULL, attachment_view11(r, other));
+                rc = vkCreateImageView(g->device, &view, NULL, attachment_view11(r, 0, other));
             }
         } else {
             rc = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -72,7 +76,8 @@ int black_gpu_attachment11(Gpu *g, uint32_t id, uint32_t width, uint32_t height,
     return rc;
 }
 
-static int slice_view(Gpu *g, VkImage image, uint32_t slice, VkFormat format, VkImageView *out) {
+static int level_view11(Gpu *g, VkImage image, uint32_t slice, uint32_t mip,
+                        VkFormat format, VkImageView *out) {
     if (*out)
         return VK_SUCCESS;
     VkImageViewCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -80,8 +85,19 @@ static int slice_view(Gpu *g, VkImage image, uint32_t slice, VkFormat format, Vk
                                   .viewType = VK_IMAGE_VIEW_TYPE_2D,
                                   .format = format,
                                   .subresourceRange = rgba};
+    // Only offscreen D3D11 color targets use nonzero levels here.
+    // An alternate format need not support all uses of the original image.
+    VkImageViewUsageCreateInfo usage = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+                                        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+    if (mip)
+        info.pNext = &usage;
     info.subresourceRange.baseArrayLayer = slice;
+    info.subresourceRange.baseMipLevel = mip;
     return vkCreateImageView(g->device, &info, NULL, out);
+}
+
+static int slice_view(Gpu *g, VkImage image, uint32_t slice, VkFormat format, VkImageView *out) {
+    return level_view11(g, image, slice, 0, format, out);
 }
 
 static int color_view(Gpu *g, VkImage image, VkFormat format, VkImageView *out) {
@@ -120,7 +136,7 @@ int black_gpu_attachment_srv11(Gpu *g, uint32_t id, uint32_t source, uint32_t fo
     }
     VkImageView view = texture->view;
     if (texture->format != vk) {
-        VkImageView *slot = attachment_view11(texture, vk);
+        VkImageView *slot = attachment_view11(texture, 0, vk);
         CHECK(color_view(g, texture->image, vk, slot));
         view = *slot;
     }
@@ -133,12 +149,16 @@ int black_gpu_attachment_srv11(Gpu *g, uint32_t id, uint32_t source, uint32_t fo
     return VK_SUCCESS;
 }
 
-int black_gpu_set_target11(Gpu *g, uint32_t id, uint32_t format) {
+int black_gpu_set_target11(Gpu *g, uint32_t id, uint32_t format, uint32_t mip) {
     if (!g || !g->device)
         return VK_ERROR_INITIALIZATION_FAILED;
     VkFormat vk = VK_FORMAT_UNDEFINED;
     if (id != UINT32_MAX) {
         CHECK(attachment_format11(g, id, format, &vk));
+        if (mip >= g->material->objects[id].levels)
+            return VK_ERROR_INITIALIZATION_FAILED;
+    } else if (mip) {
+        return VK_ERROR_INITIALIZATION_FAILED;
     } else if (format == UINT32_MAX) {
         // VK_FORMAT_UNDEFINED selects the swap image. A depth-only pass has no color view.
         vk = VK_FORMAT_D32_SFLOAT_S8_UINT;
@@ -149,13 +169,15 @@ int black_gpu_set_target11(Gpu *g, uint32_t id, uint32_t format) {
                    (format == 87 && g->target_format == VK_FORMAT_B8G8R8A8_UNORM)))
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
-    if (g->draw_surface || g->draw_depth12 || g->colors11.count || g->target_id11 != id || g->format11 != vk) {
+    if (g->draw_surface || g->draw_depth12 || g->colors11.count || g->target_id11 != id ||
+        g->target_mip11 != mip || g->format11 != vk) {
         leave_draw11(g);
         g->colors12.count = 0;
         g->draw_surface = NULL;
         g->draw_depth12 = NULL;
         g->colors11.count = 0;
         g->target_id11 = id;
+        g->target_mip11 = mip;
         g->format11 = vk;
     }
     return VK_SUCCESS;
@@ -171,8 +193,8 @@ static uint32_t color_set11(Gpu *g, const Colors11 *colors) {
     return i;
 }
 
-int black_gpu_set_colors11(Gpu *g, const uint32_t *pairs, uint32_t count) {
-    if (!g || !g->device || !pairs || count < 2 || count > MAX_COLORS11 ||
+int black_gpu_set_colors11(Gpu *g, const uint32_t *pairs, const uint32_t *mips, uint32_t count) {
+    if (!g || !g->device || !pairs || !mips || count < 2 || count > MAX_COLORS11 ||
         count > g->adapter->limits.maxColorAttachments ||
         count > g->adapter->limits.maxFragmentOutputAttachments)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -187,7 +209,10 @@ int black_gpu_set_colors11(Gpu *g, const uint32_t *pairs, uint32_t count) {
         if (first == count)
             first = i;
         const Resource *r = &g->material->objects[id], *size = &g->material->objects[next.ids[first]];
-        if (r->width != size->width || r->height != size->height)
+        next.mips[i] = mips[i];
+        if (mips[i] >= r->levels ||
+            mip_size(r->width, mips[i]) != mip_size(size->width, mips[first]) ||
+            mip_size(r->height, mips[i]) != mip_size(size->height, mips[first]))
             return VK_ERROR_INITIALIZATION_FAILED;
         for (unsigned j = 0; j < i; ++j)
             if (id == next.ids[j])
@@ -205,6 +230,7 @@ int black_gpu_set_colors11(Gpu *g, const uint32_t *pairs, uint32_t count) {
     g->draw_surface = NULL;
     g->draw_depth12 = NULL;
     g->target_id11 = next.ids[first];
+    g->target_mip11 = next.mips[first];
     g->format11 = next.formats[first];
     g->colors11 = next;
     return VK_SUCCESS;

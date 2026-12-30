@@ -148,7 +148,7 @@ typedef struct {
     Surface12 *targets[MAX_COLORS12];
 } Colors12;
 typedef struct {
-    uint32_t count, set, ids[MAX_COLORS11];
+    uint32_t count, set, ids[MAX_COLORS11], mips[MAX_COLORS11];
     VkFormat formats[MAX_COLORS11];
 } Colors11;
 enum { CLEAR_COLORS11 = 8 };
@@ -276,7 +276,7 @@ typedef struct Gpu {
     Target targets[BLACK_FRAMES], *current;
     Exchange12 exchange;
     uint32_t target_count;
-    uint32_t target_id11;
+    uint32_t target_id11, target_mip11;
     uint32_t depth_id11, depth_face11, depth_read11;
     struct DepthPair *depth_pairs;
     VkFormat format11;
@@ -835,6 +835,7 @@ int black_gpu_create(Gpu **out, Catalog *catalog, uint32_t index, int capabiliti
     g->current = g->targets;
     g->target_count = 1;
     g->target_id11 = UINT32_MAX;
+    g->target_mip11 = 0;
     g->depth_id11 = UINT32_MAX;
     const char *stats = getenv("BLACK_LOAD_STATS");
     g->stats.enabled = stats && !strcmp(stats, "1");
@@ -1845,6 +1846,7 @@ static void select_surface(Gpu *g, Surface12 *surface, Surface12 *depth) {
         g->draw_surface = surface;
         g->draw_depth12 = depth;
         g->target_id11 = UINT32_MAX;
+        g->target_mip11 = 0;
         g->colors11.count = 0;
         g->format11 = VK_FORMAT_UNDEFINED;
     }
@@ -1942,27 +1944,27 @@ static int clear_selected11(Gpu *g, const float *color) {
     return begin_draw(g, &value);
 }
 
-int black_gpu_clear_target11(Gpu *g, uint32_t id, uint32_t format, const float *color) {
+int black_gpu_clear_target11(Gpu *g, uint32_t id, uint32_t format, uint32_t mip, const float *color) {
     if (!g || !color || format == UINT32_MAX || (id == UINT32_MAX && !g->current->image))
         return VK_ERROR_INITIALIZATION_FAILED;
     if (g->colors11.count && id != UINT32_MAX) {
-        int rc = clear_mrt11(g, id, format, color);
+        int rc = clear_mrt11(g, id, format, mip, color);
         if (rc != VK_NOT_READY) return rc;
     }
     Colors11 colors = g->colors11;
     Colors12 colors12 = g->colors12;
-    uint32_t previous = g->target_id11;
+    uint32_t previous = g->target_id11, previous_mip = g->target_mip11;
     uint32_t depth = g->depth_id11;
     VkFormat view = g->format11;
     Surface12 *surface = g->draw_surface, *depth12 = g->draw_depth12;
-    CHECK(black_gpu_set_target11(g, id, format));
-    int temporary = colors.count || previous != id || view != g->format11 || surface || depth12;
+    CHECK(black_gpu_set_target11(g, id, format, mip));
+    int temporary = colors.count || previous != id || previous_mip != mip || view != g->format11 || surface || depth12;
     if (!temporary && !g->rendering && depth != UINT32_MAX) {
         // A standalone DSV may be bound while a different-sized color view is cleared.
         const Resource *dsv = &g->material->objects[depth];
         const Resource *rtv = id == UINT32_MAX ? NULL : &g->material->objects[id];
-        temporary = dsv->width != (rtv ? rtv->width : g->extent.width) ||
-                    dsv->height != (rtv ? rtv->height : g->extent.height);
+        temporary = dsv->width != (rtv ? mip_size(rtv->width, mip) : g->extent.width) ||
+                    dsv->height != (rtv ? mip_size(rtv->height, mip) : g->extent.height);
     }
     if (temporary)
         g->depth_id11 = UINT32_MAX;
@@ -1972,6 +1974,7 @@ int black_gpu_clear_target11(Gpu *g, uint32_t id, uint32_t format, const float *
         g->colors11 = colors;
         g->colors12 = colors12;
         g->target_id11 = previous;
+        g->target_mip11 = previous_mip;
         g->depth_id11 = depth;
         g->format11 = view;
         g->draw_surface = surface;
@@ -1982,7 +1985,7 @@ int black_gpu_clear_target11(Gpu *g, uint32_t id, uint32_t format, const float *
 
 int black_gpu_clear(Gpu *g, const float *color) {
     if (g->format11 || (g->depth_id11 != UINT32_MAX && !g->rendering))
-        return black_gpu_clear_target11(g, UINT32_MAX, 0, color);
+        return black_gpu_clear_target11(g, UINT32_MAX, 0, 0, color);
     return clear_target(g, NULL, color);
 }
 

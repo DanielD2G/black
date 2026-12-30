@@ -72,6 +72,9 @@ static int postpone_pass11(Gpu *g) {
     for (unsigned i = 0; i < o->colors; ++i) {
         if (!(o->mask & 1u << i))
             continue;
+        // Deferred clears are keyed by texture and describe level zero only.
+        if (g->colors11.count ? g->colors11.mips[i] : g->target_mip11)
+            return 0;
         uint32_t id = o->ids[i];
         // A clear through another view of the format is not the one of the image.
         if (o->layout.formats[i] != (id == UINT32_MAX ? g->target_format : objects[id].format))

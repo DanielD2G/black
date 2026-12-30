@@ -109,6 +109,7 @@ impl Graphics {
         &mut self,
         texture: u64,
         format: u32,
+        mip: u32,
         color: [f32; 4],
     ) -> Result<()> {
         #[cfg(feature = "lab")]
@@ -124,6 +125,7 @@ impl Graphics {
         else {
             return Err("missing D3D11 output texture".into());
         };
+        let (width, height) = ((width >> mip).max(1), (height >> mip).max(1));
         let pixels = texel[..size].repeat((width * height) as usize);
         let source = Pixels {
             data: pixels.as_ptr(),
@@ -132,7 +134,7 @@ impl Graphics {
             slice: 0,
         };
         check(
-            unsafe { black_gpu_pixels(self.raw, id, 0, 1, std::ptr::null(), &source) },
+            unsafe { black_gpu_pixels(self.raw, id, mip, 1, std::ptr::null(), &source) },
             "clear integer attachment",
         )
     }

@@ -1282,7 +1282,7 @@ static int open_colors11(Gpu *g, VkRenderPass pass, const VkClearValue *color, u
     const Colors11 *colors = &g->colors11;
     Resource *objects = g->material->objects;
     Resource *first = &objects[g->target_id11];
-    VkExtent3D size = {first->width, first->height, 1};
+    VkExtent3D size = {mip_size(first->width, g->target_mip11), mip_size(first->height, g->target_mip11), 1};
     Resource *depth = g->depth_id11 == UINT32_MAX ? NULL : &objects[g->depth_id11];
     if (depth && (depth->width != size.width || depth->height != size.height))
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -1293,8 +1293,9 @@ static int open_colors11(Gpu *g, VkRenderPass pass, const VkClearValue *color, u
         if (!format)
             continue;
         Resource *r = &objects[colors->ids[j]];
-        VkImageView *v = attachment_view11(r, format);
-        CHECK(color_view(g, r->image, format, v));
+        uint32_t mip = colors->mips[j];
+        VkImageView *v = attachment_view11(r, mip, format);
+        CHECK(level_view11(g, r->image, 0, mip, format, v));
         views[j] = *v;
     }
     CHECK(begin(g));
@@ -1312,16 +1313,18 @@ static int open_colors11(Gpu *g, VkRenderPass pass, const VkClearValue *color, u
         if (!colors->formats[j])
             continue;
         Resource *r = &objects[colors->ids[j]];
-        Target *target = r->attachment;
-        fresh |= (unsigned)take_color11(g, colors->ids[j], colors->formats[j], &values[j]) << j;
-        target->layout = r->initialized & 1 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                                            : VK_IMAGE_LAYOUT_UNDEFINED;
-        if (!(r->initialized & 1))
+        uint32_t mip = colors->mips[j], mask = 1u << mip;
+        Target *target = &r->attachment[mip];
+        if (!mip && take_color11(g, colors->ids[j], colors->formats[j], &values[j]))
+            fresh |= 1u << j;
+        target->layout = r->initialized & mask ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                               : VK_IMAGE_LAYOUT_UNDEFINED;
+        if (!(r->initialized & mask))
             fresh |= 1u << j;
         CHECK(prepare_image(g, target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
         g->rendering11[used++] = target;
         r->referenced = g->batch;
-        mark_uploaded(r, 0, 1, 1);
+        mark_uploaded(r, 0, 1, 1u << target->mip);
     }
     if (color) {
         values[slot] = *color;
@@ -1338,14 +1341,14 @@ static int begin_colors11(Gpu *g, VkRenderPass pass, const VkClearValue *color, 
     return rc;
 }
 
-static inline int clear_mrt11(Gpu *g, uint32_t id, uint32_t format, const float *color) {
+static inline int clear_mrt11(Gpu *g, uint32_t id, uint32_t format, uint32_t mip, const float *color) {
     VkFormat vk;
     CHECK(attachment_format11(g, id, format, &vk));
     const Colors11 *colors = &g->colors11;
     unsigned slot = 0;
     while (slot < colors->count && colors->ids[slot] != id)
         ++slot;
-    if (slot == colors->count || colors->formats[slot] != vk)
+    if (slot == colors->count || colors->formats[slot] != vk || colors->mips[slot] != mip)
         return VK_NOT_READY;
     VkClearValue value;
     memcpy(value.color.float32, color, sizeof(value.color.float32));
@@ -1360,7 +1363,8 @@ static inline int clear_mrt11(Gpu *g, uint32_t id, uint32_t format, const float 
     }
     Resource *depth = depth_resource11(g, g->depth_id11);
     const Resource *r = &g->material->objects[id];
-    if (depth && (r->width != depth->width || r->height != depth->height || depth->key.samples != 1))
+    if (depth && (mip_size(r->width, mip) != depth->width || mip_size(r->height, mip) != depth->height ||
+                  depth->key.samples != 1))
         return VK_NOT_READY;
     if (!g->draw)
         g->draw = calloc(1, sizeof(*g->draw));
@@ -2010,11 +2014,12 @@ static int open_draw11(Gpu *g, const VkClearValue *color) {
         target->layout == VK_IMAGE_LAYOUT_UNDEFINED)
         color = &zero;
     if (r) {
-        target = r->attachment;
-        size = (VkExtent3D){r->width, r->height, 1};
-        target->layout = r->initialized & 1 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                                            : VK_IMAGE_LAYOUT_UNDEFINED;
-        if (!(r->initialized & 1) && !color)
+        uint32_t mip = g->target_mip11, mask = 1u << mip;
+        target = &r->attachment[mip];
+        size = (VkExtent3D){mip_size(r->width, mip), mip_size(r->height, mip), 1};
+        target->layout = r->initialized & mask ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                               : VK_IMAGE_LAYOUT_UNDEFINED;
+        if (!(r->initialized & mask) && !color)
             color = &zero;
     }
     int alternate = r ? format != r->format : !surface && format != g->target_format;
@@ -2029,17 +2034,17 @@ static int open_draw11(Gpu *g, const VkClearValue *color) {
         if (depth->width != size.width || depth->height != size.height)
             return VK_ERROR_INITIALIZATION_FAILED;
         CHECK(begin(g));
-        CHECK(slice_view(g, target->image, target->slice, format, view));
+        CHECK(level_view11(g, target->image, target->slice, r ? target->mip : 0, format, view));
         CHECK(attach_depth11(g, depth, *view, size, d->pass[i], &pair, &dsv));
         fb = &pair;
     } else if (!*fb) {
-        CHECK(slice_view(g, target->image, target->slice, format, view));
+        CHECK(level_view11(g, target->image, target->slice, r ? target->mip : 0, format, view));
         CHECK(framebuffer(g, *view, d->pass[i], size, fb));
     }
     if (g->draw_surface && target == &g->draw_surface->target)
         define_level12(g->draw_surface);
     VkClearValue queued;
-    if (r && take_color11(g, g->target_id11, format, &queued) && !color)
+    if (r && !target->mip && take_color11(g, g->target_id11, format, &queued) && !color)
         color = &queued;
     if ((!color || g->tiles.late_clears11) && target == g->current && format == g->target_format &&
         take_clear(g, target, &queued))
@@ -2049,7 +2054,7 @@ static int open_draw11(Gpu *g, const VkClearValue *color) {
     if (r) {
         g->rendering11[0] = target;
         r->referenced = g->batch;
-        mark_uploaded(r, 0, 1, 1);
+        mark_uploaded(r, 0, 1, 1u << target->mip);
     }
     if (surface)
         surface->batch = g->batch;

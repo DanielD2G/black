@@ -80,9 +80,20 @@ unsafe extern "C" {
         base: u32,
         count: u32,
     ) -> i32;
-    fn black_gpu_set_colors11(gpu: *mut c_void, pairs: *const u32, count: u32) -> i32;
-    fn black_gpu_set_target11(gpu: *mut c_void, id: u32, format: u32) -> i32;
-    fn black_gpu_clear_target11(gpu: *mut c_void, id: u32, format: u32, rgba: *const f32) -> i32;
+    fn black_gpu_set_colors11(
+        gpu: *mut c_void,
+        pairs: *const u32,
+        mips: *const u32,
+        count: u32,
+    ) -> i32;
+    fn black_gpu_set_target11(gpu: *mut c_void, id: u32, format: u32, mip: u32) -> i32;
+    fn black_gpu_clear_target11(
+        gpu: *mut c_void,
+        id: u32,
+        format: u32,
+        mip: u32,
+        rgba: *const f32,
+    ) -> i32;
 }
 
 #[derive(Clone, Copy)]
@@ -93,6 +104,7 @@ struct Attachment {
     refs: u32,
     face: Option<u32>,
     array_rtv: bool,
+    mip: u32,
     /// First W slice and number of slices for a volume RTV at level zero.
     slices: Option<[u32; 2]>,
     /// The read-only flags of a depth view.
@@ -249,38 +261,49 @@ pub(super) fn srv(
 }
 
 impl Graphics {
-    pub(super) fn bind_colors(&mut self, pairs: &[[u32; 2]]) -> Result<()> {
+    pub(super) fn bind_colors(&mut self, pairs: &[[u32; 2]], mips: &[u32; 8]) -> Result<()> {
         #[cfg(feature = "lab")]
         if let Some(client) = &mut self.draw.remote {
             return client.record(display::SET_COLOR, pairs.as_flattened(), &[]);
         }
         check(
             unsafe {
-                black_gpu_set_colors11(self.raw, pairs.as_flattened().as_ptr(), pairs.len() as u32)
+                black_gpu_set_colors11(
+                    self.raw,
+                    pairs.as_flattened().as_ptr(),
+                    mips.as_ptr(),
+                    pairs.len() as u32,
+                )
             },
             "bind color attachments",
         )
     }
 
-    pub(super) fn bind_color(&mut self, id: u32, format: u32) -> Result<()> {
+    pub(super) fn bind_color(&mut self, id: u32, format: u32, mip: u32) -> Result<()> {
         #[cfg(feature = "lab")]
         if let Some(client) = &mut self.draw.remote {
             return client.record(display::SET_COLOR, &[id, format], &[]);
         }
         check(
-            unsafe { black_gpu_set_target11(self.raw, id, format) },
+            unsafe { black_gpu_set_target11(self.raw, id, format, mip) },
             "bind color attachment",
         )
     }
 
-    pub(super) fn clear_color(&mut self, id: u32, format: u32, color: [f32; 4]) -> Result<()> {
+    pub(super) fn clear_color(
+        &mut self,
+        id: u32,
+        format: u32,
+        mip: u32,
+        color: [f32; 4],
+    ) -> Result<()> {
         #[cfg(feature = "lab")]
         if let Some(client) = &mut self.draw.remote {
             let [r, g, b, a] = color.map(f32::to_bits);
             return client.record(display::CLEAR_COLOR, &[id, format, r, g, b, a], &[]);
         }
         check(
-            unsafe { black_gpu_clear_target11(self.raw, id, format, color.as_ptr()) },
+            unsafe { black_gpu_clear_target11(self.raw, id, format, mip, color.as_ptr()) },
             "clear color attachment",
         )
     }
@@ -312,10 +335,25 @@ impl Material {
         if color && a.writing == 0 && self.target_reads.contains_key(&object) {
             return true;
         }
-        (a.writing != 0 || a.writing_depth != 0)
-            && matches!(self.objects.get(&object).map(|o| o.kind),
-                Some(View { texture, .. }) if texture == a.writing || texture == a.writing_depth
-                    || a.additional.iter().take_while(|v| **v != 0).any(|v| a.views[v].texture == texture))
+        if a.writing == 0 && a.writing_depth == 0 {
+            return false;
+        }
+        let Some(View {
+            texture,
+            base,
+            count,
+            ..
+        }) = self.objects.get(&object).map(|o| o.kind)
+        else {
+            return false;
+        };
+        let overlaps = |v: &u64| {
+            let view = &a.views[v];
+            view.texture == texture && (base..base + count).contains(&view.mip)
+        };
+        texture == a.writing_depth
+            || (texture == a.writing && overlaps(&a.selected))
+            || a.additional.iter().take_while(|v| **v != 0).any(overlaps)
     }
 
     /// The native ID, then width, height, layers and samples of a depth texture.
@@ -379,6 +417,7 @@ impl Graphics {
         let size = self.output_size(views[first])?;
         let mut pairs = [[u32::MAX, 0]; 8];
         let mut textures = [0; 8];
+        let mut mips = [0; 8];
         for (i, view) in views.iter().enumerate().filter(|(_, v)| **v != 0) {
             let a = state
                 .views
@@ -390,6 +429,7 @@ impl Graphics {
             }
             pairs[i] = [a.id, a.format];
             textures[i] = a.texture;
+            mips[i] = a.mip;
         }
         let mut slots = [0; 8];
         slots[..views.len()].copy_from_slice(views);
@@ -404,9 +444,9 @@ impl Graphics {
             *out = *view;
         }
         for i in (0..views.len()).filter(|i| views[*i] != 0) {
-            self.unbind_sampled11(sampled_view(textures[i], pairs[i][1]))?;
+            self.unbind_sampled11(sampled_levels(textures[i], pairs[i][1], 1, 1, [mips[i], 1]))?;
         }
-        self.bind_colors(&pairs[..views.len()])?;
+        self.bind_colors(&pairs[..views.len()], &mips)?;
         self.draw.output.0 = u64::from_le_bytes(pairs.map(|p| p[1] as u8));
         self.draw.render_target = true;
         let state = &mut self.material.attachments;
@@ -429,7 +469,7 @@ impl Graphics {
         if previous == 0 && !extra {
             if (self.draw.output.0 == u64::MAX) != depth_only {
                 let format = if depth_only { u32::MAX } else { 0 };
-                self.bind_color(u32::MAX, format)?;
+                self.bind_color(u32::MAX, format, 0)?;
                 self.draw.output.0 = if depth_only { u64::MAX } else { 0 };
             }
             self.draw.render_target = view != 0;
@@ -441,7 +481,7 @@ impl Graphics {
         if previous == view && !self.material.attachments.several() {
             return Ok(());
         }
-        let (id, format, texture) = if extra {
+        let (id, format, texture, mip) = if extra {
             let a = self
                 .material
                 .attachments
@@ -449,18 +489,18 @@ impl Graphics {
                 .get(&view)
                 .filter(|a| !depth_view(a.format))
                 .ok_or("unknown D3D11 RTV")?;
-            (a.id, a.format, a.texture)
+            (a.id, a.format, a.texture, a.mip)
         } else if depth_only {
-            (u32::MAX, u32::MAX, 0)
+            (u32::MAX, u32::MAX, 0, 0)
         } else {
-            (u32::MAX, 0, 0)
+            (u32::MAX, 0, 0, 0)
         };
         if id != u32::MAX {
-            self.unbind_sampled11(sampled_view(texture, format))?;
+            self.unbind_sampled11(sampled_levels(texture, format, 1, 1, [mip, 1]))?;
         } else if view != 0 {
             self.bind_target11()?;
         }
-        self.bind_color(id, format)?;
+        self.bind_color(id, format, mip)?;
         self.draw.output.0 = match format {
             u32::MAX => u64::MAX,
             _ if format == self.format => 0,
@@ -515,8 +555,8 @@ impl Graphics {
         view: u64,
         color: [f32; 4],
     ) -> Result<()> {
-        let (id, format) = if view == self.view {
-            (u32::MAX, 0)
+        let (id, format, mip) = if view == self.view {
+            (u32::MAX, 0, 0)
         } else {
             let a = self
                 .material
@@ -525,15 +565,15 @@ impl Graphics {
                 .get(&view)
                 .filter(|a| !depth_view(a.format))
                 .ok_or("unknown D3D11 RTV")?;
-            (a.id, a.format)
+            (a.id, a.format, a.mip)
         };
         if id == u32::MAX {
             self.material.invalidate_target_reads();
         } else if storage::integer(format) {
             let texture = self.material.attachments.views[&view].texture;
-            return self.clear_integer11(texture, format, color);
+            return self.clear_integer11(texture, format, mip, color);
         }
-        self.clear_color(id, format, color)
+        self.clear_color(id, format, mip, color)
     }
 }
 
@@ -757,6 +797,7 @@ impl System {
         };
         // Compute resources may carry volume RTVs alongside the UAV.
         // Raster binding still requires a framebuffer-capable native target.
+        let mut mip = 0;
         let (requested, array_rtv, slices) = if depth != 0 {
             let [format, 8, 0, first, count] = (if desc == 0 {
                 [0, 8, 0, 0, depth]
@@ -775,10 +816,13 @@ impl System {
             (0, false, None)
         } else {
             match words::<3>(img, desc)? {
-                [format, 4, 0] => (format, false, None),
+                [format, 4, level] => {
+                    mip = level;
+                    (format, false, None)
+                }
                 // A view of the only slice is the same attachment. Preserve its
                 // array dimension for GetDesc without widening other ranges.
-                [format, 5, 0]
+                [format, 5, level]
                     if !primary
                         && matches!(
                             self.gpu.material.objects[&texture].kind,
@@ -791,11 +835,19 @@ impl System {
                         )
                         && words::<2>(img, desc + 12)? == [0, 1] =>
                 {
+                    mip = level;
                     (format, true, None)
                 }
                 _ => return Ok(dxgi::INVALID_ARG),
             }
         };
+        if mip != 0
+            && (primary
+                || !matches!(self.gpu.material.objects[&texture].kind,
+            Texture { levels, layers: 1, samples: 1, bind: 0x28 | 0xa8, .. } if mip < levels))
+        {
+            return Ok(dxgi::INVALID_ARG);
+        }
         if primary && (requested == 0 || requested == base) {
             return self.create_target_view11(img, desc, out);
         }
@@ -830,6 +882,7 @@ impl System {
             refs: 1,
             face: None,
             array_rtv,
+            mip,
             slices,
             read: 0,
         };
@@ -911,8 +964,8 @@ impl System {
             "GetDesc" => {
                 let desc = match a.slices {
                     Some([first, count]) => [a.format, 8, 0, first, count],
-                    None if a.array_rtv => [a.format, 5, 0, 0, 1],
-                    None => [a.format, 4, 0, 0, 0],
+                    None if a.array_rtv => [a.format, 5, a.mip, 0, 1],
+                    None => [a.format, 4, a.mip, 0, 0],
                 };
                 objects::describe(img, b, &desc)?
             }

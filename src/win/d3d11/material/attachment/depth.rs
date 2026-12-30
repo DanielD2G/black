@@ -87,7 +87,9 @@ impl Graphics {
             return Ok((self.width, self.height));
         }
         match self.material.objects.get(&view.texture).map(|o| o.kind) {
-            Some(Texture { width, height, .. }) => Ok((width, height)),
+            Some(Texture { width, height, .. }) => {
+                Ok(((width >> view.mip).max(1), (height >> view.mip).max(1)))
+            }
             _ => Err("missing D3D11 output texture".into()),
         }
     }
@@ -334,6 +336,7 @@ impl System {
             refs: 1,
             face,
             array_rtv: false,
+            mip: 0,
             slices: None,
             read,
         };

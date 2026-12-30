@@ -137,26 +137,30 @@ static void destroy_resource(Gpu *g, Resource *r) {
         return;
     g->material->bytes -= r->bytes;
     free(r->arrays);
-    if (g->depth_pairs && r->view && (r->attachment || r->key.kind == DEPTH_STENCIL))
-        discard_depth_pairs(g, r->attachment ? r->attachment->view : r->view,
-                            r->attachment ? r->attachment->alternate_view : VK_NULL_HANDLE);
-    if (r->attachment) {
-        if (r->attachment->snorm_view11) {
-            discard_depth_pairs(g, r->attachment->snorm_view11, VK_NULL_HANDLE);
-            vkDestroyFramebuffer(g->device, r->attachment->snorm_fb11, NULL);
-            expire12(g, (uint64_t)r->attachment->snorm_view11);
-            vkDestroyImageView(g->device, r->attachment->snorm_view11, NULL);
+    if (g->depth_pairs && r->view && r->key.kind == DEPTH_STENCIL)
+        discard_depth_pairs(g, r->view, VK_NULL_HANDLE);
+    for (uint32_t mip = 0; r->attachment && mip < r->levels; ++mip) {
+        Target *target = &r->attachment[mip];
+        if (g->depth_pairs && target->view)
+            discard_depth_pairs(g, target->view, target->alternate_view);
+        else if (g->depth_pairs && target->alternate_view)
+            discard_depth_pairs(g, target->alternate_view, VK_NULL_HANDLE);
+        if (target->snorm_view11) {
+            discard_depth_pairs(g, target->snorm_view11, VK_NULL_HANDLE);
+            vkDestroyFramebuffer(g->device, target->snorm_fb11, NULL);
+            expire12(g, (uint64_t)target->snorm_view11);
+            vkDestroyImageView(g->device, target->snorm_view11, NULL);
         }
-        vkDestroyFramebuffer(g->device, r->attachment->fb, NULL);
-        vkDestroyFramebuffer(g->device, r->attachment->alternate_fb, NULL);
-        expire12(g, (uint64_t)r->attachment->alternate_view);
-        vkDestroyImageView(g->device, r->attachment->alternate_view, NULL);
-        if (r->attachment->view != r->view) {
-            expire12(g, (uint64_t)r->attachment->view);
-            vkDestroyImageView(g->device, r->attachment->view, NULL);
+        vkDestroyFramebuffer(g->device, target->fb, NULL);
+        vkDestroyFramebuffer(g->device, target->alternate_fb, NULL);
+        expire12(g, (uint64_t)target->alternate_view);
+        vkDestroyImageView(g->device, target->alternate_view, NULL);
+        if (target->view != r->view) {
+            expire12(g, (uint64_t)target->view);
+            vkDestroyImageView(g->device, target->view, NULL);
         }
-        free(r->attachment);
     }
+    free(r->attachment);
     while (r->views) {
         MipView *v = r->views;
         r->views = v->next;
@@ -233,6 +237,7 @@ int black_gpu_material_release(Gpu *g, uint32_t id) {
         g->colors11.count = 0;
         end_draw(g);
         g->target_id11 = UINT32_MAX;
+        g->target_mip11 = 0;
         g->format11 = VK_FORMAT_UNDEFINED;
     }
     // A subrange view is owned by its source image or buffer, including during GPU retirement.

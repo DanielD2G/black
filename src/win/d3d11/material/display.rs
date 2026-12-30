@@ -493,7 +493,7 @@ mod receiver {
                 }
                 additional[i - 1] = Some(color);
             }
-            gpu.bind_colors(pairs)?;
+            gpu.bind_colors(pairs, &[0; 8])?;
             self.bound_color = Some(first);
             self.additional = additional;
             Ok(())
@@ -518,7 +518,7 @@ mod receiver {
             if next == self.bound_color && self.additional[0].is_none() {
                 return Ok(false);
             }
-            gpu.bind_color(id, format)?;
+            gpu.bind_color(id, format, 0)?;
             let key = |color: Option<Color>| {
                 color.map_or((gpu.format, (gpu.width, gpu.height)), |c| {
                     (c.format, c.size)
@@ -558,7 +558,7 @@ mod receiver {
             if (id == u32::MAX && gpu.width == 0) || !rgba.iter().all(|v| v.is_finite()) {
                 return Err("invalid D3D11 display color clear".into());
             }
-            gpu.clear_color(id, format, rgba)?;
+            gpu.clear_color(id, format, 0, rgba)?;
             if id != u32::MAX {
                 self.slots[id as usize].as_mut().unwrap().initialized[0] = 1;
             }

@@ -202,7 +202,13 @@ pub(super) fn access_mode(desired: u32, share: u32, flags: u32) -> (u8, u8, bool
         | (u8::from(write || append) * WRITE)
         | (u8::from(delete) * DELETE)
         | (u8::from(desired & (0x5000_0000 | FILE_WRITE_ATTRIBUTES) != 0) * WRITE_ATTRIBUTES);
-    let deny = !share as u8 & (READ | WRITE | DELETE);
+    // An attributes-only open neither requests file data nor denies access
+    // to it. In particular, a zero sharing mask must not block other readers.
+    let deny = if access & (READ | WRITE | DELETE) == 0 {
+        0
+    } else {
+        !share as u8 & (READ | WRITE | DELETE)
+    };
     (access, deny, write, append, delete_on_close)
 }
 

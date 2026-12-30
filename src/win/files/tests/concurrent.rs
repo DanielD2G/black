@@ -455,3 +455,28 @@ fn threads_ask_and_read_while_the_table_comes_and_goes() {
         assert_eq!(files.stream_position(stream, Some((0, 0)), true), Some(0));
     }
 }
+
+#[test]
+fn metadata_handles_do_not_participate_in_file_data_sharing() {
+    let mut g = Guest::new();
+    let path = "../content/data.bin";
+    let name = g.text(0, path, true);
+    for access in [0, 0x80] {
+        let metadata = g.call("CreateFileW", &[name, access, 0, 0, 3, 0x02000000]);
+        assert_ne!(metadata, u64::MAX);
+        let reader = g.call("CreateFileW", &[name, READ, 1, 0, 3, 0x80]);
+        assert_ne!(reader, u64::MAX);
+        assert_eq!(g.call("CreateFileW", &[name, READ, 0, 0, 3, 0]), u64::MAX);
+        assert_eq!(g.call("GetLastError", &[]), 32);
+        assert_eq!(g.call("CloseHandle", &[metadata]), 1);
+        let mut files = NativeFiles::default();
+        g.sys.prepare_files(&mut files);
+        let m = files.open(path, access as u32, 0, 3, 0x02000000).unwrap().0;
+        assert_ne!(m, reader);
+        let second = files.open(path, READ as u32, 1, 3, 0x80).unwrap().0;
+        assert_eq!(files.open(path, READ as u32, 0, 3, 0), None);
+        for handle in [m, second, reader] {
+            assert_eq!(g.call("CloseHandle", &[handle]), 1);
+        }
+    }
+}

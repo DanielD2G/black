@@ -14,6 +14,8 @@ pub(super) struct Counters {
     stat: Option<std::fs::File>,
     #[cfg(not(target_os = "macos"))]
     idle: u64,
+    #[cfg(target_os = "android")]
+    sandbox: Option<Sandbox>,
 }
 
 fn file_times([idle, busy, user]: [u64; 3], hz: u64) -> Sample<[u64; 3]> {
@@ -139,6 +141,58 @@ impl Counters {
     }
 }
 
+// Android normally denies /proc/stat to applications. In that case account
+// for the guest machine: Black's measured CPU time is busy, and the unused
+// capacity of its reported processors is idle. Never mix the two time bases.
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+struct Sandbox {
+    idle_us: u64,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl Sandbox {
+    fn times(&mut self, capacity: u64, kernel: u64, user: u64) -> Sample<[u64; 3]> {
+        // Host workers can briefly outnumber the guest processors. In that
+        // interval the guest is fully busy and idle must not go backwards.
+        let idle = capacity.saturating_sub(kernel).saturating_sub(user);
+        self.idle_us = self.idle_us.max(idle);
+        file_times([self.idle_us, kernel, user], 1_000_000)
+    }
+
+    fn read(&mut self) -> Sample<[u64; 3]> {
+        let mut usage = std::mem::MaybeUninit::uninit();
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+            return Err(io_error(std::io::Error::last_os_error()));
+        }
+        let usage = unsafe { usage.assume_init() };
+        let micros = |t: libc::timeval| {
+            u64::try_from(i128::from(t.tv_sec) * 1_000_000 + i128::from(t.tv_usec))
+                .map_err(|_| OVERFLOW)
+        };
+        let uptime = crate::vm::fast::jit::uptime_ns() / 1_000;
+        let capacity = uptime
+            .checked_mul(u64::from(processor::count()))
+            .ok_or(OVERFLOW)?;
+        self.times(capacity, micros(usage.ru_stime)?, micros(usage.ru_utime)?)
+    }
+}
+
+impl Counters {
+    fn sample(&mut self, hz: u64) -> Sample<[u64; 3]> {
+        #[cfg(target_os = "android")]
+        if let Some(sandbox) = &mut self.sandbox {
+            return sandbox.read();
+        }
+        let result = self.read();
+        #[cfg(target_os = "android")]
+        if matches!(result, Err(2 | 5)) && self.stat.is_none() {
+            return self.sandbox.insert(Sandbox::default()).read();
+        }
+        file_times(result?, hz)
+    }
+}
+
 fn query(img: &mut Image, out: [u64; 3], sample: impl FnOnce() -> Sample<[u64; 3]>) -> Result<u64> {
     let mut offsets = [None; 3];
     for (slot, address) in offsets.iter_mut().zip(out) {
@@ -173,10 +227,7 @@ impl System {
                 .unwrap_or(0)
         });
         query(image, out, || {
-            let result = self
-                .cpu_times
-                .read()
-                .and_then(|times| file_times(times, *HZ));
+            let result = self.cpu_times.sample(*HZ);
             if self.guest_debug
                 && let Err(error) = result
             {
@@ -274,7 +325,20 @@ mod tests {
     }
 
     #[test]
-    fn kernel_imports_return_host_counters_or_real_access_errors() {
+    fn sandbox_counts_busy_time_and_never_subtracts_idle() {
+        let mut sandbox = Sandbox::default();
+        assert_eq!(sandbox.times(100, 10, 30), Ok([600, 700, 300]));
+        assert_eq!(sandbox.times(120, 20, 50), Ok([600, 800, 500]));
+        assert_eq!(sandbox.times(160, 20, 60), Ok([800, 1000, 600]));
+        let mut live = Sandbox::default();
+        let first = live.read().unwrap();
+        let next = live.read().unwrap();
+        assert!(next[1] >= next[0] && next[1] + next[2] > 0);
+        assert!(next.iter().zip(first).all(|(&n, previous)| n >= previous));
+    }
+
+    #[test]
+    fn kernel_imports_return_monotonic_cpu_counters() {
         let mut v = vm(&[0xc3]);
         let mut sys = System::new(&v.image);
         let p = v.image.stack - 128;
@@ -289,11 +353,6 @@ mod tests {
             v.cpu.gpr[8] = p + 16;
             sys.call(name, &mut v.cpu, &mut v.image, false, &[])
                 .unwrap();
-            if cfg!(target_os = "android") && v.cpu.gpr[0] == 0 {
-                let error = v.image.read64(v.image.teb + 0x68).unwrap() as u32;
-                assert!(matches!(error, 2 | 5));
-                continue;
-            }
             assert_eq!(v.cpu.gpr[0], 1);
             let now = [p, p + 8, p + 16].map(|addr| v.image.read64(addr).unwrap());
             assert!(now[1] >= now[0] && now[1] + now[2] > 0);

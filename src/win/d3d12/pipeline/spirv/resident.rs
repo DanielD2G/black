@@ -657,11 +657,31 @@ impl Resident {
         if epoch != self.epoch {
             again = self.items.live().map(|(index, _)| index).collect();
         } else if !settled {
+            if again.is_empty() && self.uploads.len() >= 64 && cx.stamp != 0 {
+                return self.refresh_uploads(cx);
+            }
             again.extend(self.uploads.keys());
         }
         for index in again {
             if let Some(&d) = self.items.get(index) {
                 self.write(index, d, cx)?;
+            }
+        }
+        Ok(())
+    }
+
+    // Each index is already an upload and the guest descriptor is unchanged.
+    // Resolve repeated views once within this refresh only. The native side
+    // still updates every index and owns the copies for the current batch.
+    #[inline(never)]
+    fn refresh_uploads(&mut self, cx: &mut Context<'_, '_>) -> Result<()> {
+        let mut recent = [None; 64];
+        let indices: Vec<_> = self.uploads.keys().copied().collect();
+        for index in indices {
+            if let Some(&d) = self.items.get(index) {
+                let hash = (d[2] ^ d[3] ^ d[8] ^ d[9] ^ d[10]).wrapping_mul(0x9e37_79b9);
+                let slot = &mut recent[(hash >> 26) as usize];
+                self.apply(index, d, cx, Some(slot))?;
             }
         }
         Ok(())
@@ -689,6 +709,19 @@ impl Resident {
                 self.put(class, index, None, None)?;
             }
         }
+        self.apply(index, d, cx, None)
+    }
+
+    // A slot is supplied only for indices already in uploads. Cache successful
+    // reads of copied buffers, never a writable resource or a shortened CBV.
+    fn apply(
+        &mut self,
+        index: u32,
+        d: Descriptor,
+        cx: &mut Context<'_, '_>,
+        mut previous: Option<&mut Option<(Descriptor, Bound12)>>,
+    ) -> Result<()> {
+        let next = classes(&d, self.native_null);
         let mut upload = false;
         for &(class, kind, descriptor) in next.iter().flatten() {
             let clamped =
@@ -708,7 +741,11 @@ impl Resident {
                 count: u32::MAX,
                 ..Default::default()
             };
-            let item = if matches!(d[0], 1 | 2) && d[2] == 0 && d[3] == 0 {
+            let item = if let Some(Some((key, item))) = previous.as_deref()
+                && *key == d
+            {
+                Ok(*item)
+            } else if matches!(d[0], 1 | 2) && d[2] == 0 && d[3] == 0 {
                 zero_view(self.gpu, &b, &d)
             } else {
                 descriptor_item(&b, &d, true, true, (65536, 0), cx)
@@ -729,6 +766,13 @@ impl Resident {
                 };
                 let key = (!copied && !short && !clamped).then_some(&d);
                 let element = self.put(class, index, Some(&item), key)? as usize;
+                if let Some(slot) = previous.as_deref_mut()
+                    && copied
+                    && !short
+                    && matches!(d[0], 1 | 3)
+                {
+                    *slot = Some((d, item));
+                }
                 if clamped {
                     let binding = image_binding(self.gpu);
                     let element = if direct_images(self.gpu) == 0 {
@@ -765,7 +809,9 @@ impl Resident {
             }
         }
         if upload {
-            self.uploads.insert(index, ());
+            if previous.is_none() {
+                self.uploads.insert(index, ());
+            }
         } else if self.side == 0 {
             self.uploads.remove(&index);
         }

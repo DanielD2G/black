@@ -434,6 +434,48 @@ static void cold_access(void) {
     puts("cold use: partial copy, update, aliases, binding, reuse and fallback OK");
 }
 
+// The application sends all mips of one layer at a time. Include more
+// than six layers to exercise the out-of-line per-layer masks as well.
+static void cold_layers(uint32_t layers, uint32_t cube, int mixed) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    const size_t prior = m->bytes = 768u << 20;
+    m->limit = prior + (32u << 20);
+    enum { side = 256, size = side * side * 4 };
+    uint8_t *data = malloc(size), *out = malloc(size);
+    assert(data && out);
+    Pixels px = {.data = data, .size = size, .pitch = side * 4};
+    OK(black_gpu_texture(g, 0, side, side, 28, 1, layers, cube, 0));
+    for (uint32_t i = 0; i < layers; ++i) {
+        memset(data, 91 + i, size);
+        if (mixed && i == 2)
+            for (unsigned j = 0; j < size; ++j)
+                data[j] = (uint8_t)j;
+        OK(black_gpu_pixels(g, 0, i, 1, NULL, &px));
+        if (!mixed || i < 2)
+            assert(m->objects[0].packed11 && !m->objects[0].image);
+        else
+            assert(!m->objects[0].packed11 && m->objects[0].image);
+    }
+    OK(black_gpu_stage_buffer(g, 1, size));
+    for (uint32_t i = 0; i < layers; ++i) {
+        StageCopy read = {.src = 0, .level = i, .width = side, .height = side, .pitch = side * 4};
+        int pending = 0;
+        OK(black_gpu_stage_copy(g, 1, &read, NULL));
+        OK(black_gpu_stage_read(g, 1, out, size, 1, &pending));
+        assert(!pending);
+        for (unsigned j = 0; j < size; ++j)
+            assert(out[j] == (mixed && i == 2 ? (uint8_t)j : 91 + i));
+    }
+    assert(m->objects[0].initialized == 1);
+    free(data);
+    free(out);
+    m->bytes -= prior;
+    black_gpu_destroy(g);
+    assert(!bytes);
+    printf("cold layers=%u cube=%u fallback=%d OK\n", layers, cube, mixed);
+}
+
 static void depth_charge(void) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
@@ -750,6 +792,9 @@ int main(void) {
     cold_upload(72);
     cold_upload(77);
     cold_access();
+    cold_layers(6, 1, 0);
+    cold_layers(9, 0, 0);
+    cold_layers(9, 0, 1);
     buffer_pool12();
     printf("sizeof(Resource)=%zu sizeof(Material)=%zu\n", sizeof(Resource), sizeof(struct Material));
     for (int i = 0; i < 3; i++)

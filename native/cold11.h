@@ -66,38 +66,51 @@ static int unpack_blocks11(const uint8_t *src, size_t length, uint8_t *dst, size
 
 // Called only after pixels11 has checked the complete input layout. Keep
 // the usual path for small working sets, partial updates and mutable views.
-static int pack_texture11(Gpu *g, Resource *r, const Pixels *src) {
+static int pack_texture11(Gpu *g, Resource *r, uint32_t layer, size_t bytes, const Pixels *src) {
     ResourceKey key = r->key;
-    if (g->material->bytes < (512u << 20) || r->bytes < (256u << 10) ||
-        key.kind != SAMPLED_TEXTURE || key.layers != 1 || key.depth || key.cube ||
+    struct Material *m = g->material;
+    if ((!r->packed11 && m->bytes < (512u << 20) && r->bytes < (16u << 20)) ||
+        bytes < (256u << 10) || key.kind != SAMPLED_TEXTURE || key.depth ||
         key.storage || key.attachment || r->attachment || r->views || r->initialized || r->referenced ||
         (r->block_bytes != 4 && r->block_bytes != 8 && r->block_bytes != 16))
         return 0;
-    size_t capacity = r->bytes - r->bytes / 4;
-    uint8_t *data = malloc(capacity), *cursor = data;
-    if (!data)
+    size_t capacity = bytes - bytes / 4;
+    PackedLayer11 *p = malloc(sizeof(*p) + capacity);
+    if (!p)
         return 0;
+    uint8_t *cursor = p->data;
     uint32_t dim = sample_formats[key.format].block.dim;
     for (uint32_t i = 0; i < key.levels; ++i) {
         uint32_t row = blocks(mip_size(key.width, i), dim) * r->block_bytes;
         size_t size = (size_t)row * blocks(mip_size(key.height, i), dim);
         if (src[i].pitch != row ||
-            !pack_blocks11(&cursor, data + capacity, src[i].data, size, r->block_bytes)) {
-            free(data);
+            !pack_blocks11(&cursor, p->data + capacity, src[i].data, size, r->block_bytes)) {
+            free(p);
             return 0;
         }
     }
-    size_t length = cursor - data;
-    uint8_t *packed = realloc(data, length);
-    if (!packed) {
-        free(data);
+    size_t length = cursor - p->data, charge = sizeof(*p) + length;
+    if (r->packed11 && charge > m->limit - m->bytes) {
+        free(p);
         return 0;
     }
-    Resource cold = {.key = key, .source = r->source, .serial = r->serial, .format = r->format,
-                     .width = r->width, .height = r->height, .levels = r->levels,
-                     .block_bytes = r->block_bytes, .bytes = length, .packed11 = packed};
-    destroy_resource(g, r);
-    *r = cold;
-    g->material->bytes += length;
+    PackedLayer11 *packed = realloc(p, charge);
+    if (!packed) {
+        free(p);
+        return 0;
+    }
+    packed->layer = layer;
+    packed->length = length;
+    packed->previous = r->packed11;
+    if (!layer) {
+        Resource cold = {.key = key, .source = r->source, .serial = r->serial, .format = r->format,
+                         .width = r->width, .height = r->height, .levels = r->levels,
+                         .block_bytes = r->block_bytes};
+        destroy_resource(g, r);
+        *r = cold;
+    }
+    r->packed11 = packed;
+    r->bytes += charge;
+    m->bytes += charge;
     return 1;
 }

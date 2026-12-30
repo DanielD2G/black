@@ -136,11 +136,37 @@ pub(crate) fn byte_import(name: &str) -> Option<(&str, &str)> {
         (PRIVATE, "strchr" | "strrchr" | "strstr" | "wcschr" | "wcsrchr") => (UCRT, op),
         (
             PRIVATE | UCRT,
-            "_o___pctype_func" | "_o__isctype" | "_o__stricmp" | "_o__strnicmp" | "_o__tolower"
-            | "_o__toupper" | "_o_isalnum" | "_o_isalpha" | "_o_isblank" | "_o_iscntrl"
-            | "_o_isdigit" | "_o_isgraph" | "_o_islower" | "_o_isprint" | "_o_ispunct"
-            | "_o_isspace" | "_o_isupper" | "_o_isxdigit" | "_o_strcoll" | "_o_tolower"
-            | "_o_toupper" | "_o_iswspace" | "_o_iswxdigit",
+            "_o_malloc"
+            | "_o_free"
+            | "_o_calloc"
+            | "_o_realloc"
+            | "_o__callnewh"
+            | "_o__initialize_onexit_table"
+            | "_o__register_onexit_function"
+            | "_o__execute_onexit_table"
+            | "_o___pctype_func"
+            | "_o__isctype"
+            | "_o__stricmp"
+            | "_o__strnicmp"
+            | "_o__tolower"
+            | "_o__toupper"
+            | "_o_isalnum"
+            | "_o_isalpha"
+            | "_o_isblank"
+            | "_o_iscntrl"
+            | "_o_isdigit"
+            | "_o_isgraph"
+            | "_o_islower"
+            | "_o_isprint"
+            | "_o_ispunct"
+            | "_o_isspace"
+            | "_o_isupper"
+            | "_o_isxdigit"
+            | "_o_strcoll"
+            | "_o_tolower"
+            | "_o_toupper"
+            | "_o_iswspace"
+            | "_o_iswxdigit",
         ) => (UCRT, &op[3..]),
         _ => (dll, op),
     })
@@ -198,6 +224,37 @@ pub(crate) fn byte_classify(dll: &str, op: &str, arg: u64, mask: u64) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_crt_wrappers_use_the_runtime_heap_and_exit_tables() {
+        use crate::win::{Cpu, System};
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let mut cpu = Cpu::default();
+        cpu.gpr[4] = img.stack - 256;
+        let table = img.stack - 512;
+        let entry = img.entry;
+        let mut call = |op: &str, a, b| {
+            cpu.gpr[1] = a;
+            cpu.gpr[2] = b;
+            sys.call(
+                &format!("api-ms-win-crt-private-l1-1-0.dll!_o_{op}"),
+                &mut cpu,
+                &mut img,
+                false,
+                &[],
+            )
+            .unwrap();
+            cpu.gpr[0]
+        };
+        let p = call("malloc", 32, 0);
+        assert_ne!(p, 0);
+        call("free", p, 0);
+        assert_eq!(call("_initialize_onexit_table", table, 0), 0);
+        assert_eq!(call("_register_onexit_function", table, entry), 0);
+        assert_eq!(sys.on_exit[&table], [entry]);
+        assert!(!sys.allocations.contains_key(&p));
+    }
 
     #[test]
     fn c_locale_byte_masks_and_case_maps() {

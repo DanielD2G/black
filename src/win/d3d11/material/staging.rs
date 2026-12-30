@@ -39,6 +39,8 @@ struct TextureCopy {
     dy: u32,
     width: u32,
     height: u32,
+    dst_width: u32,
+    dst_height: u32,
 }
 
 unsafe extern "C" {
@@ -146,6 +148,33 @@ impl Mip {
         }
         Ok(y / self.dim * self.pitch + x / self.dim * self.block)
     }
+    // A block-aligned box may include padding at the last block. Keep
+    // oversized boxes unchanged so region() rejects them.
+    fn extent(self, x: u32, y: u32, w: u32, h: u32) -> [u32; 2] {
+        let edge = |size: u32, remaining: u32| {
+            if size == remaining.next_multiple_of(self.dim) {
+                remaining
+            } else {
+                size
+            }
+        };
+        [
+            edge(w, self.width.saturating_sub(x)),
+            edge(h, self.height.saturating_sub(y)),
+        ]
+    }
+
+    // A partial block at the source edge still writes one whole block.
+    // Call after validating the source region, before checking the destination.
+    fn destination(self, x: u32, y: u32, w: u32, h: u32) -> [u32; 2] {
+        self.extent(
+            x,
+            y,
+            w.next_multiple_of(self.dim),
+            h.next_multiple_of(self.dim),
+        )
+    }
+
     fn check_volume(self, dst: Self, w: u32, h: u32) -> Result<()> {
         if self.depth != dst.depth
             || (self.depth != 0
@@ -482,6 +511,7 @@ struct Step {
     dst: Mip,
     area: [u32; 4],
     starts: [u32; 2],
+    dst_extent: [u32; 2],
 }
 
 impl Copying {
@@ -513,25 +543,14 @@ impl Copying {
             [left, top, right - left, bottom - top]
         };
         let ([x, y, w, h], [dx, dy]) = (area, self.at);
-        // BC boxes may name the physical end of the last block. Vulkan
-        // requires that a partial block end exactly at both logical edges.
-        let extent = |size: u32, from: u32, to: u32| {
-            if src.dim > 1 && from == to && size == from.next_multiple_of(src.dim) {
-                from
-            } else {
-                size
-            }
-        };
-        let w = extent(w, src.width.saturating_sub(x), dst.width.saturating_sub(dx));
-        let h = extent(
-            h,
-            src.height.saturating_sub(y),
-            dst.height.saturating_sub(dy),
-        );
+        let [w, h] = src.extent(x, y, w, h);
         src.check_volume(dst, w, h)?;
-        let starts = src
+        let (starts, dst_extent) = src
             .region(x, y, w, h)
-            .and_then(|s| dst.region(dx, dy, w, h).map(|d| [s, d]))
+            .and_then(|s| {
+                let [dw, dh] = dst.destination(dx, dy, w, h);
+                dst.region(dx, dy, dw, dh).map(|d| ([s, d], [dw, dh]))
+            })
             .map_err(|err| {
                 format!(
                     "{err}: {}x{} fmt={} mip={} box={area:?} to {}x{} fmt={} mip={} at={:?}",
@@ -551,6 +570,7 @@ impl Copying {
             dst,
             area: [x, y, w, h],
             starts,
+            dst_extent,
         }))
     }
 }
@@ -656,6 +676,8 @@ impl Graphics {
             dy,
             width,
             height,
+            dst_width: step.dst_extent[0],
+            dst_height: step.dst_extent[1],
         };
         #[cfg(feature = "lab")]
         if let Some(client) = self.draw.remote.as_mut() {
@@ -868,6 +890,7 @@ impl System {
                         rows,
                     )?;
                 } else {
+                    let [w, h] = step.dst_extent;
                     let size = (rows - 1) * sm.pitch as usize + row;
                     let p = img.offset(source, size)?;
                     #[cfg(feature = "lab")]
@@ -1038,6 +1061,8 @@ impl Material {
                     dy: 0,
                     width,
                     height,
+                    dst_width: width,
+                    dst_height: height,
                 };
                 #[cfg(feature = "lab")]
                 let local = if let Some(client) = remote.as_deref_mut() {
@@ -1065,6 +1090,29 @@ impl Material {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_edges_preserve_the_number_of_blocks() {
+        let mip = Layout {
+            width: 10,
+            height: 6,
+            depth: 0,
+            levels: 1,
+            format: 77,
+            block: TexelBlock { bytes: 16, dim: 4 },
+        }
+        .mip(0);
+        assert_eq!(mip.extent(4, 4, 8, 4), [6, 2]);
+        assert_eq!(mip.destination(4, 4, 7, 1), [6, 2]);
+        assert_eq!(mip.destination(0, 0, 2, 1), [4, 4]);
+        assert_eq!(mip.region(4, 4, 6, 2).unwrap(), 64);
+        for (x, y, w, h) in [(4, 4, 12, 4), (2, 4, 8, 4), (4, 0, 2, 4), (8, 8, 4, 4)] {
+            let [width, height] = mip.extent(x, y, w, h);
+            assert!(mip.region(x, y, width, height).is_err());
+        }
+        let [w, h] = mip.destination(8, 4, 5, 1);
+        assert!(mip.region(8, 4, w, h).is_err());
+    }
 
     #[test]
     fn volume_mip_offsets_and_slice_pitches() {

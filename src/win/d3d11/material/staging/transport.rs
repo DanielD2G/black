@@ -136,12 +136,13 @@ pub(in crate::win::d3d11::material) mod receiver {
         {
             return Err("invalid D3D11 display staging destination".into());
         }
-        mip.region(
-            (offset % pitch) / mip.block * mip.dim,
-            offset / pitch * mip.dim,
-            width,
-            height,
-        )?;
+        let dx = (offset % pitch) / mip.block * mip.dim;
+        let dy = offset / pitch * mip.dim;
+        if width > TEXTURE_SIDE || height > TEXTURE_SIDE {
+            return Err("oversized display staging region".into());
+        }
+        let [dw, dh] = mip.destination(dx, dy, width, height);
+        mip.region(dx, dy, dw, dh)?;
         let partial = width != mip.width || height != mip.height;
         // Recycled staging buffers must be completely overwritten before the first read.
         let expected = if !dirty && partial {
@@ -352,7 +353,8 @@ pub(in crate::win::d3d11::material) mod receiver {
         let dm = b.mip(dst_mip);
         sm.check_volume(dm, width, height)?;
         sm.region(sx, sy, width, height)?;
-        dm.region(dx, dy, width, height)?;
+        let [dst_width, dst_height] = dm.destination(dx, dy, width, height);
+        dm.region(dx, dy, dst_width, dst_height)?;
         // The uploader clears fresh textures, but the swap buffer has no texture backing.
         if dst == u32::MAX
             && (width, height) != (dm.width, dm.height)
@@ -375,6 +377,8 @@ pub(in crate::win::d3d11::material) mod receiver {
             dy,
             width,
             height,
+            dst_width,
+            dst_height,
         })
     }
 

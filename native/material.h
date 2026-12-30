@@ -1399,7 +1399,7 @@ int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
 
 typedef struct {
     uint32_t src, dst, src_layer, dst_layer, layers, src_mip, dst_mip, levels;
-    uint32_t sx, sy, dx, dy, width, height;
+    uint32_t sx, sy, dx, dy, width, height, dst_width, dst_height;
 } TextureCopy;
 
 static int valid_copy_range(const Resource *r, uint32_t layer, uint32_t layers,
@@ -1652,8 +1652,8 @@ int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
         int discard = c->levels > 1 || c->layers > 1 ||
                       !(uploaded_mask(dst, c->dst_layer) & (1u << c->dst_mip));
         zero = discard &&
-               (c->width != mip_size(dst->width, c->dst_mip) ||
-                c->height != mip_size(dst->height, c->dst_mip));
+               (c->dst_width != mip_size(dst->width, c->dst_mip) ||
+                c->dst_height != mip_size(dst->height, c->dst_mip));
         barriers[n++] = copy_transition(dst, c->dst_layer, c->layers, c->dst_mip, c->levels, 1, discard);
     }
     if (!src)
@@ -1668,6 +1668,29 @@ int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
         CHECK(zero_blocks11(g, dst, c->dst_mip));
     if (missing)
         CHECK(prepare_copy_source11(g, src, c, missing));
+    // VkImageCopy has a single extent. For differently sized BC edges,
+    // transfer the same blocks via a fresh range in the batch upload buffer.
+    VkBufferMemoryBarrier tile = {0};
+    if (c->width != c->dst_width || c->height != c->dst_height) {
+        if (!src || !dst || c->levels != 1 || c->layers != 1 || depth != 1)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        uint32_t dim = sample_formats[src->key.format].block.dim;
+        if (dim <= 1 || blocks(c->width, dim) != blocks(c->dst_width, dim) ||
+            blocks(c->height, dim) != blocks(c->dst_height, dim))
+            return VK_ERROR_INITIALIZATION_FAILED;
+        size_t bytes = (size_t)blocks(c->width, dim) * blocks(c->height, dim) * src->block_bytes;
+        Upload *u;
+        CHECK(upload_space(g, bytes, 16, &u));
+        tile = (VkBufferMemoryBarrier){.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                                       .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                       .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                                       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                       .buffer = u->staging.buffer,
+                                       .offset = u->cursor,
+                                       .size = bytes};
+        u->cursor += bytes;
+    }
     VkImageCopy copies[TEXTURE_LEVELS11];
     for (uint32_t i = 0; i < c->levels; ++i) {
         copies[i] = (VkImageCopy){
@@ -1686,9 +1709,23 @@ int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
     if (c->width == (src ? mip_size(src->width, c->src_mip) : g->extent.width) &&
         c->height == (src ? mip_size(src->height, c->src_mip) : g->extent.height))
         ++g->stats.frame.full_copies;
-    vkCmdCopyImage(g->cmd, src ? src->image : g->current->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   dst ? dst->image : g->current->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                   c->levels, copies);
+    if (tile.buffer) {
+        VkBufferImageCopy region = {.bufferOffset = tile.offset,
+                                    .imageSubresource = copies[0].srcSubresource,
+                                    .imageOffset = copies[0].srcOffset,
+                                    .imageExtent = copies[0].extent};
+        vkCmdCopyImageToBuffer(g->cmd, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tile.buffer, 1, &region);
+        vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 1, &tile, 0, NULL);
+        region.imageSubresource = copies[0].dstSubresource;
+        region.imageOffset = copies[0].dstOffset;
+        region.imageExtent = (VkExtent3D){c->dst_width, c->dst_height, 1};
+        vkCmdCopyBufferToImage(g->cmd, tile.buffer, dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    } else {
+        vkCmdCopyImage(g->cmd, src ? src->image : g->current->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       dst ? dst->image : g->current->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       c->levels, copies);
+    }
     for (uint32_t i = 0; i < n; ++i) {
         barriers[i].srcAccessMask = barriers[i].dstAccessMask;
         barriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;

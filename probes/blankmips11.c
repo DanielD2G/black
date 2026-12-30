@@ -156,6 +156,38 @@ uint64_t entry(void) {
     ID3D11Texture2D_Release(read);
     ID3D11Texture2D_Release(copy);
     ID3D11Texture2D_Release(small);
+
+    // A BC3 tile can back a smaller sRGB mip. Round-trip both halves of
+    // the block through different logical extents, including a nonzero offset.
+    sampled = (D3D11_TEXTURE2D_DESC){.Width = 4, .Height = 4, .MipLevels = 1,
+        .ArraySize = 1, .Format = DXGI_FORMAT_BC3_UNORM, .SampleDesc = {1, 0},
+        .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+    const Block pair[2] = {tag, fill};
+    D3D11_SUBRESOURCE_DATA tile = {pair, sizeof(pair), 0};
+    if (FAILED(ID3D11Device_CreateTexture2D(dev, &sampled, &tile, &small))) return 12;
+    sampled.Width = sampled.Height = 8;
+    sampled.MipLevels = 4;
+    sampled.Format = DXGI_FORMAT_BC3_UNORM_SRGB;
+    if (FAILED(ID3D11Device_CreateTexture2D(dev, &sampled, NULL, &copy))) return 13;
+    sampled.BindFlags = 0;
+    sampled.Usage = D3D11_USAGE_STAGING;
+    sampled.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(ID3D11Device_CreateTexture2D(dev, &sampled, NULL, &read))) return 14;
+    ID3D11DeviceContext_CopySubresourceRegion(ctx, RES(copy), 2, 0, 0, 0, RES(small), 0, &block);
+    ID3D11DeviceContext_CopySubresourceRegion(ctx, RES(copy), 0, 4, 4, 0, RES(copy), 2, NULL);
+    ID3D11DeviceContext_CopySubresourceRegion(ctx, RES(read), 0, 0, 0, 0, RES(copy), 0, NULL);
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (FAILED(ID3D11DeviceContext_Map(ctx, RES(read), 0, D3D11_MAP_READ, 0, &mapped)) ||
+        !mapped.pData || mapped.RowPitch < 32) return 15;
+    for (UINT y = 0; y < 2; ++y) {
+        const Block *row = (const Block *)((const BYTE *)mapped.pData + y * mapped.RowPitch);
+        for (UINT x = 0; x < 4; ++x)
+            if (row[x] != (y && x >= 2 ? pair[x - 2] : 0)) return 16;
+    }
+    ID3D11DeviceContext_Unmap(ctx, RES(read), 0);
+    ID3D11Texture2D_Release(read);
+    ID3D11Texture2D_Release(copy);
+    ID3D11Texture2D_Release(small);
 #endif
     ID3D11Texture2D_Release(stage);
     ID3D11Texture2D_Release(dst);

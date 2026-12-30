@@ -23,7 +23,7 @@ READS = {
     "uniform-extent11": (55, 901120),
     "triangle": (2, 98304), "dot_ps": (2, 98304), "float_ps": (2, 98304), "mask_ps": (2, 98304),
     "material": (3, 49152), "mips11": (12, 12288), "stage11": (10, 55636),
-    "blankmips11": (11, 1748), "blankmips11-bc1": (11, 3496),
+    "blankmips11": (11, 1748), "blankmips11-bc1": (14, 3576),
     "formats11": (68, 9040), "copy11": (2, 66040), "copy11-bgra": (2, 66040),
     "copycube": (48, 1056), "cube11": (48, 1056), "samplecube": (6, 98304),
     "geometry11": (4, 65536), "structured11": (1, 16384),

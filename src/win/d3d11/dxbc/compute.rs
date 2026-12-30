@@ -630,6 +630,7 @@ fn dxbc_shader(parts: Parts<'_>, _bytes: &[u8]) -> Result<ComputeShader> {
         .collect::<Vec<_>>();
     let mut kernel = Kernel::new();
     let mut stream = tokens.as_slice();
+    kernel.b.compute_group = Some([0; 3]);
     kernel.scan_images(stream)?;
     kernel.declarations(&mut stream)?;
     if kernel.block(&mut stream, 0)? != 62 || !stream.is_empty() {
@@ -957,7 +958,13 @@ impl Kernel {
         emit(&mut words, 33, &[FUNCTION, VOID]);
         b.math.masks = true;
         b.math.declare(&mut words, true, b.volumes != 0);
-        resource_types(&mut words, false, false, b.volumes != 0, false);
+        resource_types(
+            &mut words,
+            false,
+            false,
+            b.volumes != 0,
+            b.comparison_samplers != 0,
+        );
         emit(&mut words, 23, &[U2, UINT, 2]);
         emit(&mut words, 23, &[U3, UINT, 3]);
         emit(&mut words, 32, &[THREAD_PTR, 1, U3]);

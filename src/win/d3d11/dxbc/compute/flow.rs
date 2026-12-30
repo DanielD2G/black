@@ -191,7 +191,7 @@ impl Kernel {
                 | 54..=57
                 | 59..=60
                 | 64..=68
-                | 72
+                | 71..=72
                 | 75
                 | 86..=87
                 | 129,
@@ -212,7 +212,7 @@ impl Kernel {
         }
         let lanes = match (op, self.b.group_lanes) {
             // These mix the lanes of their operands.
-            (15..=17 | 45 | 72 | 165 | 167, lanes) if lanes != 15 => 0,
+            (15..=17 | 45 | 71..=72 | 165 | 167, lanes) if lanes != 15 => 0,
             (_, lanes) => lanes,
         };
         for (file, reg, mask) in destinations(op, args)?.into_iter().flatten() {

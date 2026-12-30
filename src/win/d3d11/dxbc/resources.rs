@@ -183,7 +183,9 @@ impl Builder {
                 (reg, ARRAY_PTR, 0)
             }
             (90, 0, 0x106000) if reg < 16 => (SAMPLER_BASE + reg, SAMPLER_PTR, 0),
-            (90, 1, 0x106000) if reg < 16 && self.pixel && !self.d3d12 => {
+            (90, 1, 0x106000)
+                if reg < 16 && (self.pixel || self.compute_group.is_some()) && !self.d3d12 =>
+            {
                 self.comparison_samplers |= 1 << reg;
                 (SAMPLER_BASE + reg, SAMPLER_PTR, 0)
             }
@@ -318,7 +320,9 @@ impl Builder {
             || t >= 128
             || (self.ms_textures | self.uint_textures) & (1u128 << t) != 0
             || s >= 16
-            || !(self.pixel || matches!(opcode, 72 | 73))
+            || !(self.pixel
+                || matches!(opcode, 72 | 73)
+                || opcode == 71 && self.compute_group.is_some())
         {
             return Err("unsupported DXBC sample operands".into());
         }
@@ -359,7 +363,7 @@ impl Builder {
                 let binding = self
                     .bindings
                     .iter_mut()
-                    .find(|b| b.number == STAGE_SLOTS + t)
+                    .find(|b| b.number == if self.pixel { STAGE_SLOTS + t } else { t })
                     .ok_or("undeclared DXBC comparison texture")?;
                 binding.layers = if dim == 6 {
                     Binding::CUBE_COMPARISON

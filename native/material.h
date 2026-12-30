@@ -1897,7 +1897,7 @@ static int material_layout(Gpu *g, const Binding *bindings, uint32_t count, Layo
             (kind != DRAW11 || stage != 1 || slot >= 128 || bindings[i].vectors))
             return VK_ERROR_FEATURE_NOT_PRESENT;
         if (bindings[i].layers == COMPARISON11 &&
-            (kind != DRAW11 || stage != 1 || slot >= 144 || bindings[i].vectors))
+            ((kind != DISPATCH11 && (kind != DRAW11 || stage != 1)) || slot >= 144 || bindings[i].vectors))
             return VK_ERROR_FEATURE_NOT_PRESENT;
         if (buffers) {
             if (slot < 128 || slot >= 160) {
@@ -1920,6 +1920,7 @@ static int material_layout(Gpu *g, const Binding *bindings, uint32_t count, Layo
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             type = 4;
         } else if (compute && (slot < 128 || slot >= 160) && bindings[i].layers != 1 &&
+                   bindings[i].layers != COMPARISON11 &&
                    (bindings[i].layers != UINT32_MAX - 1 || (kind != DISPATCH11 && slot >= 160))) {
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }

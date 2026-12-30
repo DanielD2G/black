@@ -689,9 +689,9 @@ impl Function<'_> {
                     .0;
                 let image = self.b.op(61, IMAGE, &[image]);
                 let size = self.b.op(103, self.b.math.fetch, &[image, ZERO]);
-                let result = self
-                    .b
-                    .fetch_bounded::<VECTOR, 2>(image, [2, ZERO], size, xy, None, None);
+                let result =
+                    self.b
+                        .fetch_bounded::<VECTOR, 2>(image, [2, ZERO], size, xy, None, None);
                 Ok(Value::Row(result, tex.properties.1 >> 8))
             }
             (59, &[handle, row]) => {

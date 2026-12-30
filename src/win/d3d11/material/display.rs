@@ -1001,7 +1001,13 @@ mod receiver {
                     } if unordered == output => (texture as u32, base, count, dim == 8),
                     _ => return Err("invalid D3D11 display compute image".into()),
                 };
-                if b.vectors != 0 || b.layers != if volume { u32::MAX - 1 } else { 1 } {
+                let comparison = !output
+                    && b.layers == Binding::COMPARISON
+                    && entry.matches_binding(b)
+                    && matches!(self.entry(source)?.kind, Texture { bind: 0x48, .. });
+                if b.vectors != 0
+                    || !comparison && b.layers != if volume { u32::MAX - 1 } else { 1 }
+                {
                     return Err("D3D11 display compute image dimension mismatch".into());
                 }
                 let mask = ((1u16 << count) - 1) << base;

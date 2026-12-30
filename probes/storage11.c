@@ -173,6 +173,60 @@ static UINT check(const struct shape *shape) {
     return error;
 }
 
+static UINT depth_comparison(void) {
+    ID3D11ComputeShader *cs;
+    ID3D11SamplerState *sampler;
+    ID3D11Texture2D *depth = texture(DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE);
+    ID3D11Texture2D *output = texture(DXGI_FORMAT_R8G8B8A8_UNORM, BINDS);
+    ID3D11Texture2D *staging = texture(DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+    ID3D11DepthStencilView *dsv;
+    ID3D11ShaderResourceView *srv;
+    ID3D11UnorderedAccessView *uav;
+    D3D11_DEPTH_STENCIL_VIEW_DESC writable = {.Format = DXGI_FORMAT_D32_FLOAT,
+                                             .ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D};
+    D3D11_SHADER_RESOURCE_VIEW_DESC sampled = {.Format = DXGI_FORMAT_R32_FLOAT,
+                                             .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = {0, 1}};
+    D3D11_SAMPLER_DESC compare = {.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_MIP_POINT,
+        .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP, .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP,
+        .AddressW = D3D11_TEXTURE_ADDRESS_CLAMP, .ComparisonFunc = D3D11_COMPARISON_LESS, .MaxLOD = 16};
+    if (!depth || !output || !staging ||
+        FAILED(ID3D11Device_CreateDepthStencilView(dev, (ID3D11Resource *)depth, &writable, &dsv)) ||
+        FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)depth, &sampled, &srv)) ||
+        FAILED(ID3D11Device_CreateUnorderedAccessView(dev, (ID3D11Resource *)output, NULL, &uav)) ||
+        FAILED(ID3D11Device_CreateSamplerState(dev, &compare, &sampler)) ||
+        FAILED(ID3D11Device_CreateComputeShader(dev, depth_compare_cs, sizeof(depth_compare_cs), NULL, &cs)))
+        return 60;
+    ID3D11DeviceContext_CSSetShader(ctx, cs, NULL, 0);
+    ID3D11DeviceContext_CSSetSamplers(ctx, 2, 1, &sampler);
+    for (UINT pass = 0; pass < 2; ++pass) {
+        ID3D11DeviceContext_ClearDepthStencilView(ctx, dsv, D3D11_CLEAR_DEPTH, pass ? 0.25f : 0.75f, 0);
+        ID3D11DeviceContext_CSSetShaderResources(ctx, 0, 1, &srv);
+        ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &uav, NULL);
+        ID3D11DeviceContext_Dispatch(ctx, SIDE / 8, SIDE / 8, 1);
+        ID3D11ShaderResourceView *empty = NULL;
+        ID3D11UnorderedAccessView *none = NULL;
+        ID3D11DeviceContext_CSSetShaderResources(ctx, 0, 1, &empty);
+        ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &none, NULL);
+        UINT pitch;
+        const BYTE *data = map(staging, output, &pitch);
+        if (!data) return 61;
+        for (UINT y = 0; y < SIDE; ++y)
+            for (UINT x = 0; x < SIDE; ++x)
+                if (((const uint32_t *)(data + y * pitch))[x] != (pass ? 0 : ~0u)) return 62 + pass;
+        ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)staging, 0);
+    }
+    ID3D11DeviceContext_ClearState(ctx);
+    ID3D11ComputeShader_Release(cs);
+    ID3D11SamplerState_Release(sampler);
+    ID3D11ShaderResourceView_Release(srv);
+    ID3D11DepthStencilView_Release(dsv);
+    ID3D11UnorderedAccessView_Release(uav);
+    ID3D11Texture2D_Release(staging);
+    ID3D11Texture2D_Release(output);
+    ID3D11Texture2D_Release(depth);
+    return 0;
+}
+
 uint64_t entry(void) {
     if (FAILED(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION,
                                  &dev, NULL, &ctx)))
@@ -253,5 +307,6 @@ uint64_t entry(void) {
         ID3D11Texture2D_Release(staging);
     }
     ID3D11PixelShader_Release(uint_pixel);
-    return 0x570a8000;
+    UINT error = depth_comparison();
+    return error ? error : 0x570a8000;
 }

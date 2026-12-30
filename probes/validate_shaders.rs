@@ -1194,6 +1194,9 @@ fn check_volume_sampling() {
     assert_eq!(cs.bindings[2].layers, 1);
     assert_eq!(cs.bindings[2].number, dxbc::STAGE_SLOTS);
     write("volume_sample_cs.spv", &cs.words);
+    let cs = dxbc::compile_compute(&fs::read("depth_compare_cs.dxbc").unwrap()).unwrap();
+    assert_eq!(cs.bindings.len(), 3);
+    write("depth_compare_cs.spv", &cs.words);
 }
 
 fn check_heap_compute() {

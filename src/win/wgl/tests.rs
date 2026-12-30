@@ -405,3 +405,34 @@ fn programmable_triangle_checks_client_arrays_and_draws_into_a_texture() {
         0x8cd5
     );
 }
+
+#[test]
+fn float_texture_parameters_use_one_word_or_four_for_the_border() {
+    let mut g = Guest::new();
+    g.bind();
+    let p = g.ptr + 257;
+    let target = 0xde1;
+    g.call("glGenTextures", [1, p, 0, 0]);
+    let texture = u64::from(g.img.read32(p).unwrap());
+    g.call("glBindTexture", [target, texture, 0, 0]);
+    for (key, values) in [
+        (0x2800, &[9728f32][..]),
+        (0x1004, &[0.25f32, 0.5, 0.75, 1.][..]),
+    ] {
+        for (i, v) in values.iter().enumerate() {
+            g.img.put32(p + 4 * i as u64, v.to_bits()).unwrap();
+        }
+        g.call("glTexParameterfv", [target, key, p, 0]);
+        for i in 0..5 {
+            g.img.put32(p + 4 * i, u32::MAX).unwrap();
+        }
+        g.call("glGetTexParameterfv", [target, key, p, 0]);
+        assert_eq!(g.call("glGetError", [0; 4]), 0);
+        for (i, v) in values.iter().enumerate() {
+            assert_eq!(g.img.read32(p + 4 * i as u64), Ok(v.to_bits()));
+        }
+        assert_eq!(g.img.read32(p + 4 * values.len() as u64), Ok(u32::MAX));
+    }
+    g.call("glTexParameterfv", [target, 0x1004, u64::MAX, 0]);
+    assert_eq!(g.call("glGetError", [0; 4]), 0x502);
+}

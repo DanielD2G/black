@@ -7,6 +7,8 @@ unsafe extern "C" {
     fn glDrawBuffer(mode: u32);
     #[cfg(target_os = "macos")]
     fn glReadBuffer(mode: u32);
+    fn glTexParameterfv(target: u32, key: u32, data: *const f32);
+    fn glGetTexParameterfv(target: u32, key: u32, data: *mut f32);
     fn glTexParameteriv(target: u32, key: u32, data: *const i32);
     fn glGetTexParameteriv(target: u32, key: u32, data: *mut i32);
     #[cfg(target_os = "macos")]
@@ -65,6 +67,8 @@ pub(super) fn exports(op: &str) -> bool {
             | "glDeleteTextures"
             | "glReadBuffer"
             | "glDrawBuffer"
+            | "glTexParameterfv"
+            | "glGetTexParameterfv"
             | "glTexParameteriv"
             | "glGetTexParameteriv"
             | "glGetTexLevelParameteriv"
@@ -170,7 +174,7 @@ pub(super) fn call(
                 }
             }
         }
-        "glTexParameteriv" | "glGetTexParameteriv" => {
+        "glTexParameteriv" | "glGetTexParameteriv" | "glTexParameterfv" | "glGetTexParameterfv" => {
             let key = b as u32;
             let n = if matches!(key, 0x1004 | 0x8e46) {
                 16
@@ -178,15 +182,26 @@ pub(super) fn call(
                 4
             };
             let mut values = [0i32; 4];
-            if op == "glTexParameteriv" {
+            if matches!(op, "glTexParameteriv" | "glTexParameterfv") {
                 let p = img.offset(c, n).map_err(|_| INVALID_OPERATION)?;
                 for (v, src) in values.iter_mut().zip(img.mem[p..p + n].as_chunks::<4>().0) {
                     *v = i32::from_le_bytes(*src);
                 }
-                unsafe { glTexParameteriv(target, key, values.as_ptr()) }
+                if op == "glTexParameterfv" {
+                    let floats = values.map(|v| f32::from_bits(v as u32));
+                    unsafe { glTexParameterfv(target, key, floats.as_ptr()) }
+                } else {
+                    unsafe { glTexParameteriv(target, key, values.as_ptr()) }
+                }
             } else {
                 let p = img.writable(c, n).map_err(|_| INVALID_OPERATION)?;
-                unsafe { glGetTexParameteriv(target, key, values.as_mut_ptr()) }
+                if op == "glGetTexParameterfv" {
+                    let mut floats = [0f32; 4];
+                    unsafe { glGetTexParameterfv(target, key, floats.as_mut_ptr()) }
+                    values = floats.map(|v| v.to_bits() as i32);
+                } else {
+                    unsafe { glGetTexParameteriv(target, key, values.as_mut_ptr()) }
+                }
                 for (dst, v) in img.mem[p..p + n]
                     .as_chunks_mut::<4>()
                     .0

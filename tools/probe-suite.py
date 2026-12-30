@@ -1537,7 +1537,12 @@ def execute(platform, args, mode, batch):
             if mac and batch == ["heapreuse12"]:
                 sizes = re.findall(r"compat heap12 backing size=(\d+)", result.stdout)
                 # 512 reuses in each heap must allocate only on growth.
-                pages = [1, 6, 8] * 3 + [12, 12, 1, 1, 6]
+                # A driver with placed mapping covers the first upload in
+                # one allocation. DEFAULT and READBACK still grow lazily.
+                direct = re.findall(r"compat heap12 direct upload size=(\d+)", result.stdout)
+                ok = ok and list(map(int, direct)) in ([], [128 << 20])
+                upload = [2048] if direct else [1, 6, 8]
+                pages = upload + [1, 6, 8] * 2 + [12, 12, 1, 1, 6]
                 ok = ok and list(map(int, sizes)) == [n * 65536 for n in pages]
             if mac and batch == ["resize12-queue"]:
                 ok &= "D3D12 queue lists=78 " in result.stdout

@@ -197,6 +197,9 @@ impl System {
             if guest != 0 {
                 let mut raw = std::ptr::null_mut();
                 if self.map_host12(img, kind, guest, bytes, &mut raw) == 0 {
+                    if std::env::var_os("BLACK_HEAP_TRACE").is_some() {
+                        eprintln!("compat heap12 direct upload size={bytes} heap={heap:#x}");
+                    }
                     let block = Block::span(whole, raw, base, guest);
                     let g = &mut self.gpu12;
                     return Ok(Some((g.memory.install(g.raw, heap, block), 0)));

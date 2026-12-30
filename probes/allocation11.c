@@ -184,7 +184,14 @@ static void upload_pressure(int on_creation, int general) {
         g->current->layout = VK_IMAGE_LAYOUT_GENERAL;
     assert(m->bytes == limit);
     if (on_creation) {
-        OK(black_gpu_texture(g, 2, 256, 256, 28, 1, 1, 0, 0));
+        if (on_creation == 2) {
+            assert(black_gpu_structured11(g, 2, 2 * sizeof(rgba), 16, 8) ==
+                   VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            assert(g->batch == first && g->recording && !g->pending);
+            OK(black_gpu_structured11(g, 2, sizeof(rgba), 16, 8));
+        } else {
+            OK(black_gpu_texture(g, 2, 256, 256, 28, 1, 1, 0, 0));
+        }
         assert(m->bytes == limit && m->limit == limit);
         OK(black_gpu_material_release(g, 2));
     }
@@ -583,6 +590,7 @@ int main(void) {
     for (int general = 0; general < 2; ++general) {
         upload_pressure(0, general);
         upload_pressure(1, general);
+        upload_pressure(2, general);
     }
     large_upload(28);
     large_upload(77);

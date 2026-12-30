@@ -484,8 +484,11 @@ retry:
         goto retry;
     }
     m->budget_denied11 = rc == VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    if (m->budget_denied11 && !drained && (key.kind == SAMPLED_TEXTURE ||
-                                          key.kind == DEPTH_STENCIL || key.kind == STAGING_BUFFER)) {
+    // Structured buffers are prepared before binding the draw or dispatch.
+    // No command in progress holds a slice of the new buffer.
+    if (m->budget_denied11 && !drained &&
+        (key.kind == SAMPLED_TEXTURE || key.kind == DEPTH_STENCIL || key.kind == STAGING_BUFFER ||
+         (key.kind == CONSTANT_BUFFER && key.storage))) {
         CHECK(drain_budget11(g, &drained));
         if (drained)
             goto retry;

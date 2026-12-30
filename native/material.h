@@ -33,10 +33,12 @@ typedef struct {
 
 typedef struct PackedLayer11 {
     struct PackedLayer11 *previous;
-    uint32_t base, count;
-    size_t length;
+    uint32_t base, length, refs;
+    uint16_t count, slot;
     uint8_t data[];
 } PackedLayer11;
+
+enum { PACKED_SLOTS11 = 4096, PACKED_WAYS11 = 8 };
 
 static int packable_block11(size_t block) {
     return block && block <= 16 && !(block & (block - 1));
@@ -134,6 +136,8 @@ struct Material {
     size_t reclaimed11;
     uint64_t reused_images11, reused_bytes11;
     uint64_t evictions11, evicted_bytes11, restores11, stage_bytes11;
+    PackedLayer11 *packed_index11[PACKED_SLOTS11]; // Weak references, never retain an unused upload.
+    size_t packed_shared11;
     const uint32_t *pins11; // Inputs of a multi-resource operation being restored together.
     uint32_t pin_count11;
     uint64_t host_batch11; // Storage writes through this batch are visible to the CPU.
@@ -153,24 +157,43 @@ struct Material {
     uint32_t free12, samplers12[128], sampler_count12;
 };
 
-static void free_packed11(PackedLayer11 *p) {
+// Each immutable upload owns one reference to its predecessor. A collision
+// can only replace an index entry. Sharing always requires full equality.
+static uint32_t packed_bucket11(const PackedLayer11 *p) {
+    uint32_t h = p->length ^ (p->base * 65537u) ^ (p->previous ? p->previous->length : 0);
+    for (size_t i = 0; i < p->length; i += 1 + p->length / 8)
+        h = (h ^ p->data[i]) * 16777619u;
+    return (h ^ (h >> 16)) % (PACKED_SLOTS11 / PACKED_WAYS11) * PACKED_WAYS11;
+}
+
+static size_t free_packed11(struct Material *m, PackedLayer11 *p) {
+    size_t released = 0;
     while (p) {
+        if (--p->refs)
+            break;
+        // Do not fault in pages of cold pixel data just to free an upload.
+        if (p->slot < PACKED_SLOTS11 && m->packed_index11[p->slot] == p)
+            m->packed_index11[p->slot] = NULL;
+        released += sizeof(*p) + p->length;
         PackedLayer11 *next = p->previous;
         free(p);
         p = next;
     }
+    return released;
 }
 
 static void destroy_resource(Gpu *g, Resource *r) {
     ++g->draw_epoch;
     if (r->key.kind >= MIP_ALIAS)
         return;
-    g->material->bytes -= r->bytes;
     if (r->packed11) {
-        free_packed11(r->packed11);
+        size_t released = free_packed11(g->material, r->packed11);
+        g->material->bytes -= released;
+        g->material->packed_shared11 -= r->bytes - released;
         r->packed11 = NULL;
         return;
     }
+    g->material->bytes -= r->bytes;
     free(r->arrays);
     if (g->depth_pairs && r->view && r->key.kind == DEPTH_STENCIL)
         discard_depth_pairs(g, r->view, VK_NULL_HANDLE);
@@ -333,10 +356,10 @@ static void trace_images11(const struct Material *m) {
     fprintf(stderr, "compat live_images sampled=%zu targets=%zu storage=%zu depth=%zu staging=%zu"
                     " packed=%zu/%u unbound=%zu/%u pending_views=%u reused=%" PRIu64 "/%" PRIu64
                     " saved=%" PRIu64 " evicted=%" PRIu64 " restored=%" PRIu64
-                    " stage_upload=%" PRIu64 "\n",
+                    " stage_upload=%" PRIu64 " packed_shared=%zu\n",
             sampled, targets, storage, depth, staging, packed, packed_count, pending, pending_count, aliases,
             m->reused_bytes11, m->reused_images11, m->evicted_bytes11, m->evictions11, m->restores11,
-            m->stage_bytes11);
+            m->stage_bytes11, m->packed_shared11);
 }
 
 // The initial budget only makes stale upload pages and cached objects go first. Windows keeps

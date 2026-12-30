@@ -802,6 +802,108 @@ static void cold_mip_edit(void) {
     puts("cold mip edit: retry and preserve adjacent levels OK");
 }
 
+// Share an immutable prefix, fork it at a later mip and restore each
+// texture separately. In particular a shared upload does not alias writes.
+static void cold_shared(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    const size_t prior = m->bytes = 768u << 20;
+    m->limit = prior + (16u << 20);
+    enum { side = 512, size = side * side * 4 };
+    uint32_t *data = malloc(size), *out = malloc(size / 4);
+    assert(data && out);
+    memset(data, 55, size);
+    Pixels px = {.data = (uint8_t *)data, .pitch = side * 4, .size = size};
+    for (uint32_t i = 0; i < 3; ++i)
+        OK(black_gpu_texture(g, i, side, side, 28, 2, 1, 0, 0));
+    OK(black_gpu_pixels(g, 0, 0, 1, NULL, &px));
+    size_t first = m->bytes - prior;
+    assert(first && m->objects[0].packed11);
+    m->limit = m->bytes;
+    OK(black_gpu_pixels(g, 1, 0, 1, NULL, &px));
+    OK(black_gpu_pixels(g, 2, 0, 1, NULL, &px));
+    assert(m->bytes == prior + first && m->packed_shared11 == first * 2);
+    assert(m->objects[0].packed11->refs == 3);
+    m->limit = prior + (16u << 20);
+    px.pitch /= 2;
+    px.size /= 4;
+    for (unsigned i = 0; i < 3; ++i) {
+        // The last byte of an eight-byte packet is outside the index samples.
+        for (unsigned j = 0; j < size / 16; ++j)
+            data[j] = i == 2 ? 0x99223344u : 0x11223344u;
+        OK(black_gpu_pixels(g, i, 1, 1, NULL, &px));
+    }
+    PackedLayer11 *a = m->objects[0].packed11, *b = m->objects[2].packed11;
+    assert(a && b && a == m->objects[1].packed11 && b != a);
+    assert(packed_bucket11(a) == packed_bucket11(b) && a->previous == b->previous);
+    assert(a->refs == 2 && b->refs == 1 && a->previous->refs == 2);
+    assert(m->bytes == prior + 3 * first && m->packed_shared11 == 3 * first);
+    uint32_t box[] = {3, 0, 1, 1}, value = 0xfedcba98u;
+    Pixels pixel = {.data = (uint8_t *)&value, .size = 4, .pitch = 4};
+    ceiling = bytes;
+    assert(black_gpu_pixels(g, 0, 1, 1, box, &pixel) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(m->objects[0].packed11 == a && a->refs == 2 && m->bytes == prior + 3 * first);
+    ceiling = UINT64_MAX;
+    OK(black_gpu_pixels(g, 0, 1, 1, box, &pixel));
+    assert(!m->objects[0].packed11 && a->refs == 1 && m->packed_shared11 == first);
+    OK(black_gpu_stage_buffer(g, 3, size / 4));
+    for (uint32_t id = 0; id < 3; ++id) {
+        StageCopy c = {.src = id, .level = 1, .width = side / 2, .height = side / 2, .pitch = px.pitch};
+        int pending = 0;
+        OK(black_gpu_stage_copy(g, 3, &c, NULL));
+        OK(black_gpu_stage_read(g, 3, (uint8_t *)out, size / 4, 1, &pending));
+        assert(!pending);
+        for (unsigned j = 0; j < size / 16; ++j)
+            assert(out[j] == (!id && j == 3 ? value : id == 2 ? 0x99223344u : 0x11223344u));
+        OK(black_gpu_material_release(g, id));
+    }
+    assert(!m->packed_shared11);
+    for (size_t i = 0; i < PACKED_SLOTS11; ++i)
+        assert(!m->packed_index11[i]);
+    m->bytes -= prior;
+    free(data);
+    free(out);
+    black_gpu_destroy(g);
+    assert(!bytes);
+    puts("shared uploads: hard budget, collision, mip fork, failed restore and independent edit OK");
+}
+
+static void cold_collisions(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    const size_t prior = m->bytes = 768u << 20;
+    m->limit = prior + (16u << 20);
+    enum { side = 256, size = side * side * 4 };
+    uint32_t *data = malloc(size);
+    assert(data);
+    Pixels px = {.data = (uint8_t *)data, .pitch = side * 4, .size = size};
+    for (unsigned i = 0; i <= PACKED_WAYS11; ++i) {
+        for (unsigned j = 0; j < size / 4; ++j)
+            data[j] = i << 24;
+        OK(black_gpu_texture(g, i, side, side, 28, 1, 1, 0, 0));
+        OK(black_gpu_pixels(g, i, 0, 1, NULL, &px));
+        assert(!m->packed_shared11 && m->objects[i].packed11);
+    }
+    // Releasing the replaced entry must not clear its successor.
+    PackedLayer11 *last = m->objects[PACKED_WAYS11].packed11;
+    unsigned victim = 0;
+    while (victim < PACKED_WAYS11 && m->objects[victim].packed11->slot != last->slot)
+        ++victim;
+    assert(victim < PACKED_WAYS11);
+    OK(black_gpu_material_release(g, victim));
+    OK(black_gpu_texture(g, victim, side, side, 28, 1, 1, 0, 0));
+    OK(black_gpu_pixels(g, victim, 0, 1, NULL, &px));
+    assert(m->objects[victim].packed11 == last && last->refs == 2);
+    for (unsigned i = PACKED_WAYS11 + 1; i-- > 0;)
+        OK(black_gpu_material_release(g, i));
+    assert(!m->packed_shared11 && m->bytes == prior);
+    m->bytes -= prior;
+    free(data);
+    black_gpu_destroy(g);
+    assert(!bytes);
+    puts("shared uploads: replacement, ID recycling and reverse release OK");
+}
+
 // Simulate an asset load with no free device allocations. Only the texture
 // actually used later should consume an image and a transfer.
 static void cold_views(void) {
@@ -1677,6 +1779,8 @@ static void transfer_chain(uint32_t format) {
 
 int main(void) {
     cold_packets();
+    cold_shared();
+    cold_collisions();
     transfer_chain(28);
     transfer_chain(77);
     volume_bands(96u << 10, 1);

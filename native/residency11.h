@@ -100,7 +100,9 @@ static int save_image11(Gpu *g, const Spill11 *s, const Resource *r, Resource *c
                 free(p);
                 return rc ? rc : VK_ERROR_OUT_OF_HOST_MEMORY;
             }
-            fit->length = length;
+            fit->length = (uint32_t)length;
+            fit->refs = 1;
+            fit->slot = UINT16_MAX;
             fit->base = layer * r->levels + level;
             fit->count = 1;
             fit->previous = cold->packed11;
@@ -192,7 +194,7 @@ static int relieve_images11(Gpu *g, size_t deficit, uint32_t keep) {
             evict_image11(g, r, cold);
             continue;
         }
-        free_packed11(cold.packed11);
+        free_packed11(m, cold.packed11);
         if (rc != VK_INCOMPLETE)
             break;
         r->examined11 = r->changed;

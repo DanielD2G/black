@@ -206,6 +206,25 @@ static int unpack_blocks11(PackedRead11 *p, uint8_t *dst, size_t size, size_t bl
     return 1;
 }
 
+// Keep the largest uploads in each bucket. Thousands of tiny tail mips
+// must not crowd out the base levels, which can save megabytes apiece.
+static PackedLayer11 **packed_slot11(struct Material *m, const PackedLayer11 *p, int *found) {
+    PackedLayer11 **bucket = &m->packed_index11[packed_bucket11(p)];
+    PackedLayer11 **smallest = bucket;
+    *found = 0;
+    for (unsigned i = 0; i < PACKED_WAYS11; ++i) {
+        PackedLayer11 *x = bucket[i];
+        if (x && x->length == p->length && x->previous == p->previous &&
+            x->base == p->base && x->count == p->count && !memcmp(x->data, p->data, p->length)) {
+            *found = 1;
+            return &bucket[i];
+        }
+        if (!x || (*smallest && x->length < (*smallest)->length))
+            smallest = &bucket[i];
+    }
+    return smallest;
+}
+
 // Called only after pixels11 has checked the complete input layout. Keep
 // the usual path for small working sets, partial updates and mutable views.
 static int pack_texture11(Gpu *g, Resource *r, uint32_t base, uint32_t count,
@@ -237,20 +256,40 @@ static int pack_texture11(Gpu *g, Resource *r, uint32_t base, uint32_t count,
             return 0;
         }
     }
-    size_t length = cursor - p->data, charge = sizeof(*p) + length;
-    if ((r->packed11 || r->pending_image11) && (m->bytes > m->limit || charge > m->limit - m->bytes)) {
+    p->base = base;
+    p->count = (uint16_t)count; // At most TEXTURE_LEVELS11.
+    p->length = (uint32_t)(cursor - p->data); // The upload is bounded to 64 MiB.
+    p->previous = r->packed11;
+    p->refs = 1;
+    size_t charge = sizeof(*p) + p->length;
+    int found;
+    PackedLayer11 **slot = packed_slot11(m, p, &found);
+    PackedLayer11 *packed = *slot;
+    if (found) {
+        // The existing link already owns this predecessor. Transfer only
+        // the resource's reference, leaving both texture identities intact.
+        if (p->previous)
+            --p->previous->refs;
+        ++packed->refs;
+        m->packed_shared11 += charge;
         free(p);
-        return 0;
+    } else {
+        if ((r->packed11 || r->pending_image11) && (m->bytes > m->limit || charge > m->limit - m->bytes)) {
+            free(p);
+            return 0;
+        }
+        packed = realloc(p, charge);
+        if (!packed) {
+            free(p);
+            return 0;
+        }
+        packed->slot = UINT16_MAX;
+        if (!*slot || (*slot)->length <= packed->length) {
+            packed->slot = (uint16_t)(slot - m->packed_index11);
+            *slot = packed;
+        }
+        m->bytes += charge;
     }
-    PackedLayer11 *packed = realloc(p, charge);
-    if (!packed) {
-        free(p);
-        return 0;
-    }
-    packed->base = base;
-    packed->count = count;
-    packed->length = length;
-    packed->previous = r->packed11;
     if (!base) {
         Resource cold = {.key = key, .source = r->source, .serial = r->serial, .format = r->format,
                          .width = r->width, .height = r->height, .levels = r->levels,
@@ -260,6 +299,5 @@ static int pack_texture11(Gpu *g, Resource *r, uint32_t base, uint32_t count,
     }
     r->packed11 = packed;
     r->bytes += charge;
-    m->bytes += charge;
     return 1;
 }

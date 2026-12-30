@@ -6,6 +6,10 @@
 
 #define CHECK(call) if (FAILED(call)) return 0xbad0000 + __LINE__
 
+#ifndef PIXELS_PER_DRAW
+#define PIXELS_PER_DRAW 1
+#endif
+
 uint64_t entry(void) {
     ID3D12Resource *image, *read;
     ID3D12DescriptorHeap *colors;
@@ -37,10 +41,10 @@ uint64_t entry(void) {
         ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, desc.pRootSignature);
         ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &rtv, FALSE, NULL);
-        for (UINT i = 0; i < 1024; ++i) {
+        for (UINT i = 0; i < 1024; i += PIXELS_PER_DRAW) {
             LONG x = i % 64, y = stripe * 16 + i / 64;
-            const D3D12_RECT pixel = {x, y, x + 1, y + 1};
-            ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &pixel);
+            const D3D12_RECT span = {x, y, x + PIXELS_PER_DRAW, y + 1};
+            ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &span);
             ID3D12GraphicsCommandList_DrawInstanced(list, 3, 1, 0, 0);
         }
         CHECK(ID3D12GraphicsCommandList_Close(list));

@@ -304,7 +304,7 @@ static VkResult prior_status12(const Gpu *g, unsigned at) {
 // Only end passes that keep their results and can rotate to another slot.
 int black_gpu_long_pass12(const Gpu *g) {
     return g && g->recording && (g->rendering == 1 || g->rendering == 2) &&
-           g->tiles.load.draws >= 1024 && !g->tiles.discard && !g->tiles.dropped &&
+           g->tiles.load.draws >= 256 && !g->tiles.discard && !g->tiles.dropped &&
            !g->queries && !g->copied && !g->secondary12 && !g->slice_copies && !g->upscale;
 }
 

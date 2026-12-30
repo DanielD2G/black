@@ -1155,6 +1155,8 @@ build effect12-strides -DBLACK_STRIDES -Itarget -Wall -Wextra -Werror -Wl,--entr
 build sample66 -DBLACK_DXIL_SAMPLE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/sample12.c -ld3d12 -lkernel32
 build passread12 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/passread12.c -ld3d12
 build longpasses12 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/longpasses12.c -ld3d12
+build longpasses12-256 -DPIXELS_PER_DRAW=4 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/longpasses12.c -ld3d12
+build longpasses12-128 -DPIXELS_PER_DRAW=8 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/longpasses12.c -ld3d12
 build cbv66 -DBLACK_CBV -DBLACK_DXIL_CBV -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/sample12.c -ld3d12 -lkernel32
 build cast66 -DBLACK_CAST -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/triangle12.c -ld3d12
 build cast66-oob -DBLACK_CAST -DBLACK_INVALID_INDEX -Itarget/dxil -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/triangle12.c -ld3d12

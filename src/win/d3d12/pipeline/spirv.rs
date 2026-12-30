@@ -1492,7 +1492,10 @@ impl Pipeline {
                 },
             )?;
             patch.end();
-            last.leave(self, tables, writes.len());
+            // enter already copied the arguments for a fresh set of writes.
+            if follows {
+                last.update(tables);
+            }
         }
         if self.resident {
             let heaps = samples.residents.bind(
@@ -1503,6 +1506,7 @@ impl Pipeline {
                 &samples.scratch.wants,
                 &mut cx,
             )?;
+            last.leave(self, writes.len());
             samples
                 .residents
                 .clamps(heaps[0], &mut samples.scratch.lod.heap);
@@ -1516,6 +1520,7 @@ impl Pipeline {
             samples.scratch.writes = writes;
             return Ok(Some(heaps));
         }
+        last.leave(self, writes.len());
         if keep_indexed {
             samples.scratch.writes = writes;
             return Ok(None);

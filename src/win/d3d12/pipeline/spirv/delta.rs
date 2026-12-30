@@ -88,9 +88,12 @@ impl Last {
         (&self.data, patch)
     }
 
-    pub(super) fn leave(&mut self, p: &Pipeline, tables: &roots::Tables, count: usize) {
+    pub(super) fn update(&mut self, tables: &roots::Tables) {
         // In place, as the writes of the constants already have the address.
         self.data.copy_from_slice(tables.data());
+    }
+
+    pub(super) fn leave(&mut self, p: &Pipeline, count: usize) {
         self.count = count;
         // An array without a size has as many writes as its heap has descriptors.
         let fixed = p.resident || self.keep_indexed || p.indirect.is_empty();
@@ -310,6 +313,9 @@ mod tests {
             resolve(&mut run, d, left)?;
         }
         let last = &draws[stale - 1];
+        // Taking all the writes over must still leave them to the next draw.
+        resolve(&mut run, last, 6)?;
+        resolve(&mut run, last, 6)?;
         // Another list, and a resource that is gone.
         run.residents.begin();
         resolve(&mut run, last, 0)?;

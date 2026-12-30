@@ -1168,7 +1168,7 @@ mod tests {
             // Macros for the same names without Ptr.
             "user32.dll" => op.contains("LongPtr"),
             // Their buffer and their frames are others in 32 bits.
-            "api-ms-win-crt-private-l1-1-0.dll" => op == "__intrinsic_setjmpex",
+            "api-ms-win-crt-private-l1-1-0.dll" => matches!(op, "__intrinsic_setjmpex" | "longjmp"),
             "msvcrt.dll" | "ucrtbase.dll" | "vcruntime140.dll" => {
                 op.contains("setjmp") || op == "longjmp"
                     // The 32-bit CRT supplies its own data exports.

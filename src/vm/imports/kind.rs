@@ -154,7 +154,7 @@ impl Own {
                 "UnhandledExceptionFilter" => Self::ExceptionFilter,
                 _ => Self::None,
             },
-            ("api-ms-win-crt-private-l1-1-0.dll", "__intrinsic_setjmpex")
+            ("api-ms-win-crt-private-l1-1-0.dll", "__intrinsic_setjmpex" | "longjmp")
             | (
                 "vcruntime140.dll" | "ucrtbase.dll" | "msvcrt.dll",
                 "__intrinsic_setjmp" | "_setjmp" | "longjmp",
@@ -282,6 +282,8 @@ mod tests {
             own("api-ms-win-crt-private-l1-1-0.dll!__intrinsic_setjmpex"),
             Own::Jump
         );
+        assert_eq!(own("api-ms-win-crt-private-l1-1-0.dll!longjmp"), Own::Jump);
+        assert_eq!(own("user32.dll!longjmp"), Own::None);
         assert_eq!(own("user32.dll!__intrinsic_setjmpex"), Own::None);
         assert_eq!(own("msvcrt.dll!strchr"), Own::Query);
         assert_eq!(own("api-ms-win-crt-private-l1-1-0.dll!strchr"), Own::Query);

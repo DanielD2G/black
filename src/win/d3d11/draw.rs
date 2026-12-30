@@ -1355,39 +1355,7 @@ impl Graphics {
         match method {
             Method::CSSetShader if d as u32 == 0 => self.bind_draw11(CS, b)?,
             Method::Dispatch => {
-                let groups = [b as u32, c as u32, d as u32];
-                if groups.contains(&0) {
-                    return Ok(0);
-                }
-                let Some(Child {
-                    part: Part::Compute(program, shader),
-                    ..
-                }) = draw.objects.get(&draw.compute)
-                else {
-                    // Direct3D accepts it and runs nothing.
-                    return Ok(0);
-                };
-                if !g.material.compute_outputs(&shader.bindings) {
-                    compute::validate_dispatch(shader.threads, groups)?;
-                    return Ok(0);
-                }
-                g.material.prepare_target_reads(
-                    &shader.bindings,
-                    g.raw,
-                    g.width,
-                    g.height,
-                    #[cfg(feature = "lab")]
-                    draw.remote.as_deref_mut(),
-                )?;
-                shader.dispatch(
-                    g.raw,
-                    img,
-                    *program,
-                    &mut g.material,
-                    groups,
-                    #[cfg(feature = "lab")]
-                    draw.remote.as_deref_mut(),
-                )?;
+                self.dispatch_groups11(img, [b as u32, c as u32, d as u32])?;
             }
             Method::VSSetShader | Method::PSSetShader if c == 0 && d as u32 == 0 => {
                 self.bind_draw11(
@@ -1490,6 +1458,90 @@ impl Graphics {
             }
         }
         Ok(0)
+    }
+
+    fn dispatch_groups11(&mut self, img: &dyn d3d12::Guest, groups: [u32; 3]) -> Result<()> {
+        let g = self;
+        if groups.contains(&0) {
+            return Ok(());
+        }
+        let Some(Child {
+            part: Part::Compute(program, shader),
+            ..
+        }) = g.draw.objects.get(&g.draw.compute)
+        else {
+            // Direct3D accepts it and runs nothing.
+            return Ok(());
+        };
+        if !g.material.compute_outputs(&shader.bindings) {
+            compute::validate_dispatch(shader.threads, groups)?;
+            return Ok(());
+        }
+        g.material.prepare_target_reads(
+            &shader.bindings,
+            g.raw,
+            g.width,
+            g.height,
+            #[cfg(feature = "lab")]
+            g.draw.remote.as_deref_mut(),
+        )?;
+        shader.dispatch(
+            g.raw,
+            img,
+            *program,
+            &mut g.material,
+            groups,
+            #[cfg(feature = "lab")]
+            g.draw.remote.as_deref_mut(),
+        )?;
+
+        Ok(())
+    }
+
+    pub(super) fn indirect11(
+        &mut self,
+        method: &str,
+        img: &dyn d3d12::Guest,
+        ptr: u64,
+        offset: u32,
+    ) -> Result<()> {
+        let range = match method {
+            "DispatchIndirect" => {
+                let groups = self.material.arguments(self.raw, img, ptr, offset)?;
+                return self.dispatch_groups11(img, groups);
+            }
+            "DrawInstancedIndirect" => {
+                let [count, instances, first, instance_start] =
+                    self.material.arguments(self.raw, img, ptr, offset)?;
+                DrawRange {
+                    count,
+                    instances,
+                    first,
+                    instance_start,
+                    base: None,
+                }
+            }
+            "DrawIndexedInstancedIndirect" => {
+                let [count, instances, first, base, instance_start] =
+                    self.material.arguments(self.raw, img, ptr, offset)?;
+                DrawRange {
+                    count,
+                    instances,
+                    first,
+                    instance_start,
+                    base: Some(base as i32),
+                }
+            }
+            _ => return Err("unknown D3D11 indirect command".into()),
+        };
+        self.draw.draw(
+            (self.raw, img, false),
+            range,
+            &mut self.material,
+            &mut self.geometry,
+            &self.blend,
+            &self.state,
+        )
     }
 
     pub(super) fn draw_range(

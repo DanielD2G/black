@@ -431,6 +431,7 @@ PROBES = {
         "skin11": "0x5c105110",
         "colors11": "0xc0105110",
         "patch11": "0x5110ca11",
+        "indirect11": "0xd311a260",
         "late11": "0x1a7e1100",
         "reclear11": "0xff00ff00",
         "faded11": "0xfaded110",

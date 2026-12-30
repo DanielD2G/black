@@ -1965,6 +1965,36 @@ int black_gpu_stage_copy(Gpu *g, uint32_t id, const StageCopy *c, const uint8_t 
     return VK_SUCCESS;
 }
 
+// Resolve only the argument record. The D3D11 draw path needs its counts
+// on the host to check index/vertex ranges and apply base-instance emulation.
+int black_gpu_arguments11(Gpu *g, uint32_t id, uint32_t offset, uint32_t size, uint32_t *out) {
+    if (!g || !g->material || id >= g->material->count || !out || (offset & 3) ||
+        (size != 12 && size != 16 && size != 20))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    Resource *r = &g->material->objects[id];
+    if (r->key.kind != CONSTANT_BUFFER || !(r->key.storage & 0x80) || !r->initialized ||
+        !r->uniform.mapped || (uint64_t)offset + size > r->uniform.size)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    CHECK(begin(g));
+    end_draw(g);
+    VkBufferMemoryBarrier ready = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                                    .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .buffer = r->uniform.buffer, .offset = offset, .size = size};
+    vkCmdPipelineBarrier(g->cmd, g->adapter->shader_stages | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &ready, 0, NULL);
+    int target = 1;
+#ifdef BLACK_DISPLAY
+    target = !g->current->foreign;
+#endif
+    CHECK(black_gpu_submit12(g, target));
+    CHECK(black_gpu_complete(g, 1));
+    memcpy(out, (uint8_t *)r->uniform.mapped + offset, size);
+    return VK_SUCCESS;
+}
+
 int black_gpu_stage_read(Gpu *g, uint32_t id, uint8_t *dst, size_t size, int wait, int *pending) {
     struct Material *m = g->material;
     if (!m || id >= m->count || !dst || !pending)

@@ -11,10 +11,10 @@ const MAX_OBJECTS: u32 = 4096;
 fn valid([size, usage, bind, cpu, misc, stride]: [u32; 6]) -> bool {
     size != 0
         && size.is_multiple_of(4)
-        && matches!(
+        && (matches!(
             (usage, bind, cpu),
             (0, 8 | 0x80 | 0x88, 0) | (1, 8, 0) | (2, 8, 0x10000)
-        )
+        ) || (misc == INDIRECT && matches!((usage, bind, cpu), (0 | 1, 0, 0))))
         && match misc {
             RAW | INDIRECT => stride <= 2048 && stride.is_multiple_of(4),
             STRUCTURED => {
@@ -152,6 +152,7 @@ impl System {
                 | (RAW, false, 39, 11, 1)
                 | (STRUCTURED, _, 0, 1, 0)
                 | (INDIRECT, _, 42, 1, 0)
+                | (INDIRECT, false, 39, 11, 1)
         ) || count == 0
             || base >= elements
             || count > elements - base
@@ -182,7 +183,52 @@ impl System {
     }
 }
 
+unsafe extern "C" {
+    fn black_gpu_arguments11(
+        raw: *mut c_void,
+        id: u32,
+        offset: u32,
+        size: u32,
+        out: *mut u32,
+    ) -> i32;
+}
+
 impl Material {
+    pub(in crate::win::d3d11) fn arguments<const N: usize>(
+        &self,
+        raw: *mut c_void,
+        img: &dyn d3d12::Guest,
+        ptr: u64,
+        offset: u32,
+    ) -> Result<[u32; N]> {
+        let Some(Object {
+            kind: ShaderBuffer([size, _, _, _, INDIRECT, _]),
+            version,
+            mapping,
+            mapped: false,
+            ..
+        }) = self.objects.get(&ptr).copied()
+        else {
+            return Err("expected a D3D11 indirect argument buffer".into());
+        };
+        let len = (N * 4) as u32;
+        if !matches!(N, 3..=5) || offset % 4 != 0 || offset > size || len > size - offset {
+            return Err("D3D11 indirect argument range".into());
+        }
+        if let Some(&(id, uploaded)) = self.structured.get(&ptr)
+            && uploaded == version
+        {
+            let mut words = [0; N];
+            check(
+                unsafe { black_gpu_arguments11(raw, id, offset, len, words.as_mut_ptr()) },
+                "D3D11 indirect arguments",
+            )?;
+            Ok(words)
+        } else {
+            d3d12::words(img, mapping + u64::from(offset))
+        }
+    }
+
     pub(super) fn structured_id(&self, ptr: u64) -> Option<&(u32, u64)> {
         let View { texture, .. } = self.objects.get(&ptr)?.kind else {
             return None;
@@ -246,7 +292,7 @@ impl Material {
                     View {
                         texture,
                         dimension: 1 | 11,
-                        format: 0 | 39,
+                        format: format @ (0 | 39 | 42),
                         unordered,
                         base,
                         count,
@@ -259,7 +305,7 @@ impl Material {
                 return Err("expected D3D11 structured view".into());
             };
             let Object {
-                kind: ShaderBuffer([total, _, bind, _, misc @ (RAW | STRUCTURED), stride]),
+                kind: ShaderBuffer([total, _, bind, _, misc, stride]),
                 mapping,
                 mapped: false,
                 version,
@@ -268,10 +314,13 @@ impl Material {
             else {
                 return Err("invalid or mapped D3D11 structured buffer".into());
             };
-            let (stride, words) = if misc == RAW {
-                (4, 0)
-            } else {
-                (stride, stride / 4)
+            // R32_UINT argument views expose exactly one unsigned word per
+            // element. Byte-address operations index the same words by byte
+            // offset. Keep the original descriptor for API queries.
+            let (stride, words, storage) = match (misc, format) {
+                (RAW | INDIRECT, 39) | (INDIRECT, 42) => (4, 0, RAW),
+                (STRUCTURED, 0) => (stride, stride / 4, STRUCTURED),
+                _ => return Err("invalid D3D11 buffer view format".into()),
             };
             if unordered != output
                 || bind & (if output { 0x80 } else { 8 }) == 0
@@ -280,7 +329,9 @@ impl Material {
                 || count == 0
                 || count > total / stride - base
             {
-                return Err("D3D11 structured view stride or range".into());
+                return Err(format!(
+                    "D3D11 structured view stride or range: format={format} misc={misc:#x} stride={stride} shader_words={vectors} base={base} count={count} bytes={total}"
+                ));
             }
             let size = count * stride;
             let shared = output || self.structured.contains_key(&texture);
@@ -300,9 +351,9 @@ impl Material {
                 None => {
                     let id = self.free_ids.last().copied().unwrap_or(self.next);
                     let kind = if shared {
-                        ShaderBuffer([size, 0, bind, 0, misc, words * 4])
+                        ShaderBuffer([size, 0, bind, 0, storage, words * 4])
                     } else {
-                        ShaderBuffer([size, 1, 8, 0, misc, words * 4])
+                        ShaderBuffer([size, 1, 8, 0, storage, words * 4])
                     };
                     check(
                         kind.create(
@@ -393,6 +444,30 @@ pub(super) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indirect_records_must_fit_and_be_aligned() -> Result<()> {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let p = img.stack - 128;
+        objects::describe(&mut img, p, &[9, 1, 2, 3, 4, 5])?;
+        img.put64(p + 32, p)?;
+        assert_eq!(
+            sys.create_shader_buffer11(&mut img, [24, 1, 0, 0, INDIRECT, 0], p + 32, p + 64)?,
+            0
+        );
+        let buffer = img.read64(p + 64)?;
+        let m = &sys.gpu.material;
+        let raw = std::ptr::null_mut();
+        assert_eq!(m.arguments(raw, &img, buffer, 4)?, [1, 2, 3, 4, 5]);
+        assert_eq!(m.arguments(raw, &img, buffer, 12)?, [3, 4, 5]);
+        for offset in [1, 8, u32::MAX - 3] {
+            assert!(m.arguments::<5>(raw, &img, buffer, offset).is_err());
+        }
+        assert!(m.arguments::<3>(raw, &img, 0, 0).is_err());
+        assert_eq!(sys.gpu.release_material11(buffer)?, 0);
+        Ok(())
+    }
 
     #[test]
     fn shader_buffer_limits_and_byte_updates() -> Result<()> {

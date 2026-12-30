@@ -554,6 +554,22 @@ impl System {
         if method != "D3D11CreateDevice" && (raw.is_null() || this == 0) {
             return Err("missing D3D11 object".into());
         }
+        if this == self.gpu.context
+            && matches!(
+                method,
+                "DrawIndexedInstancedIndirect" | "DrawInstancedIndirect" | "DispatchIndirect"
+            )
+        {
+            if remote {
+                return Err("D3D11 indirect commands on the display lab".into());
+            }
+            self.gpu.submitter = Some(image.tid);
+            if self.gpu.submitted {
+                self.gpu.resume(false)?;
+            }
+            self.gpu.indirect11(method, image, b, c as u32)?;
+            return Ok(0);
+        }
         if let Some(op) = Method::parse(method) {
             self.gpu.submitter = Some(image.tid);
             let parallel = self.dxgi.parallel;
@@ -595,10 +611,7 @@ impl System {
             self.gpu.resume(false)?;
         }
         match method {
-            "GSSetConstantBuffers"
-            | "GSSetShader"
-            | "GSSetShaderResources"
-            | "GSSetSamplers"
+            "GSSetConstantBuffers" | "GSSetShader" | "GSSetShaderResources" | "GSSetSamplers"
                 if this == self.gpu.context =>
             {
                 let limit = match &method[2..] {
@@ -1072,7 +1085,10 @@ impl System {
                             (34, "OMSetRenderTargetsAndUnorderedAccessViews"),
                             (35, "OMSetBlendState"),
                             (36, "OMSetDepthStencilState"),
+                            (39, "DrawIndexedInstancedIndirect"),
+                            (40, "DrawInstancedIndirect"),
                             (41, "Dispatch"),
+                            (42, "DispatchIndirect"),
                             (43, "RSSetState"),
                             (44, "RSSetViewports"),
                             (45, "RSSetScissorRects"),

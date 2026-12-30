@@ -219,6 +219,14 @@ impl Shader {
         let mut inputs = 0u32;
         let mut outputs = 0u32;
         for (param, &patch) in self.inputs.iter().zip(&self.locations) {
+            // A consumer may reserve more lanes than it reads. Both
+            // interfaces use full vectors, so only the read lanes have
+            // to be present on the producer. Keep unknown masks strict.
+            let required = if param.used != 0 && param.used & !param.mask == 0 {
+                param.used
+            } else {
+                param.mask
+            };
             let source = vertex
                 .outputs
                 .iter()
@@ -227,9 +235,21 @@ impl Shader {
                         && p.component == param.component
                         && p.name == param.name
                         && p.index == param.index
-                        && param.mask & !p.mask == 0
+                        && required & !p.mask == 0
                 })
-                .ok_or("unmatched DXBC varying")?;
+                .ok_or_else(|| {
+                    let available = vertex
+                        .outputs
+                        .iter()
+                        .filter(|p| p.system == 0)
+                        .map(|p| format!("{}{}:t{}.{:x}", p.name, p.index, p.component, p.mask))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!(
+                        "unmatched DXBC varying {}{}:t{}.{required:x} at r{} from [{available}]",
+                        param.name, param.index, param.component, param.register
+                    )
+                })?;
             // A packed register must still map to exactly one Vulkan location.
             if inputs & (1 << param.register) != 0 {
                 if self.words[patch] != source.register {
@@ -1157,7 +1177,19 @@ fn translate(
                     _ => true,
                 })))
     {
-        return Err("unsupported DXBC system value".into());
+        let systems = |params: &[Parameter]| {
+            params
+                .iter()
+                .filter(|p| p.system != 0)
+                .map(|p| format!("{}:s{}.{:x}", p.name, p.system, p.mask))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        return Err(format!(
+            "unsupported DXBC system value in=[{}] out=[{}]",
+            systems(&inputs),
+            systems(&outputs)
+        ));
     }
     // Only D3D11 binds exactly the declared vectors.
     let uniform_zero = !d3d12 && uniform_zero();

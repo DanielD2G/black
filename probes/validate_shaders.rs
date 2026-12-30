@@ -1642,6 +1642,21 @@ fn main() {
         .unwrap();
     write("extended_ps.spv", &extended.words);
     let sampled = fs::read("material_ps.dxbc").unwrap();
+    // The pixel signature reserves xyzw but the sampler only consumes xy.
+    let mut wide = sampled.clone();
+    let isgn = u32::from_le_bytes(wide[32..36].try_into().unwrap()) as usize;
+    let mask = isgn + 8 + 8 + 20;
+    assert_eq!(&wide[mask..mask + 2], &[3, 3]);
+    wide[mask] = 15;
+    let material = compile(&textured, Stage::Vertex).unwrap();
+    let mut partial = compile(&wide, Stage::Pixel).unwrap();
+    partial.link(&material).unwrap();
+    let mut narrow = compile(&sampled, Stage::Pixel).unwrap();
+    narrow.link(&material).unwrap();
+    assert_eq!(partial.words, narrow.words);
+    wide[mask + 1] = 7;
+    let mut missing = compile(&wide, Stage::Pixel).unwrap();
+    assert!(missing.link(&material).is_err());
     let blob = fs::read("uniform_loop_ps.dxbc").unwrap();
     let mut loop_ps = compile(&blob, Stage::Pixel).unwrap();
     loop_ps

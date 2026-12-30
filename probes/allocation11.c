@@ -2030,6 +2030,69 @@ static void transfer_chain(uint32_t format) {
     assert(!bytes);
 }
 
+// The Vulkan buffer contains the entire chain, including alignment gaps.
+// Older levels can have a different layout from untouched levels.
+static void transfer_levels(uint32_t format) {
+    Gpu *g = open_gpu();
+    enum { width = 131, height = 135, levels = 8 };
+    TexelBlock block = black_gpu_load_layout11(g, format);
+    StageCopy copy[levels];
+    uint32_t size = 16, payload = 0;
+    for (unsigned i = 0; i < levels; ++i) {
+        uint32_t w = mip_size(width, i), h = mip_size(height, i);
+        uint32_t row = blocks(w, block.dim) * block.bytes;
+        uint32_t pitch = row + block.bytes;
+        copy[i] = (StageCopy){.src = 1, .level = i, .width = w, .height = h, .offset = size, .pitch = pitch};
+        payload += row * blocks(h, block.dim);
+        size += (pitch * blocks(h, block.dim) + 15) & ~15u;
+    }
+    OK(black_gpu_texture(g, 0, width, height, format, levels, 1, 0, 0));
+    OK(black_gpu_stage_buffer(g, 1, size));
+    OK(black_gpu_stage_buffer(g, 2, size));
+    Resource *stage = &g->material->objects[1];
+    uint8_t *expected = malloc(size), *result = malloc(size);
+    assert(expected && result);
+    for (unsigned i = 0; i < size; ++i)
+        expected[i] = (uint8_t)((i * 7211) ^ (i >> 7));
+    memcpy(stage->uniform.mapped, expected, size);
+    uint8_t *second = g->material->objects[2].uniform.mapped;
+    memcpy(second, expected, size);
+    for (unsigned i = 0; i < levels; ++i)
+        for (unsigned row = 0; row < blocks(copy[i].height, block.dim); ++row)
+            memset(second + copy[i].offset + row * copy[i].pitch, 0x5a, copy[i].pitch - block.bytes);
+    stage->initialized = 1;
+    OK(black_gpu_stage_upload11(g, 0, &copy[1]));
+    uint64_t batch = g->batch, uploaded = g->stats.frame.upload_bytes;
+    uint64_t before = g->material->stage_bytes11;
+    StageCopy last = copy[levels - 1];
+    copy[levels - 1].offset = size;
+    assert(black_gpu_stage_uploads11(g, 0, copy, levels) == VK_ERROR_INITIALIZATION_FAILED);
+    copy[levels - 1] = last;
+    copy[levels - 1].level--;
+    assert(black_gpu_stage_uploads11(g, 0, copy, levels) == VK_ERROR_INITIALIZATION_FAILED);
+    copy[levels - 1] = last;
+    assert(g->material->stage_bytes11 == before);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        OK(black_gpu_stage_uploads11(g, 0, copy, levels));
+        for (unsigned i = 0; i < levels; ++i) {
+            StageCopy read = copy[i];
+            read.src = 0;
+            OK(black_gpu_stage_copy(g, 2, &read, NULL));
+            copy[i].src = 2;
+        }
+    }
+    assert(g->batch == batch && g->recording && g->stats.frame.upload_bytes == uploaded);
+    assert(g->material->stage_bytes11 == before + 2 * payload);
+    int pending;
+    OK(black_gpu_stage_read(g, 2, result, size, 1, &pending));
+    assert(!pending && !memcmp(result, expected, size));
+    free(expected);
+    free(result);
+    black_gpu_destroy(g);
+    assert(!bytes);
+    printf("staging levels format=%u mixed layouts, pitches, validation and reuse OK\n", format);
+}
+
 int main(void) {
     cold_packets();
     cold_shared();
@@ -2039,6 +2102,8 @@ int main(void) {
     cold_read_hazard();
     for (unsigned mode = 0; mode < 4; ++mode)
         cold_overwrite(mode);
+    transfer_levels(28);
+    transfer_levels(77);
     transfer_chain(28);
     transfer_chain(77);
     volume_bands(96u << 10, 1);

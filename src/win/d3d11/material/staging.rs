@@ -11,6 +11,7 @@ const NO_WAIT: u32 = 0x100000;
 const BUSY: u64 = 0x887a000a;
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
 struct StageCopy {
     src: u32,
     level: u32,
@@ -68,7 +69,12 @@ unsafe extern "C" {
         region: *const StageCopy,
         preserve: *const u8,
     ) -> i32;
-    fn black_gpu_stage_upload11(gpu: *mut c_void, id: u32, region: *const StageCopy) -> i32;
+    fn black_gpu_stage_uploads11(
+        gpu: *mut c_void,
+        id: u32,
+        regions: *const StageCopy,
+        count: u32,
+    ) -> i32;
     fn black_gpu_stage_read(
         gpu: *mut c_void,
         id: u32,
@@ -976,6 +982,57 @@ impl System {
         Ok(())
     }
 
+    // An unread copy still lives in the Vulkan buffer. Placed mappings
+    // remain authoritative after a CPU map. Check the whole chain before
+    // issuing a transfer so that a mixed CPU/GPU source can fall back intact.
+    fn upload_stages11(&mut self, img: &Image, copy: &Copying) -> Result<bool> {
+        #[cfg(feature = "lab")]
+        if self.gpu.draw.remote.is_some() {
+            return Ok(false);
+        }
+        let m = &mut self.gpu.material;
+        let (src, from) = copy.from;
+        let count = copy.levels();
+        let mut uploads = [StageCopy::default(); TEXTURE_LEVELS];
+        for i in 0..count {
+            let key = m.staging_key((src, from + i));
+            let Some(r) = m.readback.get(&key).filter(|r| r.dirty || r.direct) else {
+                return Ok(false);
+            };
+            let Some(step) = copy.step(img, i)? else {
+                return Ok(true);
+            };
+            let offset = step.starts[0] + if r.direct { step.src.offset } else { 0 };
+            if !offset.is_multiple_of(4) {
+                return Ok(false);
+            }
+            let [width, height] = step.dst_extent;
+            uploads[i as usize] = StageCopy {
+                src: r.id,
+                level: copy.to.1 + i,
+                x: copy.at[0],
+                y: copy.at[1],
+                width,
+                height,
+                offset,
+                pitch: step.src.pitch,
+            };
+        }
+        // A later CPU writer must wait for every GPU read, even if a
+        // subsequent level fails to allocate its destination.
+        for i in 0..count {
+            let key = m.staging_key((src, from + i));
+            m.readback.get_mut(&key).unwrap().dirty = true;
+        }
+        check(
+            unsafe {
+                black_gpu_stage_uploads11(self.gpu.raw, copy.dst.id, uploads.as_ptr(), count)
+            },
+            "staging buffer to image",
+        )?;
+        Ok(true)
+    }
+
     pub(in crate::win::d3d11) fn copy_texture11(
         &mut self,
         method: &str,
@@ -1000,6 +1057,9 @@ impl System {
         }
         if self.gpu.submitted && (a.mapping == 0 || b.mapping == 0) {
             self.gpu.resume(false)?;
+        }
+        if a.mapping != 0 && b.mapping == 0 && self.upload_stages11(img, &copy)? {
+            return Ok(0);
         }
         let mut pixels = [Pixels::default(); TEXTURE_LEVELS];
         let mut rect = [0; 4];
@@ -1030,40 +1090,6 @@ impl System {
                     },
                 )?;
             } else {
-                // An unread copy still lives in the Vulkan buffer. A placed
-                // mapping stays authoritative even after a CPU map. Avoid a
-                // readback, a second transfer page and a CPU copy in both cases.
-                #[cfg(feature = "lab")]
-                let local = self.gpu.draw.remote.is_none();
-                #[cfg(not(feature = "lab"))]
-                let local = true;
-                let key = self.gpu.material.staging_key((src, from + i));
-                if local
-                    && count == 1
-                    && b.mapping == 0
-                    && so % 4 == 0
-                    && let Some(r) = self.gpu.material.readback.get_mut(&key)
-                    && (r.dirty || r.direct)
-                {
-                    let [width, height] = step.dst_extent;
-                    let upload = StageCopy {
-                        src: r.id,
-                        level: to,
-                        x: dx,
-                        y: dy,
-                        width,
-                        height,
-                        offset: so + if r.direct { sm.offset } else { 0 },
-                        pitch: sm.pitch,
-                    };
-                    check(
-                        unsafe { black_gpu_stage_upload11(self.gpu.raw, b.id, &upload) },
-                        "staging buffer to image",
-                    )?;
-                    // The next CPU writer must wait for this GPU read too.
-                    r.dirty = true;
-                    return Ok(0);
-                }
                 self.sync_stage11(img, (src, from + i), start, sm.size, true)?;
                 let source = start + u64::from(so);
                 let (row, rows) = sm.rows(w, h);
@@ -1277,6 +1303,34 @@ impl Material {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placed_chains_share_one_fence_and_keep_aligned_offsets() {
+        let layout = Layout {
+            width: 65,
+            height: 65,
+            depth: 0,
+            levels: 3,
+            format: 28,
+            block: TexelBlock { bytes: 4, dim: 1 },
+        };
+        assert_eq!(layout.mip(1).offset, 16912);
+        assert_eq!(layout.mip(2).offset, 21008);
+        assert_eq!(layout.bytes(), 22032);
+        let mut m = Material::default();
+        for direct in [false, true] {
+            m.readback.insert(
+                (7, 0),
+                Readback {
+                    id: 3,
+                    direct,
+                    dirty: false,
+                },
+            );
+            assert_eq!(m.staging_key((7, 2)), (7, if direct { 0 } else { 2 }));
+            assert_eq!(m.staging_key((8, 2)), (8, 2));
+        }
+    }
 
     #[test]
     fn block_edges_preserve_the_number_of_blocks() {

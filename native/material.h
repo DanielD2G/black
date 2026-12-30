@@ -1691,12 +1691,6 @@ static int pixels_from11(Gpu *g, uint32_t id, uint32_t base, uint32_t count, con
         CHECK(restore_texture11(g, id));
     uint32_t mask = ((1u << count) - 1) << first;
     uint32_t written_mask = r->packed11 ? 0 : uploaded_mask(r, layer) & mask;
-    if (written_mask && written_mask != mask) {
-        // A single image barrier requires the same old layout for all levels.
-        for (uint32_t i = 0; i < count; ++i)
-            CHECK(pixels11(g, id, base + i, 1, NULL, src ? src + i : NULL, packed, NORMAL_UPLOAD11));
-        return VK_SUCCESS;
-    }
     uint32_t block = r->block_bytes, dim = sample_formats[r->key.format].block.dim;
     size_t align = block < 4 ? 4 : block;
     uint32_t x = box ? box[0] : 0, y = box ? box[1] : 0;
@@ -1731,12 +1725,19 @@ static int pixels_from11(Gpu *g, uint32_t id, uint32_t base, uint32_t count, con
             .imageExtent = {w, h, depth}};
         bytes += (size_t)row * rows;
     }
+    if (written_mask && written_mask != mask) {
+        // A single image barrier requires the same old layout for all levels.
+        for (uint32_t i = 0; i < count; ++i)
+            CHECK(pixels_from11(g, id, base + i, 1, NULL, src ? src + i : NULL, packed, NORMAL_UPLOAD11, stage));
+        return VK_SUCCESS;
+    }
     if (edit && !box && src)
         return replace_pixels11(g, id, base, count, src, stage);
     // A full 4096² RGBA chain is larger than a single 64 MiB host buffer.
     if (bytes > (64u << 20) && count > 1) {
-        CHECK(pixels11(g, id, base, 1, NULL, src, packed, NORMAL_UPLOAD11));
-        return pixels11(g, id, base + 1, count - 1, NULL, src ? src + 1 : NULL, packed, NORMAL_UPLOAD11);
+        CHECK(pixels_from11(g, id, base, 1, NULL, src, packed, NORMAL_UPLOAD11, stage));
+        return pixels_from11(g, id, base + 1, count - 1, NULL, src ? src + 1 : NULL,
+                             packed, NORMAL_UPLOAD11, stage);
     }
     if (bytes > (64u << 20))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -1760,8 +1761,10 @@ retry_upload:
     if (rc == VK_SUCCESS && stage) {
         // The source is already a coherent Vulkan buffer. Preserve its row
         // stride and page offset. The CPU need not observe this transfer.
-        copies[0].bufferOffset = stage->uniform_offset + (src->data - (uint8_t *)stage->uniform.mapped);
-        copies[0].bufferRowLength = src->pitch / block * dim;
+        for (uint32_t i = 0; i < count; ++i) {
+            copies[i].bufferOffset = stage->uniform_offset + (src[i].data - (uint8_t *)stage->uniform.mapped);
+            copies[i].bufferRowLength = src[i].pitch / block * dim;
+        }
         record_pixels11(g, r, layer, first, count, mask, written_mask, zero, band,
                         stage->uniform.buffer, copies);
         // A later readback may write this slice again in the same submission.
@@ -2644,24 +2647,54 @@ int black_gpu_stage_copy(Gpu *g, uint32_t id, const StageCopy *c, const uint8_t 
 
 // Reverse a staging copy without a host stall. Here level and XY address
 // the destination, while offset and pitch locate the source buffer bytes.
-int black_gpu_stage_upload11(Gpu *g, uint32_t id, const StageCopy *c) {
+int black_gpu_stage_uploads11(Gpu *g, uint32_t id, const StageCopy *c, uint32_t count) {
     struct Material *m = g->material;
-    if (!m || !c || id >= m->count || c->src >= m->count)
+    if (!m || !c || !count || count > TEXTURE_LEVELS11 || id >= m->count)
         return VK_ERROR_INITIALIZATION_FAILED;
-    Resource *stage = &m->objects[c->src], *dst = &m->objects[id];
-    if (stage->key.kind != STAGING_BUFFER || !stage->initialized || !stage->uniform.buffer ||
-        !stage->uniform.mapped || c->offset >= stage->uniform.size || c->offset % 4 ||
-        c->pitch > stage->uniform.size || dst->key.kind != SAMPLED_TEXTURE || !dst->block_bytes || !dst->levels ||
-        c->level >= dst->levels * dst->key.layers ||
-        c->offset % dst->block_bytes || c->pitch % dst->block_bytes)
+    Resource *dst = &m->objects[id];
+    uint32_t block = dst->block_bytes;
+    if (dst->key.kind != SAMPLED_TEXTURE || !block || !dst->levels ||
+        c->level >= dst->levels * dst->key.layers || count > dst->levels - c->level % dst->levels)
         return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t dim = sample_formats[dst->key.format].block.dim;
+    int separate = 0;
+    Pixels p[TEXTURE_LEVELS11];
+    for (uint32_t i = 0; i < count; ++i) {
+        const StageCopy *x = c + i;
+        if (x->src >= m->count || x->level != c->level + i)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        Resource *stage = &m->objects[x->src];
+        if (stage->key.kind != STAGING_BUFFER || !stage->initialized || !stage->uniform.buffer ||
+            !stage->uniform.mapped || x->offset >= stage->uniform.size || x->offset % 4 ||
+            x->pitch > stage->uniform.size || x->offset % block || x->pitch % block)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        // Validate all independent buffers before the first command. A
+        // subresource region is allowed only for one non-volume mip.
+        if (count > 1 || dst->key.depth) {
+            uint32_t mip = x->level % dst->levels;
+            if (x->x || x->y || x->width != mip_size(dst->width, mip) || x->height != mip_size(dst->height, mip))
+                return VK_ERROR_INITIALIZATION_FAILED;
+            size_t row = (size_t)blocks(x->width, dim) * block;
+            size_t rows = (size_t)blocks(x->height, dim) * mip_size(dst->key.depth, mip);
+            if (x->pitch < row || (rows - 1) * x->pitch + row > stage->uniform.size - x->offset)
+                return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        p[i] = (Pixels){.data = (const uint8_t *)stage->uniform.mapped + x->offset,
+                        .size = stage->uniform.size - x->offset, .pitch = x->pitch};
+        separate |= x->src != c->src;
+    }
+    if (separate) {
+        for (uint32_t i = 0; i < count; ++i)
+            CHECK(pixels_from11(g, id, c[i].level, 1, NULL, p + i, NULL, NORMAL_UPLOAD11, &m->objects[c[i].src]));
+        return VK_SUCCESS;
+    }
     uint32_t box[] = {c->x, c->y, c->width, c->height};
-    if (dst->key.depth && (c->x || c->y || c->width != mip_size(dst->width, c->level) ||
-                           c->height != mip_size(dst->height, c->level)))
-        return VK_ERROR_INITIALIZATION_FAILED;
-    Pixels p = {.data = (const uint8_t *)stage->uniform.mapped + c->offset,
-                .size = stage->uniform.size - c->offset, .pitch = c->pitch};
-    return pixels_from11(g, id, c->level, 1, dst->key.depth ? NULL : box, &p, NULL, NORMAL_UPLOAD11, stage);
+    return pixels_from11(g, id, c->level, count, count > 1 || dst->key.depth ? NULL : box,
+                         p, NULL, NORMAL_UPLOAD11, &m->objects[c->src]);
+}
+
+int black_gpu_stage_upload11(Gpu *g, uint32_t id, const StageCopy *c) {
+    return black_gpu_stage_uploads11(g, id, c, 1);
 }
 
 // One dispatch can produce records in multiple coherent buffers. Make all

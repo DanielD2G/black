@@ -1068,10 +1068,10 @@ impl System {
             ("ntdll.dll", "RtlNtStatusToDosError" | "RtlNtStatusToDosErrorNoTeb") => {
                 startup::dos_error(a as u32) as u64
             }
+            ("ntdll.dll", "NtQueryDirectoryFile") => self.query_directory(cpu, image, source)?,
             (
                 "ntdll.dll",
                 "NtCreateFile"
-                | "NtQueryDirectoryFile"
                 | "NtDeviceIoControlFile"
                 | "NtQueryInformationFile"
                 | "NtSetInformationFile"

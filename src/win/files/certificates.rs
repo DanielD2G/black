@@ -246,6 +246,7 @@ mod tests {
                 overlapped: false,
                 completion: None,
                 skip_completion: false,
+                enumeration: None,
             },
         );
         cpu.gpr[1] = id;

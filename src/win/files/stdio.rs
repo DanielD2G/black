@@ -203,6 +203,7 @@ impl Handle {
             overlapped: false,
             completion: None,
             skip_completion: false,
+            enumeration: None,
         }
     }
 }

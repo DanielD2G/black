@@ -336,6 +336,7 @@ impl System {
                 overlapped: flags & FILE_FLAG_OVERLAPPED != 0,
                 completion: None,
                 skip_completion: false,
+                enumeration: None,
             },
         );
         if matches!(disposition, CREATE_ALWAYS | OPEN_ALWAYS) {

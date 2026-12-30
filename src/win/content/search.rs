@@ -3,7 +3,7 @@ use super::*;
 const INVALID: u64 = u64::MAX;
 const MAX_SEARCHES: u64 = 128;
 
-struct Search {
+pub(in crate::win) struct Search {
     dir: Option<Directory>,
     virtuals: std::vec::IntoIter<(String, u32, u64, [u64; 3])>,
     root: bool,
@@ -101,7 +101,7 @@ fn matches(places: &[Place], text: &str, sensitive: bool) -> bool {
 }
 
 impl Search {
-    fn open(
+    pub(in crate::win) fn open(
         sys: &mut System,
         path: &str,
         sensitive: bool,
@@ -227,14 +227,23 @@ impl Search {
         Ok(())
     }
 
-    fn next(&mut self, img: &mut Image, addr: u64, wide: bool) -> Result<bool> {
-        if let Some((name, attrs, size, times)) = self.virtuals.next() {
-            Self::write(img, addr, wide, &name, attrs, size, times)?;
-            return Ok(true);
-        }
-        let Some(dir) = &self.dir else {
+    fn write_next(&mut self, img: &mut Image, addr: u64, wide: bool) -> Result<bool> {
+        let Some((name, attrs, size, times)) = self.next() else {
             return Ok(false);
         };
+        Self::write(img, addr, wide, &name, attrs, size, times)?;
+        Ok(true)
+    }
+}
+
+impl Iterator for Search {
+    type Item = (String, u32, u64, [u64; 3]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(entry) = self.virtuals.next() {
+            return Some(entry);
+        }
+        let dir = self.dir.as_ref()?;
         while self.remaining != 0 {
             self.remaining -= 1;
             let entry = unsafe { libc::readdir(dir.0) };
@@ -259,10 +268,9 @@ impl Search {
             }
             let attr = if facts.directory { 0x10 } else { 0x80 };
             let (size, times) = (facts.size as u64, [0, 0, facts.modified]);
-            Self::write(img, addr, wide, text, attr, size, times)?;
-            return Ok(true);
+            return Some((text.to_owned(), attr, size, times));
         }
-        Ok(false)
+        None
     }
 }
 
@@ -289,7 +297,7 @@ impl System {
                     set_error(img, 6)?;
                     return Ok(0);
                 };
-                if search.next(img, b, wide)? {
+                if search.write_next(img, b, wide)? {
                     return Ok(1);
                 }
                 set_error(img, 18)?;
@@ -327,7 +335,7 @@ impl System {
                     set_error(img, 3)?;
                     return Ok(INVALID);
                 };
-                if !search.next(img, out, wide)? {
+                if !search.write_next(img, out, wide)? {
                     set_error(img, 2)?;
                     return Ok(INVALID);
                 }

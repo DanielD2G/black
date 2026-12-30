@@ -76,12 +76,15 @@ static uint64_t stamp12(const Bound12 *item) {
     return item->sampler[4] | (uint64_t)item->sampler[5] << 32;
 }
 
+enum { UNIFORM_SOURCES12 = 4096 };
+
 struct Uniforms12 {
     uint64_t batch;
     uint32_t pages[UNIFORM_PAGES12], page, cursor;
     Slice12 previous[MAX_BINDINGS], recent[256];
-    Source12 sources[SOURCES12];
     Heap12 *zero_blocks;
+    int wide;
+    Source12 sources[UNIFORM_SOURCES12];
 };
 
 static struct Uniforms12 *binding_cache12(struct Material *m) {
@@ -173,17 +176,33 @@ static int uniform12(Gpu *g, uint32_t slot, const void *data, uint32_t bytes, ui
         u->cursor = u->page = 0;
         memset(u->previous, 0, sizeof(u->previous));
         memset(u->recent, 0, sizeof(u->recent));
-        memset(u->sources, 0, sizeof(u->sources));
+        u->wide = 0;
+        memset(u->sources, 0, SOURCES12 * sizeof(Source12));
     }
-    Source12 *from = source12(u->sources, data, bytes);
+    Source12 *from;
+    if (u->wide) {
+        // CBVs start on 256-byte boundaries. Fold in the next twelve bits
+        // so that views a page or a megabyte apart do not all collide.
+        uintptr_t block = (uintptr_t)data >> 8;
+        from = &u->sources[(block ^ (block >> 12)) & (UNIFORM_SOURCES12 - 1)];
+    } else {
+        from = source12(u->sources, data, bytes);
+    }
     if (copied12(from, data, bytes, stamp)) {
         *id = from->id;
         *offset = from->offset;
         return VK_SUCCESS;
     }
     CHECK(intern_uniform12(g, slot, data, bytes, id, offset));
-    if (stamp)
+    if (stamp) {
         *from = (Source12){data, stamp, bytes, *id, *offset};
+        // A resident heap can revisit thousands of views in a single list.
+        // Clear the extra buckets only in batches large enough to use them.
+        if (!u->wide && u->cursor >= (64 << 10)) {
+            memset(u->sources + SOURCES12, 0, sizeof(u->sources) - SOURCES12 * sizeof(Source12));
+            u->wide = 1;
+        }
+    }
     return VK_SUCCESS;
 }
 

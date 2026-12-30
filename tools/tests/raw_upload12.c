@@ -16,6 +16,48 @@ static uint32_t read_view(Gpu *g, const void *p, uint32_t size, uint64_t stamp) 
     return id;
 }
 
+static uint32_t read_constant(Gpu *g, uint32_t slot, const void *p, uint32_t size, uint64_t stamp) {
+    uint32_t id, offset;
+    assert(!uniform12(g, slot, p, size, stamp, &id, &offset));
+    assert(!id && offset + size <= PAGE_BYTES12);
+    assert(!memcmp((uint8_t *)g->material->objects[id].uniform.mapped + offset, p, size));
+    return offset;
+}
+
+static void constant_views(Gpu *g) {
+    static struct Uniforms12 u;
+    static _Alignas(256) uint8_t data[512][256];
+    g->material->uniforms12 = &u;
+    u.pages[0] = 1;
+    for (unsigned i = 0; i < 512; ++i)
+        memcpy(data[i] + 16, &i, sizeof(i));
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        // A new batch may reuse the same source addresses and list stamp.
+        ++g->batch;
+        memset(g->material->objects[0].uniform.mapped, 0xff, PAGE_BYTES12);
+        read_constant(g, 0, data[0], 256, 1);
+        assert(!u.wide);
+        for (unsigned i = 1; i < 512; ++i)
+            read_constant(g, 0, data[i], 256, 1);
+        assert(u.wide);
+        // Two smaller views of the same block must still compare their addresses.
+        uint32_t a = read_constant(g, 0, data[510], 32, 1);
+        assert(read_constant(g, 0, data[510] + 32, 32, 1) != a);
+        uint32_t saved = read_constant(g, 1, data[511], 256, 1);
+        // Evict the content hit so only the address table can reuse this slice.
+        read_constant(g, 1, data[509], 256, 0);
+        assert(read_constant(g, 2, data[511], 256, 1) == saved);
+        assert(read_constant(g, 3, data[511], 128, 1) != saved);
+        saved = read_constant(g, 2, data[511], 256, 1);
+        data[511][42]++;
+        assert(read_constant(g, 2, data[511], 256, 2) != saved);
+        data[511][42]++;
+        read_constant(g, 2, data[511], 256, 0);
+        data[511][42]++;
+        read_constant(g, 2, data[511], 256, 0);
+    }
+}
+
 int main(void) {
     // A host page and room for the views, without a driver.
     static Adapter adapter;
@@ -67,5 +109,7 @@ int main(void) {
     memset(page, 0xff, sizeof(page));
     read_view(&g, data, size, 2 + LARGE_RAW12 * 2);
     assert(raw.used == 1);
+    adapter.limits.minUniformBufferOffsetAlignment = 256;
+    constant_views(&g);
     return 0;
 }

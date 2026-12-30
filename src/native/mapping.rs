@@ -62,17 +62,36 @@ impl Free {
         }
     }
 
+    // Skip whole words of pages that were never used or already returned.
+    fn last_held(&self, pages: Range<usize>) -> Option<usize> {
+        let mut end = pages.end;
+        while end > pages.start {
+            let word = (end - 1) / 64;
+            // The upper limit can fall in the middle of the word.
+            let mask = u64::MAX >> (63 - (end - 1) % 64);
+            let bits = self.held[word] & mask;
+            if bits != 0 {
+                let last = word * 64 + 63 - bits.leading_zeros() as usize;
+                return (last >= pages.start).then_some(last);
+            }
+            end = word * 64;
+        }
+        None
+    }
+
     /// The last free pages with memory. The first ones are taken before them.
     fn returnable(&self) -> Option<Range<usize>> {
+        let size = page_size();
         let ranges = self.places.iter().rev().filter(|&(_, &len)| len >= RANGE);
         for (&at, &len) in ranges {
-            let pages = || (at..at + len).step_by(page_size()).rev();
-            if let Some(last) = pages().find(|&page| self.holds(page)) {
-                let end = last + page_size();
+            if let Some(last) = self.last_held(at / size..(at + len) / size) {
+                let end = (last + 1) * size;
                 let first = end.saturating_sub(PART).max(at);
-                let empty = |page: &usize| *page < last && !self.holds(*page);
-                let start = pages().take_while(|&p| p >= first).find(empty);
-                return Some(start.map_or(first, |page| page + page_size())..end);
+                let start = (first..last * size)
+                    .step_by(size)
+                    .rev()
+                    .find(|&p| !self.holds(p));
+                return Some(start.map_or(first, |page| page + size)..end);
             }
         }
         None
@@ -589,4 +608,47 @@ fn free_ranges_return_their_memory_and_serve_again() {
     answers.sort_unstable();
     assert!(answers.into_iter().eq(0..LEN / UNIT));
     assert_eq!(region.code.resident(), full);
+}
+
+#[test]
+fn only_held_pages_in_the_free_range_can_return() {
+    let size = page_size();
+    let mut free = Free::new(size * 256);
+    // The two gaps have live neighbours, sometimes in the same bitmap word.
+    // Compare every successive discard against a page-at-a-time search.
+    for start in [0, 1, 31, 63, 64, 65] {
+        for end in [191, 192, 193, 255, 256] {
+            free.places = BTreeMap::from([
+                (start * size, (100 - start) * size),
+                (128 * size, (end - 128) * size),
+            ]);
+            for bits in [u64::MAX, 1, 1 << 63, 0x7fff_0000_8000_00ff, 0] {
+                free.held.fill(bits);
+                free.mark(100 * size..128 * size, true);
+                if start > 0 {
+                    free.mark(0..start * size, true);
+                }
+                free.mark(end * size..256 * size, true);
+                loop {
+                    let expected = free.places.iter().rev().find_map(|(&at, &len)| {
+                        if len < RANGE {
+                            return None;
+                        }
+                        let last = (at..at + len)
+                            .step_by(size)
+                            .rev()
+                            .find(|&p| free.holds(p))?;
+                        let mut first = last;
+                        while first > at && last + size - first < PART && free.holds(first - size) {
+                            first -= size;
+                        }
+                        Some(first..last + size)
+                    });
+                    assert_eq!(free.returnable(), expected);
+                    let Some(range) = expected else { break };
+                    free.mark(range, false);
+                }
+            }
+        }
+    }
 }

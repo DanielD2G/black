@@ -243,8 +243,21 @@ struct Region {
 }
 
 impl Region {
-    /// Every guest page with source bytes, once.
+    /// Every guest page with source bytes or a watched dependency, once.
     fn for_each_page(&self, mut visit: impl FnMut(u64)) {
+        // Jump tables and inlined leaves can share pages with each other
+        // and with the source. Neither they nor exact sources are sorted.
+        if matches!(self.source, Source::Exact(_)) || self.code.dependencies().next().is_some() {
+            let pages: std::collections::BTreeSet<_> = self
+                .source
+                .ranges()
+                .chain(self.code.dependencies())
+                .filter(|r| !r.is_empty())
+                .flat_map(|r| r.start >> 12..=(r.end - 1) >> 12)
+                .collect();
+            pages.into_iter().for_each(visit);
+            return;
+        }
         if let Source::Span(ip, len) = self.source {
             for page in ip >> 12..=(ip + u64::from(len) - 1) >> 12 {
                 visit(page);
@@ -252,25 +265,15 @@ impl Region {
             return;
         }
         // Watched ranges are nonempty and in address order. Two disjoint
-        // ranges can still share a page. Exact sources retain compiler order.
-        if !matches!(self.source, Source::Exact(_)) {
-            let mut next = 0;
-            for span in self.source.ranges() {
-                let end = ((span.end - 1) >> 12) + 1;
-                for page in next.max(span.start >> 12)..end {
-                    visit(page);
-                }
-                next = end;
+        // ranges can still share a page.
+        let mut next = 0;
+        for span in self.source.ranges() {
+            let end = ((span.end - 1) >> 12) + 1;
+            for page in next.max(span.start >> 12)..end {
+                visit(page);
             }
-            return;
+            next = end;
         }
-        let pages: std::collections::BTreeSet<_> = self
-            .source
-            .ranges()
-            .filter(|r| !r.is_empty())
-            .flat_map(|r| r.start >> 12..=(r.end - 1) >> 12)
-            .collect();
-        pages.into_iter().for_each(visit);
     }
 }
 
@@ -315,7 +318,7 @@ struct Cache {
     startup: Numbers<u64, u64>,
     // Boxed, since growing the map moves every value it holds.
     regions: Numbers<u64, Box<Region>>,
-    // The regions with source bytes in each guest page.
+    // Regions that depend on each guest page, including watched tables.
     holders: Numbers<u64, Vec<u64>>,
     incoming: Numbers<u64, u64>,
     threads: Numbers<u32, link::Thread>,
@@ -362,6 +365,26 @@ impl Cache {
         let pc = region.code.entries();
         self.regions.insert(ip, Box::new(region));
         self.incoming(ip, Some(pc))
+    }
+
+    #[cold]
+    fn stale(&self, watch: &crate::native::CodeWatch, prior: u64) -> Vec<u64> {
+        let Some(pages) = watch.invalidated_since(prior) else {
+            return self.regions.keys().copied().collect();
+        };
+        // A host page covers one or more whole 4 KiB guest pages. A
+        // region can occur in several of them, but must be unlinked once.
+        let mut stale = Vec::new();
+        for range in pages {
+            for page in range.start >> 12..range.end >> 12 {
+                if let Some(holders) = self.holders.get(&page) {
+                    stale.extend_from_slice(holders);
+                }
+            }
+        }
+        stale.sort_unstable();
+        stale.dedup();
+        stale
     }
 
     /// Everything these regions leave behind in the tables of a thread has to
@@ -740,22 +763,7 @@ impl Flow {
         } else if self.epoch != epoch {
             let watch = image.code_watch();
             let prior = std::mem::replace(&mut self.epoch, epoch);
-            let stale: Vec<_> = self
-                .cache
-                .regions
-                .iter()
-                .filter_map(|(&ip, region)| {
-                    (region
-                        .code
-                        .dependencies()
-                        .any(|r| watch.changed_since(prior, r))
-                        || region
-                            .source
-                            .ranges()
-                            .any(|r| watch.changed_since(prior, r)))
-                    .then_some(ip)
-                })
-                .collect();
+            let stale = self.cache.stale(watch, prior);
             // A failed edge patch must never leave a reachable stale PC.
             if self.cache.invalidate_all(stale).is_err() {
                 self.cache = Cache::default();

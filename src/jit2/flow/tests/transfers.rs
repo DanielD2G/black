@@ -321,6 +321,42 @@ fn private_slot_leafs_observe_code_edits_and_dynamic_bases() {
 }
 
 #[test]
+fn a_remote_table_and_its_inlined_leaves_each_retire_the_caller() {
+    // and eax,1; call [r8+rax*8]; ret. Keep the caller, table and
+    // leaves on distinct host pages even with 64 KiB mappings.
+    let mut code = b"\x83\xe0\x01\x41\xff\x14\xc0\xc3".to_vec();
+    let table = A + 65536;
+    let leaf = A + 2 * 65536;
+    code.resize(65536, 0xcc);
+    code.extend(leaf.to_le_bytes());
+    code.extend((leaf + 8).to_le_bytes());
+    code.resize(2 * 65536, 0xcc);
+    code.extend(b"\x83\xc0\x01\xc3\xcc\xcc\xcc\xcc\x83\xc0\x02\xc3");
+    let mut pe = crate::tests::pe(&code);
+    pe[0x98 + 56..0x98 + 60].copy_from_slice(&(2 * 65536 + 8192u32).to_le_bytes());
+    pe[0x98 + 240 + 39] = 0x60; // RX
+    for addr in [table, leaf + 8] {
+        let mut v = Vm::new(Image::parse(&pe).unwrap());
+        v.cpu.gpr[8] = table;
+        v.cpu.gpr[0] = 1;
+        v.tier2 = Some(Box::new(Flow::new(0)));
+        v.limit = u64::MAX;
+        assert_eq!(v.run(), Ok(3));
+        let f = v.tier2.as_mut().unwrap();
+        assert_eq!(f.cache.regions[&A].code.dependencies().count(), 3);
+        for page in [table >> 12, leaf >> 12] {
+            assert_eq!(f.cache.holders[&page], [A]);
+        }
+        v.image.code_watch().invalidate_code(addr..addr + 1);
+        f.refresh(&v.image, &mut v.table);
+        assert!(!f.cache.regions.contains_key(&A));
+        for page in [table >> 12, leaf >> 12] {
+            assert!(!f.cache.holders.contains_key(&page));
+        }
+    }
+}
+
+#[test]
 fn relative_slot_requires_the_original_addend_and_page_watch() {
     let (code, _) = switch(false, true);
     let mut vms = pair(&code);

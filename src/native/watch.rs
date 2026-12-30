@@ -109,12 +109,22 @@ impl CodeWatch {
     // resumes. Only the invalidation history distinguishes that from an
     // unchanged mapping.
     pub(crate) fn changed_since(&self, prior: u64, source: Range<u64>) -> bool {
+        self.invalidated_since(prior).is_none_or(|mut pages| {
+            pages.any(|page| source.start < page.end && source.end > page.start)
+        })
+    }
+
+    /// Whole host pages, possibly repeated. None means the writer lapped
+    /// this reader and even pages missing from the history can be stale.
+    pub(crate) fn invalidated_since(&self, prior: u64) -> Option<impl Iterator<Item = Range<u64>>> {
         let count = self.generation.get().wrapping_sub(prior);
-        count > HISTORY as u64
-            || (0..count).any(|i| {
-                let page = self.invalidated[prior.wrapping_add(i) as usize % HISTORY].get();
-                source.start < page + self.size.get() as u64 && source.end > page
-            })
+        if count > HISTORY as u64 {
+            return None;
+        }
+        Some((0..count).map(move |i| {
+            let page = self.invalidated[prior.wrapping_add(i) as usize % HISTORY].get();
+            page..page + self.size.get() as u64
+        }))
     }
 
     /// What `digest` tells about the guest page at `va`. It is asked once for as long as nobody

@@ -772,6 +772,40 @@ fn detached_promotion_revalidates_before_publication() {
 }
 
 #[test]
+fn repeated_page_invalidations_deduplicate_regions_and_overflow_conservatively() {
+    let mut v = crate::tests::vm(&[0xc3]);
+    let mut peer = crate::native::Dispatch::new();
+    let mut f = Flow::new(0);
+    f.refresh(&v.image, &mut v.table);
+    let size = crate::pe::arena::page_size() as u64;
+    let page = v.image.stack & !(size - 1);
+    let mut invalidate = || {
+        assert!(peer.track(&v.image, page..page + 1));
+        v.image.code_watch().invalidate_code(page..page + 1);
+    };
+    for (ip, source) in [
+        (A, Source::Span(page - 1, 2)),
+        (B, vec![(page, vec![0; 4097])].into()),
+        (C, Source::Span(C, 1)),
+    ] {
+        let e = emit(ip, &[], Direct(D));
+        let code = link::publish(&mut f.pages, ip, &e, &mut f.cache.sites).unwrap();
+        f.cache.install(ip, Region { code, source }).unwrap();
+    }
+    for _ in 0..16 {
+        invalidate();
+    }
+    f.refresh(&v.image, &mut v.table);
+    assert_eq!(f.cache.regions.keys().copied().collect::<Vec<_>>(), [C]);
+    assert_eq!(f.cache.holders.len(), 1);
+    for _ in 0..17 {
+        invalidate();
+    }
+    f.refresh(&v.image, &mut v.table);
+    assert!(f.cache.regions.is_empty() && f.cache.holders.is_empty());
+}
+
+#[test]
 fn rearmed_peer_page_only_retires_overlapping_regions() {
     let mut vm = crate::tests::vm(&[0xb8, 42, 0, 0, 0, 0xc3]);
     let entry = vm.image.entry;

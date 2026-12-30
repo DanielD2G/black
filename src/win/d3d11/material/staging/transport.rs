@@ -24,9 +24,11 @@ pub(super) fn stage(
             &[],
         )?;
         m.commit_id();
-        m.readback
-            .entry(key)
-            .or_insert(Readback { id, dirty: false })
+        m.readback.entry(key).or_insert(Readback {
+            id,
+            dirty: false,
+            direct: false,
+        })
     };
     let preserve = if !state.dirty && (r.width, r.height) != (mip.width, mip.height) {
         let start = img.offset(addr, mip.size as usize)?;

@@ -65,6 +65,7 @@ typedef struct {
     int several; // The image may have views of several formats.
     VkImageLayout depth_layout;
     uint16_t uploaded[6], *arrays;
+    struct Page *stage_page11; // Borrowed from the coherent pool, never a standalone buffer.
     PackedLayer11 *packed11;
     size_t pending_image11; // Charge on first use. Pending view aliases name the same source.
 } Resource;
@@ -199,7 +200,7 @@ static void destroy_resource(Gpu *g, Resource *r) {
         vkDestroyImage(g->device, r->image, NULL);
     if (r->memory)
         free_device_memory(g, r->memory);
-    if (r->uniform.buffer)
+    if (r->uniform.buffer && !r->stage_page11)
         free_host_buffer(g, &r->uniform);
 }
 
@@ -240,6 +241,8 @@ static int retry_material11(const Gpu *g, int rc) {
             rc == VK_ERROR_TOO_MANY_OBJECTS || rc == VK_ERROR_MEMORY_MAP_FAILED) && held_material11(g);
 }
 
+static void release_stage_page11(Gpu *g, Resource *r);
+
 int black_gpu_material_release(Gpu *g, uint32_t id) {
     struct Material *m = g->material;
     if (!m || id >= m->count || !m->objects[id].serial)
@@ -260,7 +263,11 @@ int black_gpu_material_release(Gpu *g, uint32_t id) {
         g->format11 = VK_FORMAT_UNDEFINED;
     }
     // A subrange view is owned by its source image or buffer, including during GPU retirement.
-    if (r->packed11 || r->pending_image11) {
+    if (r->stage_page11) {
+        // The pool retains the slice until the last transfer finishes.
+        release_stage_page11(g, r);
+        destroy_resource(g, r);
+    } else if (r->packed11 || r->pending_image11) {
         destroy_resource(g, r);
     } else if (r->key.kind < MIP_ALIAS) {
         if (in_flight(g, r->referenced)) {
@@ -2165,9 +2172,9 @@ int black_gpu_stage_copy(Gpu *g, uint32_t id, const StageCopy *c, const uint8_t 
     }
     while (preserve && is_held12(g, dst->referenced))
         CHECK(black_gpu_prior12(g, 1));
-    if (preserve)
+    if (preserve && buf->mapped != preserve)
         memcpy(buf->mapped, preserve, buf->size);
-    VkBufferImageCopy copy = {.bufferOffset = c->offset,
+    VkBufferImageCopy copy = {.bufferOffset = (VkDeviceSize)dst->uniform_offset + c->offset,
                               .bufferRowLength = c->pitch / block * dim,
                               .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1},
                               .imageOffset = {(int32_t)c->x, (int32_t)c->y, 0},
@@ -2182,7 +2189,8 @@ int black_gpu_stage_copy(Gpu *g, uint32_t id, const StageCopy *c, const uint8_t 
                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                    .buffer = buf->buffer,
-                                   .size = VK_WHOLE_SIZE};
+                                   .offset = dst->uniform_offset,
+                                   .size = buf->size};
     image.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     image.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     image.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -2264,7 +2272,10 @@ int black_gpu_stage_read(Gpu *g, uint32_t id, uint8_t *dst, size_t size, int wai
         CHECK(black_gpu_complete(g, wait));
     }
     *pending = g->pending;
-    memcpy(dst, r->uniform.mapped, size);
+    // A placed readback is already visible at the program's address,
+    // but only after the same fence and host barrier as a separate one.
+    if (dst != r->uniform.mapped)
+        memcpy(dst, r->uniform.mapped, size);
     return VK_SUCCESS;
 }
 

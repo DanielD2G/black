@@ -194,6 +194,74 @@ static int mapped_geometry(Gpu *g) {
     return 0;
 }
 
+// Share a coherent buffer with live vertices. Both transfers write at a
+// nonzero offset, including a partial copy after the first map.
+static int mapped_stage(Gpu *g) {
+    const uint64_t base = 1ull << 32;
+    const VkDeviceSize alignment = g->placed_align12;
+    enum { SIDE = 64, SIZE = SIDE * SIDE * 4 };
+    uint64_t guest, need;
+    g->placed_align12 = 0;
+    CHECK(black_gpu_map_stage11(g, 0, SIZE, &guest, &need));
+    assert(!guest && !need);
+    g->placed_align12 = 65536;
+    CHECK(black_gpu_map_stage11(g, 0, DIRECT_BLOCK11 + 1, &guest, &need));
+    assert(!guest && !need);
+    CHECK(black_gpu_map_stage11(g, 0, SIZE, &guest, &need));
+    assert(!guest && need == DIRECT_BLOCK11);
+    Heap12 *heap;
+    CHECK(black_heap_create12(g, UPLOAD12, need, 0, &heap));
+    GeometryChunk *chunk = calloc(1, sizeof(*chunk) + 64 * sizeof(Page));
+    assert(chunk);
+    link_direct11(g, chunk, heap, base);
+    Page *guard = direct_page11(g, SIZE);
+    assert(guard && guard->offset == 0);
+    memset(guard->storage.mapped, 0x5a, SIZE);
+    CHECK(black_gpu_stage_buffer(g, 0, SIZE));
+    CHECK(black_gpu_material_release(g, 0));
+    CHECK(black_gpu_map_stage11(g, 0, SIZE, &guest, &need));
+    assert(guest == base + SIZE && !need && chunk->live == 3);
+    uint8_t *mapped = (uint8_t *)heap->storage.mapped + SIZE;
+    assert(mapped == g->material->objects[0].uniform.mapped);
+    CHECK(black_gpu_texture(g, 1, SIDE, SIDE, 28, 1, 1, 0, 0));
+    uint8_t bytes[SIZE];
+    for (unsigned i = 0; i < SIZE; ++i)
+        bytes[i] = (uint8_t)(i ^ (i >> 8));
+    const Pixels src = {.data = bytes, .size = SIZE, .pitch = SIDE * 4};
+    StageCopy region = {.src = 1, .width = SIDE, .height = SIDE, .pitch = SIDE * 4};
+    CHECK(black_gpu_pixels(g, 1, 0, 1, NULL, &src));
+    CHECK(black_gpu_stage_copy(g, 0, &region, NULL));
+    int pending = 0;
+    CHECK(black_gpu_stage_read(g, 0, mapped, SIZE, 1, &pending));
+    assert(!pending && !memcmp(mapped, bytes, SIZE));
+    memset(mapped, 0xef, SIZE);
+    region.width = 4;
+    region.height = 2;
+    region.offset = 16;
+    CHECK(black_gpu_stage_copy(g, 0, &region, mapped));
+    CHECK(black_gpu_stage_read(g, 0, mapped, SIZE, 1, &pending));
+    for (unsigned i = 0; i < SIZE; ++i) {
+        const unsigned col = i % region.pitch;
+        int changed = i < 2 * region.pitch && col >= 16 && col < 32;
+        assert(mapped[i] == (changed ? bytes[i - 16] : 0xef));
+        assert(((uint8_t *)guard->storage.mapped)[i] == 0x5a);
+    }
+    CHECK(black_gpu_stage_copy(g, 0, &region, NULL));
+    CHECK(black_gpu_material_release(g, 0));
+    assert(chunk->live == 1 && held_pages(g, chunk) == 3);
+    CHECK(black_gpu_map_stage11(g, 0, SIZE, &guest, &need));
+    assert(guest == base + 2 * SIZE);
+    CHECK(black_gpu_submit(g));
+    CHECK(black_gpu_complete(g, 1));
+    CHECK(black_gpu_material_release(g, 0));
+    CHECK(black_gpu_material_release(g, 1));
+    release_geometry_page(g, guard);
+    assert(!held_pages(g, chunk));
+    assert(trim_direct11(g));
+    g->placed_align12 = alignment;
+    return 0;
+}
+
 int main(void) {
     pressure();
     Catalog *catalog;
@@ -233,6 +301,7 @@ int main(void) {
     CHECK(shared_uploads(g));
     assert(g->pool_bytes12 == before);
     CHECK(mapped_geometry(g));
+    CHECK(mapped_stage(g));
     assert(g->pool_bytes12 == before);
     black_gpu_destroy(g);
     black_catalog_release(catalog);

@@ -97,7 +97,7 @@ impl Graphics {
         if obj.refs != 0 {
             return Ok(u64::from(obj.refs));
         }
-        let obj = objects.remove(&ptr).unwrap();
+        let mut obj = objects.remove(&ptr).unwrap();
         let target = self.material.target_reads.remove(&ptr).is_some();
         let borrowed = if target {
             obj.id == u32::MAX
@@ -112,7 +112,9 @@ impl Graphics {
             }
             self.material.structured.remove(&ptr).map(|(id, _)| id)
         } else if let Staging { layout, .. } = obj.kind {
-            self.release_stage11(ptr, layout)?;
+            if self.release_stage11(ptr, layout)? {
+                obj.mapping = 0;
+            }
             None
         } else {
             (!borrowed).then_some(obj.id)

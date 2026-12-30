@@ -102,6 +102,43 @@ static Page *direct_page11(Gpu *g, uint32_t size) {
     return NULL;
 }
 
+static void release_stage_page11(Gpu *g, Resource *r) {
+    r->stage_page11->used = r->referenced;
+    release_geometry_page(g, r->stage_page11);
+}
+
+// A complete texture readback may write directly to an unoccupied slice.
+// Zero in both outputs leaves the ordinary staging path available. Only the
+// dispatcher can supply a new reservation when the pool needs to grow.
+int black_gpu_map_stage11(Gpu *g, uint32_t id, uint32_t size, uint64_t *guest, uint64_t *need) {
+    *guest = *need = 0;
+    if (!g || !g->placed_align12 || g->pending || size < DIRECT_UNIT11 || size > DIRECT_BLOCK11 ||
+        ensure_geometry(g))
+        return VK_SUCCESS;
+    Page *p = direct_page11(g, size);
+    if (!p) {
+        if (can_grow_direct11(g))
+            *need = DIRECT_BLOCK11;
+        return VK_SUCCESS;
+    }
+    Resource *r;
+    ResourceKey key = {.kind = STAGING_BUFFER, .width = size};
+    int rc = resource(g, id, key, size, &r);
+    if (rc) {
+        release_geometry_page(g, p);
+        return rc;
+    }
+    // A cached separate buffer has already passed its fence.
+    if (r->uniform.buffer)
+        free_host_buffer(g, &r->uniform);
+    r->uniform = p->storage;
+    r->uniform.size = size;
+    r->uniform_offset = p->offset;
+    r->stage_page11 = p;
+    *guest = p->chunk->guest + p->offset;
+    return VK_SUCCESS;
+}
+
 // A zero address leaves the old page intact. Only a discard can drop
 // previous contents. Even NO_OVERWRITE uses the mirror if the page is busy,
 // since some programs overwrite indices they have already submitted.

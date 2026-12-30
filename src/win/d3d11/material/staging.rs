@@ -54,6 +54,13 @@ unsafe extern "C" {
         layers: u32,
     ) -> i32;
     fn black_gpu_stage_buffer(gpu: *mut c_void, id: u32, size: u32) -> i32;
+    fn black_gpu_map_stage11(
+        gpu: *mut c_void,
+        id: u32,
+        size: u32,
+        guest: *mut u64,
+        need: *mut u64,
+    ) -> i32;
     fn black_gpu_stage_copy(
         gpu: *mut c_void,
         id: u32,
@@ -194,6 +201,7 @@ impl Mip {
 
 pub(super) struct Readback {
     id: u32,
+    direct: bool,
     dirty: bool,
 }
 
@@ -206,13 +214,16 @@ impl Material {
 }
 
 impl Graphics {
-    pub(super) fn release_stage11(&mut self, ptr: u64, layout: Layout) -> Result<()> {
+    /// A direct mapping belongs to the device, not the guest heap.
+    pub(super) fn release_stage11(&mut self, ptr: u64, layout: Layout) -> Result<bool> {
+        let mut direct = false;
         let material = &mut self.material;
         if material.readback.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         for i in 0..layout.levels {
             if let Some(r) = material.readback.remove(&(ptr, i)) {
+                direct |= r.direct;
                 #[cfg(feature = "lab")]
                 if let Some(client) = self.draw.remote.as_mut() {
                     client.record(display::RELEASE, &[r.id], &[])?;
@@ -226,7 +237,7 @@ impl Graphics {
                 material.free_ids.push(r.id);
             }
         }
-        Ok(())
+        Ok(direct)
     }
 
     pub(in crate::win::d3d11) fn bind_target11(&mut self) -> Result<()> {
@@ -385,7 +396,8 @@ impl System {
             black_gpu_stage_read(
                 gpu.raw,
                 r.id,
-                img.mem[start..start + size as usize].as_mut_ptr(),
+                // Do not borrow bytes that the GPU may still be writing.
+                img.mem.atomic_ptr(start, size as usize, true)?,
                 size as usize,
                 i32::from(wait),
                 &mut pending,
@@ -784,14 +796,31 @@ fn family(format: u32) -> u32 {
 }
 
 impl System {
+    fn direct_stage11(&mut self, img: &mut Image, id: u32, size: u32) -> Result<u64> {
+        let raw = self.gpu.raw;
+        let (mut addr, mut need) = (0, 0);
+        let map = |addr: &mut u64, need: &mut u64| {
+            check(
+                unsafe { black_gpu_map_stage11(raw, id, size, addr, need) },
+                "direct staging buffer",
+            )
+        };
+        map(&mut addr, &mut need)?;
+        if need != 0 && self.grow_direct11(img, need)? {
+            map(&mut addr, &mut need)?;
+        }
+        Ok(addr)
+    }
+
     fn gpu_stage_copy11(
         &mut self,
-        img: &Image,
+        img: &mut Image,
         key: (u64, u32),
         addr: u64,
         mip: Mip,
         region: StageCopy,
     ) -> Result<()> {
+        let raw = self.gpu.raw;
         let gpu = &mut self.gpu;
         let m = &mut gpu.material;
         #[cfg(feature = "lab")]
@@ -802,23 +831,62 @@ impl System {
             existing
         } else {
             let id = m.free_ids.last().copied().unwrap_or(m.next);
+            // Only replace the allocation when the first GPU copy covers
+            // every byte. Partial copies and mip chains retain their mirror.
+            let direct = if mip.block.is_power_of_two()
+                && (region.width, region.height) == (mip.width, mip.height)
+                && matches!(m.objects[&key.0].kind, Staging { layout, .. } if layout.levels == 1)
+            {
+                self.direct_stage11(img, id, mip.size)?
+            } else {
+                0
+            };
+            if direct != 0 {
+                // Keep the old contents and ID ownership intact if the
+                // source cannot be restored or the transfer fails.
+                let rc = unsafe { black_gpu_stage_copy(raw, id, &region, std::ptr::null()) };
+                if rc != 0 {
+                    check(
+                        unsafe { black_gpu_material_release(raw, id) },
+                        "staging rollback",
+                    )?;
+                    return check(rc, "staging copy");
+                }
+                let m = &mut self.gpu.material;
+                m.commit_id();
+                m.readback.insert(
+                    key,
+                    Readback {
+                        id,
+                        dirty: true,
+                        direct: true,
+                    },
+                );
+                m.objects.get_mut(&key.0).unwrap().mapping = direct;
+                self.free(addr);
+                return Ok(());
+            }
             check(
-                unsafe { black_gpu_stage_buffer(gpu.raw, id, mip.size) },
+                unsafe { black_gpu_stage_buffer(raw, id, mip.size) },
                 "staging buffer",
             )?;
+            let m = &mut self.gpu.material;
             m.commit_id();
-            m.readback
-                .entry(key)
-                .or_insert(Readback { id, dirty: false })
+            m.readback.entry(key).or_insert(Readback {
+                id,
+                dirty: false,
+                direct: false,
+            })
         };
-        let preserve = if !r.dirty && (region.width, region.height) != (mip.width, mip.height) {
-            let p = img.offset(addr, mip.size as usize)?;
-            img.mem[p..p + mip.size as usize].as_ptr()
-        } else {
-            std::ptr::null()
-        };
+        let preserve =
+            if !r.direct && !r.dirty && (region.width, region.height) != (mip.width, mip.height) {
+                let p = img.offset(addr, mip.size as usize)?;
+                img.mem[p..p + mip.size as usize].as_ptr()
+            } else {
+                std::ptr::null()
+            };
         check(
-            unsafe { black_gpu_stage_copy(gpu.raw, r.id, &region, preserve) },
+            unsafe { black_gpu_stage_copy(raw, r.id, &region, preserve) },
             "staging copy",
         )?;
         r.dirty = true;

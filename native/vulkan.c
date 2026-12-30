@@ -674,8 +674,9 @@ size_t black_gpu_destroy_ranges11(Gpu *g, uint64_t *ranges, size_t capacity) {
         free_upscale(g);
         free_fills12(g);
         free_compute11(g);
-        free_geometry(g);
+        // Staging resources can borrow slices owned by geometry.
         free_material(g);
+        free_geometry(g);
         collect_heaps12(g, 1);
         reclaimed = free_parked12(g, ranges, capacity);
         while (reclaimed < capacity && g->returned_count11)

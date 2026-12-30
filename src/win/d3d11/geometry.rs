@@ -585,6 +585,14 @@ impl System {
         if need == 0 {
             return Ok(at);
         }
+        if !self.grow_direct11(img, need)? {
+            return Ok(0);
+        }
+        Ok(unsafe { black_gpu_map_geometry11(raw, id, discard.into(), std::ptr::null_mut()) })
+    }
+
+    pub(super) fn grow_direct11(&mut self, img: &mut Image, need: u64) -> Result<bool> {
+        let raw = self.gpu.raw;
         loop {
             let retired = unsafe { black_gpu_return_geometry11(raw) };
             if retired == 0 {
@@ -595,17 +603,17 @@ impl System {
         }
         let guest = self.virtual_alloc(img, 0, need, 0x3000, 4)?;
         if guest == 0 {
-            return Ok(0);
+            return Ok(false);
         }
         let start = img.mem.offset(guest);
         let host = img.mem[start..start + need as usize].as_mut_ptr();
         let rc = unsafe { black_gpu_place_geometry11(raw, guest, host.cast(), need) };
         if rc != 0 {
             self.virtual_free(img, guest, 0, 0x8000)?;
-            return Ok(0);
+            return Ok(false);
         }
         self.gpu.geometry.reservations += 1;
-        Ok(unsafe { black_gpu_map_geometry11(raw, id, discard.into(), std::ptr::null_mut()) })
+        Ok(true)
     }
 
     pub(super) fn geometry_call(

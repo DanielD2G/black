@@ -99,6 +99,21 @@ uint64_t entry(void) {
                 return 14;
         }
     UNMAP(read, 0);
+    // CPU copies and a later partial GPU write must agree on the same
+    // staging bytes even if the first full transfer replaced its backing.
+    COPY(read, write);
+    ID3D11DeviceContext_CopySubresourceRegion(ctx, RES(read), 0, 25, 38, 0, RES(sample), 0, &region);
+    if (FAILED(MAP(read, 0, D3D11_MAP_READ, &a)))
+        return 24;
+    for (unsigned y = 0; y < 64; ++y)
+        for (unsigned x = 0; x < 64; ++x) {
+            uint32_t pixel = (x == 7 && y == 11) ? 0 : (0xff000000u | (y << 8) | x);
+            if (x >= 25 && x < 37 && y >= 38 && y < 47)
+                pixel = 0xff000000u | ((y - 27) << 8) | (x - 18);
+            if (row(&a, y)[x] != pixel)
+                return 25;
+        }
+    UNMAP(read, 0);
     for (unsigned level = 1; level < 7; level++) {
         if (FAILED(MAP(chain, level, D3D11_MAP_WRITE, &a)) || a.pData == b.pData)
             return 15;

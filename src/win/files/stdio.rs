@@ -130,6 +130,7 @@ struct Mode {
     append: bool,
     exclusive: bool,
     temporary: bool,
+    inherit: bool,
     deny: u8,
 }
 
@@ -154,6 +155,7 @@ impl Mode {
             truncate: flags & 0x200 != 0,
             append: flags & 8 != 0,
             temporary: flags & 0x40 != 0,
+            inherit: flags & 0x80 == 0,
             exclusive: flags & 0x500 == 0x500,
             deny: 0,
         })
@@ -174,7 +176,8 @@ impl Mode {
                 b't' if flags & 0xc000 == 0 => flags |= 0x4000,
                 b'x' if flags & 0x200 != 0 => flags |= 0x400,
                 b'D' => flags |= 0x40,
-                b'R' | b'S' | b'N' | b'c' | b'n' | b'T' | b' ' => (),
+                b'N' => flags |= 0x80,
+                b'R' | b'S' | b'c' | b'n' | b'T' | b' ' => (),
                 _ => return None,
             }
         }
@@ -203,6 +206,7 @@ impl Handle {
             overlapped: false,
             completion: None,
             skip_completion: false,
+            handle_flags: 0,
         }
     }
 }
@@ -833,6 +837,7 @@ impl System {
                 }
             }
         };
+        self.files.handles.get_mut(&handle).unwrap().handle_flags = u32::from(mode.inherit);
         self.attach(fd, id, handle, mode.binary, mode.append);
         Ok((fd, id))
     }

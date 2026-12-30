@@ -2549,6 +2549,11 @@ impl System {
                 | "TransactNamedPipe"
                 | "CreatePipe"
                 | "PeekNamedPipe" => self.pipes.call(function, cpu, image)?,
+                "SetHandleInformation" | "GetHandleInformation"
+                    if (0x1000..0x1400).contains(&a) =>
+                {
+                    self.disk(function, cpu, image, trace, source)?
+                }
                 "SetHandleInformation"
                 | "GetHandleInformation"
                 | "ReadFile"

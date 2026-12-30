@@ -279,7 +279,7 @@ impl System {
     pub(crate) fn file_job(&self, op: &str, image: &Image, cpu: &Cpu) -> Result<Option<Job>> {
         let [a, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         match op {
-            "CreateFileA" | "CreateFileW" if a != 0 => {
+            "CreateFileA" | "CreateFileW" if a != 0 && d == 0 => {
                 let name = string(image, a, op.ends_with('W'))?;
                 if name.is_empty()
                     || name.starts_with(r"\\.\")

@@ -508,6 +508,9 @@ static void adapter_info(Adapter *adapter, const VkPhysicalDeviceProperties *pro
     if (adapter->color11[0])
         check_msaa12(adapter, MSAA_RGBA);
     adapter->shader_stages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    if (adapter->tessellation)
+        adapter->shader_stages |= VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
+                                  VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
     if (adapter->queue_flags & VK_QUEUE_COMPUTE_BIT)
         adapter->shader_stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     if ((flags & rgba) == rgba)

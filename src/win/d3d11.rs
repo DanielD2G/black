@@ -6,6 +6,7 @@ mod geometry;
 #[cfg(feature = "lab")]
 pub(super) mod lab;
 mod material;
+mod patch;
 mod query;
 mod retire;
 mod state;
@@ -74,6 +75,14 @@ context_methods! {
     34 => OMSetRenderTargetsAndUnorderedAccessViews,
     41 => Dispatch,
     44 => RSSetViewports,
+    59 => HSSetShaderResources,
+    60 => HSSetShader,
+    61 => HSSetSamplers,
+    62 => HSSetConstantBuffers,
+    63 => DSSetShaderResources,
+    64 => DSSetShader,
+    65 => DSSetSamplers,
+    66 => DSSetConstantBuffers,
     67 => CSSetShaderResources,
     68 => CSSetUnorderedAccessViews,
     69 => CSSetShader,
@@ -590,14 +599,6 @@ impl System {
             | "GSSetShader"
             | "GSSetShaderResources"
             | "GSSetSamplers"
-            | "HSSetShaderResources"
-            | "HSSetShader"
-            | "HSSetSamplers"
-            | "HSSetConstantBuffers"
-            | "DSSetShaderResources"
-            | "DSSetShader"
-            | "DSSetSamplers"
-            | "DSSetConstantBuffers"
                 if this == self.gpu.context =>
             {
                 let limit = match &method[2..] {
@@ -985,6 +986,8 @@ impl System {
                             (11, "CreateInputLayout"),
                             (12, "CreateVertexShader"),
                             (15, "CreatePixelShader"),
+                            (16, "CreateHullShader"),
+                            (17, "CreateDomainShader"),
                             (18, "CreateComputeShader"),
                             (20, "CreateBlendState"),
                             (21, "CreateDepthStencilState"),
@@ -995,8 +998,6 @@ impl System {
                             (4, "CreateTexture1D"),
                             (13, "CreateGeometryShader"),
                             (14, "CreateGeometryShaderWithStreamOutput"),
-                            (16, "CreateHullShader"),
-                            (17, "CreateDomainShader"),
                             (19, "CreateClassLinkage"),
                             (25, "CreatePredicate"),
                             (26, "CreateCounter"),

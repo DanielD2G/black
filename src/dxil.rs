@@ -243,6 +243,7 @@ pub struct Semantic<'a> {
     pub component: u32,
     pub register: u32,
     pub mask: u8,
+    pub usage: u8,
 }
 
 pub fn signature(code: &[u8], input: bool) -> Result<Vec<Semantic<'_>>, String> {
@@ -254,6 +255,20 @@ pub fn signature(code: &[u8], input: bool) -> Result<Vec<Semantic<'_>>, String> 
     .into_iter()
     .find_map(|(tag, stride)| Some((chunk(code, tag)?, stride)))
     .ok_or("missing DXIL signature")?;
+    signature_records(data, stride)
+}
+
+pub fn patch_signature(code: &[u8]) -> Result<Vec<Semantic<'_>>, String> {
+    if let Some(data) = chunk(code, b"PSG1") {
+        return signature_records(data, 32);
+    }
+    signature_records(
+        chunk(code, b"PCSG").ok_or("missing DXBC patch signature")?,
+        24,
+    )
+}
+
+fn signature_records(data: &[u8], stride: usize) -> Result<Vec<Semantic<'_>>, String> {
     // Every layout but ISGN and OSGN starts each record with its stream.
     let skip = if stride == 24 { 0 } else { 4 };
     let count = word(data, 0).ok_or("short DXIL signature")? as usize;
@@ -280,6 +295,7 @@ pub fn signature(code: &[u8], input: bool) -> Result<Vec<Semantic<'_>>, String> 
                 component: word(record, 12).unwrap(),
                 register: word(record, 16).unwrap(),
                 mask: record[20] & 15,
+                usage: record[21] & 15,
             })
         })
         .collect()
@@ -380,4 +396,82 @@ fn link_moves_only_the_signatures_input_variable() {
     assert_eq!(words[12], 0);
     vs[84] = b'X';
     assert!(link(&vs, &ps, &mut words).is_err());
+}
+
+/// Input and output control point counts and the tessellator domain of
+/// a D3D11 token program. Custom data may contain arbitrary opcode bits.
+pub fn patch_layout(bytes: &[u8], stage: u32) -> Result<(u32, u32, u32), String> {
+    let (actual, code) = tokens(bytes).ok_or("missing patch tokens")?;
+    if !matches!(stage, 3 | 4)
+        || actual != stage
+        || word(code, 0) != Some((stage << 16) | 0x50)
+        || word(code, 4).map(|n| n as usize * 4) != Some(code.len())
+    {
+        return Err("invalid D3D11 patch program".into());
+    }
+    let mut at = 8;
+    let mut values = [0; 3];
+    while at < code.len() {
+        let op = word(code, at).ok_or("short patch instruction")?;
+        let kind = op & 0x7ff;
+        let len = if kind == 0x35 {
+            word(code, at + 4).ok_or("short patch data")?
+        } else {
+            op >> 24 & 127
+        };
+        if len == 0 || len as usize > (code.len() - at) / 4 {
+            return Err("invalid patch instruction length".into());
+        }
+        if (147..=149).contains(&kind) {
+            let value = op >> 11 & 63;
+            let field = &mut values[(kind - 147) as usize];
+            if len != 1 || *field != 0 || !(1..=if kind == 149 { 3 } else { 32 }).contains(&value) {
+                return Err("invalid patch declaration".into());
+            }
+            *field = value;
+        }
+        at += len as usize * 4;
+    }
+    let [input, output, domain] = values;
+    if input == 0 || domain == 0 || (output != 0) != (stage == 3) {
+        return Err("missing or unexpected patch declaration".into());
+    }
+    Ok((input, output, domain))
+}
+
+#[test]
+fn patch_control_counts_and_domain_are_explicit() {
+    let code = |stage: u32, declarations: &[u32]| {
+        let mut words = vec![
+            u32::from_le_bytes(*b"DXBC"),
+            0,
+            0,
+            0,
+            0,
+            1,
+            52 + declarations.len() as u32 * 4,
+            1,
+            36,
+            u32::from_le_bytes(*b"SHEX"),
+            8 + declarations.len() as u32 * 4,
+            stage << 16 | 0x50,
+            2 + declarations.len() as u32,
+        ];
+        words.extend_from_slice(declarations);
+        words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let input = 0x01000093 | 32 << 11;
+    let output = 0x01000094 | 3 << 11;
+    let tri = 0x01000095 | 2 << 11;
+    let hs = code(3, &[input, output, tri]);
+    assert_eq!(patch_layout(&hs, 3), Ok((32, 3, 2)));
+    assert!(patch_layout(&hs, 4).is_err());
+    assert_eq!(patch_layout(&code(4, &[input, tri]), 4), Ok((32, 0, 2)));
+    for bad in [input, 0x01000094, output | 32 << 11, 0x02000094, 0] {
+        assert!(patch_layout(&code(3, &[input, bad, tri]), 3).is_err());
+    }
+    assert!(patch_layout(&code(4, &[input, output, tri]), 4).is_err());
 }

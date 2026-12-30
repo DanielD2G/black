@@ -17,7 +17,15 @@ pub(super) mod storage;
 const TEXTURE_SIDE: u32 = 8192;
 const TEXTURE_LEVELS: usize = TEXTURE_SIDE.ilog2() as usize + 1;
 
-const CS_OFFSET: usize = 2 * STAGE_SLOTS as usize;
+// Graphics binding numbers use banks 0 (VS), 1 (PS), 3 (HS) and 4 (DS).
+// Bank 2 is reserved for pixel UAVs. Compute uses its own descriptor set.
+const PIXEL_UAV: usize = 2 * STAGE_SLOTS as usize;
+const COMPUTE: usize = 5;
+const CS_OFFSET: usize = COMPUTE * STAGE_SLOTS as usize;
+
+fn graphics_slot(index: usize) -> bool {
+    index < PIXEL_UAV || (3 * STAGE_SLOTS as usize..CS_OFFSET).contains(&index)
+}
 const UAV_OFFSET: usize = CS_OFFSET + STAGE_SLOTS as usize;
 // The D3D11.1 context tracks all compute slots even when the current
 // shader only addresses a subset. An inactive slot can still alias an SRV.
@@ -30,7 +38,7 @@ const ARRAY_VIEW: u32 = u32::MAX;
 const VOLUME_VIEW: u32 = u32::MAX - 1;
 
 fn graphics_uniform(b: &Binding) -> bool {
-    b.number < 2 * STAGE_SLOTS
+    graphics_slot(b.number as usize)
         && (BUFFER_BASE..BUFFER_BASE + 14).contains(&(b.number % STAGE_SLOTS))
         && b.layers == 0
         && (1..=4096).contains(&b.vectors)
@@ -376,7 +384,7 @@ pub(super) struct Material {
     free_ids: Vec<u32>,
     bound: [u64; SLOT_COUNT],
     slots: [u32; SLOT_COUNT],
-    sampled: [u128; 3],
+    sampled: [u128; COMPUTE + 1],
     dirty: bool,
     mapped: u32,
 }
@@ -398,7 +406,7 @@ impl Default for Material {
             free_ids: Vec::new(),
             bound: [0; SLOT_COUNT],
             slots: [u32::MAX; SLOT_COUNT],
-            sampled: [0; 3],
+            sampled: [0; COMPUTE + 1],
             dirty: true,
             mapped: 0,
         }
@@ -691,7 +699,7 @@ impl Material {
     ) -> Result<u32> {
         let missing = || format!("unbound D3D11 descriptor {} type={:#x}", b.number, b.layers);
         let slot = b.number % STAGE_SLOTS;
-        let sampled = slot < SAMPLER_BASE && b.number < 2 * STAGE_SLOTS;
+        let sampled = slot < SAMPLER_BASE && graphics_slot(b.number as usize);
         let texture = |depth, layers, misc| Texture {
             samples: 1,
             width: 1,
@@ -858,13 +866,13 @@ impl Material {
         }
         for (dest, b) in ids.iter_mut().zip(bindings) {
             let index = b.number as usize;
-            let slot = if index < CS_OFFSET {
+            let slot = if graphics_slot(index) {
                 index
-            } else if (CS_OFFSET + self.color_count()..CS_OFFSET + 8).contains(&index)
+            } else if (PIXEL_UAV + self.color_count()..PIXEL_UAV + 8).contains(&index)
                 && ((b.vectors == 0 && b.layers == 1)
                     || (b.layers == Binding::RAW && (1..=512).contains(&b.vectors)))
             {
-                OM_OFFSET + index - CS_OFFSET
+                OM_OFFSET + index - PIXEL_UAV
             } else {
                 return Err("invalid D3D11 graphics descriptor".into());
             };
@@ -941,7 +949,7 @@ impl Material {
         for (id, b) in ids.iter_mut().zip(bindings) {
             let index = b.number as usize;
             let slot = b.number % STAGE_SLOTS;
-            if index >= CS_OFFSET || slot >= BUFFER_BASE {
+            if !graphics_slot(index) || slot >= BUFFER_BASE {
                 continue;
             }
             if slot < SAMPLER_BASE {
@@ -1298,14 +1306,20 @@ impl Graphics {
         let (stage, base, limit) = match method {
             Method::VSSetShaderResources => (0, 0, 128),
             Method::PSSetShaderResources => (1, 0, 128),
-            Method::CSSetShaderResources => (2, 0, 128),
+            Method::HSSetShaderResources => (3, 0, 128),
+            Method::DSSetShaderResources => (4, 0, 128),
+            Method::CSSetShaderResources => (COMPUTE, 0, 128),
             Method::VSSetSamplers => (0, SAMPLER_BASE, 16),
             Method::PSSetSamplers => (1, SAMPLER_BASE, 16),
-            Method::CSSetSamplers => (2, SAMPLER_BASE, 16),
+            Method::HSSetSamplers => (3, SAMPLER_BASE, 16),
+            Method::DSSetSamplers => (4, SAMPLER_BASE, 16),
+            Method::CSSetSamplers => (COMPUTE, SAMPLER_BASE, 16),
             Method::VSSetConstantBuffers => (0, BUFFER_BASE, 14),
             Method::PSSetConstantBuffers => (1, BUFFER_BASE, 14),
-            Method::CSSetConstantBuffers => (2, BUFFER_BASE, 14),
-            Method::CSSetUnorderedAccessViews => (2, STAGE_SLOTS, CS_UAVS as u32),
+            Method::HSSetConstantBuffers => (3, BUFFER_BASE, 14),
+            Method::DSSetConstantBuffers => (4, BUFFER_BASE, 14),
+            Method::CSSetConstantBuffers => (COMPUTE, BUFFER_BASE, 14),
+            Method::CSSetUnorderedAccessViews => (COMPUTE, STAGE_SLOTS, CS_UAVS as u32),
             _ => return Err("D3D11 binding method".into()),
         };
         if start > limit || count > limit - start || (count != 0 && ptr == 0) {

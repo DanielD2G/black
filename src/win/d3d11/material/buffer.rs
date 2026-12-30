@@ -204,9 +204,9 @@ impl Material {
         }
         for b in bindings.iter().filter(|b| b.layers == Binding::RAW) {
             let slot = b.number as usize;
-            let output = slot >= CS_OFFSET;
-            let ptr = if (CS_OFFSET + 1..CS_OFFSET + 8).contains(&slot) {
-                self.bound[OM_OFFSET + slot - CS_OFFSET]
+            let output = !graphics_slot(slot);
+            let ptr = if (PIXEL_UAV + 1..PIXEL_UAV + 8).contains(&slot) {
+                self.bound[OM_OFFSET + slot - PIXEL_UAV]
             } else if !output && b.number % STAGE_SLOTS < SAMPLER_BASE {
                 self.bound[slot]
             } else {

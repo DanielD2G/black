@@ -2006,8 +2006,11 @@ static int material_layout(Gpu *g, const Binding *bindings, uint32_t count, Layo
     DescriptorLayout pending = {.kind = kind, .slots = count};
     DescriptorLayout *set = &pending;
     const VkPhysicalDeviceLimits *limits = &g->adapter->limits;
-    uint32_t totals[2][5] = {{0}};
-    uint64_t seen[6] = {0};
+    static const VkShaderStageFlags stages[] = {
+        VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+        VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT};
+    uint32_t totals[5][5] = {{0}}, descriptors[5] = {0};
+    uint64_t seen[13] = {0}; // Five banks of 160 slots.
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t number = bindings[i].number;
         uint32_t stage = compute ? 0 : number / 160;
@@ -2024,7 +2027,8 @@ static int material_layout(Gpu *g, const Binding *bindings, uint32_t count, Layo
             stage = 1;
             slot = number - 160;
         }
-        if (stage > 1 || (slot >= 158 && !(slot >= 160 && slot < (buffers ? 176 : 168))) ||
+        if ((stage > 1 && (kind != DRAW11 || stage < 3 || stage > 4 || !g->adapter->tessellation)) ||
+            (slot >= 158 && !(slot >= 160 && slot < (buffers ? 176 : 168))) ||
             bindings[i].vectors > limits->maxUniformBufferRange / 16)
             return VK_ERROR_FEATURE_NOT_PRESENT;
         uint64_t bit = UINT64_C(1) << (number % 64);
@@ -2053,7 +2057,7 @@ static int material_layout(Gpu *g, const Binding *bindings, uint32_t count, Layo
         } else if (bindings[i].layers == UINT32_MAX - 3) {
             if ((kind != DRAW12 && kind != DISPATCH12 && !linear &&
                  kind != DISPATCH11 && !(kind == DRAW11 && bindings[i].vectors)) ||
-                (slot >= 128 && !(kind == DRAW11 && number > 320) &&
+                (slot >= 128 && !(kind == DRAW11 && number > 320 && number < 328) &&
                  !(kind == DISPATCH11 && slot >= 160)) ||
                 bindings[i].vectors > 512)
                 return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -2068,16 +2072,17 @@ static int material_layout(Gpu *g, const Binding *bindings, uint32_t count, Layo
             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
         ++totals[stage][type];
+        ++descriptors[type];
         set->bindings[i] = (VkDescriptorSetLayoutBinding){
             .binding = number,
             .descriptorType = types[type],
             .descriptorCount = 1,
             .stageFlags = compute ? VK_SHADER_STAGE_COMPUTE_BIT :
-                          stage ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT};
+                          stages[stage]};
         set->vectors[i] = bindings[i].vectors;
         set->layers[i] = bindings[i].layers;
     }
-    for (unsigned stage = 0; stage < 2; ++stage)
+    for (unsigned stage = 0; stage < 5; ++stage)
         if (totals[stage][0] > limits->maxPerStageDescriptorSampledImages ||
             totals[stage][1] > limits->maxPerStageDescriptorSamplers ||
             totals[stage][2] > limits->maxPerStageDescriptorUniformBuffers ||
@@ -2086,19 +2091,19 @@ static int material_layout(Gpu *g, const Binding *bindings, uint32_t count, Layo
             totals[stage][0] + totals[stage][2] + totals[stage][3] + totals[stage][4] >
                 limits->maxPerStageResources)
             return VK_ERROR_FEATURE_NOT_PRESENT;
-    if (totals[0][0] + totals[1][0] > limits->maxDescriptorSetSampledImages ||
-        totals[0][1] + totals[1][1] > limits->maxDescriptorSetSamplers ||
-        totals[0][2] + totals[1][2] > limits->maxDescriptorSetUniformBuffers ||
-        totals[0][3] + totals[1][3] > limits->maxDescriptorSetStorageImages ||
-        totals[0][4] + totals[1][4] > limits->maxDescriptorSetStorageBuffers)
+    if (descriptors[0] > limits->maxDescriptorSetSampledImages ||
+        descriptors[1] > limits->maxDescriptorSetSamplers ||
+        descriptors[2] > limits->maxDescriptorSetUniformBuffers ||
+        descriptors[3] > limits->maxDescriptorSetStorageImages ||
+        descriptors[4] > limits->maxDescriptorSetStorageBuffers)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (kind == DRAW11)
         set->fragment_resources = totals[1][3] + totals[1][4];
     if ((kind == DISPATCH12 && !totals[0][3]) || (buffers && !totals[0][4]))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (kind == DRAW12 || kind == DISPATCH12 || buffers || linear ||
-        (kind == DRAW11 && totals[0][2] + totals[1][2] <= limits->maxDescriptorSetUniformBuffersDynamic)) {
-        set->dynamic_count = totals[0][2] + totals[1][2];
+        (kind == DRAW11 && descriptors[2] <= limits->maxDescriptorSetUniformBuffersDynamic)) {
+        set->dynamic_count = descriptors[2];
         if (set->dynamic_count > limits->maxDescriptorSetUniformBuffersDynamic)
             return VK_ERROR_FEATURE_NOT_PRESENT;
         // Vulkan consumes dynamic offsets in binding-number order, regardless of declaration order.
@@ -2196,7 +2201,9 @@ static uint32_t descriptor_bucket(const uint32_t *ids, uint32_t count) {
 static int geometry_range11(Gpu *g, uint32_t id, uint32_t bind, VkDescriptorBufferInfo *out);
 
 static uint32_t storage_bind11(const DescriptorLayout *set, uint32_t i) {
-    return set->bindings[i].binding >= (set->kind == DISPATCH11 ? 160u : 321u) ? 0x80 : 8;
+    uint32_t slot = set->bindings[i].binding;
+    int writable = set->kind == DISPATCH11 ? slot >= 160 : slot > 320 && slot < 328;
+    return writable ? 0x80 : 8;
 }
 
 // The bytes behind a D3D11 raw or structured view. `vectors` is the element size
@@ -2289,7 +2296,7 @@ static int write_set(Gpu *g, DescriptorLayout *set, const uint32_t *ids, uint32_
     Descriptors *entry = oldest_descriptor(g, set, &pools);
     if (set->kind == DISPATCH11 || set->kind == DISPATCH12 || set->pixel_store) {
         for (uint32_t i = 0; i < count; ++i) {
-            if (set->pixel_buffers && set->bindings[i].binding > 320) {
+            if (set->pixel_buffers && set->bindings[i].binding > 320 && set->bindings[i].binding < 328) {
                 for (uint32_t j = 0; j < count; ++j)
                     if (j != i && ids[i] == ids[j])
                         return VK_ERROR_INITIALIZATION_FAILED;

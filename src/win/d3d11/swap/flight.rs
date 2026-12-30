@@ -110,16 +110,22 @@ fn readable(method: Method, cpu: &Cpu) -> bool {
         RSSetViewports => b as u32 <= 1 && span(c, b as u32 as usize * 24),
         OMSetRenderTargets => b as u32 <= 8 && span(c, b as u32 as usize * 8),
         OMSetRenderTargetsAndUnorderedAccessViews => false,
-        VSSetShader | PSSetShader | CSSetShader => d as u32 == 0,
+        VSSetShader | PSSetShader | HSSetShader | DSSetShader | CSSetShader => d as u32 == 0,
         VSSetConstantBuffers
         | PSSetConstantBuffers
+        | HSSetConstantBuffers
+        | DSSetConstantBuffers
         | CSSetConstantBuffers
         | VSSetShaderResources
         | PSSetShaderResources
+        | HSSetShaderResources
+        | DSSetShaderResources
         | CSSetShaderResources
         | CSSetUnorderedAccessViews
         | VSSetSamplers
         | PSSetSamplers
+        | HSSetSamplers
+        | DSSetSamplers
         | CSSetSamplers => c as u32 <= 128 && span(d, c as u32 as usize * 8),
         Draw | DrawIndexed | Dispatch | IASetInputLayout | IASetPrimitiveTopology => true,
     }

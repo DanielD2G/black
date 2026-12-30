@@ -370,6 +370,7 @@ impl Device {
                         targets.as_flattened().as_ptr(),
                         raster.as_ptr(),
                         self.stencil[0],
+                        std::ptr::null(),
                     )
                 },
                 "display pipeline",

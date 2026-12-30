@@ -1001,7 +1001,7 @@ impl Material {
         height: u32,
         #[cfg(feature = "lab")] mut remote: Option<&mut lab::Client>,
     ) -> Result<()> {
-        if self.target_reads.is_empty() || self.sampled[2] == 0 {
+        if self.target_reads.is_empty() || self.sampled[COMPUTE] == 0 {
             return Ok(());
         }
         for b in bindings {

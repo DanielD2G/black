@@ -962,14 +962,14 @@ static int pipeline_select(Gpu *g, const uint32_t *vs, size_t vs_size, const uin
     next->outputs11 = outputs;
     next->sticky11 = (kind == DRAW11 && g->prime11.active && g->prime11.sticky && next->depth) ||
                      (g->prime11.sticky_stencil && stencil);
-    if (kind == DRAW11) {
+    if (kind == DRAW11 && !patch) {
         VkShaderModule split = classify11(g, next);
         if (split)
             shaders[1].module = split;
     }
     dynamic.dynamicStateCount += prime_states11(g, next, states + dynamic_count);
     VkResult rc = fixed_graphics12(g, next, &pipeline, vs, vs_size);
-    if (rc == VK_SUCCESS && kind == DRAW11 && g->image_access2 && next->role11 != ROLE_PRIMED) {
+    if (rc == VK_SUCCESS && kind == DRAW11 && !patch && g->image_access2 && next->role11 != ROLE_PRIMED) {
         rc = fetch_pipeline11(g, next, &pipeline, ps, ps_size);
         if (rc != VK_SUCCESS)
             free_variant_pipeline12(g, next);
@@ -1019,7 +1019,12 @@ static void dump_program11(uint32_t program, const uint32_t *vs, size_t vs_size,
 int black_gpu_pipeline(Gpu *g, const uint32_t *vs, size_t vs_size, const uint32_t *ps, size_t ps_size,
                        const Attribute *attrs, uint32_t count, const Stream streams[STREAMS],
                        const Binding *bindings, uint32_t binding_count, uint32_t program,
-                       const uint32_t target[8 * MAX_COLORS11], const uint32_t state[8], uint32_t stencil) {
+                       const uint32_t target[8 * MAX_COLORS11], const uint32_t state[8], uint32_t stencil,
+                       const Patch12 *patch) {
+    if (patch && (!g->adapter->tessellation || !patch->points || state[7] ||
+                  patch->points > g->adapter->limits.maxTessellationPatchSize ||
+                  !patch->hull || !patch->domain || !patch->hull_size || !patch->domain_size))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     if (g->draw_depth12)
         select_surface(g, NULL, NULL);
     if (g->depth_id11 != UINT32_MAX && g->material->objects[g->depth_id11].key.samples != draw_samples(g))
@@ -1039,7 +1044,7 @@ int black_gpu_pipeline(Gpu *g, const uint32_t *vs, size_t vs_size, const uint32_
     if (raster.depth_clamp && !(g->adapter->d3d12 & DEPTH_CLAMP12))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     CHECK(pipeline_select(g, vs, vs_size, ps, ps_size, attrs, count, streams, bindings, binding_count,
-                          raster, DRAW11, target, depth ? stencil : 0, NULL));
+                          raster, DRAW11, target, depth ? stencil : 0, patch));
     g->geometry->strips = raster.lines >= TRIANGLE_STRIP12;
     dump_program11(program, vs, vs_size, ps, ps_size, attrs, count);
     activate_layout(g);

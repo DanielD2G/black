@@ -42,6 +42,7 @@ pub(in crate::win) struct State {
     contexts: BTreeMap<u64, gl::Context>,
     current: BTreeMap<u32, Binding>,
     next: u32,
+    buffers: super::program::Pool,
     strings: BTreeMap<u32, u64>,
     #[cfg(target_os = "android")]
     screen: cgl::Screen,
@@ -105,7 +106,8 @@ impl State {
         let native = cgl::Context::create(self.manager.as_deref()).ok_or(NO_MEMORY)?;
         self.next = self.next.checked_add(1).ok_or(NO_MEMORY)?;
         let handle = 0x4700_0000 + u64::from(self.next);
-        self.contexts.insert(handle, gl::Context::new(native));
+        self.contexts
+            .insert(handle, gl::Context::new(native, self.buffers.clone()));
         Ok(handle)
     }
 

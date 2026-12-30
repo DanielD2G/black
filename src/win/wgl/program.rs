@@ -12,10 +12,13 @@ use std::ptr::null;
 mod arrays;
 mod targets;
 mod uniform;
+mod unpack;
+pub(super) use unpack::{Pool, Unpack};
 
 #[derive(Default)]
 pub(super) struct Program {
     arrays: arrays::Arrays,
+    pub(super) unpack: Unpack,
     pub(super) current: u32,
 }
 
@@ -24,6 +27,7 @@ pub(super) fn extension(op: &str) -> bool {
         && (arrays::extension(op)
             || targets::extension(op)
             || uniform::extension(op)
+            || unpack::extension(op)
             || matches!(
                 op,
                 "glActiveTexture"
@@ -250,6 +254,7 @@ impl Program {
                 ),
                 "glValidateProgram" => glValidateProgram(a),
                 _ if uniform::extension(op) => uniform::call(op, cpu, img)?,
+                _ if unpack::extension(op) => return self.unpack.call(op, cpu, img),
                 _ if targets::extension(op) => return targets::call(op, cpu, img, default_fb),
                 _ => self.arrays.call(op, cpu, img)?,
             }

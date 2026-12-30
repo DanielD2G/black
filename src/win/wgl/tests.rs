@@ -436,3 +436,54 @@ fn float_texture_parameters_use_one_word_or_four_for_the_border() {
     g.call("glTexParameterfv", [target, 0x1004, u64::MAX, 0]);
     assert_eq!(g.call("glGetError", [0; 4]), 0x502);
 }
+
+#[test]
+fn unpack_offsets_and_row_lengths_apply_to_the_snapshot_not_guest_addresses() {
+    let mut g = Guest::new();
+    g.bind();
+    let p = g.ptr + 256;
+    let target = 0x88ec;
+    g.call("glGenBuffers", [1, p, 0, 0]);
+    let id = u64::from(g.img.read32(p).unwrap());
+    assert_ne!(id, 0);
+    assert_eq!(g.call("glIsBuffer", [id, 0, 0, 0]), 0);
+    g.call("glBindBuffer", [target, id, 0, 0]);
+    assert_eq!(g.call("glIsBuffer", [id, 0, 0, 0]), 1);
+    g.call("glGetIntegerv", [0x88ef, p + 8, 0, 0]);
+    assert_eq!(g.img.read32(p + 8), Ok(id as u32));
+    for (i, v) in [0xff0000ff, 0xff00ff00, 0xabad1dea, 0xffff0000, 0xffffffff]
+        .into_iter()
+        .enumerate()
+    {
+        g.img.put32(p + 16 + 4 * i as u64, v).unwrap();
+    }
+    g.call("glBufferData", [target, 20, p + 16, 0x88e4]);
+    g.img.put64(p + 16, 0).unwrap();
+    g.call("glGenTextures", [1, p + 4, 0, 0]);
+    let tex = u64::from(g.img.read32(p + 4).unwrap());
+    g.call("glBindTexture", [0xde1, tex, 0, 0]);
+    g.call("glPixelStorei", [0xcf2, 3, 0, 0]);
+    for (i, v) in [2, 0, 0x1908, 0x1401, 1].into_iter().enumerate() {
+        g.stack(i as u64 + 5, v);
+    }
+    g.call("glTexImage2D", [0xde1, 0, 0x1908, 2]);
+    assert_eq!(g.call("glGetError", [0; 4]), 0x502);
+    g.stack(9, 0);
+    g.call("glTexImage2D", [0xde1, 0, 0x1908, 2]);
+    assert_eq!(g.call("glGetError", [0; 4]), 0);
+    assert_eq!(g.call("glUnmapBuffer", [target, 0, 0, 0]), 0);
+    assert_eq!(g.call("glGetError", [0; 4]), 0x502);
+    g.call("glDeleteBuffers", [1, p, 0, 0]);
+    g.call("glGetIntegerv", [0x88ef, p + 8, 0, 0]);
+    assert_eq!(g.img.read32(p + 8), Ok(0));
+    assert_eq!(g.call("glIsBuffer", [id, 0, 0, 0]), 0);
+    g.call("glGenFramebuffers", [1, p, 0, 0]);
+    let fb = u64::from(g.img.read32(p).unwrap());
+    g.call("glBindFramebuffer", [0x8d40, fb, 0, 0]);
+    g.stack(5, 0);
+    g.call("glFramebufferTexture2D", [0x8d40, 0x8ce0, 0xde1, tex]);
+    g.read([0, 0, 2, 2], 0x1908, p + 64);
+    assert_eq!(g.call("glGetError", [0; 4]), 0);
+    assert_eq!(g.img.read64(p + 64), Ok(0xff00ff00_ff0000ff));
+    assert_eq!(g.img.read64(p + 72), Ok(0xffffffff_ffff0000));
+}

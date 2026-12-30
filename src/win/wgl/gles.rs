@@ -160,7 +160,9 @@ pub(super) struct Context {
     guest: super::program::Program,
 }
 impl Context {
-    pub fn new(native: cgl::Context) -> Self {
+    pub fn new(native: cgl::Context, pool: super::program::Pool) -> Self {
+        let mut guest = super::program::Program::default();
+        guest.unpack.pool = pool;
         Self {
             native,
             drawing: false,
@@ -174,7 +176,7 @@ impl Context {
             matrices: [vec![IDENTITY], vec![IDENTITY]],
             matrix: 0,
             program: 0,
-            guest: Default::default(),
+            guest,
         }
     }
     pub fn record(&mut self, error: u32) {
@@ -329,7 +331,9 @@ impl Context {
             "glBindTexture" => unsafe { glBindTexture(k, b as u32) },
             "glTexParameteri" => unsafe { glTexParameteri(k, b as u32, z) },
             "glTexParameterf" => unsafe { glTexParameterf(k, b as u32, blue) },
-            _ if texture::exports(op) => texture::call(op, cpu, img, self.unpack, &current)?,
+            _ if texture::exports(op) => {
+                texture::call(op, cpu, img, self.unpack, &self.guest.unpack, &current)?
+            }
             "glViewport" => unsafe { glViewport(x, y, z, w) },
             "glScissor" => unsafe { glScissor(x, y, z, w) },
             "glClearColor" => unsafe { glClearColor(r, g, blue, alpha) },
@@ -431,6 +435,7 @@ impl Context {
                 Self::draw(&mut self.program, self.mode, &self.vertices)?;
                 unsafe { glUseProgram(self.guest.current) };
             }
+            "glPixelStorei" if k == 0xcf2 => self.guest.unpack.set_row(b as i32)?,
             "glPixelStorei" => {
                 if !matches!(k, 0xd05 | 0xcf5) {
                     return Err(INVALID_ENUM);
@@ -462,14 +467,19 @@ impl Context {
                     | 0x8ca7
                     | 0x8dfb..=0x8dfd
                     | 0x0c11 => 1,
-                    0xd05 | UNPACK_ALIGNMENT | 0x8069 | 0xb71 | 0xb74 | 0xbe2 => 1,
+                    0xcf2 | 0x88ef | 0xd05 | UNPACK_ALIGNMENT | 0x8069 | 0xb71 | 0xb74 | 0xbe2 => 1,
                     _ => return Err(INVALID_ENUM),
                 };
                 let p = img.writable(b, n * 4).map_err(|_| INVALID_OPERATION)?;
                 let mut values = [0i32; 4];
                 let float = op == "glGetFloatv";
-                if matches!(k, 0xd05 | UNPACK_ALIGNMENT) {
-                    let alignment = if k == 0xd05 { self.pack } else { self.unpack };
+                if matches!(k, 0xd05 | UNPACK_ALIGNMENT | 0xcf2 | 0x88ef) {
+                    let alignment = match k {
+                        0xd05 => self.pack,
+                        0xcf2 => self.guest.unpack.row,
+                        0x88ef => self.guest.unpack.id() as usize,
+                        _ => self.unpack,
+                    };
                     values[0] = if float {
                         (alignment as f32).to_bits() as i32
                     } else {

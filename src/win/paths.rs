@@ -683,6 +683,31 @@ impl System {
         let [a, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         let wide = op.ends_with('W');
         match op {
+            "PathSkipRootA" | "PathSkipRootW" => {
+                if a == 0 {
+                    return Ok(0);
+                }
+                let path = string(image, a, wide)?;
+                let root = if let Some(unc) = path.strip_prefix(r"\\") {
+                    let Some((server, tail)) = unc.split_once('\\') else {
+                        return Ok(0);
+                    };
+                    let Some((share, rest)) = tail.split_once('\\') else {
+                        return Ok(0);
+                    };
+                    if server.is_empty() || share.is_empty() {
+                        return Ok(0);
+                    }
+                    &path[..path.len() - rest.len()]
+                } else if path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    && path.as_bytes().get(1..3) == Some(b":\\")
+                {
+                    &path[..3]
+                } else {
+                    return Ok(0);
+                };
+                Ok(a + (units(root, wide) * (1 + wide as usize)) as u64)
+            }
             "GetDriveTypeA" | "GetDriveTypeW" => {
                 if a == 0 {
                     return Ok(3);
@@ -1402,6 +1427,34 @@ mod tests {
             write(&mut img, root, r"C:\Users\", wide, 9).unwrap();
             assert_eq!(invoke(&mut sys, &mut img, op, &args), 0);
             assert_eq!(invoke(&mut sys, &mut img, "GetLastError", &[]), 144);
+        }
+    }
+}
+
+#[test]
+fn skip_root_points_inside_the_original_drive_or_share_path() {
+    let mut img = crate::tests::vm(&[0xc3]).image;
+    let ptr = img.stack - 1024;
+    for wide in [true, false] {
+        let op = if wide {
+            "shlwapi.dll!PathSkipRootW"
+        } else {
+            "shlwapi.dll!PathSkipRootA"
+        };
+        for (root, tail) in [
+            (r"C:\", ""),
+            (r"d:\", r"foo\bar"),
+            (r"\\hôte\share\", "file"),
+        ] {
+            let path = format!("{root}{tail}");
+            write(&mut img, ptr, &path, wide, units(&path, wide)).unwrap();
+            let p = nls::invoke(&mut img, op, &[ptr]).0;
+            assert_eq!(p, ptr + (units(root, wide) * (1 + wide as usize)) as u64);
+            assert_eq!(string(&img, p, wide).unwrap(), tail);
+        }
+        for path in ["", r"\\host", r"\relative", "C:file", "leaf"] {
+            write(&mut img, ptr, path, wide, path.len()).unwrap();
+            assert_eq!(nls::invoke(&mut img, op, &[ptr]).0, 0);
         }
     }
 }

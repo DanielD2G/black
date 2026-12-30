@@ -4055,7 +4055,9 @@ impl System {
             }
             (
                 "shlwapi.dll",
-                "PathCombineA"
+                "PathSkipRootA"
+                | "PathSkipRootW"
+                | "PathCombineA"
                 | "PathCombineW"
                 | "PathAppendA"
                 | "PathAppendW"

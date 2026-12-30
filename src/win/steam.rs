@@ -736,6 +736,8 @@ impl System {
                     )(friends, arg);
                     self.native_text(image, name)
                 }
+                // SetRichPresence returns false when the bridge cannot publish the update.
+                43 => Ok(0),
                 _ => Err(format!("unsupported {name}")),
             }
         }

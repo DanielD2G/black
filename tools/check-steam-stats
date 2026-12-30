@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "target/fake-steam"
 GAME = TARGET / "root/steamapps/common/Game"
 EXPORTS = """SteamAPI_Init SteamAPI_IsSteamRunning SteamAPI_GetHSteamUser SteamAPI_GetHSteamPipe
-SteamInternal_CreateInterface SteamAPI_ISteamClient_GetISteamUser SteamAPI_ISteamClient_GetISteamUtils
+SteamInternal_CreateInterface SteamAPI_ISteamFriends_SetRichPresence SteamAPI_ISteamClient_GetISteamUser SteamAPI_ISteamClient_GetISteamUtils
 SteamInternal_FindOrCreateUserInterface SteamAPI_RegisterCallback SteamAPI_RegisterCallResult
 SteamAPI_RunCallbacks SteamAPI_ManualDispatch_Init SteamAPI_ManualDispatch_RunFrame
 SteamAPI_ManualDispatch_GetNextCallback SteamAPI_ManualDispatch_FreeLastCallback

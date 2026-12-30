@@ -17,6 +17,7 @@
 
 #define SDK __declspec(dllimport)
 SDK int SteamAPI_Init(void);
+SDK char SteamAPI_ISteamFriends_SetRichPresence(void *, const char *, const char *);
 SDK int SteamAPI_GetHSteamUser(void);
 SDK int SteamAPI_GetHSteamPipe(void);
 SDK void *SteamInternal_CreateInterface(const char *);
@@ -219,6 +220,7 @@ static int check(void) {
         owner = METHOD(friends, 3 + old, uint64_t *, uint64_t *, int, int)(friends, id, 0, 4);
         say("friend by index %d %u", owner == id, (uint32_t)id[0]);
         say("clan [%s]", METHOD(friends, 19 + old, const char *, uint64_t)(friends, 5));
+        if (old && SteamAPI_ISteamFriends_SetRichPresence(friends, "status", "x")) return 19;
         say("presence %d", METHOD(friends, 41 + 2 * old, char, const char *, const char *)(friends, "status", "x"));
     }
 

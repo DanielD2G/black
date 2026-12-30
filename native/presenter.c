@@ -32,6 +32,9 @@ static BlackPresenter *active;
 
 // Opened by the first controller read when it comes before the swapchain.
 static BlackPresenter *early;
+// Opening may block on the display, and map_input takes input_lock. Serialize
+// first use by input and rendering without holding the sampling lock.
+static pthread_mutex_t open_lock = PTHREAD_MUTEX_INITIALIZER;
 static BlackPresenter *open_presenter(uid_t uid, int local);
 
 static int read_active(BlackPad *pad) {
@@ -42,16 +45,21 @@ static int read_active(BlackPad *pad) {
 }
 
 static void open_early(void) {
-    if (!getenv("BLACK_PRESENT_FD"))
+    const char *local = getenv("BLACK_LOCAL_GPU"), *offscreen = getenv("BLACK_OFFSCREEN");
+    if (!getenv("BLACK_PRESENT_FD") &&
+        (!local || strcmp(local, "1") || (offscreen && !strcmp(offscreen, "1"))))
         return;
-    BlackPresenter *p = open_presenter(getuid(), 1);
+    pthread_mutex_lock(&open_lock);
     pthread_mutex_lock(&input_lock);
-    early = p;
+    int connected = active_input != NULL;
     pthread_mutex_unlock(&input_lock);
+    if (!connected)
+        early = open_presenter(getuid(), 1);
+    pthread_mutex_unlock(&open_lock);
 }
 
 // Games look for controllers once at startup, before they create a window. The
-// inherited display already knows, so connect to it without waiting for a chain.
+// display already knows, whether reached by Binder or the local app socket.
 int black_local_input(BlackPad *pad) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     int state = read_active(pad);
@@ -230,11 +238,11 @@ static BlackPresenter *open_presenter(uid_t uid, int local) {
 BlackPresenter *black_present_open(uid_t uid) { return open_presenter(uid, 0); }
 
 BlackPresenter *black_present_open_local(void) {
-    pthread_mutex_lock(&input_lock);
-    BlackPresenter *p = early;
+    pthread_mutex_lock(&open_lock);
+    BlackPresenter *p = early ? early : open_presenter(getuid(), 1);
     early = NULL;
-    pthread_mutex_unlock(&input_lock);
-    return p ? p : open_presenter(getuid(), 1);
+    pthread_mutex_unlock(&open_lock);
+    return p;
 }
 
 int black_present_register(BlackPresenter *p, unsigned slot, AHardwareBuffer *buffer) {

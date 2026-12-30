@@ -34,7 +34,7 @@ impl Kernel {
         let slot = take(args)?;
         let kind = take(args)?;
         let (component, vector) = match kind {
-            0x5555 => (FLOAT, VECTOR),
+            0x1111 | 0x2222 | 0x5555 => (FLOAT, VECTOR),
             0x4444 => (UINT, BITS),
             0x3333 => (SINT, SIGNED),
             _ => return Err("unsupported DXBC compute image type".into()),

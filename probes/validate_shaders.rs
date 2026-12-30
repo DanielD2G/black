@@ -1500,6 +1500,16 @@ fn check_compute() {
         }
         formats
     };
+    for name in ["unorm_cs", "snorm_cs"] {
+        let normalized = kernel(name);
+        assert_eq!(images(&normalized.words), [0]);
+        assert!(
+            normalized
+                .bindings
+                .iter()
+                .all(|b| b.number < base || b.vectors == 0)
+        );
+    }
     assert_eq!(images(&integers.words), [0, 0]);
     assert_eq!(images(&kernel("tile_cs").words), [4, 4]);
     assert!(compile_compute(&fs::read("vs12.dxbc").unwrap()).is_err());

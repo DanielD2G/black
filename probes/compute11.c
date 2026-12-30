@@ -118,7 +118,7 @@ static UINT run(ID3D11Device *dev, ID3D11DeviceContext *ctx, int volume) {
 }
 
 // A shader reads zeros from a texture that nobody wrote.
-static UINT unwritten(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
+static UINT unwritten(ID3D11Device *dev, ID3D11DeviceContext *ctx, const void *code, SIZE_T bytes) {
     D3D11_TEXTURE2D_DESC desc = {32, 32, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
                                  D3D11_BIND_SHADER_RESOURCE, 0, 0};
     static const float scale[] = {1 / 32.f, 1 / 32.f, 0, 0};
@@ -136,7 +136,7 @@ static UINT unwritten(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
         FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)in, NULL, &source)) ||
         FAILED(ID3D11Device_CreateUnorderedAccessView(dev, out, &first, &view)) ||
         FAILED(ID3D11Device_CreateComputeShader(dev, tile_cs, sizeof(tile_cs), NULL, &fill)) ||
-        FAILED(ID3D11Device_CreateComputeShader(dev, filter_cs, sizeof(filter_cs), NULL, &copy)) ||
+        FAILED(ID3D11Device_CreateComputeShader(dev, code, bytes, NULL, &copy)) ||
         FAILED(ID3D11Device_CreateBuffer(dev, &size, &initial, &constants)))
         return 1;
     ID3D11DeviceContext_CSSetConstantBuffers(ctx, 0, 1, &constants);
@@ -188,9 +188,12 @@ uint64_t entry(void) {
         UINT half = run(dev, ctx, HALF_VOLUME);
         if (half) return 48 + half;
     }
-    UINT error = unwritten(dev, ctx);
+    UINT error = unwritten(dev, ctx, filter_cs, sizeof(filter_cs));
     if (error)
         return error + 32;
+    error = unwritten(dev, ctx, unorm_cs, sizeof(unorm_cs));
+    if (error)
+        return error + 64;
     ID3D11DeviceContext_Release(ctx);
     ID3D11Device_Release(dev);
     return 0x4d00;

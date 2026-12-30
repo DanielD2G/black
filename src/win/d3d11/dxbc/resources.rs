@@ -169,7 +169,10 @@ impl Builder {
                 self.uint_textures |= 1u128 << reg;
                 return self.declare_uint4(reg);
             }
-            (88, 3, 0x107000) if reg < 128 && take(src)? == 0x5555 => (reg, IMAGE_PTR, 0),
+            // Normalized views convert texels to floats before filtering.
+            (88, 3, 0x107000) if reg < 128 && matches!(take(src)?, 0x1111 | 0x2222 | 0x5555) => {
+                (reg, IMAGE_PTR, 0)
+            }
             (88, 5, 0x107000) if reg < 128 && take(src)? == 0x5555 => {
                 self.volumes |= 1u128 << reg;
                 (reg, VOLUME_PTR, 0)

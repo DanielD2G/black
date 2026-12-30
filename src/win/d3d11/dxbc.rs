@@ -1574,7 +1574,7 @@ fn instruction<'a>(stream: &mut &'a [u32]) -> Result<Instruction<'a>> {
                 value
                     if value & 63 == 3
                         && match value >> 6 {
-                            0x5555 => !matches!(opcode, 165 | 167),
+                            0x1111 | 0x2222 | 0x5555 => !matches!(opcode, 165 | 167),
                             0x6666 => matches!(opcode, 165 | 167),
                             // The declaration of the resource is what decides the type.
                             0x4444 | 0x3333 => matches!(opcode, 45 | 163),

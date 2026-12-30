@@ -1099,6 +1099,30 @@ def span():
     )
 
 
+def filter_kernel(kind):
+    sample = 72
+    ext = ()
+    if kind != 0x5555:
+        sample |= 1 << 31
+        ext = (0x800000C2, (kind << 6) | 3)
+    return program(
+        5, [], [],
+        instruction(89, 0x208E46, 0, 1)
+        + instruction(90, 0x106000, 0)
+        + instruction(88 | (3 << 11), 0x107000, 0, kind)
+        + instruction(156 | (3 << 11), 0x11E000, 0, kind)
+        + instruction(95, 0x20072)
+        + instruction(104, 1)
+        + instruction(155, 8, 8, 1)
+        + instruction(86, *dst(TEMP, 0, 3), 0x20046)
+        + instruction(50, *dst(TEMP, 0, 3), *src(TEMP, 0), 0x208E46, 0, 0, 0x208EE6, 0, 0)
+        + instruction(sample, *ext, *dst(TEMP, 0), *src(TEMP, 0), *src(7, 0), 0x106000, 0, 0x4001, 0)
+        + instruction(164, *dst(30, 0), 0x20A46, *src(TEMP, 0, 0xC6))
+        + instruction(RET),
+        model=0x50,
+    )
+
+
 programs = {
     "gather_cube_xy": cube_shadow([(1,0,0), (-1,0,0), (0,1,0), (0,-1,0)], True),
     "gather_cube_zx": cube_shadow([(0,0,1), (0,0,-1), (1,0,0), (-1,0,0)], True),
@@ -1116,22 +1140,9 @@ programs = {
     "cube_shadow_zx": cube_shadow([(0,0,1), (0,0,-1), (1,0,0), (-1,0,0)]),
     "shadow_ps": cube_shadow([(.5, .5, 0)] * 4, shape=3),
     "tile_cs": compute(False),
-    "filter_cs": program(
-        5, [], [],
-        instruction(89, 0x208E46, 0, 1)
-        + instruction(90, 0x106000, 0)
-        + instruction(88 | (3 << 11), 0x107000, 0, 0x5555)
-        + instruction(156 | (3 << 11), 0x11E000, 0, 0x5555)
-        + instruction(95, 0x20072)
-        + instruction(104, 1)
-        + instruction(155, 8, 8, 1)
-        + instruction(86, *dst(TEMP, 0, 3), 0x20046)
-        + instruction(50, *dst(TEMP, 0, 3), *src(TEMP, 0), 0x208E46, 0, 0, 0x208EE6, 0, 0)
-        + instruction(72, *dst(TEMP, 0), *src(TEMP, 0), *src(7, 0), 0x106000, 0, 0x4001, 0)
-        + instruction(164, *dst(30, 0), 0x20A46, *src(TEMP, 0, 0xC6))
-        + instruction(RET),
-        model=0x50,
-    ),
+    "filter_cs": filter_kernel(0x5555),
+    "unorm_cs": filter_kernel(0x1111),
+    "snorm_cs": filter_kernel(0x2222),
     "volume_cs": compute(True),
     "shared_cs": exchange(),
     "total_cs": total(),

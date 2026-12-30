@@ -513,12 +513,44 @@ impl Copying {
             [left, top, right - left, bottom - top]
         };
         let ([x, y, w, h], [dx, dy]) = (area, self.at);
+        // BC boxes may name the physical end of the last block. Vulkan
+        // requires that a partial block end exactly at both logical edges.
+        let extent = |size: u32, from: u32, to: u32| {
+            if src.dim > 1 && from == to && size == from.next_multiple_of(src.dim) {
+                from
+            } else {
+                size
+            }
+        };
+        let w = extent(w, src.width.saturating_sub(x), dst.width.saturating_sub(dx));
+        let h = extent(
+            h,
+            src.height.saturating_sub(y),
+            dst.height.saturating_sub(dy),
+        );
         src.check_volume(dst, w, h)?;
+        let starts = src
+            .region(x, y, w, h)
+            .and_then(|s| dst.region(dx, dy, w, h).map(|d| [s, d]))
+            .map_err(|err| {
+                format!(
+                    "{err}: {}x{} fmt={} mip={} box={area:?} to {}x{} fmt={} mip={} at={:?}",
+                    src.width,
+                    src.height,
+                    self.src.layout.format,
+                    self.from.1 % self.src.layout.levels,
+                    dst.width,
+                    dst.height,
+                    self.dst.layout.format,
+                    self.to.1 % self.dst.layout.levels,
+                    self.at
+                )
+            })?;
         Ok(Some(Step {
             src,
             dst,
-            area,
-            starts: [src.region(x, y, w, h)?, dst.region(dx, dy, w, h)?],
+            area: [x, y, w, h],
+            starts,
         }))
     }
 }

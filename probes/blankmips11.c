@@ -132,6 +132,31 @@ uint64_t entry(void) {
         if (error) return error;
         checked += WIDTH * WIDTH;
     }
+#ifdef BLACK_BC1
+    // The last two mips occupy one block even though they have fewer than four texels per axis.
+    ID3D11Texture2D *small, *copy, *read;
+    sampled.Width = sampled.Height = 8;
+    sampled.ArraySize = 1;
+    sampled.MipLevels = 4;
+    if (FAILED(ID3D11Device_CreateTexture2D(dev, &sampled, initial, &small)) ||
+        FAILED(ID3D11Device_CreateTexture2D(dev, &sampled, NULL, &copy))) return 6;
+    sampled.BindFlags = 0;
+    sampled.Usage = D3D11_USAGE_STAGING;
+    sampled.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(ID3D11Device_CreateTexture2D(dev, &sampled, NULL, &read))) return 7;
+    D3D11_BOX block = {0, 0, 0, 4, 4, 1};
+    for (UINT mip = 2; mip <= 3; ++mip) {
+        ID3D11DeviceContext_CopySubresourceRegion(ctx, RES(copy), mip, 0, 0, 0, RES(small), mip, &block);
+        ID3D11DeviceContext_CopySubresourceRegion(ctx, RES(read), mip, 0, 0, 0, RES(copy), mip, &block);
+        D3D11_MAPPED_SUBRESOURCE map;
+        if (FAILED(ID3D11DeviceContext_Map(ctx, RES(read), mip, D3D11_MAP_READ, 0, &map)) ||
+            !map.pData || *(const Block *)map.pData != fill) return 8 + mip;
+        ID3D11DeviceContext_Unmap(ctx, RES(read), mip);
+    }
+    ID3D11Texture2D_Release(read);
+    ID3D11Texture2D_Release(copy);
+    ID3D11Texture2D_Release(small);
+#endif
     ID3D11Texture2D_Release(stage);
     ID3D11Texture2D_Release(dst);
     ID3D11Texture2D_Release(blank);

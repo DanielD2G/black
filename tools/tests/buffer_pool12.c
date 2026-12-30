@@ -129,6 +129,68 @@ static int shared_uploads(Gpu *g) {
     return 0;
 }
 
+// Exercise the same page selection as a placed driver with real coherent
+// storage on Metal. Two submitted views must keep different index bytes.
+static int mapped_geometry(Gpu *g) {
+    const uint64_t base = 1ull << 32;
+    const VkDeviceSize alignment = g->placed_align12;
+    uint32_t id;
+    CHECK(black_gpu_buffer_create(g, 3, 3 * DIRECT_UNIT11, NULL, &id));
+    GeometryBuffer *b = geometry_buffer(g, id);
+    uint64_t need = 0;
+    g->placed_align12 = 0;
+    assert(!black_gpu_map_geometry11(g, id, 1, &need) && !need);
+    g->placed_align12 = 65536;
+    assert(!black_gpu_map_geometry11(g, id, 0, &need) && !need);
+    assert(!black_gpu_map_geometry11(g, id, 1, &need) && need == DIRECT_BLOCK11);
+    Heap12 *up, *down;
+    CHECK(black_heap_create12(g, UPLOAD12, need, 0, &up));
+    CHECK(black_heap_create12(g, READBACK12, 65536, 0, &down));
+    GeometryChunk *chunk = calloc(1, sizeof(*chunk) + 64 * sizeof(Page));
+    assert(chunk);
+    link_direct11(g, chunk, up->storage, base);
+    const Index index = {.id = id, .format = 57};
+    uint64_t uploaded = g->stats.frame.upload_bytes;
+    for (unsigned i = 0; i < 2; ++i) {
+        uint64_t at = black_gpu_map_geometry11(g, id, 1, NULL);
+        assert(at == base + i * b->size);
+        uint16_t *values = (uint16_t *)((uint8_t *)up->storage.mapped + (at - base));
+        assert(values == b->page->storage.mapped && !b->mirror);
+        values[0] = i + 1;
+        values[1] = i + 8;
+        CHECK(black_gpu_buffer_written11(g, id, (uint8_t *)values, 1));
+        uint32_t lo, hi;
+        int known = 1, moved = 0;
+        CHECK(index_bounds(g, &index, 0, 2, &lo, &hi, &known, &moved, NULL));
+        assert(known && !moved && lo == i + 1 && hi == i + 8);
+        assert(index_bounds(g, &index, b->size / 2, 1, &lo, &hi, &known, &moved, NULL) == INDEX_RANGE_ERROR);
+        CHECK(begin(g));
+        Bound bound = index_bound(g, &index);
+        VkBufferCopy copy = {bound.offset, i * 4, 4};
+        vkCmdCopyBuffer(g->cmd, bound.buffer, down->storage.buffer, 1, &copy);
+        g->host_write12 = 1;
+        assert(!black_gpu_map_geometry11(g, id, 0, NULL));
+    }
+    assert(uploaded == g->stats.frame.upload_bytes && held_pages(g, chunk) == 63);
+    CHECK(black_gpu_submit12(g, 0));
+    black_gpu_buffer_release(g, id);
+    assert(!chunk->live && held_pages(g, chunk) == 63);
+    CHECK(black_gpu_complete(g, 1));
+    const uint16_t expected[] = {1, 8, 2, 9};
+    assert(!memcmp(expected, down->storage.mapped, sizeof(expected)));
+    assert(!held_pages(g, chunk));
+    CHECK(black_gpu_buffer_create(g, 1, DIRECT_BLOCK11, NULL, &id));
+    assert(black_gpu_map_geometry11(g, id, 1, NULL) == base && chunk->live == UINT64_MAX);
+    assert(black_gpu_map_geometry11(g, id, 0, NULL) == base);
+    assert(!direct_page11(g, 1));
+    black_gpu_buffer_release(g, id);
+    assert(!held_pages(g, chunk));
+    black_heap_release12(g, down);
+    black_heap_release12(g, up);
+    g->placed_align12 = alignment;
+    return 0;
+}
+
 int main(void) {
     pressure();
     Catalog *catalog;
@@ -166,6 +228,8 @@ int main(void) {
     black_heap_release12(g, small);
     assert(g->pool_bytes12 == before);
     CHECK(shared_uploads(g));
+    assert(g->pool_bytes12 == before);
+    CHECK(mapped_geometry(g));
     assert(g->pool_bytes12 == before);
     black_gpu_destroy(g);
     black_catalog_release(catalog);

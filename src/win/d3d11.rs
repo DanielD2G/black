@@ -131,6 +131,7 @@ unsafe extern "C" {
     fn black_gpu_color_supported11(gpu: *mut c_void, format: u32) -> u32;
     fn black_gpu_mips_supported11(gpu: *mut c_void, format: u32) -> u32;
     fn black_gpu_destroy(gpu: *mut c_void);
+    fn black_gpu_destroy_ranges11(gpu: *mut c_void, ranges: *mut u64, capacity: usize) -> usize;
     fn black_gpu_flush11(gpu: *mut c_void, pending: *mut i32) -> i32;
     fn black_gpu_resume11(gpu: *mut c_void, present: i32) -> i32;
     fn black_gpu_target11(gpu: *mut c_void, width: u32, height: u32, format: u32) -> i32;
@@ -981,7 +982,15 @@ impl System {
                     self.free(self.gpu.device);
                     self.free(self.gpu.context);
                     self.empty_trash11();
+                    let mut ranges = vec![0; self.gpu.geometry.reservations];
+                    let raw = std::mem::replace(&mut self.gpu.raw, std::ptr::null_mut());
+                    let n = unsafe {
+                        black_gpu_destroy_ranges11(raw, ranges.as_mut_ptr(), ranges.len())
+                    };
                     *self.gpu = Graphics::default();
+                    for &address in &ranges[..n] {
+                        self.virtual_free(image, address, 0, 0x8000)?;
+                    }
                     #[cfg(feature = "lab")]
                     {
                         self.gpu.draw.remote = client;

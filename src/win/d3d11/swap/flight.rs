@@ -283,7 +283,8 @@ impl Loan {
                 // Most maps are of constants.
                 let mapped = g.material.remap11(b, d as u32);
                 let remote = g.remote_geometry();
-                let mapped = mapped.or_else(|| g.geometry.remap11(b, d as u32, &cpu.fast, remote));
+                let mapped =
+                    mapped.or_else(|| g.geometry.remap11(b, d as u32, &cpu.fast, remote, g.raw));
                 let Some((address, size)) = mapped else {
                     return Ok(false);
                 };

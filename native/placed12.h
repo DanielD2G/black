@@ -288,8 +288,8 @@ int black_host_place12(Gpu *g, uint32_t kind, void *address, uint64_t size, Heap
         fprintf(stderr, "compat placed %s attempt size=%" PRIu64 "\n",
                 kind == READBACK12 ? "readback" : "upload", size);
 #endif
-    if ((kind != UPLOAD12 && kind != READBACK12) || !g->placed_align12 || !size || size % 65536 || size > black_heap_limit12(g) ||
-        (uintptr_t)address % g->placed_align12)
+    if ((kind != UPLOAD12 && kind != READBACK12) || !g->placed_align12 || !size || size % 65536 ||
+        size > black_heap_limit12(g) || (uintptr_t)address % g->placed_align12)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     Heap12 *h = calloc(1, sizeof(*h));
     if (!h)
@@ -472,13 +472,18 @@ Heap12 *black_host_piece12(Gpu *g, uint32_t kind, uint64_t size, uint64_t *guest
     return placed_ready12(g, h, kind);
 }
 
-static void free_parked12(Gpu *g) {
-    for (Pool12 *p; (p = take_parked12(g, 0));)
-        free_placed12(g, p);
+static size_t free_parked12(Gpu *g, uint64_t *ranges, size_t capacity) {
+    size_t n = 0;
+    for (Pool12 *p; (p = take_parked12(g, 0));) {
+        uint64_t guest = p->guest;
+        if (!free_placed12(g, p) && n < capacity)
+            ranges[n++] = guest;
+    }
 #ifdef __linux__
     stop_twins12(g->checks12);
     g->checks12 = NULL;
 #endif
+    return n;
 }
 
 // Whether a descriptor may name the upload heap itself at this offset.

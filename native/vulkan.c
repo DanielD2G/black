@@ -560,7 +560,7 @@ static void free_host_buffer(Gpu *g, HostBuffer *buffer) {
 }
 
 static void collect_heaps12(Gpu *g, int all);
-static void free_parked12(Gpu *g);
+static size_t free_parked12(Gpu *g, uint64_t *ranges, size_t capacity);
 static void collect_surfaces12(Gpu *g, int all);
 static void free_zero_views12(Gpu *g);
 static void discard_slices12(Gpu *g);
@@ -601,9 +601,12 @@ static void free_target(Gpu *g, Target *target) {
 #endif
 }
 
-void black_gpu_destroy(Gpu *g) {
+// A D3D11 device can be recreated inside a live guest. Only return
+// reservations the driver actually relinquished at teardown.
+size_t black_gpu_destroy_ranges11(Gpu *g, uint64_t *ranges, size_t capacity) {
+    size_t reclaimed = 0;
     if (!g)
-        return;
+        return 0;
     if (g->device) {
         vkDeviceWaitIdle(g->device);
         stop_record11(g);
@@ -657,7 +660,7 @@ void black_gpu_destroy(Gpu *g) {
         free_geometry(g);
         free_material(g);
         collect_heaps12(g, 1);
-        free_parked12(g);
+        reclaimed = free_parked12(g, ranges, capacity);
         free_host_buffer(g, &g->readback);
         for (uint32_t i = 0; i < g->target_count; ++i)
             free_target(g, &g->targets[i]);
@@ -669,6 +672,11 @@ void black_gpu_destroy(Gpu *g) {
     free_gpu_stats(&g->stats);
     black_catalog_release(g->catalog);
     free(g);
+    return reclaimed;
+}
+
+void black_gpu_destroy(Gpu *g) {
+    black_gpu_destroy_ranges11(g, NULL, 0);
 }
 
 #ifndef VK_KHR_shader_maximal_reconvergence
@@ -2063,6 +2071,7 @@ static void copy_rows(void *out, const void *in, size_t offset, size_t pitch, Vk
 }
 
 #include "memory12.h"
+#include "mapped11.h"
 #include "indirect12.h"
 #include "query12.h"
 static void free_id12(struct Material *m, uint32_t id);

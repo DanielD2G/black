@@ -25,12 +25,14 @@ typedef struct Page {
     uint32_t offset;
     struct GeometryChunk *chunk; // Not of a page that borrows its heap.
     struct Heap12 *heap;
+    uint64_t slices; // Contiguous units of a guest-mapped chunk.
 } Page;
 
 typedef struct GeometryChunk {
     HostBuffer storage;
     size_t stride;
     uint64_t mask, live;
+    uint64_t guest; // Zero for ordinary host buffers.
     // Released slices that the batches in flight still use.
     struct { uint64_t slices, batch; } retired[HELD12 + 1];
     struct GeometryChunk *next;
@@ -75,6 +77,8 @@ struct Geometry {
     uint64_t reads12[STREAMS];
     HostBuffer zeros; // What an empty stream reads without null descriptors.
     GeometryChunk *chunks[DEDICATED_GEOMETRY + 1];
+    GeometryChunk *direct11;
+    uint32_t direct_count11;
     uint32_t next_free;
     size_t bytes;
     unsigned allocations;
@@ -186,6 +190,12 @@ static void free_geometry(Gpu *g) {
             while (*head)
                 free_chunk(g, head);
         }
+        // The device owns these mappings until all its work has stopped.
+        while (g->geometry->direct11) {
+            GeometryChunk *chunk = g->geometry->direct11;
+            g->geometry->direct11 = chunk->next;
+            free(chunk);
+        }
         free_host_buffer(g, &g->geometry->zeros);
         free(g->geometry);
     }
@@ -208,7 +218,7 @@ static void release_geometry_page(Gpu *g, Page *page) {
         return;
     }
     GeometryChunk *chunk = page->chunk;
-    uint64_t bit = UINT64_C(1) << (page - chunk->pages);
+    uint64_t bit = chunk->guest ? page->slices : UINT64_C(1) << (page - chunk->pages);
     chunk->live &= ~bit;
     // Recorded or submitted draws can still read a released slice.
     if (in_flight(g, page->used)) {

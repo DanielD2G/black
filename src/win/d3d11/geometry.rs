@@ -25,6 +25,13 @@ unsafe extern "C" {
     ) -> i32;
     fn black_gpu_buffer_written11(gpu: *mut c_void, id: u32, guest: *const u8, discard: i32)
     -> i32;
+    fn black_gpu_map_geometry11(gpu: *mut c_void, id: u32, discard: i32, need: *mut u64) -> u64;
+    fn black_gpu_place_geometry11(
+        gpu: *mut c_void,
+        guest: u64,
+        host: *mut c_void,
+        bytes: u64,
+    ) -> i32;
     fn black_gpu_buffer_release(gpu: *mut c_void, id: u32);
     fn black_gpu_geometry_view11(
         gpu: *mut c_void,
@@ -60,7 +67,8 @@ struct Buffer {
     usage: u32,
     size: u32,
     refs: u32,
-    mapping: u64,
+    mapping: u64, // Owned guest allocation for the mirror or display lab.
+    direct: u64,  // Last mapping in the device's coherent geometry pool, if any.
     mapped: bool,
     discard: bool,
     previous: Vec<u8>, // Only the display lab looks for what changed.
@@ -115,6 +123,7 @@ pub(super) struct Geometry {
     pub streams: [Stream; STREAMS],
     pub index: Index,
     mapped: u32,
+    pub(super) reservations: usize,
     logged_maps: u8,
     pub strides_dirty: bool,
 }
@@ -250,11 +259,31 @@ impl Geometry {
         mode: u32,
         img: &dyn d3d12::Guest,
         remote: bool,
+        raw: *mut c_void,
     ) -> Option<(u64, u32)> {
         let buffer = self
             .buffers
             .get_mut(&ptr)
-            .filter(|b| b.usage == 2 && !b.mapped && b.mapping != 0)?;
+            .filter(|b| b.usage == 2 && !b.mapped && matches!(mode, 2 | 4 | 5))?;
+        if !remote && (mode == 4 || buffer.direct != 0) {
+            let mut need = 0;
+            let direct =
+                unsafe { black_gpu_map_geometry11(raw, buffer.id, (mode == 4).into(), &mut need) };
+            if direct != 0 {
+                buffer.direct = direct;
+                buffer.mapped = true;
+                buffer.discard = mode == 4;
+                self.mapped += 1;
+                return Some((direct, buffer.size));
+            }
+            // Only the dispatcher may reserve pages or restore an old mapping.
+            if need != 0 || buffer.direct != 0 {
+                return None;
+            }
+        }
+        if buffer.mapping == 0 {
+            return None;
+        }
         match mode {
             4 => buffer.previous.clear(),
             2 | 5 if remote && buffer.previous.is_empty() => {
@@ -395,7 +424,12 @@ impl Graphics {
             .get_mut(&ptr)
             .filter(|x| x.mapped)
             .ok_or("D3D11 geometry buffer not mapped")?;
-        let data = img.bytes(buffer.mapping, buffer.size as usize)?;
+        let address = if buffer.direct != 0 {
+            buffer.direct
+        } else {
+            buffer.mapping
+        };
+        let data = img.bytes(address, buffer.size as usize)?;
         let span = if remote {
             changed_span(&buffer.previous, data)
         } else {
@@ -541,6 +575,30 @@ impl System {
         }
     }
 
+    // Reserve whole pages only on demand. The device owns a successful
+    // mapping until teardown, including slices still used by submitted draws.
+    fn direct_geometry11(&mut self, img: &mut Image, id: u32, discard: bool) -> Result<u64> {
+        let raw = self.gpu.raw;
+        let mut need = 0;
+        let at = unsafe { black_gpu_map_geometry11(raw, id, discard.into(), &mut need) };
+        if need == 0 {
+            return Ok(at);
+        }
+        let guest = self.virtual_alloc(img, 0, need, 0x3000, 4)?;
+        if guest == 0 {
+            return Ok(0);
+        }
+        let start = img.mem.offset(guest);
+        let host = img.mem[start..start + need as usize].as_mut_ptr();
+        let rc = unsafe { black_gpu_place_geometry11(raw, guest, host.cast(), need) };
+        if rc != 0 {
+            self.virtual_free(img, guest, 0, 0x8000)?;
+            return Ok(0);
+        }
+        self.gpu.geometry.reservations += 1;
+        Ok(unsafe { black_gpu_map_geometry11(raw, id, discard.into(), std::ptr::null_mut()) })
+    }
+
     pub(super) fn geometry_call(
         &mut self,
         method: &str,
@@ -603,6 +661,7 @@ impl System {
                         size,
                         refs: 1,
                         mapping,
+                        direct: 0,
                         mapped: false,
                         discard: false,
                         previous: Vec::new(),
@@ -646,14 +705,29 @@ impl System {
                     return Ok(dxgi::INVALID_ARG);
                 }
                 img.writable(out, 16)?;
-                let (address, size) = (buffer.mapping, buffer.size);
-                let first = address == 0;
-                let address = if first {
+                let (id, size, owned, prior) =
+                    (buffer.id, buffer.size, buffer.mapping, buffer.direct);
+                let remote = self.gpu.remote_geometry();
+                let direct = if !remote && (mode == 4 || prior != 0) {
+                    self.direct_geometry11(img, id, mode == 4)?
+                } else {
+                    0
+                };
+                let first = owned == 0;
+                let address = if direct != 0 {
+                    direct
+                } else if first {
                     self.alloc(img, size.into())?
                 } else {
-                    address
+                    owned
                 };
-                let remote = self.gpu.remote_geometry();
+                if prior != 0 && direct == 0 && mode != 4 {
+                    // A busy page cannot be exposed for writing. Preserve
+                    // untouched bytes before returning to the mirror.
+                    let src = img.offset(prior, size as usize)?;
+                    let dst = img.writable(address, size as usize)?;
+                    img.mem.copy_within(src..src + size as usize, dst);
+                }
                 let geo = &mut self.gpu.geometry;
                 let slot = geo.buffers.get_mut(&b).unwrap();
                 if mode == 4 {
@@ -674,7 +748,10 @@ impl System {
                         slot.bind, slot.usage,
                     );
                 }
-                slot.mapping = address;
+                if direct == 0 {
+                    slot.mapping = address;
+                }
+                slot.direct = direct;
                 slot.mapped = true;
                 slot.discard = mode == 4;
                 geo.mapped += 1;
@@ -754,6 +831,7 @@ mod tests {
                 size: 64,
                 refs: 1,
                 mapping: 0,
+                direct: 0,
                 mapped: false,
                 discard: false,
                 previous: Vec::new(),

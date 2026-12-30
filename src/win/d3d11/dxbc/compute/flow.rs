@@ -173,7 +173,7 @@ impl Kernel {
             (38 | 77 | 81, 0) => self.b.paired(op, args, 0),
             (27..=28 | 41 | 45, 0) => self.b.arithmetic(op, args, 0, false, dimension),
             (165..=168, 0) => self.buffer_access(op, args, dimension),
-            (173 | 176 | 180, 0) => self.interlocked(op, args),
+            (173 | 176 | 177 | 180 | 184 | 185, 0) => self.interlocked(op, args),
             // The compiler of the shader only accepts a wait where every invocation of the group
             // arrives, even in a loop.
             (190, 3) if !self.divergent_exit => {
@@ -212,7 +212,8 @@ impl Kernel {
     fn keep_uniform(&mut self, op: u32, args: &[u32]) -> Result<()> {
         // Other invocations write what these load.
         let shared = |i: usize| matches!(args.get(i).map(|x| x >> 12 & 255), Some(30 | 31));
-        if matches!(op, 163 | 180) || matches!(op, 165 | 167) && shared(args.len().wrapping_sub(2))
+        if matches!(op, 163 | 180 | 184 | 185)
+            || matches!(op, 165 | 167) && shared(args.len().wrapping_sub(2))
         {
             return Ok(());
         }

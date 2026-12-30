@@ -15,7 +15,8 @@ impl Kernel {
             let (op, _, _, args) = instruction(&mut stream)?;
             match (op, args) {
                 (156, [_, _, kind]) => self.formatless |= *kind != 0x5555,
-                (173 | 176, [0x11e000, slot, ..]) | (180, [_, _, 0x11e000, slot, ..]) => {
+                (173 | 176 | 177, [0x11e000, slot, ..])
+                | (180 | 184 | 185, [_, _, 0x11e000, slot, ..]) => {
                     self.atomics |= 1u64.checked_shl(*slot).unwrap_or(0);
                 }
                 (163, [.., slot]) => {
@@ -152,7 +153,7 @@ impl Kernel {
     }
 
     pub(super) fn interlocked(&mut self, op: u32, args: &mut &[u32]) -> Result<()> {
-        let start = if op == 180 { 2 } else { 0 };
+        let start = if matches!(op, 180 | 184 | 185) { 2 } else { 0 };
         let image = args
             .get(start + 1)
             .and_then(|&s| self.storage.get(s as usize))
@@ -162,7 +163,7 @@ impl Kernel {
             self.label = self.b.structured_memory(op, args, 0, self.label, None)?;
             return Ok(());
         };
-        let dst = if op == 180 {
+        let dst = if start != 0 {
             let dst = target(args)?;
             if dst.0 != 0 || !dst.2.is_power_of_two() {
                 return Err("expected scalar DXBC image atomic destination".into());
@@ -177,6 +178,7 @@ impl Kernel {
         take(args)?;
         let b = &mut self.b;
         let coord = b.typed_operand(args, true)?;
+        let compare = (op == 185).then(|| b.unsigned(args)).transpose()?;
         let value = b.unsigned(args)?;
         let (_, xy, inside) = Self::checked_texel(b, image, coord)?;
         if self.texel_ptr == 0 {
@@ -190,12 +192,7 @@ impl Kernel {
         emit(&mut b.body, 250, &[inside, active, done]);
         emit(&mut b.body, 248, &[active]);
         let ptr = b.op(60, self.texel_ptr, &[image.id, xy, ZERO]);
-        let device = b.uint(1);
-        let old = b.op(
-            if op == 176 { 239 } else { 234 },
-            UINT,
-            &[ptr, device, ZERO, value],
-        );
+        let old = b.atomic_word(op, ptr, value, compare)?;
         emit(&mut b.body, 249, &[done]);
         emit(&mut b.body, 248, &[done]);
         if let Some(dst) = dst {

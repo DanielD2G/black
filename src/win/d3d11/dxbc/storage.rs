@@ -1,4 +1,22 @@
 impl Builder {
+    // Device scope, relaxed ordering: Interlocked does not fence unrelated accesses.
+    fn atomic_word(&mut self, op: u32, ptr: u32, value: u32, compare: Option<u32>) -> Result<u32> {
+        let device = self.uint(1);
+        let code = match op {
+            173 | 180 => 234, // AtomicIAdd
+            176 => 239,       // AtomicUMax
+            177 => 237,       // AtomicUMin
+            184 => 229,       // AtomicExchange
+            185 => {
+                // Equal and unequal semantics, then value and comparator.
+                let expected = compare.ok_or("missing DXBC atomic comparator")?;
+                return Ok(self.op(230, UINT, &[ptr, device, ZERO, ZERO, value, expected]));
+            }
+            _ => return Err("unsupported DXBC atomic operation".into()),
+        };
+        Ok(self.op(code, UINT, &[ptr, device, ZERO, value]))
+    }
+
     fn structured_memory(
         &mut self,
         opcode: u32,
@@ -8,11 +26,11 @@ impl Builder {
         dimension: Option<u32>,
     ) -> Result<u32> {
         let load = opcode == 167;
-        let atomic = matches!(opcode, 173 | 176 | 180);
-        let dst = if load || opcode == 180 {
+        let atomic = matches!(opcode, 173 | 176 | 177 | 180 | 184 | 185);
+        let dst = if load || matches!(opcode, 180 | 184 | 185) {
             let dest = target(src)?;
             if atomic && !dest.2.is_power_of_two() {
-                return Err("DXBC atomic add needs a scalar destination".into());
+                return Err("DXBC atomic operation needs a scalar destination".into());
             }
             Some(dest)
         } else {
@@ -86,6 +104,15 @@ impl Builder {
             }
             self.uint(field / 4)
         };
+        // DXBC compare-exchange gives the comparison before the new value.
+        // Keep both operands outside the bounds branch, even when they alias dst.
+        let compare = if opcode == 185 {
+            let v = self.typed_operand(src, true)?.read(1)?;
+            let bits = self.op(124, BITS, &[v]);
+            Some(self.op(81, UINT, &[bits, 0]))
+        } else {
+            None
+        };
         let data = if load {
             None
         } else {
@@ -113,10 +140,7 @@ impl Builder {
             if let Some(data) = data {
                 let value = self.op(81, UINT, &[data, lane]);
                 if atomic {
-                    let device = self.uint(1);
-                    // Interlocked operations do not order unrelated memory accesses.
-                    let op = if opcode == 176 { 239 } else { 234 }; // AtomicUMax or AtomicIAdd
-                    let old = self.op(op, UINT, &[ptr, device, ZERO, value]);
+                    let old = self.atomic_word(opcode, ptr, value, compare)?;
                     values = [old; 4];
                 } else {
                     emit(&mut self.body, 62, &[ptr, value]);

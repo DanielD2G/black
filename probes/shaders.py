@@ -783,6 +783,7 @@ def image_atomic_kernel():
         + instruction(30, *dst(TEMP, 1, 1), index, 0x4001, 0x80000000)
         + instruction(176, 0x11E000, 0, *src(TEMP, 0), 0x10000A, 1)
         + instruction(176, 0x11E000, 0, *src(TEMP, 0), 0x4001, 1)
+        + instruction(177, 0x11E000, 0, *src(TEMP, 0), 0x4001, 0x80000021)
         + instruction(176, 0x11E000, 0, 0x4002, 65, 0, 0, 0, 0x4001, 1000)
         + instruction(180, *dst(TEMP, 2, 1), 0x11E000, 0, 0x4002, 0, 0, 0, 0, 0x4001, 1)
         + instruction(180, *dst(TEMP, 2, 2), 0x11E000, 0, *src(TEMP, 0), 0x4001, 0)
@@ -848,6 +849,16 @@ def atomic_kernel():
         + instruction(180, *dst(TEMP, 0, 1), 0x11E000, 0, 0x4002, 0, 0, 0, 0, 0x4001, 1)
         + instruction(30, *dst(TEMP, 1, 1), index, 0x4001, 1)
         + instruction(168, *dst(30, 0, 1), 0x10000A, 1, 0x4001, 0, 0x10000A, 0)
+        # Work in the second word of each invocation's own element. Exchange
+        # starts with zero. Only the first comparison may replace the minimum.
+        + instruction(MOV, *dst(TEMP, 1, 2), 0x4001, 4)
+        + instruction(184, *dst(TEMP, 0, 2), 0x11E000, 0, *src(TEMP, 1), 0x4001, 0xffffffff)
+        + instruction(177, 0x11E000, 0, *src(TEMP, 1), 0x4001, 7)
+        + instruction(185, *dst(TEMP, 0, 4), 0x11E000, 0, *src(TEMP, 1), 0x4001, 7, 0x4001, 13)
+        + instruction(185, *dst(TEMP, 0, 8), 0x11E000, 0, *src(TEMP, 1), 0x4001, 7, 0x4001, 99)
+        # Put the old values next to the old count, for verification.
+        + instruction(30, *dst(TEMP, 1, 1), 0x10000A, 1, 0x4001, 64)
+        + instruction(168, *dst(30, 0, 3), 0x10000A, 1, 0x4001, 0, *src(TEMP, 0, 0xfe))
         # Out-of-range and unaligned words must leave the next element untouched.
         + instruction(176, 0x11E000, 0, 0x4002, 0, 12, 0, 0, 0x4001, 0xffffffff)
         + instruction(176, 0x11E000, 0, 0x4002, 1, 5, 0, 0, 0x4001, 0xffffffff)

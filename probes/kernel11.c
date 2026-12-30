@@ -234,7 +234,7 @@ static UINT image_atomics(void) {
     if (!out) return 2;
     uint64_t seen = 0;
     for (UINT i = 0; i < LANES; ++i) {
-        if (out[2 * i] >= LANES || out[2 * i + 1] != 0x80000000u + i)
+        if (out[2 * i] >= LANES || out[2 * i + 1] != 0x80000000u + (i < 33 ? i : 33))
             return 3;
         seen |= UINT64_C(1) << out[2 * i];
     }
@@ -242,7 +242,7 @@ static UINT image_atomics(void) {
 }
 
 static UINT atomics(void) {
-    static const UINT init[LANES + 1][2] = {{0, 1}};
+    static const UINT init[2 * LANES + 1][2] = {{0, 1}};
     ID3D11Buffer *out = buffer(D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, 8, sizeof(init), init);
     ID3D11UnorderedAccessView *view;
     ID3D11ComputeShader *cs;
@@ -255,7 +255,8 @@ static UINT atomics(void) {
         return 2;
     uint64_t seen = 0;
     for (UINT i = 1; i <= LANES; ++i) {
-        if (data[2 * i] >= LANES || data[2 * i + 1])
+        if (data[2 * i] >= LANES || data[2 * i + 1] != 13 ||
+            data[2 * (i + LANES)] != 7 || data[2 * (i + LANES) + 1] != 13)
             return 3;
         seen |= UINT64_C(1) << data[2 * i];
     }

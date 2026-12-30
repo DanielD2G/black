@@ -17,7 +17,7 @@ pub(super) const COPY: u32 = 109;
 const ATTACHMENT_VIEW: u32 = 110;
 
 const MAX_OBJECTS: usize = 4096;
-const MAX_UPLOAD: usize = 64 << 20;
+const MAX_UPLOAD: usize = TRANSFER_BYTES as usize;
 
 fn sampler([filter, u, v, w, bias, option, min, max]: [u32; 8]) -> Option<Kind> {
     let [lod, lower, upper] = [bias, min, max].map(f32::from_bits);
@@ -342,7 +342,7 @@ mod receiver {
                 * (depth >> i).max(1) as usize
                 * block.bytes as usize
         };
-        if size(0) > MAX_UPLOAD
+        if block.dim == 1 && size(0) > MAX_UPLOAD
             || (0..levels).map(size).sum::<usize>() * layers as usize > 256 << 20
         {
             return Err("oversized D3D11 display texture".into());

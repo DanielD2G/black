@@ -12,9 +12,10 @@ pub(super) mod objects;
 mod staging;
 pub(super) mod storage;
 
-// Sampled and staging textures share a mip chain. The 64 MiB upload
-// limit applies per level, so an 8192-square BC3 image fits exactly.
-const TEXTURE_SIDE: u32 = 8192;
+// Compressed atlases can reach the D3D11 dimension limit. Uploads and
+// readback buffers have their own, smaller byte budget.
+const TEXTURE_SIDE: u32 = 16384;
+const TRANSFER_BYTES: u32 = 64 << 20;
 const TEXTURE_LEVELS: usize = TEXTURE_SIDE.ilog2() as usize + 1;
 
 const CS_OFFSET: usize = 2 * STAGE_SLOTS as usize;
@@ -308,15 +309,35 @@ impl Object {
                         let source = img.bytes(data, size)?;
                         #[cfg(feature = "lab")]
                         if let Some(client) = remote.as_deref_mut() {
-                            display::send_pixels(
-                                client,
-                                self.id,
-                                base + face * levels + i,
-                                rect,
-                                row,
-                                [pitch, gap],
-                                source,
-                            )?;
+                            let sub = base + face * levels + i;
+                            if dim == 4 && row * rows > TRANSFER_BYTES {
+                                let step = TRANSFER_BYTES / row;
+                                for first in (0..rows).step_by(step as usize) {
+                                    let lines = step.min(rows - first);
+                                    let top = first * dim;
+                                    let offset = first as usize * pitch as usize;
+                                    let len = (lines - 1) as usize * pitch as usize + row as usize;
+                                    display::send_pixels(
+                                        client,
+                                        self.id,
+                                        sub,
+                                        [rect[0], rect[1] + top, w, (h - top).min(lines * dim)],
+                                        row,
+                                        [pitch, 0],
+                                        &source[offset..offset + len],
+                                    )?;
+                                }
+                            } else {
+                                display::send_pixels(
+                                    client,
+                                    self.id,
+                                    sub,
+                                    rect,
+                                    row,
+                                    [pitch, gap],
+                                    source,
+                                )?;
+                            }
                             continue;
                         }
                         sources[i as usize] = Pixels {
@@ -1502,10 +1523,12 @@ impl System {
                 {
                     return Ok(0x887a0004);
                 }
-                if block.dim == 1 && w * h * block.bytes > 64 << 20 {
+                if block.dim == 1
+                    && u64::from(w * h) * u64::from(block.bytes) > u64::from(TRANSFER_BYTES)
+                {
                     return Ok(0x8007000e);
                 }
-                if layers > 1 {
+                if layers > 1 || block.dim == 4 && (w > 8192 || h > 8192) {
                     let bytes = (0..levels)
                         .map(|i| {
                             (w >> i).max(1).div_ceil(block.dim)

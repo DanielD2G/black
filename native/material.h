@@ -857,7 +857,7 @@ static int bind_image11(Gpu *g, Resource *r) {
 }
 
 // Match the sampled and staging texture bounds in d3d11/material.rs.
-enum { TEXTURE_LEVELS11 = 14, TEXTURE_SIDE11 = 1 << (TEXTURE_LEVELS11 - 1) };
+enum { TEXTURE_LEVELS11 = 15, TEXTURE_SIDE11 = 1 << (TEXTURE_LEVELS11 - 1) };
 
 // The format is a typed one. `storage` and `attachment` are zero or the format of the resource, which
 // may be typeless.
@@ -1324,8 +1324,21 @@ int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
         CHECK(black_gpu_pixels(g, id, base, 1, NULL, src));
         return black_gpu_pixels(g, id, base + 1, count - 1, NULL, src + 1);
     }
-    if (bytes > (64u << 20))
-        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (bytes > (64u << 20)) {
+        // A compressed base level can itself exceed the upload heap. Keep
+        // each strip on whole block rows and retain the source row pitch.
+        if (dim != 4 || r->key.depth)
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        uint32_t w = copies[0].imageExtent.width, h = copies[0].imageExtent.height;
+        uint32_t step = ((64u << 20) / (blocks(w, dim) * block)) * dim;
+        for (uint32_t top = 0; top < h; top += step) {
+            uint32_t rect[4] = {x, y + top, w, h - top < step ? h - top : step};
+            size_t offset = (size_t)(top / dim) * src->pitch;
+            Pixels part = {src->data + offset, src->size - offset, src->pitch, 0};
+            CHECK(black_gpu_pixels(g, id, base, 1, rect, &part));
+        }
+        return VK_SUCCESS;
+    }
     CHECK(begin(g));
     end_draw(g);
     Upload *u;

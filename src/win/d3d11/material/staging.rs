@@ -253,8 +253,9 @@ impl System {
         if block.bytes == 0 {
             return Ok(0x887a0004);
         }
-        if block.dim == 1
-            && u64::from(width * height * depth.max(1)) * u64::from(block.bytes) > 64 << 20
+        let rows = height.div_ceil(block.dim) * depth.max(1);
+        if u64::from(width.div_ceil(block.dim) * rows) * u64::from(block.bytes)
+            > u64::from(TRANSFER_BYTES)
         {
             return Ok(0x8007000e);
         }

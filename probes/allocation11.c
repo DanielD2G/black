@@ -221,7 +221,7 @@ static void upload_pressure(int on_creation, int general) {
 
 // The image and its readback buffer fit, but only a fraction of the
 // upload can be in flight. Exercise row padding and the last short block.
-static void large_upload(uint32_t format) {
+static void large_upload(uint32_t format, size_t transfer) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
     const uint32_t width = format == 77 ? 2048 : 1024;
@@ -233,7 +233,7 @@ static void large_upload(uint32_t format) {
     for (unsigned y = 0; y < rows; ++y)
         for (unsigned x = 0; x < pitch; ++x)
             data[y * pitch + x] = (uint8_t)(x + y * 7 + (y >> 8));
-    const size_t limit = m->limit = 2 * row * rows + 1200 * 1024;
+    const size_t limit = m->limit = 2 * row * rows + transfer;
     OK(black_gpu_texture(g, 0, width, height, format, 1, 1, 0, 0));
     OK(black_gpu_stage_buffer(g, 1, row * rows));
     const Pixels px = {.data = data, .size = pitch * (rows - 1) + row, .pitch = pitch};
@@ -246,7 +246,7 @@ static void large_upload(uint32_t format) {
     assert(black_gpu_pixels(g, 0, 0, 1, inner, &px) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
     assert(!m->objects[0].initialized && g->batch == first);
     OK(black_gpu_pixels(g, 0, 0, 1, box, &px));
-    assert(m->limit == limit && m->bytes <= limit && g->batch == first + 3);
+    assert(m->limit == limit && m->bytes <= limit && g->batch == first + (rows - 1) / (transfer / row));
     StageCopy copy = {.src = 0, .width = width, .height = height, .pitch = row};
     OK(black_gpu_stage_copy(g, 1, &copy, NULL));
     int pending = 0;
@@ -592,8 +592,10 @@ int main(void) {
         upload_pressure(1, general);
         upload_pressure(2, general);
     }
-    large_upload(28);
-    large_upload(77);
+    large_upload(28, 1200 * 1024);
+    large_upload(77, 1200 * 1024);
+    large_upload(28, 192 * 1024);
+    large_upload(77, 192 * 1024);
     depth_charge();
     negatives();
     abandoned();

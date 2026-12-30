@@ -1242,7 +1242,7 @@ int black_gpu_constants(Gpu *g, uint32_t id, const void *src, size_t size) {
     return VK_SUCCESS;
 }
 
-enum { MIN_UPLOAD11 = 256u << 10 };
+enum { UPLOAD_PAGE11 = 256u << 10, MIN_UPLOAD11 = 64u << 10 };
 
 static int try_upload_space(Gpu *g, size_t size, size_t align, Upload **out) {
     struct Material *m = g->material;
@@ -1260,8 +1260,15 @@ static int try_upload_space(Gpu *g, size_t size, size_t align, Upload **out) {
             return VK_SUCCESS;
         }
     }
-    size_t capacity = size < MIN_UPLOAD11 ? MIN_UPLOAD11 : size;
+    size_t capacity = size < UPLOAD_PAGE11 ? UPLOAD_PAGE11 : size;
     int space = reserve_bytes(g, capacity);
+    // Keep normal pooling until the budget is tight. Report the smaller
+    // request even if it needs a fence before the next band can fit.
+    if (space == VK_ERROR_OUT_OF_DEVICE_MEMORY && size < capacity && !held_material11(g)) {
+        capacity = size < MIN_UPLOAD11 ? MIN_UPLOAD11 : size;
+        if (capacity <= m->limit - m->bytes)
+            space = reserve_bytes(g, capacity);
+    }
     m->budget_denied11 = space == VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (space != VK_SUCCESS) {
         m->request11 = capacity;

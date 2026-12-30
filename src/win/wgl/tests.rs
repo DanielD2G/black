@@ -79,6 +79,9 @@ fn formats_are_window_scoped_and_descriptors_are_bounded() {
     let second = g.win("GetDC", [g.hwnd, 0, 0, 0]);
     let memory = g.win("CreateCompatibleDC", [dc, 0, 0, 0]);
     assert_ne!(memory, 0);
+    assert_eq!(g.win("WindowFromDC", [memory, 0, 0, 0]), 0);
+    assert_eq!(g.win("WindowFromDC", [dc, 0, 0, 0]), g.hwnd);
+    assert_eq!(g.win("WindowFromDC", [second, 0, 0, 0]), g.hwnd);
     assert_eq!(g.call("SetPixelFormat", [memory, 1, 0, 0]), 0);
     assert_eq!(g.call("wglCreateContext", [dc, 0, 0, 0]), 0);
     assert_eq!(g.call("DescribePixelFormat", [dc, 0, 0, 0]), 1);
@@ -97,6 +100,8 @@ fn formats_are_window_scoped_and_descriptors_are_bounded() {
     assert_eq!(g.call("wglSetPixelFormat", [dc, 1, 0, 0]), 1);
     assert_eq!(g.call("GetPixelFormat", [second, 0, 0, 0]), 1);
     assert_eq!(g.win("ReleaseDC", [g.hwnd, dc, 0, 0]), 1);
+    assert_eq!(g.win("WindowFromDC", [dc, 0, 0, 0]), 0);
+    assert_eq!(g.win("WindowFromDC", [second, 0, 0, 0]), g.hwnd);
     assert_eq!(g.call("GetPixelFormat", [dc, 0, 0, 0]), 0);
     assert_eq!(g.call("GetPixelFormat", [second, 0, 0, 0]), 1);
 }

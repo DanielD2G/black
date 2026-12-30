@@ -140,6 +140,11 @@ impl Gdi {
     pub(super) fn display_dc(&mut self) -> Option<u64> {
         self.open(Target::Display)
     }
+    pub(super) fn window_from_dc(&self, id: u64) -> Option<u64> {
+        let dc = *self.dc.get(&id)?;
+        matches!(dc.target, Target::Window(_)).then(|| dc.key())
+    }
+
     pub(super) fn has_dc(&self, dc: u64) -> bool {
         self.dc.contains_key(&dc)
     }
@@ -340,12 +345,9 @@ impl Windows {
         target_arch = "aarch64"
     ))]
     pub(in crate::win) fn gl_window(&self, id: u64) -> Option<(u64, [i32; 2])> {
-        let dc = self.gdi.dc.get(&id)?;
-        if !matches!(dc.target, Target::Window(_)) {
-            return None;
-        }
-        let (w, h) = self.surface(dc.key())?;
-        Some((dc.key(), [w as i32, h as i32]))
+        let hwnd = self.gdi.window_from_dc(id)?;
+        let (w, h) = self.surface(hwnd)?;
+        Some((hwnd, [w as i32, h as i32]))
     }
 
     #[cfg(all(

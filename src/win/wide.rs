@@ -140,6 +140,8 @@ mod tests {
         let find = "api-ms-win-crt-private-l1-1-0.dll!wcschr";
         assert_eq!(nls::invoke(&mut img, find, &[a, 0x41]).0, a + 2);
         assert_eq!(nls::invoke(&mut img, find, &[a, 0]).0, a + 8);
+        let last = "api-ms-win-crt-private-l1-1-0.dll!wcsrchr";
+        assert_eq!(nls::invoke(&mut img, last, &[a, 0x41]).0, a + 6);
     }
 
     #[test]

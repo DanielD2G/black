@@ -87,7 +87,11 @@ static VkResult probe_sampler(VkDevice d, const VkSamplerCreateInfo *info, const
 #define vkGetPhysicalDeviceMemoryProperties probe_props
 #include "../native/vulkan.c"
 // A host without memory to spare: the first budget is all there is.
-void black_host_memory(uint64_t *total, uint64_t *available) { *total = *available = 0; }
+static uint64_t physical, free_bytes;
+void black_host_memory(uint64_t *total, uint64_t *available) {
+    *total = physical;
+    *available = free_bytes;
+}
 #define OK(x) assert((x) == VK_SUCCESS)
 static Gpu *open_gpu(void) {
     Catalog *catalog = NULL;
@@ -110,6 +114,32 @@ static Gpu *open_gpu(void) {
     assert(real_type < mp.memoryTypeCount);
     return g;
 }
+// A buffer can fit even when rounding up to the next allocation step cannot.
+static void growth_headroom(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    const size_t initial = m->limit = 128u << 20, request = 4u << 20;
+    m->bytes = initial;
+    physical = 8ull << 30;
+    free_bytes = (1ull << 30) + request - 1;
+    assert(reserve_bytes(g, request) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(m->limit == initial && m->bytes == initial);
+    ++free_bytes;
+    OK(reserve_bytes(g, request));
+    assert(m->limit == initial + request && m->bytes == m->limit);
+    free_bytes = 1ull << 30;
+    assert(reserve_bytes(g, 1) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    free_bytes = 1ull << 31;
+    physical = 2 * m->bytes;
+    assert(reserve_bytes(g, 1) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    physical = 8ull << 30;
+    OK(reserve_bytes(g, 1));
+    assert(m->limit == 2 * initial);
+    physical = free_bytes = m->bytes = 0;
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 static void scenario(int kind, int submit) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
@@ -582,6 +612,7 @@ int main(void) {
         adreno_profile();
         return 0;
     }
+    growth_headroom();
     buffer_pool12();
     printf("sizeof(Resource)=%zu sizeof(Material)=%zu\n", sizeof(Resource), sizeof(struct Material));
     for (int i = 0; i < 3; i++)

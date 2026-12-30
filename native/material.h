@@ -273,8 +273,13 @@ static int grow_material(Gpu *g, size_t bytes) {
     uint64_t next = (needed + step - 1) / step * step;
     if (next > cap)
         next = cap;
-    if (next < needed || available < next - m->bytes + (1ull << 30))
+    // The step amortizes host queries. Its unused tail is optional, unlike
+    // the host reserve and both physical caps.
+    const uint64_t reserve = 1ull << 30;
+    if (next < needed || available < reserve + bytes)
         return 0;
+    if (next - m->bytes > available - reserve)
+        next = m->bytes + (available - reserve);
     fprintf(stderr, "compat material growth used=%zu limit=%zu next=%" PRIu64 " available=%" PRIu64
                     "\n", m->bytes, m->limit, next, available);
     m->limit = (size_t)next;

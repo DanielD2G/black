@@ -187,9 +187,9 @@ static int mapped_geometry(Gpu *g) {
     black_gpu_buffer_release(g, id);
     assert(!held_pages(g, chunk));
     black_heap_release12(g, down);
-    assert(trim_direct11(g) && !g->geometry->direct11 && !can_grow_direct11(g));
+    assert(trim_direct11(g) && !g->geometry->direct11 && !can_grow_direct11(g, DIRECT_BLOCK11));
     g->frames += 60;
-    assert(can_grow_direct11(g));
+    assert(can_grow_direct11(g, DIRECT_BLOCK11));
     g->placed_align12 = alignment;
     return 0;
 }
@@ -206,6 +206,8 @@ static int mapped_stage(Gpu *g) {
     assert(!guest && !need);
     g->placed_align12 = 65536;
     CHECK(black_gpu_map_stage11(g, 0, DIRECT_BLOCK11 + 1, 0, &guest, &need));
+    assert(!guest && need == DIRECT_BLOCK11 + 65536);
+    CHECK(black_gpu_map_stage11(g, 0, DIRECT_MAX11 + 1, 0, &guest, &need));
     assert(!guest && !need);
     CHECK(black_gpu_map_stage11(g, 0, SIZE, 0, &guest, &need));
     assert(!guest && need == DIRECT_BLOCK11);
@@ -305,6 +307,79 @@ static int mapped_stage(Gpu *g) {
     return 0;
 }
 
+// The backing is real coherent Vulkan memory. As for mapped_geometry,
+// model only the guest reservation on drivers without placed mapping.
+static int mapped_large(Gpu *g) {
+    const uint64_t base = 1ull << 32;
+    const VkDeviceSize alignment = g->placed_align12;
+    const size_t initial = g->geometry->bytes;
+    enum { SIDE = 1024, SIZE = SIDE * SIDE * 4 };
+    g->frames += 60;
+    g->placed_align12 = 65536;
+    uint64_t guest, need;
+    assert(!can_grow_direct11(g, SIZE + 1) && !can_grow_direct11(g, DIRECT_MAX11 + 65536));
+    assert(can_grow_direct11(g, DIRECT_MAX11));
+    CHECK(black_gpu_map_stage11(g, 0, SIZE, 1, &guest, &need));
+    assert(!guest && need == SIZE);
+    Heap12 *heap;
+    CHECK(black_heap_create12(g, UPLOAD12, need, 0, &heap));
+    GeometryChunk *chunk = calloc(1, sizeof(*chunk) + sizeof(Page));
+    assert(chunk);
+    link_direct11(g, chunk, heap, base);
+    assert(g->geometry->bytes == initial + SIZE && !direct_page11(g, DIRECT_UNIT11));
+    assert(!can_grow_direct11(g, DIRECT_MAX11));
+    assert(can_grow_direct11(g, DIRECT_MAX11 - SIZE) && can_grow_direct11(g, DIRECT_BLOCK11));
+    assert(!direct_page11(g, SIZE + 1));
+    uint32_t *mapped = heap->storage.mapped;
+    memset(mapped, 0, SIZE);
+    chunk->pristine11 = UINT64_MAX;
+    CHECK(black_gpu_map_stage11(g, 0, SIZE, 1, &guest, &need));
+    assert(guest == base && !need && chunk->live == UINT64_MAX);
+    CHECK(black_gpu_material_release(g, 0));
+    assert(!chunk->pristine11 && !held_pages(g, chunk));
+    memset(mapped, 0xaa, SIZE);
+    CHECK(black_gpu_map_stage11(g, 0, SIZE, 1, &guest, &need));
+    assert(guest == base && !need && chunk->live == UINT64_MAX);
+    for (unsigned i = 0; i < SIZE / 4; ++i) {
+        assert(!mapped[i]);
+        mapped[i] = 123u * i + 7;
+    }
+    CHECK(black_gpu_texture(g, 1, SIDE, SIDE, 28, 1, 1, 0, 0));
+    StageCopy copy = {.src = 0, .width = SIDE, .height = SIDE, .pitch = SIDE * 4};
+    uint64_t uploads = g->stats.frame.upload_bytes;
+    CHECK(black_gpu_stage_upload11(g, 1, &copy));
+    assert(g->stats.frame.upload_bytes == uploads);
+    CHECK(black_gpu_material_release(g, 0));
+    assert(!chunk->live && held_pages(g, chunk) == UINT64_MAX && !direct_page11(g, SIZE));
+    CHECK(black_gpu_submit12(g, 0));
+    assert(!trim_direct11(g) && !direct_page11(g, SIZE));
+    CHECK(black_gpu_complete(g, 1));
+    CHECK(black_gpu_map_stage11(g, 0, SIZE, 0, &guest, &need));
+    assert(guest == base && !need);
+    memset(mapped, 0, SIZE);
+    copy.src = 1;
+    CHECK(black_gpu_stage_copy(g, 0, &copy, NULL));
+    int pending;
+    CHECK(black_gpu_stage_read(g, 0, (uint8_t *)mapped, SIZE, 1, &pending));
+    assert(!pending);
+    for (unsigned i = 0; i < SIZE / 4; ++i)
+        assert(mapped[i] == 123u * i + 7);
+    CHECK(black_gpu_material_release(g, 0));
+    CHECK(black_gpu_material_release(g, 1));
+    uint32_t id;
+    CHECK(black_gpu_buffer_create(g, 3, SIZE - 128, NULL, &id));
+    assert(g->geometry->bytes == initial + SIZE * 2 - 128);
+    assert(!black_gpu_map_geometry11(g, id, 0, &need) && !need);
+    assert(black_gpu_map_geometry11(g, id, 1, &need) == base && !need);
+    assert(g->geometry->bytes == initial + SIZE);
+    assert(geometry_buffer(g, id)->page->storage.mapped == mapped);
+    black_gpu_buffer_release(g, id);
+    assert(trim_direct11(g) && g->geometry->bytes == initial && !g->geometry->direct11);
+    g->placed_align12 = alignment;
+    puts("large mapped staging: 4 MiB round trip, fences, geometry reuse and trim OK");
+    return 0;
+}
+
 int main(void) {
     pressure();
     Catalog *catalog;
@@ -345,6 +420,7 @@ int main(void) {
     assert(g->pool_bytes12 == before);
     CHECK(mapped_geometry(g));
     CHECK(mapped_stage(g));
+    CHECK(mapped_large(g));
     assert(g->pool_bytes12 == before);
     black_gpu_destroy(g);
     black_catalog_release(catalog);

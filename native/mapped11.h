@@ -3,12 +3,31 @@
 // A discard can expose a fresh piece of coherent Vulkan memory to the
 // program. Reuse the geometry retirement masks so an open command buffer
 // and all submitted frames keep their bytes, even after buffer release.
-enum { DIRECT_BLOCK11 = 1 << 20, DIRECT_UNIT11 = DIRECT_BLOCK11 / 64 };
+enum { DIRECT_BLOCK11 = 1 << 20, DIRECT_UNIT11 = DIRECT_BLOCK11 / 64, DIRECT_MAX11 = 64 << 20 };
 
-static int can_grow_direct11(const Gpu *g) {
+// Small reservations have 64 slices. A larger map gets one dedicated
+// range rounded only to the guest allocation granularity.
+static uint32_t direct_size11(uint32_t size) {
+    return size <= DIRECT_BLOCK11 ? DIRECT_BLOCK11 : (size + 65535u) & ~65535u;
+}
+
+static int can_grow_direct11(const Gpu *g, uint64_t bytes) {
     const struct Geometry *geo = g->geometry;
-    return geo->retry_direct11 <= g->frames && geo->direct_count11 < DIRECT_LIMIT11 &&
-           geo->allocations < GEOMETRY_CHUNKS && geo->bytes <= GEOMETRY_BUDGET - DIRECT_BLOCK11;
+    if (bytes < DIRECT_BLOCK11 || bytes > DIRECT_MAX11 || bytes % 65536 ||
+        bytes > black_heap_limit12(g) || geo->retry_direct11 > g->frames ||
+        geo->direct_count11 >= DIRECT_LIMIT11 || geo->allocations >= GEOMETRY_CHUNKS ||
+        geo->bytes > GEOMETRY_BUDGET - bytes)
+        return 0;
+    // Optional large staging maps must leave room for ordinary geometry.
+    // Count even idle ranges, which are still physically resident.
+    if (bytes > DIRECT_BLOCK11) {
+        for (GeometryChunk *c = geo->direct11; c; c = c->next)
+            if (c->storage.size > DIRECT_BLOCK11)
+                bytes += c->storage.size;
+        if (bytes > GEOMETRY_BUDGET / 4)
+            return 0;
+    }
+    return 1;
 }
 
 static void link_direct11(Gpu *g, GeometryChunk *chunk, Heap12 *heap, uint64_t guest) {
@@ -20,7 +39,7 @@ static void link_direct11(Gpu *g, GeometryChunk *chunk, Heap12 *heap, uint64_t g
     geo->direct11 = chunk;
     ++geo->direct_count11;
     ++geo->allocations;
-    geo->bytes += DIRECT_BLOCK11;
+    geo->bytes += chunk->storage.size;
 }
 
 // Release idle blocks before evicting unrelated guest pages. An open or
@@ -40,9 +59,9 @@ static int trim_direct11(Gpu *g) {
         *link = c->next;
         --geo->direct_count11;
         --geo->allocations;
-        geo->bytes -= DIRECT_BLOCK11;
+        geo->bytes -= c->storage.size;
         black_heap_release12(g, c->backing11);
-        Pool12 *p = take_parked12(g, DIRECT_BLOCK11);
+        Pool12 *p = take_parked12(g, c->storage.size);
         if (p && !free_placed12(g, p))
             g->returned11[g->returned_count11++] = c->guest;
         free(c);
@@ -55,9 +74,10 @@ static int trim_direct11(Gpu *g) {
 
 // Reached only on the dispatcher, with a new, exclusively owned reservation.
 int black_gpu_place_geometry11(Gpu *g, uint64_t guest, void *host, uint64_t bytes) {
-    if (!guest || !host || bytes != DIRECT_BLOCK11 || !g->geometry || !can_grow_direct11(g))
+    if (!guest || !host || !g->geometry || !can_grow_direct11(g, bytes))
         return VK_ERROR_INITIALIZATION_FAILED;
-    GeometryChunk *chunk = calloc(1, sizeof(*chunk) + 64 * sizeof(Page));
+    unsigned pages = bytes == DIRECT_BLOCK11 ? 64 : 1;
+    GeometryChunk *chunk = calloc(1, sizeof(*chunk) + pages * sizeof(Page));
     if (!chunk)
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     Heap12 *heap = NULL;
@@ -65,21 +85,42 @@ int black_gpu_place_geometry11(Gpu *g, uint64_t guest, void *host, uint64_t byte
     if (rc) {
         // An advertised extension may still lack a suitable cached type.
         // Avoid reservation and driver retries on every Map.
-        g->geometry->retry_direct11 = rc == VK_ERROR_FEATURE_NOT_PRESENT ? UINT64_MAX : g->frames + 60;
+        g->geometry->retry_direct11 = rc == VK_ERROR_FEATURE_NOT_PRESENT && bytes == DIRECT_BLOCK11 ?
+                                      UINT64_MAX : g->frames + 60;
         free(chunk);
         return rc;
     }
     // On pressure or device destruction, return its reservation
     // via the same teardown path as parked D3D12 mappings.
     black_upload_park12(g, heap, guest);
+    // placed_ready12 already cleared the entire new reservation.
+    chunk->pristine11 = UINT64_MAX;
     link_direct11(g, chunk, heap, guest);
     return VK_SUCCESS;
 }
 
 static Page *direct_page11(Gpu *g, uint32_t size) {
+    if (!size || size > DIRECT_MAX11)
+        return NULL;
+    if (size > DIRECT_BLOCK11) {
+        GeometryChunk *best = NULL;
+        for (GeometryChunk *c = g->geometry->direct11; c; c = c->next)
+            if (c->storage.size >= size && (!best || c->storage.size < best->storage.size) && !held_pages(g, c))
+                best = c;
+        if (!best)
+            return NULL;
+        best->live = UINT64_MAX;
+        Page *p = best->pages;
+        *p = (Page){.chunk = best, .slices = UINT64_MAX};
+        p->storage.buffer = best->storage.buffer;
+        p->storage.mapped = best->storage.mapped;
+        return p;
+    }
     unsigned count = (size + DIRECT_UNIT11 - 1) / DIRECT_UNIT11;
     uint64_t mask = UINT64_MAX >> (64 - count);
     for (GeometryChunk *c = g->geometry->direct11; c; c = c->next) {
+        if (c->storage.size != DIRECT_BLOCK11)
+            continue;
         uint64_t available = ~held_pages(g, c);
         while (available) {
             unsigned at = __builtin_ctzll(available);
@@ -113,7 +154,7 @@ static void release_stage_page11(Gpu *g, Resource *r) {
 // dispatcher can supply a new reservation when the pool needs to grow.
 int black_gpu_map_stage11(Gpu *g, uint32_t id, uint32_t size, int clear, uint64_t *guest, uint64_t *need) {
     *guest = *need = 0;
-    if (!g || !g->placed_align12 || g->pending || size < DIRECT_UNIT11 || size > DIRECT_BLOCK11 ||
+    if (!g || !g->placed_align12 || g->pending || size < DIRECT_UNIT11 || size > DIRECT_MAX11 ||
         ensure_geometry(g))
         return VK_SUCCESS;
     // Do not evict a resident image to optimize an optional CPU allocation.
@@ -122,8 +163,9 @@ int black_gpu_map_stage11(Gpu *g, uint32_t id, uint32_t size, int clear, uint64_
         return VK_SUCCESS;
     Page *p = direct_page11(g, size);
     if (!p) {
-        if (can_grow_direct11(g))
-            *need = DIRECT_BLOCK11;
+        uint32_t bytes = direct_size11(size);
+        if (can_grow_direct11(g, bytes))
+            *need = bytes;
         return VK_SUCCESS;
     }
     Resource *r;
@@ -141,7 +183,8 @@ int black_gpu_map_stage11(Gpu *g, uint32_t id, uint32_t size, int clear, uint64_
     r->uniform_offset = p->offset;
     r->stage_page11 = p;
     if (clear) {
-        memset(r->uniform.mapped, 0, size);
+        if ((p->chunk->pristine11 & p->slices) != p->slices)
+            memset(r->uniform.mapped, 0, size);
         r->initialized = 1;
     }
     *guest = p->chunk->guest + p->offset;
@@ -155,7 +198,7 @@ uint64_t black_gpu_map_geometry11(Gpu *g, uint32_t id, int discard, uint64_t *ne
     if (!g || !g->placed_align12 || g->pending)
         return 0;
     GeometryBuffer *b = geometry_buffer(g, id);
-    if (!b || (b->bind & 0x88) || b->size > DIRECT_BLOCK11 || !b->page->chunk)
+    if (!b || (b->bind & 0x88) || b->size > DIRECT_MAX11 || !b->page->chunk)
         return 0;
     Page *p = b->page;
     if (!p->chunk->guest || in_flight(g, p->used) || b->mirror) {
@@ -163,11 +206,22 @@ uint64_t black_gpu_map_geometry11(Gpu *g, uint32_t id, int discard, uint64_t *ne
             return 0;
         p = direct_page11(g, b->size);
         if (!p) {
-            if (need && can_grow_direct11(g))
-                *need = DIRECT_BLOCK11;
+            uint32_t bytes = direct_size11(b->size);
+            if (need && can_grow_direct11(g, bytes))
+                *need = bytes;
             return 0;
         }
+        GeometryChunk *old = b->page->chunk;
         release_geometry_page(g, b->page);
+        // A migrated dedicated buffer should not leave a second full
+        // allocation behind. Keep it until its last GPU reader finishes.
+        if (!old->guest && old->storage.size > DIRECT_BLOCK11 && !held_pages(g, old)) {
+            GeometryChunk **link = &g->geometry->chunks[DEDICATED_GEOMETRY];
+            while (*link && *link != old)
+                link = &(*link)->next;
+            if (*link)
+                free_chunk(g, link);
+        }
         free_mirror11(b);
         b->page = p;
     }

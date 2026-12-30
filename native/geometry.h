@@ -33,6 +33,7 @@ typedef struct GeometryChunk {
     size_t stride;
     uint64_t mask, live;
     uint64_t guest; // Zero for ordinary host buffers.
+    uint64_t pristine11; // Guest slices never used since placement.
     struct Heap12 *backing11;
     // Released slices that the batches in flight still use.
     struct { uint64_t slices, batch; } retired[HELD12 + 1];
@@ -222,6 +223,7 @@ static void release_geometry_page(Gpu *g, Page *page) {
     GeometryChunk *chunk = page->chunk;
     uint64_t bit = chunk->guest ? page->slices : UINT64_C(1) << (page - chunk->pages);
     chunk->live &= ~bit;
+    chunk->pristine11 &= ~bit;
     // Recorded or submitted draws can still read a released slice.
     if (in_flight(g, page->used)) {
         unsigned at = 0;

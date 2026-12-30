@@ -343,7 +343,7 @@ mod receiver {
                 * block.bytes as usize
         };
         if block.dim == 1 && size(0) > MAX_UPLOAD
-            || (0..levels).map(size).sum::<usize>() * layers as usize > 256 << 20
+            || layers > 1 && (0..levels).map(size).sum::<usize>() * layers as usize > 256 << 20
         {
             return Err("oversized D3D11 display texture".into());
         }

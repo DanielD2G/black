@@ -5,15 +5,17 @@
 #define RES(t) ((ID3D11Resource *)(t))
 enum { SIDE = 8192, LEVELS = 14 };
 
-// A padded 128 MiB level needs two transfers. Read the two rows of
-// compressed blocks that straddle the split, away from the left edge.
+// A padded 256 MiB level needs four transfers. Read the two rows of
+// compressed blocks that straddle each split, away from the left edge.
 static UINT atlas(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
-    enum { PITCH = 65536 + 32, HALF = 1024 };
-    BYTE *pixels = VirtualAlloc(NULL, 2 * HALF * PITCH, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    enum { PITCH = 65536 + 32, STRIP = 1024 };
+    BYTE *pixels = VirtualAlloc(NULL, 4 * STRIP * PITCH, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!pixels) return 50;
-    pixels[(HALF - 1) * PITCH + 16] = 41;
-    pixels[HALF * PITCH + 16] = 73;
-    D3D11_TEXTURE2D_DESC desc = {.Width = 16384, .Height = 8192, .MipLevels = 15, .ArraySize = 1,
+    for (UINT i = 1; i < 4; ++i) {
+        pixels[(i * STRIP - 1) * PITCH + 16] = 41 + i;
+        pixels[i * STRIP * PITCH + 16] = 73 + i;
+    }
+    D3D11_TEXTURE2D_DESC desc = {.Width = 16384, .Height = 16384, .MipLevels = 15, .ArraySize = 1,
         .Format = DXGI_FORMAT_BC3_UNORM, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
     ID3D11Texture2D *image, *read;
     if (FAILED(ID3D11Device_CreateTexture2D(dev, &desc, NULL, &image))) return 51;
@@ -25,13 +27,16 @@ static UINT atlas(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     if (FAILED(ID3D11Device_CreateTexture2D(dev, &desc, NULL, &read))) return 52;
-    D3D11_BOX box = {4, 4092, 0, 8, 4100, 1};
-    ID3D11DeviceContext_CopySubresourceRegion(ctx, RES(read), 0, 0, 0, 0, RES(image), 0, &box);
-    D3D11_MAPPED_SUBRESOURCE map;
-    if (FAILED(ID3D11DeviceContext_Map(ctx, RES(read), 0, D3D11_MAP_READ, 0, &map))) return 53;
-    const BYTE *data = map.pData;
-    if (!data || data[0] != 41 || data[map.RowPitch] != 73) return 54;
-    ID3D11DeviceContext_Unmap(ctx, RES(read), 0);
+    for (UINT i = 1; i < 4; ++i) {
+        UINT split = i * STRIP * 4;
+        D3D11_BOX box = {4, split - 4, 0, 8, split + 4, 1};
+        ID3D11DeviceContext_CopySubresourceRegion(ctx, RES(read), 0, 0, 0, 0, RES(image), 0, &box);
+        D3D11_MAPPED_SUBRESOURCE map;
+        if (FAILED(ID3D11DeviceContext_Map(ctx, RES(read), 0, D3D11_MAP_READ, 0, &map))) return 53;
+        const BYTE *data = map.pData;
+        if (!data || data[0] != 41 + i || data[map.RowPitch] != 73 + i) return 54;
+        ID3D11DeviceContext_Unmap(ctx, RES(read), 0);
+    }
     ID3D11Texture2D_Release(read);
     ID3D11Texture2D_Release(image);
     VirtualFree(pixels, 0, MEM_RELEASE);

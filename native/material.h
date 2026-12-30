@@ -112,7 +112,7 @@ struct Material {
     size_t bytes, limit;
     size_t request11;
     VkDeviceSize required11;
-    int budget_denied11;
+    int budget_denied11, oversize11;
     int oom_heap11;
     size_t reclaimed11;
     DescriptorLayout *layouts, *active;
@@ -270,9 +270,9 @@ static int grow_material(Gpu *g, size_t bytes) {
     return 1;
 }
 
-static int reserve_bytes(Gpu *g, size_t bytes) {
+static int reserve_bytes(Gpu *g, size_t bytes, int atlas) {
     struct Material *m = g->material;
-    if (bytes > (256u << 20))
+    if ((!atlas && bytes > (256u << 20)) || (bytes > m->limit && !grow_material(g, bytes)))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     const size_t limit = m->limit - bytes;
     // Give the caller a chance to reuse a submitted D3D11 resource before
@@ -320,7 +320,7 @@ int black_gpu_material_pressure11(const Gpu *g, char *out, size_t capacity) {
     for (unsigned i = 0; i < SAMPLER_STATE; ++i)
         for (uint32_t j = 0; j < m->cache[i].count; ++j)
             cached += m->cache[i].objects[j].bytes;
-    int oversize = m->request11 > (256u << 20);
+    int oversize = m->oversize11;
     const char *reason = !m->budget_denied11 ? "driver" : oversize ? "object-limit" : "budget";
     snprintf(out, capacity,
              "cause=%s used=%zu request=%zu limit=%zu required=%" PRIu64
@@ -387,6 +387,8 @@ static int material(Gpu *g) {
     return VK_SUCCESS;
 }
 
+static int single_atlas11(ResourceKey key);
+
 static int resource(Gpu *g, uint32_t id, ResourceKey key, size_t bytes, Resource **out) {
     CHECK(material(g));
     struct Material *m = g->material;
@@ -437,8 +439,10 @@ retry:
     m->required11 = 0;
     m->oom_heap11 = -1;
     m->reclaimed11 = 0;
-    int rc = reserve_bytes(g, bytes);
-    if (bytes <= (256u << 20) && retry_material11(g, rc)) {
+    int atlas = bytes > (256u << 20) && single_atlas11(key);
+    m->oversize11 = bytes > (256u << 20) && !atlas;
+    int rc = reserve_bytes(g, bytes, atlas);
+    if (!m->oversize11 && retry_material11(g, rc)) {
         CHECK(black_gpu_prior12(g, 1));
         goto retry;
     }
@@ -859,6 +863,13 @@ static int bind_image11(Gpu *g, Resource *r) {
 // Match the sampled and staging texture bounds in d3d11/material.rs.
 enum { TEXTURE_LEVELS11 = 15, TEXTURE_SIDE11 = 1 << (TEXTURE_LEVELS11 - 1) };
 
+// The base of a single 16K BC3 image fits in 256 MiB. Its smaller mips
+// still count against the material budget, as do all upload buffers.
+static int single_atlas11(ResourceKey key) {
+    return key.kind == SAMPLED_TEXTURE && key.layers == 1 && !key.depth &&
+           sample_formats[key.format].block.dim == 4;
+}
+
 // The format is a typed one. `storage` and `attachment` are zero or the format of the resource, which
 // may be typeless.
 static int create_texture11(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uint32_t depth,
@@ -1057,7 +1068,7 @@ static int resize_uniform11(Gpu *g, Resource *r, size_t range, size_t capacity, 
     struct Material *m = g->material;
     if (g->pending || range > 65536 || range < r->key.width || capacity < range)
         return VK_ERROR_INITIALIZATION_FAILED;
-    CHECK(reserve_bytes(g, capacity));
+    CHECK(reserve_bytes(g, capacity, 0));
     HostBuffer next = {0};
     int busy = in_flight(g, r->referenced);
     int rc = uniform_buffer11(g, &next, capacity);
@@ -1201,7 +1212,7 @@ static int try_upload_space(Gpu *g, size_t size, size_t align, Upload **out) {
         }
     }
     size_t capacity = size < (256u << 10) ? (256u << 10) : size;
-    CHECK(reserve_bytes(g, capacity));
+    CHECK(reserve_bytes(g, capacity, 0));
     Upload *u = calloc(1, sizeof(*u));
     int rc = u ? host_buffer(g, &u->staging, capacity,
                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)

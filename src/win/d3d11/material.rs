@@ -1528,7 +1528,7 @@ impl System {
                 {
                     return Ok(0x8007000e);
                 }
-                if layers > 1 || block.dim == 4 && (w > 8192 || h > 8192) {
+                if layers > 1 {
                     let bytes = (0..levels)
                         .map(|i| {
                             (w >> i).max(1).div_ceil(block.dim)

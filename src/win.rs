@@ -1486,16 +1486,14 @@ impl System {
                 1
             }
             #[cfg(black_steam)]
-            ("steam_api64.dll", "SteamInternal_CreateInterface")
-                if crate::wow::enabled() && self.steam_ready() =>
-            {
+            ("steam_api64.dll", "SteamInternal_CreateInterface") if self.steam_ready() => {
                 let requested = string(image, a, false)?;
                 let user = self.steam.as_ref().unwrap().user;
                 self.steam_interface(image, user, &requested)?
             }
             #[cfg(black_steam)]
             ("steam_api64.dll", op)
-                if crate::wow::enabled()
+                if (crate::wow::enabled() || steam_flat::client_getter(op))
                     && self.steam_ready()
                     && let Some(function) = steam_flat::narrow(op) =>
             {
@@ -1602,6 +1600,7 @@ impl System {
                 | "SteamAPI_IsSteamRunning"
                 | "SteamAPI_RestartAppIfNecessary"
                 | "SteamAPI_Shutdown"
+                | "SteamInternal_CreateInterface"
                 | "SteamInternal_FindOrCreateUserInterface",
             ) => 0,
             ("steam_api64.dll", "SteamInternal_ContextInit") => {

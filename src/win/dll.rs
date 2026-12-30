@@ -234,10 +234,12 @@ pub(super) fn steam_export(name: &str) -> bool {
             | "SteamAPI_UnregisterCallback"
             | "SteamInternal_SteamAPI_Init"
             | "SteamInternal_ContextInit"
+            | "SteamInternal_CreateInterface"
             | "SteamInternal_FindOrCreateUserInterface"
     ) || steam_flat::lookup(name).is_some()
+        || steam_flat::client_getter(name)
         || crate::wow::enabled()
-            && (matches!(name, "SteamAPI_InitSafe" | "SteamInternal_CreateInterface")
+            && (name == "SteamAPI_InitSafe"
                 || steam_flat::unversioned(name)
                 || steam_flat::narrow(name).is_some())
 }
@@ -971,6 +973,7 @@ fn steam_delay_import_reuses_the_session_module_and_export() {
         .unwrap();
     assert_ne!(init, 0);
     let manual_exports = [
+        "SteamInternal_CreateInterface",
         "SteamAPI_SteamApps_v008",
         "SteamAPI_ISteamApps_GetCurrentGameLanguage",
         "SteamAPI_GetHSteamPipe",

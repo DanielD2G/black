@@ -192,6 +192,11 @@ pub(super) fn narrow(symbol: &str) -> Option<Narrow> {
     KNOWN.get(symbol.strip_prefix("SteamAPI_")?).copied()
 }
 
+/// Client accessors have the same interface and handle arguments on both ABIs.
+pub(super) fn client_getter(symbol: &str) -> bool {
+    symbol.starts_with("SteamAPI_ISteamClient_GetISteam") && narrow(symbol).is_some()
+}
+
 /// How SDK 1.36 and earlier give the interfaces, without a version.
 const UNVERSIONED: [&str; 21] = [
     "SteamAppList",

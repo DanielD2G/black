@@ -948,7 +948,8 @@ impl System {
         name: &str,
     ) -> Result<u64> {
         // Some programs ask for it each time that they use it.
-        if crate::wow::enabled()
+        let client_interface = name.starts_with("SteamClient");
+        if (crate::wow::enabled() || client_interface)
             && let Some(session) = &self.steam
             && session.user == user
             && let Some(&(_, object)) = session.extra.get(name)
@@ -956,7 +957,7 @@ impl System {
             return Ok(object);
         }
         let count = match name {
-            _ if crate::wow::enabled() => match table::methods(name) {
+            _ if crate::wow::enabled() || client_interface => match table::methods(name) {
                 Some(methods) => methods.len() as u64,
                 None if gaps() => return Ok(0),
                 None => return Err(format!("Steam guest interface {name}")),
@@ -1002,7 +1003,7 @@ impl System {
             s.utils11
         } else if name == "STEAMAPPS_INTERFACE_VERSION009" {
             s.apps
-        } else if name.starts_with("SteamClient") {
+        } else if client_interface {
             let version = CString::new(name).map_err(|_| "invalid Steam version")?;
             unsafe { client(s.dll, &version) }
         } else {
@@ -1064,7 +1065,7 @@ impl System {
             "SteamInput007" => NO_INPUT.contains(&slot),
             _ => false,
         };
-        if crate::wow::enabled() && !own() {
+        if name.starts_with("SteamClient") || crate::wow::enabled() && !own() {
             return self.steam_table_call(image, cpu, name, slot);
         }
         if let Some(method) = steam_stats::windows_method(name, slot) {

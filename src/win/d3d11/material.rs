@@ -1395,7 +1395,9 @@ impl Graphics {
                 }
             }
             m.bound[slot] = object;
-            m.dirty |= slot < CS_OFFSET && m.slots[slot] != id;
+            // Distinct buffer views share a placeholder until prepare_buffers
+            // resolves the backing range. A cached range can still change here.
+            m.dirty |= slot < CS_OFFSET && (m.slots[slot] != id || id == buffer::ID);
             m.slots[slot] = id;
             if old != 0 {
                 self.release_material11(old)?;

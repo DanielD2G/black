@@ -11,7 +11,7 @@ const IMAGE_OFFSET: usize = (PARAMS_HEADER + DIRECTORY_BYTES).next_multiple_of(8
 const COMMAND_OFFSET: usize = IMAGE_OFFSET + PATH_BYTES;
 pub(super) const ENV_OFFSET: usize = COMMAND_OFFSET + PATH_BYTES;
 const _: () = assert!(ENV_OFFSET < crate::pe::PARAMS_RESERVE);
-const VOLUME: &str = r"\\?\Volume{00000000-0000-4000-8000-000000000001}\";
+pub(super) const VOLUME: &str = r"\\?\Volume{00000000-0000-4000-8000-000000000001}\";
 
 fn is_guid_path(name: &str) -> bool {
     name.get(..VOLUME.len())
@@ -683,6 +683,31 @@ impl System {
         let [a, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         let wide = op.ends_with('W');
         match op {
+            "PathSkipRootA" | "PathSkipRootW" => {
+                if a == 0 {
+                    return Ok(0);
+                }
+                let path = string(image, a, wide)?;
+                let root = if let Some(unc) = path.strip_prefix(r"\\") {
+                    let Some((server, tail)) = unc.split_once('\\') else {
+                        return Ok(0);
+                    };
+                    let Some((share, rest)) = tail.split_once('\\') else {
+                        return Ok(0);
+                    };
+                    if server.is_empty() || share.is_empty() {
+                        return Ok(0);
+                    }
+                    &path[..path.len() - rest.len()]
+                } else if path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    && path.as_bytes().get(1..3) == Some(b":\\")
+                {
+                    &path[..3]
+                } else {
+                    return Ok(0);
+                };
+                Ok(a + (units(root, wide) * (1 + wide as usize)) as u64)
+            }
             "GetDriveTypeA" | "GetDriveTypeW" => {
                 if a == 0 {
                     return Ok(3);
@@ -905,7 +930,12 @@ impl System {
         }
     }
 
-    fn argument_list(&mut self, image: &mut Image, args: &[String], wide: bool) -> Result<u64> {
+    pub(super) fn string_list(
+        &mut self,
+        image: &mut Image,
+        args: &[String],
+        wide: bool,
+    ) -> Result<u64> {
         let stride = 1 + wide as usize;
         let word = crate::wow::word() as usize;
         let table = (args.len() + 1) * word;
@@ -936,7 +966,7 @@ impl System {
             };
             let ptr = image.writable(cpu.gpr[2], 4)?;
             image.mem[ptr..ptr + 4].copy_from_slice(&(args.len() as u32).to_le_bytes());
-            return self.argument_list(image, &args, true);
+            return self.string_list(image, &args, true);
         }
         let wide = op.ends_with('W') || op.contains("_wide_") || op.contains("__w");
         let i = wide as usize;
@@ -969,7 +999,7 @@ impl System {
                 }
                 args
             };
-            let list = self.argument_list(image, &args, wide)?;
+            let list = self.string_list(image, &args, wide)?;
             image.put64(argv, list)?;
             image.put64(argc, args.len() as u64)?;
             self.launch.args_ready[i] = true;
@@ -1397,6 +1427,34 @@ mod tests {
             write(&mut img, root, r"C:\Users\", wide, 9).unwrap();
             assert_eq!(invoke(&mut sys, &mut img, op, &args), 0);
             assert_eq!(invoke(&mut sys, &mut img, "GetLastError", &[]), 144);
+        }
+    }
+}
+
+#[test]
+fn skip_root_points_inside_the_original_drive_or_share_path() {
+    let mut img = crate::tests::vm(&[0xc3]).image;
+    let ptr = img.stack - 1024;
+    for wide in [true, false] {
+        let op = if wide {
+            "shlwapi.dll!PathSkipRootW"
+        } else {
+            "shlwapi.dll!PathSkipRootA"
+        };
+        for (root, tail) in [
+            (r"C:\", ""),
+            (r"d:\", r"foo\bar"),
+            (r"\\hôte\share\", "file"),
+        ] {
+            let path = format!("{root}{tail}");
+            write(&mut img, ptr, &path, wide, units(&path, wide)).unwrap();
+            let p = nls::invoke(&mut img, op, &[ptr]).0;
+            assert_eq!(p, ptr + (units(root, wide) * (1 + wide as usize)) as u64);
+            assert_eq!(string(&img, p, wide).unwrap(), tail);
+        }
+        for path in ["", r"\\host", r"\relative", "C:file", "leaf"] {
+            write(&mut img, ptr, path, wide, path.len()).unwrap();
+            assert_eq!(nls::invoke(&mut img, op, &[ptr]).0, 0);
         }
     }
 }

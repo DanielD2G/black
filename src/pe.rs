@@ -339,6 +339,11 @@ impl Image {
         self.stack + 0x108 - self.stack_reserve.max(MAIN_STACK)
     }
 
+    pub(crate) fn crt_fmode(&self) -> u64 {
+        // The process-wide int next to _commode, independent of the active TEB.
+        self.gs + 0x6004
+    }
+
     pub(crate) fn peb_lock(&self) -> u64 {
         self.gs + 0x3080
     }
@@ -693,6 +698,7 @@ impl Image {
     fn init_thread(&mut self, t: usize, len: usize, index_id: u32) -> Result<()> {
         if index_id == 0 {
             let gs = self.gs;
+            self.put32(self.crt_fmode(), 0x4000)?; // _O_TEXT
             let peb = gs + 0x2000;
             let tls = gs + 0x4000;
             let data = gs + TLS_DATA;

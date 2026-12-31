@@ -255,14 +255,17 @@ pub struct System {
     directories: Arc<BTreeSet<String>>,
     /// The host spelling of imported user files and folders, by path key.
     spelling: BTreeMap<String, String>,
-    fmode: u32,
     purecall_handler: u64,
     pub(crate) abort_behavior: u32,
     pub(crate) invalid_handler: u64,
     pub(crate) new_handler: u64,
     pub(crate) math_handler: u64,
     pub(crate) sigabrt: u64,
+    sigint: u64,
+    sigterm: u64,
+    sigbreak: u64,
     nerr_initialized: bool,
+    error_list: u64,
     private_heaps: BTreeMap<u64, heap::Heap>,
     fast_heap: heap::native::Native,
     allocations: BTreeMap<u64, usize>,
@@ -711,14 +714,17 @@ impl System {
             .into_iter()
             .collect::<BTreeSet<_>>()
             .into(),
-            fmode: 0,
             purecall_handler: 0,
             abort_behavior: 2,
             invalid_handler: 0,
             new_handler: 0,
             math_handler: 0,
             sigabrt: 0,
+            sigint: 0,
+            sigterm: 0,
+            sigbreak: 0,
             nerr_initialized: false,
+            error_list: 0,
             heap: image.process_heap() + 16,
             heap_end: image.stack_limit(),
             recycled: Default::default(),
@@ -1204,6 +1210,9 @@ impl System {
                 "api-ms-win-crt-convert-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
                 "mbstowcs" | "wcstombs",
             ) => crt_convert(image, a, b, cpu.gpr[8] as usize, function == "mbstowcs")?,
+            ("api-ms-win-crt-convert-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll", "wcrtomb") => {
+                self.wide_to_multibyte(image, a, b as u16, cpu.gpr[8])?
+            }
             ("api-ms-win-crt-convert-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll", "mbrtowc") => {
                 crt_character(image, a, b, cpu.gpr[8])?
             }
@@ -1623,6 +1632,10 @@ impl System {
                 "api-ms-win-crt-environment-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
                 "_dupenv_s" | "_wdupenv_s" | "getenv_s" | "_wgetenv_s" | "_putenv_s" | "_wputenv_s",
             ) => self.secure_environment(image, cpu, function)?,
+            (
+                "api-ms-win-crt-environment-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
+                "_putenv" | "_wputenv",
+            ) => self.put_environment(image, a, function == "_wputenv")?,
             (
                 "api-ms-win-crt-environment-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
                 "getenv" | "_wgetenv",
@@ -2544,6 +2557,11 @@ impl System {
                 | "TransactNamedPipe"
                 | "CreatePipe"
                 | "PeekNamedPipe" => self.pipes.call(function, cpu, image)?,
+                "SetHandleInformation" | "GetHandleInformation"
+                    if (0x1000..0x1400).contains(&a) =>
+                {
+                    self.disk(function, cpu, image, trace, source)?
+                }
                 "SetHandleInformation"
                 | "GetHandleInformation"
                 | "ReadFile"
@@ -2642,6 +2660,8 @@ impl System {
                 | "GetFileSizeEx"
                 | "GetFileInformationByHandle"
                 | "GetFileInformationByHandleEx"
+                | "GetFinalPathNameByHandleA"
+                | "GetFinalPathNameByHandleW"
                 | "SetFilePointer"
                 | "SetFilePointerEx"
                 | "GetFileTime"
@@ -2857,6 +2877,22 @@ impl System {
                 }
                 "GetComputerNameA" | "GetComputerNameW" => {
                     guest_name(image, a, b, "BLACK", wide, false)?
+                }
+                "GetComputerNameExA" | "GetComputerNameExW" => {
+                    let format = a as u32;
+                    let count = cpu.gpr[8];
+                    if format > 7 || count == 0 || (b == 0 && image.read32(count)? != 0) {
+                        set_error(image, 87)?;
+                        0
+                    } else {
+                        // The standalone guest has no DNS suffix or cluster alias.
+                        let name = if matches!(format, 2 | 6) { "" } else { "BLACK" };
+                        let success = guest_name(image, b, count, name, wide, false)?;
+                        if success == 0 {
+                            set_error(image, 234)?;
+                        }
+                        success
+                    }
                 }
                 "InitOnceInitialize"
                 | "InitOnceBeginInitialize"
@@ -3458,11 +3494,10 @@ impl System {
                     }
                 }
             }
-            ("api-ms-win-crt-stdio-l1-1-0.dll", "_set_fmode") => {
-                self.fmode = a as u32;
-                0
-            }
-            ("api-ms-win-crt-stdio-l1-1-0.dll", "__p__commode") => image.gs + 0x6000,
+            (
+                "api-ms-win-crt-stdio-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll",
+                "__p__fmode" | "_get_fmode" | "_set_fmode" | "__p__commode",
+            ) => self.stdio(function, cpu, image, trace, source)?,
             ("vcruntime140.dll" | "msvcrt.dll" | "ucrtbase.dll", "_set_purecall_handler") => {
                 std::mem::replace(&mut self.purecall_handler, a)
             }
@@ -3547,15 +3582,10 @@ impl System {
                 | "_get_narrow_winmain_command_line"
                 | "_get_wide_winmain_command_line",
             ) => self.command_api(function, cpu, image)?,
-            ("api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll", "__sys_nerr") => {
-                let slot = image.gs + 0x6008;
-                if !self.nerr_initialized {
-                    let p = image.writable(slot, 4)?;
-                    image.mem[p..p + 4].copy_from_slice(&43u32.to_le_bytes());
-                    self.nerr_initialized = true;
-                }
-                slot
-            }
+            (
+                "api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll",
+                "__sys_nerr" | "__sys_errlist",
+            ) => self.error_table(image, function)?,
             (
                 "api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll",
                 "_set_invalid_parameter_handler",
@@ -3583,12 +3613,8 @@ impl System {
                     std::mem::replace(slot, a)
                 }
             }
-            ("api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll", "signal") if a as u32 == 22 => {
-                if b == u64::MAX {
-                    b
-                } else {
-                    std::mem::replace(&mut self.sigabrt, b)
-                }
+            ("api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll", "signal") => {
+                self.register_signal(image, a as u32, b)?
             }
             ("api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll", "_set_new_handler") => {
                 std::mem::replace(&mut self.new_handler, a)
@@ -3616,16 +3642,17 @@ impl System {
                 let bits = u64::from_le_bytes(bits);
                 math::class(bits, single)
             }
-            ("api-ms-win-crt-runtime-l1-1-0.dll", f) => match f {
-                "_initialize_narrow_environment" | "_initialize_wide_environment" => {
-                    image.put64(image.gs + 0x6030, 0)?;
-                    0
-                }
-                "_get_initial_narrow_environment" | "_get_initial_wide_environment" => {
-                    image.gs + 0x6030
-                }
-                _ => return self.unbound(name, cpu, image, trace),
-            },
+            (
+                "api-ms-win-crt-runtime-l1-1-0.dll" | "ucrtbase.dll",
+                "_initialize_narrow_environment"
+                | "_initialize_wide_environment"
+                | "_get_initial_narrow_environment"
+                | "_get_initial_wide_environment",
+            )
+            | (
+                "api-ms-win-crt-environment-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
+                "__p__environ" | "__p__wenviron",
+            ) => self.crt_environment(image, function)?,
             (
                 "api-ms-win-crt-math-l1-1-0.dll" | "ucrtbase.dll" | "msvcrt.dll",
                 "lround" | "lroundf" | "lroundl" | "llround" | "llroundf" | "llroundl",
@@ -3660,7 +3687,8 @@ impl System {
                 | "fmaxf" | "sinh" | "sinhf" | "cosh" | "coshf" | "tanh" | "tanhf" | "asinh"
                 | "asinhf" | "erf" | "erff" | "nextafter" | "nextafterf" | "expm1" | "expm1l"
                 | "expm1f" | "log1p" | "log1pl" | "log1pf" | "lgamma" | "lgammal" | "lgammaf"
-                | "copysign" | "copysignf" | "copysignl" | "_copysign" | "_copysignf",
+                | "hypot" | "hypotf" | "_hypot" | "copysign" | "copysignf" | "copysignl"
+                | "_copysign" | "_copysignf",
             ) => {
                 math::scalar(cpu, function);
                 cpu.gpr[0]
@@ -3877,9 +3905,23 @@ impl System {
                 "api-ms-win-crt-string-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
                 "_wcsicmp" | "_wcsnicmp" | "wcscmp" | "wcsncmp",
             ) => wide::compare(image, function, a, b, cpu.gpr[8] as usize)?,
+            ("api-ms-win-crt-string-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll", "_strupr") => {
+                if a == 0 {
+                    convert::errno(image, 22)?;
+                } else {
+                    let n = byte_string(image, a, usize::MAX, None)?.len();
+                    let p = image.writable(a, n + 1)?;
+                    image.mem[p..p + n].make_ascii_uppercase();
+                }
+                a
+            }
             ("api-ms-win-crt-string-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll", "_wcsupr") => {
                 wide::upper(image, a)?
             }
+            (
+                "api-ms-win-crt-string-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll",
+                "wcscpy" | "wcscat",
+            ) => wide::copy_string(image, a, b, function == "wcscat")?,
             ("api-ms-win-crt-string-l1-1-0.dll" | "msvcrt.dll" | "ucrtbase.dll", "wcsncpy") => {
                 wide::copy(image, a, b, cpu.gpr[8] as usize)?
             }
@@ -4049,7 +4091,9 @@ impl System {
             }
             (
                 "shlwapi.dll",
-                "PathCombineA"
+                "PathSkipRootA"
+                | "PathSkipRootW"
+                | "PathCombineA"
                 | "PathCombineW"
                 | "PathAppendA"
                 | "PathAppendW"

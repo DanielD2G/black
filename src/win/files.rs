@@ -120,6 +120,7 @@ struct Handle {
     overlapped: bool,
     completion: Option<completion::Association>,
     skip_completion: bool,
+    handle_flags: u32,
 }
 
 impl std::ops::Deref for Handle {
@@ -690,6 +691,9 @@ impl System {
         let arg5 = || image.read64(cpu.gpr[4] + 40);
         let wide = op.ends_with('W');
         match op {
+            "GetFinalPathNameByHandleA" | "GetFinalPathNameByHandleW" => {
+                self.final_file_path(image, a, b, c as u32, d as u32, wide)
+            }
             "GetTempFileNameA" | "GetTempFileNameW" => self.temp_file_name(image, cpu, wide),
             "GetDiskFreeSpaceExA" | "GetDiskFreeSpaceExW" => self.disk_space(image, cpu, wide),
             "CreateDirectoryA" | "CreateDirectoryW" => {
@@ -915,7 +919,15 @@ impl System {
                     if disposition != handles::OPEN_EXISTING {
                         self.files.note(&name);
                     }
-                    return self.open_file(image, path, b as u32, c as u32, disposition, flags);
+                    let inherit = match process::inherit_flag(image, d) {
+                        Ok(value) => value,
+                        Err(code) => return failure(image, code, bad),
+                    };
+                    let id = self.open_file(image, path, b as u32, c as u32, disposition, flags)?;
+                    if inherit && id != bad {
+                        self.files.handles.get_mut(&id).unwrap().handle_flags = 1;
+                    }
+                    return Ok(id);
                 }
                 let data = match self.look(&path) {
                     Ok(data) => data,
@@ -1047,6 +1059,29 @@ impl System {
             "CloseHandle" if self.files.ports.contains_key(&a) => {
                 self.files.close_port(a, image, &mut self.sync);
                 Ok(1)
+            }
+            "GetHandleInformation" | "SetHandleInformation" => {
+                let Some(h) = self.files.handles.get_mut(&a) else {
+                    return failure(image, 6, 0);
+                };
+                if op == "GetHandleInformation" {
+                    if image.put32(b, h.handle_flags).is_err() {
+                        return failure(image, 998, 0);
+                    }
+                } else {
+                    let mask = b as u32 & 3;
+                    h.handle_flags = (h.handle_flags & !mask) | (c as u32 & mask);
+                }
+                Ok(1)
+            }
+            "CloseHandle"
+                if self
+                    .files
+                    .handles
+                    .get(&a)
+                    .is_some_and(|h| h.handle_flags & 2 != 0) =>
+            {
+                failure(image, 5, 0)
             }
             "CloseHandle" => self.close_disk_handle(image, a),
             _ => Err(format!("unsupported file operation {op}")),
@@ -1204,6 +1239,79 @@ mod tests {
                 )
                 .unwrap();
             cpu.gpr[0]
+        }
+    }
+
+    #[test]
+    fn final_paths_use_guest_volumes_and_count_the_nul_only_for_short_buffers() {
+        let mut g = Guest::new();
+        let path = g.text(0, r".\é.tmp", true);
+        let h = g.call("CreateFileW", &[path, READ | WRITE, 7, 0, 2, 0]);
+        assert_ne!(h, u64::MAX);
+        let out = g.image.stack - 1024;
+        for wide in [true, false] {
+            let op = if wide {
+                "GetFinalPathNameByHandleW"
+            } else {
+                "GetFinalPathNameByHandleA"
+            };
+            for (flags, root) in [
+                (0, r"\\?\C:\"),
+                (1, paths::VOLUME),
+                (2, r"\Device\HarddiskVolume1\"),
+                (4, r"\"),
+                (8, r"\\?\C:\"),
+            ] {
+                let expected = format!(r"{root}ship\é.tmp");
+                let n = paths::units(&expected, wide) as u64;
+                assert_eq!(g.call(op, &[h, 0, 0, flags]), n + 1);
+                g.image.put32(out, u32::MAX).unwrap();
+                assert_eq!(g.call(op, &[h, out, n, flags]), n + 1);
+                assert_eq!(g.image.read32(out), Ok(u32::MAX));
+                assert_eq!(g.call(op, &[h, out, n + 1, flags]), n);
+                assert_eq!(string(&g.image, out, wide).unwrap(), expected);
+            }
+            assert_eq!(g.call(op, &[h, out, 256, 3]), 0);
+            assert_eq!(g.call("GetLastError", &[]), 87);
+        }
+        assert_eq!(g.call("CloseHandle", &[h]), 1);
+        assert_eq!(g.call("GetFinalPathNameByHandleW", &[h, out, 256, 0]), 0);
+        assert_eq!(g.call("GetLastError", &[]), 6);
+    }
+
+    #[test]
+    fn file_handle_flags_follow_the_handle_and_protect_it_until_cleared() {
+        let mut g = Guest::new();
+        let path = g.text(0, "flags.tmp", false);
+        let sa = g.image.stack - 256;
+        let out = sa - 32;
+        g.image.put64(sa, 24).unwrap();
+        g.image.put64(sa + 8, 0).unwrap();
+        g.image.put64(sa + 16, 1).unwrap();
+        let h = g.call("CreateFileA", &[path, READ | WRITE, 7, sa, 2, 0]);
+        assert_ne!(h, u64::MAX);
+        assert_eq!(g.call("GetHandleInformation", &[h, out]), 1);
+        assert_eq!(get32(&g.image, out), Ok(1));
+        assert_eq!(g.call("SetHandleInformation", &[h, 2, 2]), 1);
+        assert_eq!(g.call("CloseHandle", &[h]), 0);
+        assert_eq!(g.call("GetLastError", &[]), 5);
+        assert_eq!(g.call("SetHandleInformation", &[h, 1, 0]), 1);
+        assert_eq!(g.call("GetHandleInformation", &[h, out]), 1);
+        assert_eq!(get32(&g.image, out), Ok(2));
+        assert_eq!(g.call("SetHandleInformation", &[h, 2, 0]), 1);
+        assert_eq!(g.call("CloseHandle", &[h]), 1);
+        assert_eq!(g.call("SetHandleInformation", &[h, 1, 0]), 0);
+        assert_eq!(g.call("GetLastError", &[]), 6);
+        for (mode, flags) in [("rb", 1), ("rbN", 0)] {
+            let text = g.text(128, mode, false);
+            let stream = g.call("fopen", &[path, text]);
+            assert_ne!(stream, 0);
+            let fd = g.call("_fileno", &[stream]);
+            let handle = g.call("_get_osfhandle", &[fd]);
+            assert_eq!(g.call("GetHandleInformation", &[handle, out]), 1);
+            assert_eq!(get32(&g.image, out), Ok(flags));
+            assert_eq!(g.call("SetHandleInformation", &[handle, 1, 0]), 1);
+            assert_eq!(g.call("fclose", &[stream]), 0);
         }
     }
 

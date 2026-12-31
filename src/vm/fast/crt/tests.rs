@@ -83,7 +83,7 @@ fn scalar_results_match_dispatch_bit_for_bit_in_both_widths() {
     for op in [
         "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "log", "exp", "pow", "fmod", "sqrt",
         "ceil", "floor", "round", "trunc", "fabs", "log2", "log10", "exp2", "sinh", "cosh", "tanh",
-        "asinh", "fmin", "fmax",
+        "asinh", "fmin", "fmax", "hypot",
     ] {
         for single in [false, true] {
             let name = format!("{op}{}", if single { "f" } else { "" });
@@ -119,6 +119,10 @@ fn scalar_results_match_dispatch_bit_for_bit_in_both_widths() {
             }
         }
     }
+    cpu.ymm[0][0] = 3f64.to_bits();
+    cpu.ymm[1][0] = (-4f64).to_bits();
+    assert_eq!(math::resolve::<false>("_hypot").unwrap()(&mut cpu), 0);
+    assert_eq!(f64::from_bits(cpu.ymm[0][0]), 5.0);
     cpu.ymm[0][0] = (-1.0f64).to_bits();
     let before = cpu.clone();
     assert_eq!(math::resolve::<false>("sqrt").unwrap()(&mut cpu), 1);

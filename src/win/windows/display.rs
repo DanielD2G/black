@@ -624,6 +624,7 @@ impl Windows {
                     _ => 0,
                 })
             }
+            "WindowFromDC" => Ok(self.gdi.window_from_dc(a).unwrap_or(0)),
             "GetDC" | "GetWindowDC" => Ok(self.dc(a).unwrap_or(0)),
             "ReleaseDC" | "EndPaint" => {
                 let dc = if op == "EndPaint" { img.read64(b)? } else { b };

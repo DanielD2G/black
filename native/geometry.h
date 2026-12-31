@@ -25,12 +25,17 @@ typedef struct Page {
     uint32_t offset;
     struct GeometryChunk *chunk; // Not of a page that borrows its heap.
     struct Heap12 *heap;
+    uint64_t slices; // Contiguous units of a guest-mapped chunk.
 } Page;
 
 typedef struct GeometryChunk {
     HostBuffer storage;
     size_t stride;
     uint64_t mask, live;
+    uint64_t last_release11; // Only meaningful when no live page remains.
+    uint64_t guest; // Zero for ordinary host buffers.
+    uint64_t pristine11; // Guest slices never used since placement.
+    struct Heap12 *backing11;
     // Released slices that the batches in flight still use.
     struct { uint64_t slices, batch; } retired[HELD12 + 1];
     struct GeometryChunk *next;
@@ -75,6 +80,11 @@ struct Geometry {
     uint64_t reads12[STREAMS];
     HostBuffer zeros; // What an empty stream reads without null descriptors.
     GeometryChunk *chunks[DEDICATED_GEOMETRY + 1];
+    GeometryChunk *direct11;
+    uint32_t direct_count11;
+    uint64_t retry_direct11;
+    uint64_t mapped_stage11, mapped_geometry11;
+    uint64_t aged_direct11, aged_geometry11;
     uint32_t next_free;
     size_t bytes;
     unsigned allocations;
@@ -186,6 +196,12 @@ static void free_geometry(Gpu *g) {
             while (*head)
                 free_chunk(g, head);
         }
+        // The device owns these mappings until all its work has stopped.
+        while (g->geometry->direct11) {
+            GeometryChunk *chunk = g->geometry->direct11;
+            g->geometry->direct11 = chunk->next;
+            free(chunk);
+        }
         free_host_buffer(g, &g->geometry->zeros);
         free(g->geometry);
     }
@@ -208,8 +224,11 @@ static void release_geometry_page(Gpu *g, Page *page) {
         return;
     }
     GeometryChunk *chunk = page->chunk;
-    uint64_t bit = UINT64_C(1) << (page - chunk->pages);
+    uint64_t bit = chunk->guest ? page->slices : UINT64_C(1) << (page - chunk->pages);
     chunk->live &= ~bit;
+    if (!chunk->live)
+        chunk->last_release11 = g->frames;
+    chunk->pristine11 &= ~bit;
     // Recorded or submitted draws can still read a released slice.
     if (in_flight(g, page->used)) {
         unsigned at = 0;
@@ -237,6 +256,25 @@ static void drop_upload12(Gpu *g, GeometryBuffer *b) {
     b->held = 0;
 }
 
+static int aged_chunk11(const Gpu *g, const GeometryChunk *c) {
+    return c->storage.size >= IDLE_BLOCK11 && !c->live &&
+           g->frames - c->last_release11 >= IDLE_FRAMES11 && !held_pages(g, c);
+}
+
+static void age_geometry11(Gpu *g) {
+    for (unsigned i = 0; i <= DEDICATED_GEOMETRY; ++i) {
+        GeometryChunk **link = &g->geometry->chunks[i];
+        while (*link) {
+            if (aged_chunk11(g, *link)) {
+                g->geometry->aged_geometry11 += (*link)->storage.size;
+                free_chunk(g, link);
+                return;
+            }
+            link = &(*link)->next;
+        }
+    }
+}
+
 static void trim_geometry(Gpu *g, size_t stride, size_t limit) {
     struct Geometry *geo = g->geometry;
     for (unsigned i = 0; i <= DEDICATED_GEOMETRY; ++i) {
@@ -248,6 +286,8 @@ static void trim_geometry(Gpu *g, size_t stride, size_t limit) {
                 link = &(*link)->next;
         }
     }
+    if (geo->bytes + stride > limit || geo->allocations == GEOMETRY_CHUNKS)
+        trim_direct11(g);
 }
 
 enum { GEOMETRY_BUDGET = 256 << 20, GEOMETRY_LIMIT12 = 1 << 30 };

@@ -780,7 +780,7 @@ def coverage(args):
 TEXT = re.compile(rb"RFhCQ[A-Za-z0-9+/]{40,}")
 
 
-STAGES = {"0": "PS", "1": "VS", "5": "CS"}
+STAGES = {"0": "PS", "1": "VS", "2": "GS", "3": "HS", "4": "DS", "5": "CS"}
 
 
 def cause(flag, error, stage=None):

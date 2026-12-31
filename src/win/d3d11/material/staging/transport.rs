@@ -13,15 +13,22 @@ pub(super) fn stage(
         existing
     } else {
         let id = m.free_ids.last().copied().unwrap_or(m.next);
+        let format = if mip.depth == 0 {
+            mip.format
+        } else {
+            storage::image_format(mip.format)
+        };
         client.record(
             display::STAGE_BUFFER,
-            &[id, mip.width, mip.height, mip.depth, mip.format],
+            &[id, mip.width, mip.height, mip.depth, format],
             &[],
         )?;
         m.commit_id();
-        m.readback
-            .entry(key)
-            .or_insert(Readback { id, dirty: false })
+        m.readback.entry(key).or_insert(Readback {
+            id,
+            dirty: false,
+            direct: false,
+        })
     };
     let preserve = if !state.dirty && (r.width, r.height) != (mip.width, mip.height) {
         let start = img.offset(addr, mip.size as usize)?;
@@ -74,13 +81,12 @@ pub(in crate::win::d3d11::material) mod receiver {
         format: u32,
         block: TexelBlock,
     ) -> Result<Layout> {
-        if !(1..=4096).contains(&width)
-            || !(1..=4096).contains(&height)
+        if !(1..=TEXTURE_SIDE).contains(&width)
+            || !(1..=TEXTURE_SIDE).contains(&height)
             || !matches!(block.bytes, 1 | 2 | 4 | 8 | 16)
             || !matches!(block.dim, 1 | 4)
             || (depth != 0
-                && (!matches!(format, 28 | 29)
-                    || block.bytes != 4
+                && (!matches!((format, block.bytes), (10, 8) | (28 | 29, 4) | (61, 1))
                     || block.dim != 1
                     || !valid_volume(width, height, depth, 1)))
         {
@@ -132,12 +138,13 @@ pub(in crate::win::d3d11::material) mod receiver {
         {
             return Err("invalid D3D11 display staging destination".into());
         }
-        mip.region(
-            (offset % pitch) / mip.block * mip.dim,
-            offset / pitch * mip.dim,
-            width,
-            height,
-        )?;
+        let dx = (offset % pitch) / mip.block * mip.dim;
+        let dy = offset / pitch * mip.dim;
+        if width > TEXTURE_SIDE || height > TEXTURE_SIDE {
+            return Err("oversized display staging region".into());
+        }
+        let [dw, dh] = mip.destination(dx, dy, width, height);
+        mip.region(dx, dy, dw, dh)?;
         let partial = width != mip.width || height != mip.height;
         // Recycled staging buffers must be completely overwritten before the first read.
         let expected = if !dirty && partial {
@@ -221,7 +228,7 @@ pub(in crate::win::d3d11::material) mod receiver {
                 ..
             } if depth == 0
                 || (layers == 1
-                    && matches!(format, 28 | 29)
+                    && matches!(format, 10 | 28 | 29 | 61)
                     && valid_volume(width, height, depth, levels)) =>
             {
                 Ok((
@@ -316,8 +323,6 @@ pub(in crate::win::d3d11::material) mod receiver {
             width,
             height,
         ] = args;
-        // Vulkan zeroes untouched pixels before the first partial copy to a color attachment.
-        let attachment = matches!(b, Texture { bind: 0x28, .. });
         let (a, na) = texture(a)?;
         let (b, nb) = texture(b)?;
         let full = layers > 1 || levels > 1;
@@ -350,10 +355,12 @@ pub(in crate::win::d3d11::material) mod receiver {
         let dm = b.mip(dst_mip);
         sm.check_volume(dm, width, height)?;
         sm.region(sx, sy, width, height)?;
-        dm.region(dx, dy, width, height)?;
-        if (width, height) != (dm.width, dm.height)
+        let [dst_width, dst_height] = dm.destination(dx, dy, width, height);
+        dm.region(dx, dy, dst_width, dst_height)?;
+        // The uploader clears fresh textures, but the swap buffer has no texture backing.
+        if dst == u32::MAX
+            && (width, height) != (dm.width, dm.height)
             && initialized[dst_layer as usize] & (1 << dst_mip) == 0
-            && !attachment
         {
             return Err("partial display copy to an uninitialized texture".into());
         }
@@ -372,6 +379,8 @@ pub(in crate::win::d3d11::material) mod receiver {
             dy,
             width,
             height,
+            dst_width,
+            dst_height,
         })
     }
 
@@ -496,12 +505,14 @@ pub(in crate::win::d3d11::material) mod receiver {
             let dst = hdr(10, 0x28);
             let args = [1, 2, 0, 0, 1, 0, 0, 1, 0, 0, 16, 8, 16, 8];
             assert!(texture_copy(src, dst, &[0], args).is_ok());
-            assert!(texture_copy(src, hdr(10, 8), &[0], args).is_err());
+            assert!(texture_copy(src, hdr(10, 8), &[0], args).is_ok());
             assert!(texture_copy(src, hdr(10, 8), &[1], args).is_ok());
             assert!(texture_copy(image(0, 1), dst, &[0], args).is_err());
             assert_eq!(check_copy_source(src, &[0], args), Ok(true));
             let mut to_swap = args;
             to_swap[1] = u32::MAX;
+            assert!(texture_copy(src, dst, &[0], to_swap).is_err());
+            assert!(texture_copy(src, dst, &[1], to_swap).is_ok());
             assert!(check_copy_source(src, &[0], to_swap).is_err());
             assert_eq!(check_copy_source(src, &[1], to_swap), Ok(false));
             let mut outside = args;

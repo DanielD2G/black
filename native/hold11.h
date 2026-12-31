@@ -83,11 +83,12 @@ static void count_draw(Gpu *g, uint64_t vertices, uint32_t masks_ref) {
         count_prime11(g, d->active, vertices, d->cull, masks_ref);
         count_changes11(g, pipeline);
     }
-    if (gpu_draws_open.draws == 1 || gpu_draws_open.pso_last != gpu_pso_bound)
+    uint32_t pso = d->fixed12 || d->spirv12 ? gpu_pso_bound : d->active->program;
+    if (gpu_draws_open.draws == 1 || gpu_draws_open.pso_last != pso)
         ++gpu_draws_open.psos;
     if (gpu_draws_open.draws == 1)
-        gpu_draws_open.pso_first = gpu_pso_bound;
-    gpu_draws_open.pso_last = gpu_pso_bound;
+        gpu_draws_open.pso_first = pso;
+    gpu_draws_open.pso_last = pso;
 }
 
 static int worthwhile11(const struct Draw *d) {

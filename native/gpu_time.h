@@ -62,7 +62,7 @@ static uint32_t gpu_exam(uint64_t frame) {
 }
 
 static int gpu_gap_enabled;
-// First four bytes of the bound D3D12 PSO digest, for diagnostics only.
+// First four bytes of the D3D12 PSO digest or the D3D11 program ID, for diagnostics.
 static uint32_t gpu_pso_bound;
 static GpuGap gpu_gap_open;
 
@@ -101,6 +101,7 @@ typedef struct {
     GpuPrime prime;
     uint32_t exam; // See gpu_exam.
     uint32_t repeats, repeats_first; // See count_repeats11.
+    uint32_t early_depth; // Independent depth transitions moved before this pass.
     uint32_t faded; // Draws left out before this pass, or inside of it, see faded11.h.
 } GpuDraws;
 
@@ -115,6 +116,9 @@ typedef struct {
     GpuDraws draws;
     unsigned colors;
     VkFormat formats[8], depth;
+    uint16_t view_ids[9]; // Per-frame IDs. The final entry is the depth view.
+    VkImageLayout depth_layout;
+    const char *ended_by;
 } GpuPass;
 
 #include "black_profiler.h"
@@ -126,7 +130,7 @@ typedef struct GpuTime {
     PFN_vkGetCalibratedTimestampsEXT calibrate;
     GpuGap tail;
     GpuBatch batches[2];
-    unsigned active, count, views, reopens, invalid, published, report_every;
+    unsigned active, count, views, reopens, invalid, published, report_every, timing_ops;
     FrameStats totals;
     VkImageView targets[GPU_VIEWS];
     GpuPass passes[GPU_PASSES];
@@ -144,8 +148,9 @@ static GpuTime *gpu_ops_time;
 // BLACK_GPU_OPS chooses the operations to mark, since each mark waits for the
 // caches and some hundreds of them make a frame milliseconds longer: 0 is none,
 // HEX,HEX... the dispatches of the PSOs whose digest starts with one of those
-// eight digits, "compute" all dispatches, "copies" anything else. Unset
-// or 1 marks all of them.
+// eight digits, "compute" all dispatches, "copies" anything else. "passes"
+// brackets every operation only on frames selected by BLACK_GPU_PASSES.
+// Unset or 1 marks all of them without individual starting marks.
 enum { GPU_OPS_NONE, GPU_OPS_LIST, GPU_OPS_ALL };
 
 static int gpu_ops_mode(const char *list) {
@@ -153,7 +158,7 @@ static int gpu_ops_mode(const char *list) {
 }
 
 static int gpu_op_listed(const char *list, const char *kind, uint32_t pso) {
-    if (!strcmp(list, "all"))
+    if (!strcmp(list, "all") || !strcmp(list, "passes"))
         return 1;
     if (strcmp(kind, "dispatch") && strcmp(kind, "indirect"))
         return strstr(list, "copies") != NULL;
@@ -177,11 +182,20 @@ static const char *gpu_ops_list(void) {
     return list;
 }
 
+static int gpu_ops_enabled(const GpuTime *t) {
+    const char *list = gpu_ops_list();
+    return strcmp(list, "passes") ? gpu_ops_mode(list) != GPU_OPS_NONE
+                                  : t && t->report_every && (t->frame + 1) % t->report_every == 0;
+}
+
 static int gpu_op_chosen(const char *kind) {
     static int mode = -1;
     if (mode < 0)
         mode = gpu_ops_mode(gpu_ops_list());
-    return mode == GPU_OPS_LIST ? gpu_op_listed(gpu_ops_list(), kind, gpu_pso_bound) * GPU_OPS_LIST : mode;
+    if (mode != GPU_OPS_LIST)
+        return mode;
+    return gpu_ops_time && gpu_ops_time->timing_ops && gpu_op_listed(gpu_ops_list(), kind, gpu_pso_bound)
+        ? GPU_OPS_LIST : GPU_OPS_NONE;
 }
 
 static void gpu_op_mark(VkCommandBuffer cmd, const char *kind, uint32_t x, uint32_t y, uint32_t z) {
@@ -287,13 +301,14 @@ static void gpu_batch_begin(GpuTime *t, VkCommandBuffer cmd) {
         }
         b->pool = pool;
     }
-    if (!b->ops) {
+    t->timing_ops = gpu_ops_enabled(t);
+    if (t->timing_ops && !b->ops) {
         VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = GPU_OPS};
         if (vkCreateQueryPool(t->device, &info, NULL, &b->ops))
             b->ops = VK_NULL_HANDLE;
     }
-    if (b->ops)
+    if (t->timing_ops && b->ops)
         vkCmdResetQueryPool(cmd, b->ops, 0, GPU_OPS);
     if (gpu_fragments() && !b->shaded) {
         VkQueryPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -381,6 +396,7 @@ static GpuMark gpu_pass_open(GpuStats *s, VkExtent2D area, const VkImageView *co
             ++p->reopens;
         if (!p->target)
             p->target = j + 1;
+        p->view_ids[i < n ? i : 8] = (uint16_t)(j + 1);
     }
     t->reopens += p->reopens;
     ++b->count;
@@ -515,7 +531,15 @@ static void gpu_time_report(GpuTime *t) {
             for (unsigned j = 0; j < p->colors; ++j)
                 gpu_say("%s%u", j ? "," : "", p->formats[j]);
             gpu_say("/%u", p->depth);
+            gpu_say(" views=");
+            for (unsigned j = 0; j < p->colors; ++j)
+                gpu_say("%s%u", j ? "," : "", p->view_ids[j]);
+            gpu_say("/%u depth_layout=%u", p->view_ids[8], p->depth_layout);
         }
+        if (p->ended_by)
+            gpu_say(" ended_by=%s", p->ended_by);
+        if (p->draws.early_depth)
+            gpu_say(" early_depth=%u", p->draws.early_depth);
         gpu_say("\n");
         if (p->draws.prime.draws)
             gpu_prime_report(frame, i + 1, &p->draws.prime);

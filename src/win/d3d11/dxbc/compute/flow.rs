@@ -121,11 +121,15 @@ impl Kernel {
                 _ => {
                     let step = (op, flags, dimension);
                     match self.shading {
-                        Some(_) if writes_indexed(op, args) => {
-                            if depth != 0 {
-                                return Err("unsupported DXBC conditional indexed write".into());
+                        _ if op == 54
+                            && args.first().is_some_and(|word| {
+                                matches!(word & !0xf0, 0x203002 | 0x4203002 | 0x6203002)
+                            }) =>
+                        {
+                            if flags != 0 {
+                                return Err("unsupported DXBC indexed write modifier".into());
                             }
-                            self.b.indexed_literal(&mut args)?;
+                            self.b.indexed_store(&mut args)?;
                         }
                         Some(shading) => {
                             self.label = self.b.operation(step, &mut args, self.label, &shading)?;
@@ -156,6 +160,11 @@ impl Kernel {
         match (op, flags) {
             (78, 0) if args.get(2) != Some(&0xd000) => self.b.paired(op, args, 0),
             (30 | 32 | 43 | 78, 0) => self.b.integer(op, args),
+            (61, 0 | 2) => {
+                // The kernel predeclares uint2. Reuse it for OpImageQuerySizeLod.
+                self.b.math.fetch = U2;
+                self.b.resinfo_2d(args, 0, flags == 2, dimension)
+            }
             (163, 0) => self.image_load(args, dimension),
             (164, 0) => self.image_store(args),
             (33..=37 | 39..=40 | 42 | 79..=80 | 83..=85 | 134..=141, 0) => {
@@ -164,6 +173,7 @@ impl Kernel {
             (38 | 77 | 81, 0) => self.b.paired(op, args, 0),
             (27..=28 | 41 | 45, 0) => self.b.arithmetic(op, args, 0, false, dimension),
             (165..=168, 0) => self.buffer_access(op, args, dimension),
+            (173 | 176 | 177 | 180 | 184 | 185, 0) => self.interlocked(op, args),
             // The compiler of the shader only accepts a wait where every invocation of the group
             // arrives, even in a loop.
             (190, 3) if !self.divergent_exit => {
@@ -186,7 +196,7 @@ impl Kernel {
                 | 54..=57
                 | 59..=60
                 | 64..=68
-                | 72
+                | 71..=72
                 | 75
                 | 86..=87
                 | 129,
@@ -202,12 +212,14 @@ impl Kernel {
     fn keep_uniform(&mut self, op: u32, args: &[u32]) -> Result<()> {
         // Other invocations write what these load.
         let shared = |i: usize| matches!(args.get(i).map(|x| x >> 12 & 255), Some(30 | 31));
-        if op == 163 || matches!(op, 165 | 167) && shared(args.len().wrapping_sub(2)) {
+        if matches!(op, 163 | 180 | 184 | 185)
+            || matches!(op, 165 | 167) && shared(args.len().wrapping_sub(2))
+        {
             return Ok(());
         }
         let lanes = match (op, self.b.group_lanes) {
             // These mix the lanes of their operands.
-            (15..=17 | 45 | 72 | 165 | 167, lanes) if lanes != 15 => 0,
+            (15..=17 | 45 | 61 | 71..=72 | 165 | 167, lanes) if lanes != 15 => 0,
             (_, lanes) => lanes,
         };
         for (file, reg, mask) in destinations(op, args)?.into_iter().flatten() {

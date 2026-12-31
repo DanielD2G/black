@@ -144,6 +144,7 @@ pub(super) fn lookup(symbol: &str) -> Option<Export> {
         "SteamAPI_ISteamUser_BIsBehindNAT" => User("ISteamUser023.19"),
         "SteamAPI_ISteamUser_GetPlayerSteamLevel" => User("ISteamUser023.24"),
         "SteamAPI_ISteamFriends_GetPersonaName" => Friends("ISteamFriends017.0"),
+        "SteamAPI_ISteamFriends_SetRichPresence" => Friends("ISteamFriends017.43"),
         "SteamAPI_ISteamFriends_GetPersonaState" => Friends("ISteamFriends017.2"),
         "SteamAPI_ISteamUtils_GetSecondsSinceAppActive" => Utils("ISteamUtils010.0"),
         "SteamAPI_ISteamUtils_GetSecondsSinceComputerActive" => Utils("ISteamUtils010.1"),
@@ -190,6 +191,11 @@ pub(super) fn narrow(symbol: &str) -> Option<Narrow> {
             .collect()
     });
     KNOWN.get(symbol.strip_prefix("SteamAPI_")?).copied()
+}
+
+/// Client accessors have the same interface and handle arguments on both ABIs.
+pub(super) fn client_getter(symbol: &str) -> bool {
+    symbol.starts_with("SteamAPI_ISteamClient_GetISteam") && narrow(symbol).is_some()
 }
 
 /// How SDK 1.36 and earlier give the interfaces, without a version.

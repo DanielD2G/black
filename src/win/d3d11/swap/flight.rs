@@ -72,12 +72,8 @@ impl Operation {
     /// Work whose cost is charged to the frame. Timing each binding would cost
     /// more than the binding.
     fn metered(self) -> bool {
-        use Method::*;
         match self {
-            Self::Context(method) => matches!(
-                method,
-                Draw | DrawIndexed | DrawInstanced | DrawIndexedInstanced | Dispatch
-            ),
+            Self::Context(method) => method.draw_or_dispatch(),
             Self::Update | Self::Copy(_) | Self::Clear | Self::ClearDepth => true,
             _ => false,
         }
@@ -107,19 +103,28 @@ fn readable(method: Method, cpu: &Cpu) -> bool {
     match method {
         DrawInstanced => stack(8),
         DrawIndexedInstanced => stack(16),
+        // The immediate context validates the buffer handle, offset and
+        // complete record. There is no argument pointer on the guest stack.
+        DrawIndexedInstancedIndirect | DrawInstancedIndirect | DispatchIndirect => true,
         RSSetViewports => b as u32 <= 1 && span(c, b as u32 as usize * 24),
         OMSetRenderTargets => b as u32 <= 8 && span(c, b as u32 as usize * 8),
         OMSetRenderTargetsAndUnorderedAccessViews => false,
-        VSSetShader | PSSetShader | CSSetShader => d as u32 == 0,
+        VSSetShader | PSSetShader | HSSetShader | DSSetShader | CSSetShader => d as u32 == 0,
         VSSetConstantBuffers
         | PSSetConstantBuffers
+        | HSSetConstantBuffers
+        | DSSetConstantBuffers
         | CSSetConstantBuffers
         | VSSetShaderResources
         | PSSetShaderResources
+        | HSSetShaderResources
+        | DSSetShaderResources
         | CSSetShaderResources
         | CSSetUnorderedAccessViews
         | VSSetSamplers
         | PSSetSamplers
+        | HSSetSamplers
+        | DSSetSamplers
         | CSSetSamplers => c as u32 <= 128 && span(d, c as u32 as usize * 8),
         Draw | DrawIndexed | Dispatch | IASetInputLayout | IASetPrimitiveTopology => true,
     }
@@ -278,7 +283,8 @@ impl Loan {
                 // Most maps are of constants.
                 let mapped = g.material.remap11(b, d as u32);
                 let remote = g.remote_geometry();
-                let mapped = mapped.or_else(|| g.geometry.remap11(b, d as u32, &cpu.fast, remote));
+                let mapped =
+                    mapped.or_else(|| g.geometry.remap11(b, d as u32, &cpu.fast, remote, g.raw));
                 let Some((address, size)) = mapped else {
                     return Ok(false);
                 };
@@ -314,7 +320,11 @@ impl Loan {
                 }
             }
             Operation::Copy(all) => {
-                if !matches!(g.copy_gpu11(all, cpu, &cpu.fast), Ok(None)) {
+                if g.material.is_shader_buffer(b) {
+                    if !g.copy_buffer_fast11(all, cpu)? {
+                        return Ok(false);
+                    }
+                } else if !matches!(g.copy_gpu11(all, cpu, &cpu.fast), Ok(None)) {
                     return Ok(false);
                 }
             }
@@ -563,6 +573,51 @@ mod tests {
         assert!(sys.try_reclaim11().unwrap().is_none());
         assert_eq!(sys.loan11.away, None);
         close(sys);
+    }
+
+    #[test]
+    fn indirect_commands_use_the_borrowed_context_and_validate_the_record() -> Result<()> {
+        let mut image = crate::tests::vm(&[0xc3]).image;
+        let mut sys = system(&image);
+        let p = image.stack - 128;
+        // Zero work at a nonzero offset. All three methods must read the
+        // buffer, even when there is no guest stack for a direct draw.
+        material::objects::describe(&mut image, p, &[17, 0, 1, 2, 3, 4])?;
+        image.put64(p + 32, p)?;
+        let desc = [24, 1, 0, 0, 0x10, 0];
+        assert_eq!(
+            sys.create_shader_buffer11(&mut image, desc, p + 32, p + 64)?,
+            0
+        );
+        let mut cpu = Cpu {
+            fast: Context::view(&image),
+            ..Cpu::default()
+        };
+        cpu.gpr[1] = CONTEXT;
+        cpu.gpr[2] = image.read64(p + 64)?;
+        cpu.gpr[4] = u64::MAX;
+        cpu.gpr[8] = 4;
+        let mut side = Immediate::default();
+        side.prepare(&mut sys, SUBMITTER);
+        for method in [
+            Method::DispatchIndirect,
+            Method::DrawInstancedIndirect,
+            Method::DrawIndexedInstancedIndirect,
+        ] {
+            assert_eq!(side.call(&mut cpu, Operation::Context(method)), Some(()));
+        }
+        side.finish(&mut sys)?;
+        assert_eq!(sys.loan11.away, Some(SUBMITTER));
+        side.prepare(&mut sys, SUBMITTER);
+        cpu.gpr[8] = 8;
+        let indexed = Operation::Context(Method::DrawIndexedInstancedIndirect);
+        assert_eq!(side.call(&mut cpu, indexed), None);
+        assert_eq!(
+            side.finish(&mut sys).unwrap_err(),
+            "D3D11 indirect argument range"
+        );
+        close(sys);
+        Ok(())
     }
 
     #[test]

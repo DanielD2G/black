@@ -580,13 +580,18 @@ static int allocate_layers12(Gpu *g, VkImageType type, VkExtent3D extent, uint32
             rc = VK_ERROR_FEATURE_NOT_PRESENT;
         else if (enter_heap12(g, req, s))
             rc = VK_SUCCESS;
-        else if (req.size <= IMAGE_LIMIT12) {
-            rc = place_image12(g, req, s);
+        else if (req.size <= IMAGE_LIMIT12 &&
+                 (rc = place_image12(g, req, s)) != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
             if (rc == VK_SUCCESS)
                 s->allocation_size = req.size;
         } else {
+            // Even a small image may need its own allocation if neither
+            // an entire block nor a compatible gap is available.
             rc = allocate_on_heap(g, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                                   &s->target.texture, &s->allocation_heap);
+            if (recover_memory(g, rc, req.size, 0))
+                rc = allocate_on_heap(g, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                      &s->target.texture, &s->allocation_heap);
             if (rc == VK_SUCCESS) {
                 s->allocation_size = req.size;
                 account_memory12(g->adapter, s->allocation_heap, req.size);

@@ -179,13 +179,18 @@ pub(super) fn resolve(name: &str) -> Option<super::Handler> {
         "d3d11.dll!DrawInstanced" => Operation::Context(Method11::DrawInstanced),
         "d3d11.dll!DrawIndexed" => Operation::Context(Method11::DrawIndexed),
         "d3d11.dll!DrawIndexedInstanced" => Operation::Context(Method11::DrawIndexedInstanced),
+        "d3d11.dll!DrawInstancedIndirect" => Operation::Context(Method11::DrawInstancedIndirect),
+        "d3d11.dll!DrawIndexedInstancedIndirect" => Operation::Context(Method11::DrawIndexedInstancedIndirect),
         "d3d11.dll!Dispatch" => Operation::Context(Method11::Dispatch),
+        "d3d11.dll!DispatchIndirect" => Operation::Context(Method11::DispatchIndirect),
         "d3d11.dll!RSSetViewports" => Operation::Context(Method11::RSSetViewports),
         "d3d11.dll!OMSetRenderTargets" => Operation::Context(Method11::OMSetRenderTargets),
         "d3d11.dll!IASetInputLayout" => Operation::Context(Method11::IASetInputLayout),
         "d3d11.dll!IASetPrimitiveTopology" => Operation::Context(Method11::IASetPrimitiveTopology),
         "d3d11.dll!VSSetShader" => Operation::Context(Method11::VSSetShader),
         "d3d11.dll!PSSetShader" => Operation::Context(Method11::PSSetShader),
+        "d3d11.dll!HSSetShader" => Operation::Context(Method11::HSSetShader),
+        "d3d11.dll!DSSetShader" => Operation::Context(Method11::DSSetShader),
         "d3d11.dll!CSSetShader" => Operation::Context(Method11::CSSetShader),
         "d3d11.dll!VSSetConstantBuffers" => Operation::Context(Method11::VSSetConstantBuffers),
         "d3d11.dll!PSSetConstantBuffers" => Operation::Context(Method11::PSSetConstantBuffers),
@@ -200,12 +205,12 @@ pub(super) fn resolve(name: &str) -> Option<super::Handler> {
         "d3d11.dll!GSSetShaderResources" => Operation::Unused(128),
         "d3d11.dll!GSSetConstantBuffers" => Operation::Unused(14),
         "d3d11.dll!GSSetSamplers" => Operation::Unused(16),
-        "d3d11.dll!HSSetShaderResources" => Operation::Unused(128),
-        "d3d11.dll!HSSetConstantBuffers" => Operation::Unused(14),
-        "d3d11.dll!HSSetSamplers" => Operation::Unused(16),
-        "d3d11.dll!DSSetShaderResources" => Operation::Unused(128),
-        "d3d11.dll!DSSetConstantBuffers" => Operation::Unused(14),
-        "d3d11.dll!DSSetSamplers" => Operation::Unused(16),
+        "d3d11.dll!HSSetShaderResources" => Operation::Context(Method11::HSSetShaderResources),
+        "d3d11.dll!HSSetConstantBuffers" => Operation::Context(Method11::HSSetConstantBuffers),
+        "d3d11.dll!HSSetSamplers" => Operation::Context(Method11::HSSetSamplers),
+        "d3d11.dll!DSSetShaderResources" => Operation::Context(Method11::DSSetShaderResources),
+        "d3d11.dll!DSSetConstantBuffers" => Operation::Context(Method11::DSSetConstantBuffers),
+        "d3d11.dll!DSSetSamplers" => Operation::Context(Method11::DSSetSamplers),
         "d3d11.dll!IASetVertexBuffers" => Operation::Geometry(false),
         "d3d11.dll!IASetIndexBuffer" => Operation::Geometry(true),
         "d3d11.dll!OMSetDepthStencilState" => Operation::DepthState,
@@ -746,6 +751,26 @@ mod tests {
         assert_eq!(clear(&mut cpu), 1);
         cpu.gpr[9] = 0;
         assert_eq!(clear(&mut cpu), 0);
+    }
+
+    #[test]
+    fn indirect_context_calls_fall_back_intact_without_the_device() {
+        let mut cpu = Cpu::default();
+        let mut state = State::default();
+        cpu.fast.graphics = std::ptr::from_mut(&mut state) as usize;
+        cpu.gpr[0] = 99;
+        cpu.gpr[1] = 13;
+        cpu.gpr[2] = 101;
+        cpu.gpr[8] = 16;
+        let before = cpu.gpr;
+        for name in [
+            "d3d11.dll!DispatchIndirect",
+            "d3d11.dll!DrawInstancedIndirect",
+            "d3d11.dll!DrawIndexedInstancedIndirect",
+        ] {
+            assert_eq!(resolve(name).expect(name)(&mut cpu), 1);
+            assert_eq!(cpu.gpr, before);
+        }
     }
 
     #[test]

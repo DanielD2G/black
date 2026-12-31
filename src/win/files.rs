@@ -5,6 +5,7 @@ pub(crate) use concurrent::{FAST_STDIO, NativeFiles};
 mod blob;
 mod certificates;
 pub(super) mod completion;
+mod enumeration;
 mod extended;
 mod handles;
 mod host_io;
@@ -120,6 +121,7 @@ struct Handle {
     overlapped: bool,
     completion: Option<completion::Association>,
     skip_completion: bool,
+    enumeration: Option<Box<enumeration::Cursor>>,
     handle_flags: u32,
 }
 
@@ -1210,7 +1212,9 @@ mod tests {
                         .unwrap()
                 }
             }
-            let dll = if name.starts_with("Path") {
+            let dll = if name.starts_with("Nt") {
+                "ntdll.dll"
+            } else if name.starts_with("Path") {
                 "shlwapi.dll"
             } else if name.starts_with("__stdio_common_") {
                 "api-ms-win-crt-stdio-l1-1-0.dll"
@@ -2419,6 +2423,49 @@ mod tests {
             string(&g.image, out + 160, false).unwrap(),
             "ABC   |   AB|002a"
         );
+    }
+
+    #[test]
+    fn nt_directory_cursor_is_per_open_and_keeps_its_filter() {
+        let mut g = Guest::new();
+        let iosb = g.image.stack - 4096;
+        let out = iosb + 32;
+        let dir = g.text(0, r"C:\Users\Player\Documents", true);
+        let open = [dir, 1, 7, 0, 3, 0x02000000, 0];
+        let h = g.call("CreateFileW", &open);
+        assert_ne!(h, u64::MAX);
+        let query = |h, len, single, pattern, restart| {
+            [h, 0, 0, 0, iosb, out, len, 2, single, pattern, restart]
+        };
+        let scan = "NtQueryDirectoryFile";
+        assert_eq!(g.call(scan, &query(h, 256, 0, 0, 0)), 0x80000006);
+        for name in ["alpha", "beta", "gamma"] {
+            let path = g.text(128, &format!(r"C:\Users\Player\Documents\{name}"), true);
+            assert_eq!(g.call("CreateDirectoryW", &[path, 0]), 1);
+        }
+        let other = g.call("CreateFileW", &open);
+        let filter = iosb + 512;
+        let mask = g.text(512, "b*", true);
+        g.image.put32(filter, 0x40004).unwrap();
+        g.image.put64(filter + 8, mask).unwrap();
+        assert_eq!(g.call(scan, &query(other, 256, 0, filter, 0)), 0);
+        assert_eq!(g.image.read64(iosb + 8).unwrap(), 76);
+        assert_eq!(g.image.read32(out + 68).unwrap(), 0x650062);
+        assert_eq!(g.call(scan, &query(h, 80, 0, 0, 1)), 0);
+        assert_eq!(g.image.read32(out + 56).unwrap(), 0x10);
+        assert_eq!(g.image.read32(out + 60).unwrap(), 10);
+        assert_eq!(g.image.read64(iosb + 8).unwrap(), 78);
+        assert_eq!(g.call(scan, &query(h, 256, 0, 0, 0)), 0);
+        assert_eq!(g.image.read32(out).unwrap(), 80);
+        assert_eq!(g.image.read32(out + 80).unwrap(), 0);
+        assert_eq!(g.image.read64(iosb + 8).unwrap(), 158);
+        assert_eq!(g.call(scan, &query(h, 256, 0, 0, 0)), 0x80000006);
+        assert_eq!(g.call(scan, &query(other, 256, 0, 0, 1)), 0);
+        assert_eq!(g.image.read64(iosb + 8).unwrap(), 76);
+        assert_eq!(g.call(scan, &query(h, 256, 1, 0, 1)), 0);
+        assert_eq!(g.image.read32(out).unwrap(), 0);
+        assert_eq!(g.call("CloseHandle", &[h]), 1);
+        assert_eq!(g.call(scan, &query(h, 256, 1, 0, 0)), 0xc0000008);
     }
 
     #[test]

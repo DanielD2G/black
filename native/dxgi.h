@@ -7,6 +7,8 @@
 #include <vulkan/vulkan.h>
 #include "adreno_profile.h"
 
+enum { UMA12 = 2 }; // shared with d3d12/features.rs
+
 // DXGI resource format, typed default, family, and physical block layout.
 // A family root with a different primary is typeless. Depth overrides for
 // R16/R32 are selected from the resource flags at image creation.
@@ -180,7 +182,7 @@ static const VkFormat more_colors[] = {
     VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB,
     VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SNORM,
     VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16_SNORM, VK_FORMAT_R8G8_SNORM,
-    VK_FORMAT_R16_SNORM, VK_FORMAT_R8_SNORM};
+    VK_FORMAT_R16_SNORM, VK_FORMAT_R8_SNORM, VK_FORMAT_R32_UINT};
 enum { MORE_COLORS = sizeof(more_colors) / sizeof(*more_colors),
        COLOR_FORMATS = MORE_COLORS + EXTRA_COLORS12 };
 
@@ -508,6 +510,9 @@ static void adapter_info(Adapter *adapter, const VkPhysicalDeviceProperties *pro
     if (adapter->color11[0])
         check_msaa12(adapter, MSAA_RGBA);
     adapter->shader_stages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    if (adapter->tessellation)
+        adapter->shader_stages |= VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
+                                  VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
     if (adapter->queue_flags & VK_QUEUE_COMPUTE_BIT)
         adapter->shader_stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     if ((flags & rgba) == rgba)
@@ -633,7 +638,7 @@ static void adapter_info(Adapter *adapter, const VkPhysicalDeviceProperties *pro
                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
         for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
             if ((memory.memoryTypes[i].propertyFlags & shared) == shared)
-                adapter->d3d12 |= 2;
+                adapter->d3d12 |= UMA12;
     }
     // Physical prerequisites for the opt-in creation path only, not a D3D feature level.
     if (v >= VK_API_VERSION_1_1 && (adapter->d3d12 & 1) &&

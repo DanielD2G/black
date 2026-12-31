@@ -6,6 +6,7 @@ mod geometry;
 #[cfg(feature = "lab")]
 pub(super) mod lab;
 mod material;
+mod patch;
 mod query;
 mod retire;
 mod state;
@@ -72,8 +73,19 @@ context_methods! {
     26 => VSSetSamplers,
     33 => OMSetRenderTargets,
     34 => OMSetRenderTargetsAndUnorderedAccessViews,
+    39 => DrawIndexedInstancedIndirect,
+    40 => DrawInstancedIndirect,
     41 => Dispatch,
+    42 => DispatchIndirect,
     44 => RSSetViewports,
+    59 => HSSetShaderResources,
+    60 => HSSetShader,
+    61 => HSSetSamplers,
+    62 => HSSetConstantBuffers,
+    63 => DSSetShaderResources,
+    64 => DSSetShader,
+    65 => DSSetSamplers,
+    66 => DSSetConstantBuffers,
     67 => CSSetShaderResources,
     68 => CSSetUnorderedAccessViews,
     69 => CSSetShader,
@@ -81,7 +93,32 @@ context_methods! {
     71 => CSSetConstantBuffers,
 }
 
+impl Method {
+    fn indirect(self) -> bool {
+        matches!(
+            self,
+            Self::DrawIndexedInstancedIndirect
+                | Self::DrawInstancedIndirect
+                | Self::DispatchIndirect
+        )
+    }
+
+    fn draw_or_dispatch(self) -> bool {
+        self.indirect()
+            || matches!(
+                self,
+                Self::Draw
+                    | Self::DrawIndexed
+                    | Self::DrawInstanced
+                    | Self::DrawIndexedInstanced
+                    | Self::Dispatch
+            )
+    }
+}
+
 const DEVICE: u128 = 0x40f1bbf99d8153824e88ac77db6f6ddb;
+const DEVICE1: u128 = 0x86e6cbbdbda99ca443d608efa04bfb29;
+const CONTEXT1: u128 = 0xe190fa8c8b386b8e4082b5fbbb2c6faa;
 const CONTEXT: u128 = 0xda906179f826af8e44fbe089c0bfa96c;
 const DEVICE_CHILD: u128 = 0xaeded5b0cf44c8bc489b16b01841e5c8;
 const DXGI_DEVICE: u128 = 0x4cc8445ffd88328c44e6137754ec77fa;
@@ -94,6 +131,7 @@ unsafe extern "C" {
     fn black_gpu_color_supported11(gpu: *mut c_void, format: u32) -> u32;
     fn black_gpu_mips_supported11(gpu: *mut c_void, format: u32) -> u32;
     fn black_gpu_destroy(gpu: *mut c_void);
+    fn black_gpu_destroy_ranges11(gpu: *mut c_void, ranges: *mut u64, capacity: usize) -> usize;
     fn black_gpu_flush11(gpu: *mut c_void, pending: *mut i32) -> i32;
     fn black_gpu_resume11(gpu: *mut c_void, present: i32) -> i32;
     fn black_gpu_target11(gpu: *mut c_void, width: u32, height: u32, format: u32) -> i32;
@@ -250,7 +288,16 @@ fn format_support(format: u32, raw: *mut c_void) -> u32 {
     storage
         | match format {
             6 => vertex,
-            42 => index | vertex,
+            42 => {
+                index
+                    | vertex
+                    | (target & 0x4000)
+                    | if color != 0 {
+                        0x20 | 0x100 | 0x1000 | 0x20000
+                    } else {
+                        0
+                    }
+            }
             57 => index,
             1 | 9 | 15 | 23 | 27 | 33 | 39 | 48 | 53 | 60 | 90 if color != 0 => 0x20 | depth,
             28 => vertex | sample | target | 0x4000 | 0x80000 | 0x40,
@@ -259,7 +306,7 @@ fn format_support(format: u32, raw: *mut c_void) -> u32 {
                 let mut flags = vertex | depth;
                 if unsafe { material::black_gpu_sample_layout(raw, format) }.bytes != 0 {
                     flags |= sample | target;
-                    if format == 29 {
+                    if matches!(format, 10 | 29) {
                         flags |= 0x40;
                     }
                 }
@@ -299,7 +346,7 @@ impl System {
         let module = self.module("d3d11.dll").ok_or("D3D11 module missing")?;
         if end >= 42 {
             let fallback = self.resolve(image, module, "Unsupported".to_owned())?;
-            let interface = if end == 42 { "Device" } else { "Context" };
+            let interface = if end <= 49 { "Device" } else { "Context" };
             for i in 3..=end {
                 let missing = if self.guest_debug {
                     if methods.iter().any(|&(slot, _)| slot == i) {
@@ -430,6 +477,23 @@ impl System {
         if method == "D3D11CreateDeviceAndSwapChain" {
             return self.create_with_chain11(cpu, image);
         }
+        // The 11.1 runtime also works with feature level 11.0. Keep the
+        // optional driver features off in D3D11_FEATURE_D3D11_OPTIONS.
+        let method = match method {
+            "CopySubresourceRegion1" => "CopySubresourceRegion",
+            "UpdateSubresource1" => "UpdateSubresource",
+            "VSSetConstantBuffers1"
+            | "PSSetConstantBuffers1"
+            | "CSSetConstantBuffers1"
+            | "HSSetConstantBuffers1"
+            | "DSSetConstantBuffers1"
+            | "GSSetConstantBuffers1"
+                if image.read64(cpu.gpr[4] + 40)? == 0 && image.read64(cpu.gpr[4] + 48)? == 0 =>
+            {
+                &method[..method.len() - 1]
+            }
+            _ => method,
+        };
         self.reclaim11()?;
         let start = self.gpu.chain.meter.start();
         let mut result = Ok(0);
@@ -518,6 +582,9 @@ impl System {
             return Err("missing D3D11 object".into());
         }
         if let Some(op) = Method::parse(method) {
+            if op.indirect() && remote {
+                return Err("D3D11 indirect commands on the display lab".into());
+            }
             self.gpu.submitter = Some(image.tid);
             let parallel = self.dxgi.parallel;
             return self.gpu.context_inner11(op, cpu, image, parallel);
@@ -538,6 +605,9 @@ impl System {
             return self.map_stage11(method, cpu, image);
         }
         if this == self.gpu.context && matches!(method, "CopySubresourceRegion" | "CopyResource") {
+            if self.gpu.material.is_shader_buffer(b) {
+                return self.copy_buffer11(method == "CopyResource", cpu, image);
+            }
             return self.copy_texture11(method, cpu, image);
         }
         if self.gpu.submitted
@@ -558,18 +628,7 @@ impl System {
             self.gpu.resume(false)?;
         }
         match method {
-            "GSSetConstantBuffers"
-            | "GSSetShader"
-            | "GSSetShaderResources"
-            | "GSSetSamplers"
-            | "HSSetShaderResources"
-            | "HSSetShader"
-            | "HSSetSamplers"
-            | "HSSetConstantBuffers"
-            | "DSSetShaderResources"
-            | "DSSetShader"
-            | "DSSetSamplers"
-            | "DSSetConstantBuffers"
+            "GSSetConstantBuffers" | "GSSetShader" | "GSSetShaderResources" | "GSSetSamplers"
                 if this == self.gpu.context =>
             {
                 let limit = match &method[2..] {
@@ -695,8 +754,10 @@ impl System {
                     let p = image.offset(b, 16)?;
                     let iid = u128::from_le_bytes(image.mem[p..p + 16].try_into().unwrap());
                     let ptr = match (device, iid) {
-                        (true, DEVICE | dxgi::IUNKNOWN) => self.gpu.device,
-                        (false, CONTEXT | DEVICE_CHILD | dxgi::IUNKNOWN) => self.gpu.context,
+                        (true, DEVICE | DEVICE1 | dxgi::IUNKNOWN) => self.gpu.device,
+                        (false, CONTEXT | CONTEXT1 | DEVICE_CHILD | dxgi::IUNKNOWN) => {
+                            self.gpu.context
+                        }
                         (true, DXGI_DEVICE | dxgi::OBJECT) => self.dxgi_interface11(image)?,
                         _ => {
                             image.put64(c, 0)?;
@@ -797,7 +858,28 @@ impl System {
                 return Ok([0, dxgi::DEVICE_REMOVED][usize::from(self.gpu.removed)]);
             }
             "GetCreationFlags" if this == self.gpu.device => return Ok(self.gpu.flags as u64),
-            "GetImmediateContext" if this == self.gpu.device => {
+            // Discards are optional hints. Existing data can stay allocated.
+            "DiscardResource" | "DiscardView" | "DiscardView1" if this == self.gpu.context => {}
+            "CreateDeferredContext1"
+            | "CreateBlendState1"
+            | "CreateRasterizerState1"
+            | "CreateDeviceContextState"
+            | "OpenSharedResource1"
+            | "OpenSharedResourceByName"
+                if this == self.gpu.device =>
+            {
+                let out = match method {
+                    "CreateDeviceContextState" => image.read64(sp + 64)?,
+                    "OpenSharedResourceByName" => image.read64(sp + 40)?,
+                    "OpenSharedResource1" => d,
+                    _ => c,
+                };
+                if out != 0 {
+                    image.put64(out, 0)?;
+                }
+                return Ok(0x887a0004);
+            }
+            "GetImmediateContext" | "GetImmediateContext1" if this == self.gpu.device => {
                 image.put64(b, self.gpu.context)?;
                 self.gpu.add_ref(true)?;
             }
@@ -900,7 +982,15 @@ impl System {
                     self.free(self.gpu.device);
                     self.free(self.gpu.context);
                     self.empty_trash11();
+                    let mut ranges = vec![0; self.gpu.geometry.reservations];
+                    let raw = std::mem::replace(&mut self.gpu.raw, std::ptr::null_mut());
+                    let n = unsafe {
+                        black_gpu_destroy_ranges11(raw, ranges.as_mut_ptr(), ranges.len())
+                    };
                     *self.gpu = Graphics::default();
+                    for &address in &ranges[..n] {
+                        self.virtual_free(image, address, 0, 0x8000)?;
+                    }
                     #[cfg(feature = "lab")]
                     {
                         self.gpu.draw.remote = client;
@@ -921,6 +1011,10 @@ impl System {
                     if !self.dxgi.open_adapter(this, &mut self.gpu.raw, remote)? {
                         return Ok(dxgi::INVALID_ARG);
                     }
+                    #[cfg(target_os = "android")]
+                    if !remote {
+                        dxgi::guest_memory(self.gpu.raw, image);
+                    }
                     self.gpu.device = self.interface11(
                         image,
                         &[
@@ -934,6 +1028,8 @@ impl System {
                             (11, "CreateInputLayout"),
                             (12, "CreateVertexShader"),
                             (15, "CreatePixelShader"),
+                            (16, "CreateHullShader"),
+                            (17, "CreateDomainShader"),
                             (18, "CreateComputeShader"),
                             (20, "CreateBlendState"),
                             (21, "CreateDepthStencilState"),
@@ -944,8 +1040,6 @@ impl System {
                             (4, "CreateTexture1D"),
                             (13, "CreateGeometryShader"),
                             (14, "CreateGeometryShaderWithStreamOutput"),
-                            (16, "CreateHullShader"),
-                            (17, "CreateDomainShader"),
                             (19, "CreateClassLinkage"),
                             (25, "CreatePredicate"),
                             (26, "CreateCounter"),
@@ -962,6 +1056,13 @@ impl System {
                             (39, "GetDeviceRemovedReason"),
                             (40, "GetImmediateContext"),
                             (42, "GetExceptionMode"),
+                            (43, "GetImmediateContext1"),
+                            (44, "CreateDeferredContext1"),
+                            (45, "CreateBlendState1"),
+                            (46, "CreateRasterizerState1"),
+                            (47, "CreateDeviceContextState"),
+                            (48, "OpenSharedResource1"),
+                            (49, "OpenSharedResourceByName"),
                         ],
                     )?;
                     self.gpu.context = self.interface11(
@@ -1013,7 +1114,10 @@ impl System {
                             (34, "OMSetRenderTargetsAndUnorderedAccessViews"),
                             (35, "OMSetBlendState"),
                             (36, "OMSetDepthStencilState"),
+                            (39, "DrawIndexedInstancedIndirect"),
+                            (40, "DrawInstancedIndirect"),
                             (41, "Dispatch"),
+                            (42, "DispatchIndirect"),
                             (43, "RSSetState"),
                             (44, "RSSetViewports"),
                             (45, "RSSetScissorRects"),
@@ -1024,6 +1128,7 @@ impl System {
                             (53, "ClearDepthStencilView"),
                             (54, "GenerateMips"),
                             (83, "IAGetPrimitiveTopology"),
+                            (89, "OMGetRenderTargets"),
                             (91, "OMGetBlendState"),
                             (92, "OMGetDepthStencilState"),
                             (94, "RSGetState"),
@@ -1034,6 +1139,25 @@ impl System {
                             (112, "GetType"),
                             (113, "GetContextFlags"),
                             (114, "FinishCommandList"),
+                            (115, "CopySubresourceRegion1"),
+                            (116, "UpdateSubresource1"),
+                            (117, "DiscardResource"),
+                            (118, "DiscardView"),
+                            (119, "VSSetConstantBuffers1"),
+                            (120, "HSSetConstantBuffers1"),
+                            (121, "DSSetConstantBuffers1"),
+                            (122, "GSSetConstantBuffers1"),
+                            (123, "PSSetConstantBuffers1"),
+                            (124, "CSSetConstantBuffers1"),
+                            (125, "VSGetConstantBuffers1"),
+                            (126, "HSGetConstantBuffers1"),
+                            (127, "DSGetConstantBuffers1"),
+                            (128, "GSGetConstantBuffers1"),
+                            (129, "PSGetConstantBuffers1"),
+                            (130, "CSGetConstantBuffers1"),
+                            (131, "SwapDeviceContextState"),
+                            (132, "ClearView"),
+                            (133, "DiscardView1"),
                         ],
                     )?;
                     self.gpu.adapter = adapter;
@@ -1058,7 +1182,7 @@ impl System {
             }
             "CreateBuffer" if this == self.gpu.device => {
                 let desc = words::<6>(image, b)?;
-                if desc[4] & 0x70 != 0 && desc[2] & 3 == 0 {
+                if desc[1] == 3 || desc[4] & 0x70 != 0 && desc[2] & 3 == 0 {
                     return self.create_shader_buffer11(image, desc, c, d);
                 }
                 if desc[2] == 4 {
@@ -1219,7 +1343,7 @@ mod tests {
         let mut sys = System::new(&img);
         for debug in [false, true] {
             sys.guest_debug = debug;
-            for (end, interface) in [(42, "Device"), (114, "Context")] {
+            for (end, interface) in [(49, "Device"), (133, "Context")] {
                 let obj = sys.interface11(&mut img, &[(5, "CreateTexture2D"), (end, "Last")])?;
                 let table = img.read64(obj)?;
                 let name = |slot: u64| -> Result<&str> {

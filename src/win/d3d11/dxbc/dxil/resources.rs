@@ -485,7 +485,7 @@ impl Function<'_> {
         self.b.math.masks = true;
         Ok(self
             .b
-            .fetch_bounded::<BITS>(image, [2, ZERO], size, xy, None, None))
+            .fetch_bounded::<BITS, 2>(image, [2, ZERO], size, xy, None, None))
     }
 
     pub(super) fn resource_op(&mut self, opcode: u32, args: &[u64]) -> Result<Value> {
@@ -689,9 +689,9 @@ impl Function<'_> {
                     .0;
                 let image = self.b.op(61, IMAGE, &[image]);
                 let size = self.b.op(103, self.b.math.fetch, &[image, ZERO]);
-                let result = self
-                    .b
-                    .fetch_bounded::<VECTOR>(image, [2, ZERO], size, xy, None, None);
+                let result =
+                    self.b
+                        .fetch_bounded::<VECTOR, 2>(image, [2, ZERO], size, xy, None, None);
                 Ok(Value::Row(result, tex.properties.1 >> 8))
             }
             (59, &[handle, row]) => {

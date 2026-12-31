@@ -74,6 +74,13 @@ pub(super) fn create(client: &mut lab::Client, id: u32, source: u32, kind: Kind)
             samples,
             ..
         } => {
+            // A 3D UAV remains a volume even if the caller also requested
+            // render-target access. Only 2D attachments use that flag here.
+            let (format, bind) = if depth != 0 {
+                (image_format(bind, format), bind & !0x20)
+            } else {
+                (format, bind)
+            };
             let args = [
                 id, width, height, format, levels, layers, misc, depth, bind, samples,
             ];
@@ -307,16 +314,16 @@ mod receiver {
                 bind,
             });
         }
-        if !(1..=4096).contains(&width)
-            || !(1..=4096).contains(&height)
+        if !(1..=TEXTURE_SIDE).contains(&width)
+            || !(1..=TEXTURE_SIDE).contains(&height)
             || !(1..=2048).contains(&layers)
             || !matches!(misc, 0 | 4)
             || (misc == 4 && (width != height || !layers.is_multiple_of(6)))
             || !(1..=width.max(height).max(depth).ilog2() + 1).contains(&levels)
             || !matches!(bind, 8 | 0x80 | 0x88)
             || ((depth != 0 || bind & 0x80 != 0) && (layers != 1 || misc != 0))
-            || (depth != 0 && !matches!(format, 28 | 29))
-            || (bind & 0x80 != 0 && format != 28)
+            || (depth != 0 && !matches!(format, 10 | 28 | 29 | 61))
+            || (bind & 0x80 != 0 && format != 28 && !(depth != 0 && format == 10))
             || (depth != 0 && !valid_volume(width, height, depth, levels))
         {
             return Err("invalid D3D11 display texture extent".into());
@@ -325,7 +332,7 @@ mod receiver {
         if block.bytes == 0
             || !matches!(block.dim, 1 | 4)
             || (misc == 4 && layers > 6 && unsafe { black_gpu_cube_array11(raw) } == 0)
-            || (bind & 0x80 != 0 && unsafe { black_gpu_storage11(raw) } == 0)
+            || (bind & 0x80 != 0 && !storage::writable(raw, format))
         {
             return Err("unsupported D3D11 display texture format".into());
         }
@@ -486,7 +493,7 @@ mod receiver {
                 }
                 additional[i - 1] = Some(color);
             }
-            gpu.bind_colors(pairs)?;
+            gpu.bind_colors(pairs, &[0; 8])?;
             self.bound_color = Some(first);
             self.additional = additional;
             Ok(())
@@ -511,7 +518,7 @@ mod receiver {
             if next == self.bound_color && self.additional[0].is_none() {
                 return Ok(false);
             }
-            gpu.bind_color(id, format)?;
+            gpu.bind_color(id, format, 0)?;
             let key = |color: Option<Color>| {
                 color.map_or((gpu.format, (gpu.width, gpu.height)), |c| {
                     (c.format, c.size)
@@ -551,7 +558,7 @@ mod receiver {
             if (id == u32::MAX && gpu.width == 0) || !rgba.iter().all(|v| v.is_finite()) {
                 return Err("invalid D3D11 display color clear".into());
             }
-            gpu.clear_color(id, format, rgba)?;
+            gpu.clear_color(id, format, 0, rgba)?;
             if id != u32::MAX {
                 self.slots[id as usize].as_mut().unwrap().initialized[0] = 1;
             }
@@ -680,7 +687,11 @@ mod receiver {
                         && count == 1
                         && first_layer == 0
                         && layer_count == (depth >> base).max(1)
-                        && dimension == if depth == 0 { 4 } else { 8 }
+                        && if depth == 0 {
+                            layers == 1 && matches!(dimension, 4 | 5)
+                        } else {
+                            dimension == 8
+                        }
                 }
                 _ => false,
             };
@@ -949,12 +960,12 @@ mod receiver {
             if ids.len() != bindings.len() || ids.is_empty() || ids.len() > 64 {
                 return Err("invalid D3D11 display compute binding count".into());
             }
-            let mut seen = [0u64; 3];
+            let mut seen = [0u64; (STAGE_SLOTS as usize + CS_UAVS).div_ceil(64)];
             // SRVs and UAVs can arrive in either order. Keep outputs at the end.
             let mut ranges = [(0u32, 0u16); 64];
             let (mut reads, mut outputs) = (0, ranges.len());
             for (&id, b) in ids.iter().zip(bindings) {
-                if b.number >= STAGE_SLOTS + 8 {
+                if b.number >= STAGE_SLOTS + CS_UAVS as u32 {
                     return Err("invalid D3D11 display compute slot".into());
                 }
                 let bits = &mut seen[b.number as usize / 64];
@@ -990,7 +1001,23 @@ mod receiver {
                     } if unordered == output => (texture as u32, base, count, dim == 8),
                     _ => return Err("invalid D3D11 display compute image".into()),
                 };
-                if b.vectors != 0 || b.layers != if volume { u32::MAX - 1 } else { 1 } {
+                let comparison = !output
+                    && b.layers == Binding::COMPARISON
+                    && entry.matches_binding(b)
+                    && matches!(self.entry(source)?.kind, Texture { bind: 0x48, .. });
+                let atomic = output
+                    && b.vectors == Binding::ATOMIC_R32_UINT
+                    && matches!(
+                        entry.kind,
+                        View {
+                            format: 42,
+                            dimension: 4,
+                            ..
+                        }
+                    );
+                if b.vectors != 0 && !atomic
+                    || !comparison && b.layers != if volume { u32::MAX - 1 } else { 1 }
+                {
                     return Err("D3D11 display compute image dimension mismatch".into());
                 }
                 let mask = ((1u16 << count) - 1) << base;
@@ -1282,34 +1309,14 @@ mod receiver {
             if payload.len() != (pitch * rows) as usize || payload.len() > MAX_UPLOAD {
                 return Err("invalid D3D11 display pixel payload".into());
             }
-            let mut bounds = if region == full {
+            let bounds = if region == full {
                 std::ptr::null()
             } else {
                 region.as_ptr()
             };
-            let mut first = Vec::new();
-            // Vulkan clears the untouched area of a fresh color attachment on the GPU.
-            let (pixels, pitch) = if region != full
-                && *mask & (1 << mip) == 0
-                && !matches!(self.kind, Texture { bind: 0x28, .. })
-            {
-                let stride = w.div_ceil(dim) * bytes;
-                first.resize((stride * h.div_ceil(dim)) as usize, 0);
-                let start = (y / dim * stride + x / dim * bytes) as usize;
-                for (dst, src) in first[start..]
-                    .chunks_mut(stride as usize)
-                    .zip(payload.chunks_exact(pitch as usize))
-                {
-                    dst[..src.len()].copy_from_slice(src);
-                }
-                bounds = std::ptr::null();
-                (&first[..], stride)
-            } else {
-                (payload, pitch)
-            };
             let source = Pixels {
-                data: pixels.as_ptr(),
-                size: pixels.len(),
+                data: payload.as_ptr(),
+                size: payload.len(),
                 pitch,
                 slice: 0,
             };
@@ -1399,11 +1406,11 @@ mod receiver {
                 };
                 assert!(!r.get(0)?.matches_binding(&b));
                 assert!(r.view(&packet(&[2, 0, 0, 1, 0, 1, 4, 0])).is_err());
-                for format in [0, 9, 10, 11, 27, 28, 29, 87] {
+                for format in [0, 9, 10, 11, 27, 28, 29, 31, 87] {
                     let valid = if matches!(base, 9 | 10) {
                         format == 10 || (base, format) == (9, 11)
                     } else {
-                        matches!(format, 28 | 29) && (base == 27 || base == format)
+                        matches!(format, 28 | 29 | 31) && (base == 27 || base == format)
                     };
                     assert_eq!(r.color_texture(0, format).is_ok(), valid);
                     if !valid {

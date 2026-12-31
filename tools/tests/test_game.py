@@ -390,6 +390,13 @@ class Road(unittest.TestCase):
         self.assertIn("[was device: does the menu reach these?]", call("show", name="some-game", all=False)[1])
         self.assertNotIn("shader shader11 PS bad loop at #", json.loads((self.state / "runs.json").read_text())[-1]["slipped"])
 
+    def test_patch_shader_rejections_match_the_device(self):
+        for stage, label in (("1", "VS"), ("3", "HS"), ("4", "DS")):
+            error = "invalid patch signature"
+            from_file = game["cause"]("shader11", f"{label} 0x{stage}0050 {error}")
+            self.assertEqual(from_file, game["cause"]("shader11", error, stage))
+            self.assertEqual(from_file, f"shader11 {label} {error}")
+
     def test_both_formats_of_a_direct3d_12_game_keep_their_causes(self):
         (self.files / "Some Game.exe").write_bytes(program(True, {"d3d12.dll": ["D3D12CreateDevice"]}))
         self.card()

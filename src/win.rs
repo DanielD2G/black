@@ -1074,10 +1074,10 @@ impl System {
             ("ntdll.dll", "RtlNtStatusToDosError" | "RtlNtStatusToDosErrorNoTeb") => {
                 startup::dos_error(a as u32) as u64
             }
+            ("ntdll.dll", "NtQueryDirectoryFile") => self.query_directory(cpu, image, source)?,
             (
                 "ntdll.dll",
                 "NtCreateFile"
-                | "NtQueryDirectoryFile"
                 | "NtDeviceIoControlFile"
                 | "NtQueryInformationFile"
                 | "NtSetInformationFile"
@@ -1495,16 +1495,14 @@ impl System {
                 1
             }
             #[cfg(black_steam)]
-            ("steam_api64.dll", "SteamInternal_CreateInterface")
-                if crate::wow::enabled() && self.steam_ready() =>
-            {
+            ("steam_api64.dll", "SteamInternal_CreateInterface") if self.steam_ready() => {
                 let requested = string(image, a, false)?;
                 let user = self.steam.as_ref().unwrap().user;
                 self.steam_interface(image, user, &requested)?
             }
             #[cfg(black_steam)]
             ("steam_api64.dll", op)
-                if crate::wow::enabled()
+                if (crate::wow::enabled() || steam_flat::client_getter(op))
                     && self.steam_ready()
                     && let Some(function) = steam_flat::narrow(op) =>
             {
@@ -1611,6 +1609,7 @@ impl System {
                 | "SteamAPI_IsSteamRunning"
                 | "SteamAPI_RestartAppIfNecessary"
                 | "SteamAPI_Shutdown"
+                | "SteamInternal_CreateInterface"
                 | "SteamInternal_FindOrCreateUserInterface",
             ) => 0,
             ("steam_api64.dll", "SteamInternal_ContextInit") => {
@@ -2548,8 +2547,15 @@ impl System {
                     }
                 }
                 "SetUnhandledExceptionFilter" => std::mem::replace(&mut self.exception_filter, a),
-                "CreateDirectoryW" | "CreateDirectoryA" if b == 0 => {
-                    self.disk(function, cpu, image, trace, source)?
+                "CreateDirectoryW" | "CreateDirectoryA" => {
+                    // A SECURITY_ATTRIBUTES with no descriptor requests the default
+                    // permissions. Directory creation returns no handle to inherit.
+                    if b != 0 && (image.offset(b, 24).is_err() || image.read64(b + 8)? != 0) {
+                        set_error(image, 87)?;
+                        0
+                    } else {
+                        self.disk(function, cpu, image, trace, source)?
+                    }
                 }
                 "WaitNamedPipeW"
                 | "WaitNamedPipeA"
@@ -4393,7 +4399,8 @@ impl System {
                 | "CoMarshalInterThreadInterfaceInStream"
                 | "CoGetInterfaceAndReleaseStream"
                 | "CoSetProxyBlanket",
-            ) => self.com_call(function, cpu, image)?,
+            )
+            | ("combase.dll", "RoGetBufferMarshaler") => self.com_call(function, cpu, image)?,
             (
                 "ole32.dll",
                 "OleInitialize" | "OleUninitialize" | "RegisterDragDrop" | "RevokeDragDrop"

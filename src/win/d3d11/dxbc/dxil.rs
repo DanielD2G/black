@@ -1353,11 +1353,7 @@ impl Function<'_> {
 
     fn scalar(&mut self, index: usize) -> Result<u32> {
         let result = match self.values[index] {
-            Value::Literal(bits) => {
-                let id = self.b.id();
-                emit(&mut self.b.constants, 43, &[FLOAT, id, bits]);
-                id
-            }
+            Value::Literal(bits) => self.b.scalar_word(FLOAT, bits),
             Value::Input(vector, lane) => self.b.op(81, FLOAT, &[vector, lane]),
             Value::Float(id) => return Ok(id),
             _ => return Err("DXIL float operand".into()),
@@ -1949,7 +1945,6 @@ impl Function<'_> {
     }
 
     fn store_outputs(&mut self, output: [[Option<usize>; 4]; OUTPUT_COUNT]) -> Result<()> {
-        let mut zero = None;
         for (i, lanes) in output.into_iter().enumerate() {
             if self.b.output_masks[i] == 0 {
                 continue;
@@ -1982,11 +1977,7 @@ impl Function<'_> {
                 components[lane] = match value {
                     Some(index) => self.scalar(index)?,
                     None if self.b.output_masks[i] & (1 << lane) == 0 => {
-                        *zero.get_or_insert_with(|| {
-                            let id = self.b.id();
-                            emit(&mut self.b.constants, 43, &[FLOAT, id, 0]);
-                            id
-                        })
+                        self.b.scalar_word(FLOAT, 0)
                     }
                     None => return Err("unwritten DXIL output".into()),
                 };

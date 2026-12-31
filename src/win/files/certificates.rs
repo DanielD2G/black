@@ -246,6 +246,7 @@ mod tests {
                 overlapped: false,
                 completion: None,
                 skip_completion: false,
+                enumeration: None,
                 handle_flags: 0,
             },
         );

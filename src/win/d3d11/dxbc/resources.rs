@@ -1,4 +1,5 @@
 pub(crate) const STAGE_SLOTS: u32 = 160;
+pub(crate) const CS_UAVS: usize = 64;
 pub(crate) const SAMPLER_BASE: u32 = 128;
 pub(crate) const BUFFER_BASE: u32 = 144;
 
@@ -23,6 +24,8 @@ pub(crate) struct Binding {
 impl Binding {
     // A 2D sampled image with four unsigned lanes uses vectors=4 instead of zero.
     pub(crate) const UINT4_LANES: u32 = 4;
+    // Storage-image atomics require an exact format, unlike formatless integer stores.
+    pub(crate) const ATOMIC_R32_UINT: u32 = 3;
     pub(crate) const TEXTURE1D: u32 = u32::MAX - 2;
     pub(crate) const SCATTER: u32 = u32::MAX - 7;
     pub(crate) const FLOAT_BUFFER: u32 = u32::MAX - 6;
@@ -103,9 +106,7 @@ impl Builder {
             self.math.uint_zero = true;
             return ZERO;
         }
-        let id = self.id();
-        emit(&mut self.constants, 43, &[UINT, id, value]);
-        id
+        self.scalar_word(UINT, value)
     }
 
     /// Direct3D 11 holds a pair of stages to the 64 bindings of one descriptor set when it
@@ -169,7 +170,10 @@ impl Builder {
                 self.uint_textures |= 1u128 << reg;
                 return self.declare_uint4(reg);
             }
-            (88, 3, 0x107000) if reg < 128 && take(src)? == 0x5555 => (reg, IMAGE_PTR, 0),
+            // Normalized views convert texels to floats before filtering.
+            (88, 3, 0x107000) if reg < 128 && matches!(take(src)?, 0x1111 | 0x2222 | 0x5555) => {
+                (reg, IMAGE_PTR, 0)
+            }
             (88, 5, 0x107000) if reg < 128 && take(src)? == 0x5555 => {
                 self.volumes |= 1u128 << reg;
                 (reg, VOLUME_PTR, 0)
@@ -183,7 +187,9 @@ impl Builder {
                 (reg, ARRAY_PTR, 0)
             }
             (90, 0, 0x106000) if reg < 16 => (SAMPLER_BASE + reg, SAMPLER_PTR, 0),
-            (90, 1, 0x106000) if reg < 16 && self.pixel && !self.d3d12 => {
+            (90, 1, 0x106000)
+                if reg < 16 && (self.pixel || self.compute_group.is_some()) && !self.d3d12 =>
+            {
                 self.comparison_samplers |= 1 << reg;
                 (SAMPLER_BASE + reg, SAMPLER_PTR, 0)
             }
@@ -318,7 +324,9 @@ impl Builder {
             || t >= 128
             || (self.ms_textures | self.uint_textures) & (1u128 << t) != 0
             || s >= 16
-            || !(self.pixel || matches!(opcode, 72 | 73))
+            || !(self.pixel
+                || matches!(opcode, 72 | 73)
+                || opcode == 71 && self.compute_group.is_some())
         {
             return Err("unsupported DXBC sample operands".into());
         }
@@ -359,7 +367,7 @@ impl Builder {
                 let binding = self
                     .bindings
                     .iter_mut()
-                    .find(|b| b.number == STAGE_SLOTS + t)
+                    .find(|b| b.number == if self.pixel { STAGE_SLOTS + t } else { t })
                     .ok_or("undeclared DXBC comparison texture")?;
                 binding.layers = if dim == 6 {
                     Binding::CUBE_COMPARISON
@@ -410,8 +418,7 @@ impl Builder {
                     let value = self.op(97, VECTOR, &[pair, uv, reference]);
                     return Ok(self.swizzle(texture, Register::all(value))?.value);
                 }
-                let level = self.id();
-                emit(&mut self.constants, 43, &[FLOAT, level, 0]);
+                let level = self.scalar_word(FLOAT, 0);
                 let pass = self.op(90, FLOAT, &[pair, uv, reference, 2, level]);
                 return Ok(self.op(80, VECTOR, &[pass; 4]));
             }
@@ -524,7 +531,8 @@ impl Builder {
         let sample = self.op(169, UINT, &[valid, index, ZERO]);
         let bits = self.op(124, BITS, &[coord]);
         let xy = [0, 1].map(|lane| self.op(81, UINT, &[bits, lane]));
-        let value = self.fetch_bounded::<VECTOR>(image, [64, sample], size, xy, Some(valid), None);
+        let value =
+            self.fetch_bounded::<VECTOR, 2>(image, [64, sample], size, xy, Some(valid), None);
         Ok(self.swizzle(texture, Register::all(value))?.value)
     }
 
@@ -556,15 +564,16 @@ impl Builder {
         &mut self,
         src: &mut &[u32],
         dimension: Option<u32>,
+        allow_array: bool,
     ) -> Result<(u32, u32, u32, u32)> {
         let token = take(src)?;
         let t = take(src)?;
+        let array = t < 128 && self.arrays & (1u128 << t) != 0;
         if token & !0xff0 != 0x107006
             || t >= 128
-            || dimension.is_some_and(|d| d != 3)
-            || (self.lines | self.cubes | self.arrays | self.volumes | self.ms_textures)
-                & (1u128 << t)
-                != 0
+            || array && (!allow_array || self.d3d12)
+            || dimension.is_some_and(|d| d != if array { 8 } else { 3 })
+            || (self.lines | self.cubes | self.volumes | self.ms_textures) & (1u128 << t) != 0
         {
             return Err("unsupported DXBC Texture2D query or load".into());
         }
@@ -576,7 +585,13 @@ impl Builder {
             self.math.fetch = self.id();
             emit(&mut self.constants, 23, &[self.math.fetch, UINT, 2]);
         }
-        let ty = if self.uint_textures & (1u128 << t) != 0 {
+        let ty = if array {
+            if self.math.array_fetch == 0 {
+                self.math.array_fetch = self.id();
+                emit(&mut self.constants, 23, &[self.math.array_fetch, UINT, 3]);
+            }
+            ARRAY
+        } else if self.uint_textures & (1u128 << t) != 0 {
             self.uint_image
         } else {
             IMAGE
@@ -603,7 +618,7 @@ impl Builder {
         fetch
     }
 
-    fn resinfo_2d(
+    pub(super) fn resinfo_2d(
         &mut self,
         src: &mut &[u32],
         declared: u64,
@@ -623,7 +638,7 @@ impl Builder {
             }
             _ => return Err("expected scalar DXBC resinfo mip".into()),
         };
-        let (token, _, ty, pointer) = self.texture_2d(src, dimension)?;
+        let (token, _, ty, pointer) = self.texture_2d(src, dimension, false)?;
         let image = self.op(61, ty, &[pointer]);
         let levels = self.op(106, UINT, &[image]);
         let valid = (mip != ZERO).then(|| self.op(176, BOOL, &[mip, levels]));
@@ -646,10 +661,11 @@ impl Builder {
         src: &mut &[u32],
         dimension: Option<u32>,
     ) -> Result<u32> {
-        let position = coordinate.read(11)?;
-        let (token, slot, ty, pointer) = self.texture_2d(src, dimension)?;
+        let (token, slot, ty, pointer) = self.texture_2d(src, dimension, true)?;
+        let position = coordinate.read(if ty == ARRAY { 15 } else { 11 })?;
         let base = coordinate.ceiling.lane(3) == 0;
-        let fixed = (self.pixel && !self.d3d12 && base).then(|| self.base_fetch(slot, ty, pointer));
+        let fixed = (self.pixel && !self.d3d12 && base && ty != ARRAY)
+            .then(|| self.base_fetch(slot, ty, pointer));
         let image = fixed.map_or_else(|| self.op(61, ty, &[pointer]), |fetch| fetch.image);
         let bits = self.op(124, BITS, &[position]);
         // Every image has a level 0, and the size of an unbound one is already zero.
@@ -661,38 +677,52 @@ impl Builder {
             let valid = self.op(176, BOOL, &[mip, levels]);
             (self.op(169, UINT, &[valid, mip, ZERO]), Some(valid))
         };
+        if ty == ARRAY {
+            let size = self.op(103, self.math.array_fetch, &[image, mip]);
+            let xyz = [0, 1, 2].map(|lane| self.op(81, UINT, &[bits, lane]));
+            let value = self.fetch_bounded::<VECTOR, 3>(image, [2, mip], size, xyz, valid, None);
+            return Ok(self.swizzle(token, Register::all(value))?.value);
+        }
         let size = fixed.map_or_else(|| self.op(103, self.math.fetch, &[image, mip]), |f| f.size);
         let direct = fixed.map(|f| f.direct);
         let xy = [0, 1].map(|lane| self.op(81, UINT, &[bits, lane]));
         let value = if ty == self.uint_image {
-            let bits = self.fetch_bounded::<BITS>(image, [2, mip], size, xy, valid, direct);
+            let bits = self.fetch_bounded::<BITS, 2>(image, [2, mip], size, xy, valid, direct);
             self.op(124, VECTOR, &[bits])
         } else {
-            self.fetch_bounded::<VECTOR>(image, [2, mip], size, xy, valid, direct)
+            self.fetch_bounded::<VECTOR, 2>(image, [2, mip], size, xy, valid, direct)
         };
         Ok(self.swizzle(token, Register::all(value))?.value)
     }
 
-    fn fetch_bounded<const TY: u32>(
+    fn fetch_bounded<const TY: u32, const N: usize>(
         &mut self,
         image: u32,
         operand: [u32; 2],
         size: u32,
-        mut xy: [u32; 2],
+        mut position: [u32; N],
         valid: Option<u32>,
         direct: Option<u32>,
     ) -> u32 {
-        let checks = [0, 1].map(|lane| {
-            let x = &mut xy[lane];
+        let checks = std::array::from_fn::<_, N, _>(|lane| {
+            let x = &mut position[lane];
             let length = self.op(81, UINT, &[size, lane as u32]);
             let ok = self.op(176, BOOL, &[*x, length]);
             let ok = direct.map_or(ok, |gpu| self.op(166, BOOL, &[gpu, ok]));
             *x = self.op(169, UINT, &[ok, *x, ZERO]);
             ok
         });
-        let inside = self.op(167, BOOL, &checks);
+        let inside = checks
+            .into_iter()
+            .reduce(|a, b| self.op(167, BOOL, &[a, b]))
+            .unwrap();
         let inside = valid.map_or(inside, |mip_ok| self.op(167, BOOL, &[mip_ok, inside]));
-        let coord = self.op(80, self.math.fetch, &xy);
+        let ty = if N == 3 {
+            self.math.array_fetch
+        } else {
+            self.math.fetch
+        };
+        let coord = self.op(80, ty, &position);
         let value = self.op(95, TY, &[image, coord, operand[0], operand[1]]);
         let zero = if TY == BITS {
             NO_BITS

@@ -205,12 +205,15 @@ impl System {
             Some(version.clone())
         };
         let mut found = version(cpu.gpr[1]);
-        if found.is_none() {
+        if found.is_none() && crate::wow::enabled() {
             // The place for a structure comes before the object.
             cpu.gpr.swap(1, 2);
             found = version(cpu.gpr[1]);
         }
         let version = found.ok_or("invalid Steam interface")?;
+        if !crate::wow::enabled() && !version.starts_with("SteamClient") {
+            return Ok(0);
+        }
         let table = session.tables.entry(version.clone());
         let table = table.or_insert_with(|| methods(&version).unwrap_or_default());
         let Some(index) = names
@@ -289,8 +292,21 @@ impl System {
                     2 => (session.user, cpu.gpr[8]),
                     _ => (cpu.gpr[2] as i32, cpu.gpr[9]),
                 };
+                let pipe = if method.parameters.len() == 2 {
+                    cpu.gpr[2]
+                } else {
+                    cpu.gpr[8]
+                };
+                if pipe as i32 != session.pipe || user != session.user {
+                    return Ok(0);
+                }
                 let wanted = string(image, wanted, false)?;
-                return self.extra_steam_interface(image, user, &wanted);
+                return self.steam_interface(image, user, &wanted);
+            }
+            // The 64-bit SDK borrows the existing connection from SteamAPI_Init.
+            // Only interface queries are routed through this table for it.
+            _ if !crate::wow::enabled() => {
+                return Err(format!("unsupported {version}.{}", method.name));
             }
             _ => {}
         }

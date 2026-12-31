@@ -430,6 +430,8 @@ PROBES = {
         "mrt11": "0xd1144000",
         "skin11": "0x5c105110",
         "colors11": "0xc0105110",
+        "patch11": "0x5110ca11",
+        "indirect11": "0xd311a260",
         "late11": "0x1a7e1100",
         "reclear11": "0xff00ff00",
         "faded11": "0xfaded110",
@@ -489,6 +491,7 @@ PROBES = {
         "float_ps": "0x6000",
         "mask_ps": "0x6000",
         "indexed_ps": "0x6000",
+        "indexed_branch_ps": "0x6000",
         "scan_weight_ps": "0x6000",
         "scan_model5_ps": "0x6000",
         "table_ps": "0x6000",
@@ -511,11 +514,13 @@ PROBES = {
         "mips11": "0x4d495053",
         "samplemodes11": "0x534d1106",
         "volume11": "0x564f4c31",
+        "volume11-r8": "0x564f4c31",
         "volume11-srgb": "0x564f4c31",
         "stage11": "0x53544731",
         "formats11": "0x464d5431",
-        "blankmips11-bc1": "0xd11c0165",
-        "blankmips11": "0xd11c0165",
+        "blankmips11-bc1": "0xd11c01b5",
+        "blankmips11": "0xd11c01b5",
+        "large-mips11": "0xd110000e",
         "copy11": "0x407e",
         "copy11-bgra": "0x407e",
         "copycube": "0x43554245",
@@ -1528,13 +1533,19 @@ def execute(platform, args, mode, batch):
             ok = check(batch, mode, result)
             if mac and batch == ["heapmaps12"] and env.get("BLACK_PLACED_UPLOADS") == "try":
                 sizes = re.findall(r"compat placed upload attempt size=(\d+)", result.stdout)
+                reads = re.findall(r"compat placed readback attempt size=(\d+)", result.stdout)
                 # Only the eager heap owns a complete mapping. Growing spans
                 # share a stable guest reservation even with a direct driver.
-                ok = ok and list(map(int, sizes)) == [64 << 20]
+                ok = ok and list(map(int, sizes)) == list(map(int, reads)) == [64 << 20]
             if mac and batch == ["heapreuse12"]:
                 sizes = re.findall(r"compat heap12 backing size=(\d+)", result.stdout)
                 # 512 reuses in each heap must allocate only on growth.
-                pages = [1, 6, 8] * 3 + [12, 12, 1, 1, 6]
+                # A driver with placed mapping covers the first upload in
+                # one allocation. DEFAULT and READBACK still grow lazily.
+                direct = re.findall(r"compat heap12 direct upload size=(\d+)", result.stdout)
+                ok = ok and list(map(int, direct)) in ([], [128 << 20])
+                upload = [2048] if direct else [1, 6, 8]
+                pages = upload + [1, 6, 8] * 2 + [12, 12, 1, 1, 6]
                 ok = ok and list(map(int, sizes)) == [n * 65536 for n in pages]
             if mac and batch == ["resize12-queue"]:
                 ok &= "D3D12 queue lists=78 " in result.stdout

@@ -40,6 +40,7 @@ static const struct {
     {FMT(R32G32B32A32_TYPELESS), FMT(R32G32B32A32_FLOAT), 4, 0, 204},
     {FMT(R8_SNORM), FMT(R8_SNORM), 1, 0, 255},
     {FMT(R8G8_SNORM), FMT(R8G8_SNORM), 2, 0, 255},
+    {FMT(R8G8B8A8_TYPELESS), FMT(R8G8B8A8_SNORM), 4, 0, 204},
     {FMT(R8G8B8A8_SNORM), FMT(R8G8B8A8_SNORM), 4, 0, 204},
     {FMT(R16_SNORM), FMT(R16_SNORM), 1, 0, 255},
     {FMT(R16G16_SNORM), FMT(R16G16_SNORM), 2, 0, 255},
@@ -318,9 +319,88 @@ static uint64_t levels(DXGI_FORMAT base) {
             ID3D11ShaderResourceView_Release(t.srv);
         }
     }
+    // Clear different levels without sampling between them. Draw to level
+    // one from level zero, then check that siblings kept their own pixels.
+    Target mip[5] = {0};
+    static const FLOAT red[] = {1, 0, 0, 1}, green[] = {0, 1, 0, 1};
+    static const BYTE r[] = {255, 0, 0, 255}, g[] = {0, 255, 0, 255};
+    rt.Texture2D.MipSlice = desc.MipLevels;
+    ID3D11RenderTargetView *invalid = t.rtv;
+    if (ID3D11Device_CreateRenderTargetView(dev, RES(t.texture), &rt, &invalid) != E_INVALIDARG || invalid)
+        return 0xd21;
+    for (UINT i = 0; i < 5; ++i) {
+        rt.Texture2D.MipSlice = i;
+        sr.Texture2D = (D3D11_TEX2D_SRV){i, 1};
+        if (ID3D11Device_CreateRenderTargetView(dev, RES(t.texture), &rt, &mip[i].rtv) ||
+            ID3D11Device_CreateShaderResourceView(dev, RES(t.texture), &sr, &mip[i].srv))
+            return 0xd30 + i;
+        D3D11_RENDER_TARGET_VIEW_DESC actual;
+        ID3D11RenderTargetView_GetDesc(mip[i].rtv, &actual);
+        if (actual.Texture2D.MipSlice != i || actual.Format != rt.Format)
+            return 0xd40 + i;
+        ID3D11DeviceContext_ClearRenderTargetView(ctx, mip[i].rtv, i == 0 ? red : green);
+    }
+    D3D11_VIEWPORT vp = {0, 0, SIDE / 2, SIDE / 2, 0, 1};
+    ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
+    draw(&mip[1], &mip[0]);
+    vp.Width = vp.Height = SIDE;
+    ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
+    for (UINT i = 0; i < 5; ++i) {
+        uint64_t error = verify(&mip[i], i < 2 ? r : g);
+        if (error)
+            return 0x9000000000000000ull | (uint64_t)i << 32 | error;
+        ID3D11ShaderResourceView_Release(mip[i].srv);
+        ID3D11RenderTargetView_Release(mip[i].rtv);
+    }
     ID3D11DeviceContext_OMSetRenderTargets(ctx, 0, NULL, NULL);
     t.srv = all;
     return release(t) ? 0 : 0xd20;
+}
+
+// Match two distinct sized images by their selected mips. Read the results
+// through typed SRVs and ensure clearing a sibling keeps the MRT binding.
+static uint64_t mip_pair(void) {
+    Target t[2] = {{0}};
+    ID3D11RenderTargetView *views[2], *sibling;
+    const DXGI_FORMAT base[] = {FMT(R10G10B10A2_TYPELESS), FMT(R16G16_TYPELESS)};
+    const DXGI_FORMAT view[] = {FMT(R10G10B10A2_UNORM), FMT(R16G16_FLOAT)};
+    const BYTE want[][4] = {{255, 0, 0, 255}, {0, 255, 0, 255}};
+    const FLOAT zero[4] = {0};
+    for (UINT i = 0; i < 2; ++i) {
+        UINT level = i + 1;
+        D3D11_TEXTURE2D_DESC desc = {.Width = (SIDE << level) + 1, .Height = SIDE << level,
+            .MipLevels = 4, .ArraySize = 1, .Format = base[i], .SampleDesc = {1, 0},
+            .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE |
+                         (i ? D3D11_BIND_UNORDERED_ACCESS : 0),
+            .MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS};
+        D3D11_RENDER_TARGET_VIEW_DESC rt = {.Format = view[i], .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D,
+                                            .Texture2D = {level}};
+        D3D11_SHADER_RESOURCE_VIEW_DESC sr = {.Format = view[i], .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+                                              .Texture2D = {level, 1}};
+        if (FAILED(ID3D11Device_CreateTexture2D(dev, &desc, NULL, &t[i].texture)) ||
+            FAILED(ID3D11Device_CreateRenderTargetView(dev, RES(t[i].texture), &rt, &t[i].rtv)) ||
+            FAILED(ID3D11Device_CreateShaderResourceView(dev, RES(t[i].texture), &sr, &t[i].srv)))
+            return 0xd50 + i;
+        views[i] = t[i].rtv;
+        if (!i) {
+            rt.Texture2D.MipSlice = 2;
+            if (FAILED(ID3D11Device_CreateRenderTargetView(dev, RES(t[i].texture), &rt, &sibling)))
+                return 0xd52;
+        }
+    }
+    ID3D11DeviceContext_VSSetShader(ctx, triangle, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(ctx, many, NULL, 0);
+    ID3D11DeviceContext_OMSetRenderTargets(ctx, 2, views, NULL);
+    ID3D11DeviceContext_ClearRenderTargetView(ctx, views[0], zero);
+    ID3D11DeviceContext_ClearRenderTargetView(ctx, sibling, zero);
+    ID3D11DeviceContext_Draw(ctx, 3, 1);
+    ID3D11RenderTargetView_Release(sibling);
+    for (UINT i = 0; i < 2; ++i) {
+        uint64_t error = verify(&t[i], want[i]);
+        if (error || !release(t[i]))
+            return 0xd60 + i + (error << 16);
+    }
+    return 0;
 }
 
 // Texels that nobody wrote read as zero: a target, a chain with one written
@@ -457,6 +537,8 @@ uint64_t entry(void) {
         error = levels(FMT(R8G8B8A8_UNORM));
     if (!error)
         error = levels(FMT(R8G8B8A8_TYPELESS));
+    if (!error)
+        error = mip_pair();
     if (!error)
         error = unwritten();
     if (!error)

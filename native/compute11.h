@@ -17,7 +17,8 @@ struct Compute11 {
     uint32_t offsets[MAX_BINDINGS];
     // Ranges written since the last barrier, and whether a draw may have read
     // buffers since the last one.
-    VkDescriptorBufferInfo written[32];
+    // One D3D11.1 dispatch can write all 64 slots, even after a flush.
+    VkDescriptorBufferInfo written[MAX_BINDINGS];
     uint32_t writes, reads;
 };
 
@@ -141,6 +142,8 @@ static int compute_pipeline(Gpu *g, uint32_t program, const uint32_t *words, siz
         return VK_ERROR_TOO_MANY_OBJECTS;
     if (!compute_local_size(g, words, bytes))
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (kind == DISPATCH11 && dumps11())
+        dump_words11(program, "cs.spv", words, bytes);
     DescriptorLayout *layout;
     CHECK(material_layout(g, bindings, count, kind, &layout));
     if (!layout->pipeline)
@@ -237,7 +240,7 @@ static void order_buffers11(Gpu *g, const DescriptorLayout *layout, const uint32
                             c->written[j].offset < used[count].offset + used[count].range;
             ++count;
         }
-    if (conflict || (writes && c->reads) || c->writes + writes > 32) {
+    if (conflict || (writes && c->reads) || c->writes + writes > MAX_BINDINGS) {
         VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                                    .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
                                    .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
@@ -290,8 +293,11 @@ int black_gpu_compute11(Gpu *g, uint32_t program, const uint32_t *words, size_t 
 
     order_buffers11(g, layout, ids);
     uint32_t buffers = g->compute11->writes;
-    VkImageMemoryBarrier write[8];
+    VkImageMemoryBarrier write[MAX_BINDINGS];
     uint32_t writes = prepare_storage11(g, layout, ids, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, write);
+    uint32_t prior = gpu_pso_bound;
+    if (g->stats.time)
+        gpu_pso_bound = program;
     dispatch_compute(g, item, descriptors, NULL, x, y, z);
     // Consecutive dispatches keep the same UAVs in GENERAL until the last write.
     for (uint32_t i = 1; i < repeats; ++i) {
@@ -306,6 +312,7 @@ int black_gpu_compute11(Gpu *g, uint32_t program, const uint32_t *words, size_t 
         }
         vkCmdDispatch(g->cmd, x, y, z);
     }
+    gpu_pso_bound = prior;
     finish_storage11(g, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, write, writes);
     return VK_SUCCESS;
 }

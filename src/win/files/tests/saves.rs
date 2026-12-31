@@ -104,6 +104,32 @@ fn list(g: &mut Guest, pattern: &str) -> Vec<String> {
 }
 
 #[test]
+fn default_security_attributes_allow_a_private_profile_directory() {
+    let player = Player::new(false);
+    let folder = format!(r"{FOLDER}\Local");
+    let file = format!(r"{folder}\progress");
+    let mut g = player.play();
+    let path = g.text(0, &folder, true);
+    let attributes = g.image.stack - 128;
+    g.image.put64(attributes, 24).unwrap();
+    g.image.put64(attributes + 8, 0).unwrap();
+    g.image.put64(attributes + 16, 1).unwrap();
+    assert_eq!(g.call("CreateDirectoryW", &[path, attributes]), 1);
+    assert_eq!(g.call("CreateDirectoryW", &[path, attributes]), 0);
+    assert_eq!(g.call("GetLastError", &[]), 183);
+    let other = g.text(0, &format!(r"{FOLDER}\Other"), false);
+    g.image.put64(attributes + 8, attributes).unwrap();
+    assert_eq!(g.call("CreateDirectoryA", &[other, attributes]), 0);
+    assert_eq!(g.call("GetLastError", &[]), 87);
+    g.image.put64(attributes + 8, 0).unwrap();
+    assert_eq!(g.call("CreateDirectoryA", &[other, attributes]), 1);
+    write(&mut g, &file, "saved");
+    drop(g);
+    assert_eq!(read(&mut player.play(), &file).unwrap(), "saved");
+    assert!(!player.prefix("Saved Games/Hades II/Local").exists());
+}
+
+#[test]
 fn saves_outlive_the_guest_with_their_names_and_times() {
     for shared in [false, true] {
         let player = Player::new(shared);

@@ -60,6 +60,20 @@ const DEPTH_SLOT: usize = REGISTERS;
 const OUTPUT_COUNT: usize = DEPTH_SLOT + 1;
 
 impl Parameter {
+    fn required(&self) -> u8 {
+        if self.used != 0 && self.used & !self.mask == 0 {
+            self.used
+        } else {
+            self.mask
+        }
+    }
+
+    fn supplies(&self, input: &Self) -> bool {
+        self.system == 0
+            && self.component == input.component
+            && input.required() & !(self.mask & !self.used) == 0
+    }
+
     pub(super) fn accepts_vertex_format(&self, format: u32) -> bool {
         match self.component {
             1 => matches!(format, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62),
@@ -149,6 +163,32 @@ impl Shader {
     }
     pub fn link_graphics(&mut self, vertex: &mut Shader) -> Result<()> {
         self.link(vertex)?;
+        self.compact(vertex)
+    }
+
+    pub fn link11(&mut self, vertex: &mut Shader) -> Result<()> {
+        // D3D11.3 §4.4.3.2 connects oN directly to vN. Independently
+        // compiled signatures can label the same register differently.
+        // Require the entire physical interface to agree, with one writer
+        // per input (never splice adjacent packed fields). Retain semantic
+        // linking for shaders built with displaced registers.
+        if self.inputs.iter().all(|input| {
+            vertex
+                .outputs
+                .iter()
+                .any(|output| output.register == input.register && output.supplies(input))
+        }) {
+            for (input, &at) in self.inputs.iter().zip(&self.locations) {
+                self.words[at] = input.register;
+            }
+            self.compact(vertex)
+        } else {
+            self.link_by_name(vertex, true)?;
+            self.compact(vertex)
+        }
+    }
+
+    fn compact(&mut self, vertex: &mut Shader) -> Result<()> {
         if !vertex
             .outputs
             .iter()
@@ -216,9 +256,17 @@ impl Shader {
     }
 
     pub fn link(&mut self, vertex: &Shader) -> Result<()> {
+        self.link_by_name(vertex, false)
+    }
+
+    fn link_by_name(&mut self, vertex: &Shader, check_writes: bool) -> Result<()> {
         let mut inputs = 0u32;
         let mut outputs = 0u32;
         for (param, &patch) in self.inputs.iter().zip(&self.locations) {
+            // A consumer may reserve more lanes than it reads. Both
+            // interfaces use full vectors, so only the read lanes have
+            // to be present on the producer. Keep unknown masks strict.
+            let required = param.required();
             let source = vertex
                 .outputs
                 .iter()
@@ -227,9 +275,22 @@ impl Shader {
                         && p.component == param.component
                         && p.name == param.name
                         && p.index == param.index
-                        && param.mask & !p.mask == 0
+                        && required & !p.mask == 0
+                        && (!check_writes || required & p.used == 0)
                 })
-                .ok_or("unmatched DXBC varying")?;
+                .ok_or_else(|| {
+                    let available = vertex
+                        .outputs
+                        .iter()
+                        .filter(|p| p.system == 0)
+                        .map(|p| format!("{}{}:t{}.{:x}", p.name, p.index, p.component, p.mask))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!(
+                        "unmatched DXBC varying {}{}:t{}.{required:x} at r{} from [{available}]",
+                        param.name, param.index, param.component, param.register
+                    )
+                })?;
             // A packed register must still map to exactly one Vulkan location.
             if inputs & (1 << param.register) != 0 {
                 if self.words[patch] != source.register {
@@ -302,7 +363,8 @@ fn signature(bytes: &[u8], extended: bool, role: Interface) -> Result<Vec<Parame
         };
         let mask = bytes[base + 20];
         let packed = matches!(role, Interface::PixelInput | Interface::VertexOutput) && system == 0;
-        let integer_varying = system == 0
+        let integer_varying = (system == 0
+            || system == 64 && !extended && matches!(role, Interface::PixelOutput))
             && ((!extended && matches!(ty, 1 | 2))
                 || (matches!(role, Interface::VertexInput12) && matches!(ty, 1 | 2)));
         if name < 8 + count * stride
@@ -757,8 +819,25 @@ pub(super) fn shader_stage11(bytes: &[u8]) -> Option<u32> {
     let header = word(code, 0).ok()?;
     match (header >> 16, header & 0xffff) {
         (stage @ (0 | 1), 0x40 | 0x41 | 0x50) => Some(stage),
-        (5, 0x50) => Some(5),
+        (stage @ 3..=5, 0x50) => Some(stage),
         _ => None,
+    }
+}
+
+#[test]
+fn patch_diagnostics_require_well_sized_shader_model_5_tokens() {
+    for stage in [3, 4] {
+        let mut blob = diagnostic_blob12(stage, 0);
+        assert_eq!(shader_stage11(&blob), None);
+        blob[64..68].copy_from_slice(b"ISGN");
+        blob[72..76].copy_from_slice(b"OSGN");
+        blob[80..84].copy_from_slice(b"SHEX");
+        blob[88] = 0x40;
+        assert_eq!(shader_stage11(&blob), None);
+        blob[88] = 0x50;
+        assert_eq!(shader_stage11(&blob), Some(stage));
+        blob[92] += 1;
+        assert_eq!(shader_stage11(&blob), None);
     }
 }
 
@@ -898,6 +977,7 @@ struct Builder {
     heaps: Vec<HeapBinding>,
     constants: Vec<u32>,
     body: Vec<u32>,
+    scalars: HashMap<(u32, u32), u32>,
     literals: HashMap<[u32; 4], u32>,
     inputs: [u32; REGISTERS],
     input_masks: [u8; REGISTERS],
@@ -1000,6 +1080,18 @@ impl Builder {
         self.body.extend_from_slice(args);
         id
     }
+    // Scalar constants are module-wide. Keep the SPIR-V type and all the
+    // bits in the key, including signed zeros and distinct NaN payloads.
+    fn scalar_word(&mut self, ty: u32, bits: u32) -> u32 {
+        if let Some(&id) = self.scalars.get(&(ty, bits)) {
+            return id;
+        }
+        let id = self.id();
+        emit(&mut self.constants, 43, &[ty, id, bits]);
+        self.scalars.insert((ty, bits), id);
+        id
+    }
+
     fn literal(&mut self, value: [u32; 4]) -> u32 {
         if let Some(&id) = self.literals.get(&value) {
             return id;
@@ -1009,8 +1101,7 @@ impl Builder {
             if i > 0 && bits == value[0] {
                 ids[i] = ids[0];
             } else {
-                ids[i] = self.id();
-                emit(&mut self.constants, 43, &[FLOAT, ids[i], bits]);
+                ids[i] = self.scalar_word(FLOAT, bits);
             }
         }
         let id = self.id();
@@ -1120,7 +1211,11 @@ fn translate(
     {
         return Err("unsupported integer DXBC vertex input".into());
     }
-    if stage == Stage::Pixel && outputs.iter().any(Parameter::integer_varying) {
+    if stage == Stage::Pixel
+        && outputs
+            .iter()
+            .any(|p| matches!(p.system, 0 | 64) && p.component != 3 && (d3d12 || p.component != 1))
+    {
         return Err("unsupported integer DXBC render target".into());
     }
     let layer = outputs.iter().any(|p| p.system == 4);
@@ -1152,7 +1247,19 @@ fn translate(
                     _ => true,
                 })))
     {
-        return Err("unsupported DXBC system value".into());
+        let systems = |params: &[Parameter]| {
+            params
+                .iter()
+                .filter(|p| p.system != 0)
+                .map(|p| format!("{}:s{}.{:x}", p.name, p.system, p.mask))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        return Err(format!(
+            "unsupported DXBC system value in=[{}] out=[{}]",
+            systems(&inputs),
+            systems(&outputs)
+        ));
     }
     // Only D3D11 binds exactly the declared vectors.
     let uniform_zero = !d3d12 && uniform_zero();
@@ -1307,8 +1414,10 @@ fn translate(
                 };
                 (30, p.register, ptr)
             }
-            0 if p.integer_varying() => {
-                emit(&mut b.annotations, 71, &[id, 14]);
+            0 | 64 if p.component != 3 => {
+                if !b.pixel {
+                    emit(&mut b.annotations, 71, &[id, 14]);
+                }
                 let (_, pointer) = b.integer_interface(p, &mut integer_pointers, 3);
                 (30, p.register, pointer)
             }
@@ -1324,7 +1433,7 @@ fn translate(
             id,
             slot: p.slot(),
             kind: match p.system {
-                0 if p.integer_varying() => Exported::Integer(p.component == 2),
+                0 | 64 if p.component != 3 => Exported::Integer(p.component == 2),
                 65 if !parts.dxil => Exported::Depth,
                 4 => Exported::Layer,
                 1 => Exported::Position,
@@ -1494,7 +1603,7 @@ fn instruction<'a>(stream: &mut &'a [u32]) -> Result<Instruction<'a>> {
                 value
                     if value & 63 == 3
                         && match value >> 6 {
-                            0x5555 => !matches!(opcode, 165 | 167),
+                            0x1111 | 0x2222 | 0x5555 => !matches!(opcode, 165 | 167),
                             0x6666 => matches!(opcode, 165 | 167),
                             // The declaration of the resource is what decides the type.
                             0x4444 | 0x3333 => matches!(opcode, 45 | 163),
@@ -1755,7 +1864,7 @@ impl Builder {
         let pixel5 = pixel && !self.d3d12 && shading.model5;
         match opcode {
             168 | 173 | 180 if control == 0 && pixel5 => {
-                return self.pixel_memory(opcode, args, declared, label, None);
+                return self.structured_memory(opcode, args, declared, label, None);
             }
             164 if control == 0 => {
                 let (slot, id, ty) = shading.pixel_store.ok_or("missing DXBC pixel UAV")?;
@@ -1771,7 +1880,7 @@ impl Builder {
             }
             167 if control == 0 && !self.d3d12 => {
                 if pixel5 && args.len() >= 2 && args[args.len() - 2] & !0xff0 == 0x11e006 {
-                    return self.pixel_memory(opcode, args, declared, label, dimension);
+                    return self.structured_memory(opcode, args, declared, label, dimension);
                 }
                 self.structured_load(args, declared, dimension)?;
             }

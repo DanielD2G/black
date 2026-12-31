@@ -89,8 +89,8 @@ pub(in crate::win::d3d11) fn formatless(raw: *mut c_void) -> bool {
 /// What a format can do beyond being sampled and drawn to.
 pub(in crate::win::d3d11) fn support(raw: *mut c_void, format: u32) -> u32 {
     if members(format).is_empty() && writable(raw, format) {
-        // Integer textures can also be loaded and copied. They are not announced as targets,
-        // since no pixel shader here writes them.
+        // Integer textures can also be loaded and copied. Report raster support
+        // separately, since it depends on color attachment capabilities.
         0x2000000
             | if integer(format) {
                 0x20 | 0x100 | 0x1000 | 0x20000
@@ -103,12 +103,13 @@ pub(in crate::win::d3d11) fn support(raw: *mut c_void, format: u32) -> u32 {
 }
 
 impl Graphics {
-    /// No pass writes an integer target here, so a clear uploads its texels.
+    /// Pack whole-number clear values before uploading to the integer view.
     #[cold]
     pub(super) fn clear_integer11(
         &mut self,
         texture: u64,
         format: u32,
+        mip: u32,
         color: [f32; 4],
     ) -> Result<()> {
         #[cfg(feature = "lab")]
@@ -124,6 +125,7 @@ impl Graphics {
         else {
             return Err("missing D3D11 output texture".into());
         };
+        let (width, height) = ((width >> mip).max(1), (height >> mip).max(1));
         let pixels = texel[..size].repeat((width * height) as usize);
         let source = Pixels {
             data: pixels.as_ptr(),
@@ -132,7 +134,7 @@ impl Graphics {
             slice: 0,
         };
         check(
-            unsafe { black_gpu_pixels(self.raw, id, 0, 1, std::ptr::null(), &source) },
+            unsafe { black_gpu_pixels(self.raw, id, mip, 1, std::ptr::null(), &source) },
             "clear integer attachment",
         )
     }

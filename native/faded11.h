@@ -171,7 +171,7 @@ static int settled11(Gpu *g) {
     if (g->target_id11 == UINT32_MAX)
         return g->current->layout != VK_IMAGE_LAYOUT_UNDEFINED && g->current->layout != VK_IMAGE_LAYOUT_GENERAL;
     for (uint32_t i = 0; i < g->colors11.count; ++i)
-        if (g->colors11.formats[i] && !(objects[g->colors11.ids[i]].initialized & 1))
+        if (g->colors11.formats[i] && !(objects[g->colors11.ids[i]].initialized & (1u << g->colors11.mips[i])))
             return 0;
-    return objects[g->target_id11].initialized & 1;
+    return objects[g->target_id11].initialized & (1u << g->target_mip11);
 }

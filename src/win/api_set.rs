@@ -45,6 +45,7 @@ fn redirect(dll: &str) -> Option<&'static str> {
         | "api-ms-win-core-rtlsupport-l1-1-0.dll"
         | "api-ms-win-core-rtlsupport-l1-2-0.dll" => "ntdll.dll",
         "api-ms-win-core-winrt-l1-1-0.dll"
+        | "api-ms-win-core-winrt-robuffer-l1-1-0.dll"
         | "api-ms-win-core-winrt-string-l1-1-0.dll"
         | "api-ms-win-core-winrt-string-l1-1-1.dll" => "combase.dll",
         "api-ms-win-core-com-l1-1-0.dll"
@@ -196,6 +197,13 @@ mod tests {
                 "WindowsIsStringEmpty",
                 [0; 3],
                 1,
+            ),
+            (
+                "api-ms-win-core-winrt-robuffer-l1-1-0",
+                "combase.dll",
+                "RoGetBufferMarshaler",
+                [0; 3],
+                0x80004003,
             ),
             (
                 "ext-ms-win-kernel32-package-current-l1-1-0",

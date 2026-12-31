@@ -12,13 +12,15 @@ static int64_t now_ns(void) {
     return time.tv_sec * INT64_C(1000000000) + time.tv_nsec;
 }
 
-static int chain_images(Gpu *g, uint32_t width, uint32_t height) {
+static int chain_images(Gpu *g, uint32_t width, uint32_t height, int d3d12) {
     for (uint32_t i = 0; i < g->target_count; ++i) {
         g->current = &g->targets[i];
         CHECK(black_gpu_target(g, width, height));
         CHECK(black_present_register(g->presenter, i, g->current->frame));
     }
-    if (g->local_gpu && !g->upscale && exchange_enabled12()) {
+    // Only the D3D12 final-copy exchange can trade an offscreen surface
+    // for a display image. The ordinary scanout queue is identical.
+    if (d3d12 && g->local_gpu && !g->upscale && exchange_enabled12()) {
         Target *spare = g->current = &g->exchange.spare;
         CHECK(black_gpu_target(g, width, height));
         CHECK(black_present_register(g->presenter, spare->slot, spare->frame));
@@ -27,7 +29,7 @@ static int chain_images(Gpu *g, uint32_t width, uint32_t height) {
     return VK_SUCCESS;
 }
 
-static int chain(Gpu *g, uint32_t width, uint32_t height, uint32_t count) {
+static int create_chain(Gpu *g, uint32_t width, uint32_t height, uint32_t count, int d3d12) {
     if (!g->display)
         return offscreen_chain(g, width, height, count);
     if (count < 2 || count > BLACK_FRAMES || g->presenter || g->current->image)
@@ -58,7 +60,7 @@ static int chain(Gpu *g, uint32_t width, uint32_t height, uint32_t count) {
     g->previous = -1;
     g->waiting = -1;
     g->buffered = g->local_gpu || (buffered && count == 3);
-    CHECK(chain_images(g, width, height));
+    CHECK(chain_images(g, width, height, d3d12));
     if (g->local_gpu && !g->sync_fd && !g->get_fence_fd) {
         g->publisher = start_publisher(g->presenter, g->device, g->ready);
         if (!g->publisher)
@@ -67,6 +69,14 @@ static int chain(Gpu *g, uint32_t width, uint32_t height, uint32_t count) {
     fprintf(stderr, "Vulkan display sync=%s\n", g->sync_fd ? "semaphore_fd" :
             g->get_fence_fd ? "fence_fd" : g->publisher ? "worker" : "apk_wait");
     return VK_SUCCESS;
+}
+
+static int chain11(Gpu *g, uint32_t width, uint32_t height, uint32_t count) {
+    return create_chain(g, width, height, count, 0);
+}
+
+static int chain12(Gpu *g, uint32_t width, uint32_t height, uint32_t count) {
+    return create_chain(g, width, height, count, 1);
 }
 
 static int feedback(Gpu *g, int slot, BlackPad *pad, int *connected) {
@@ -145,7 +155,7 @@ static int acquire_frame(Gpu *g) {
 }
 
 // The last frame stays on screen until the first one of the new size.
-static int resize(Gpu *g, uint32_t width, uint32_t height, uint32_t count) {
+static int resize_chain(Gpu *g, uint32_t width, uint32_t height, uint32_t count, int d3d12) {
     if (!g->display)
         return offscreen_resize(g, width, height, count);
     if (!black_present_resizable(g->presenter))
@@ -158,7 +168,15 @@ static int resize(Gpu *g, uint32_t width, uint32_t height, uint32_t count) {
     CHECK(drop_targets(g));
     CHECK(black_present_resize(g->presenter));
     g->previous = -1;
-    return chain_images(g, width, height);
+    return chain_images(g, width, height, d3d12);
+}
+
+static int resize11(Gpu *g, uint32_t width, uint32_t height, uint32_t count) {
+    return resize_chain(g, width, height, count, 0);
+}
+
+static int resize12(Gpu *g, uint32_t width, uint32_t height, uint32_t count) {
+    return resize_chain(g, width, height, count, 1);
 }
 
 static int submit_frame(Gpu *g, int *acquire, int forward) {
@@ -224,11 +242,7 @@ static int publish(Gpu *g, int acquire, BlackPad *pad, int *connected) {
             CHECK(feedback(g, wait, pad, connected));
         g->waiting = g->buffered ? slot : -1;
     }
-    gpu_time_present(&g->stats, g->frames + 1, submitted);
-    ++g->frames;
-    meter_frame12(g);
-    ledger_frame();
-    g->current = &g->targets[(g->current - g->targets + 1) % g->target_count];
+    advance_frame(g, submitted);
     g->timing.end = now_ns();
     return VK_SUCCESS;
 }
@@ -315,7 +329,7 @@ static const struct {
     int (*flip)(Gpu *, BlackPad *, int *);
     int (*drain)(Gpu *, double *, int *);
     int (*resize)(Gpu *, uint32_t, uint32_t, uint32_t);
-} swap_ops = {chain, flip, drain, resize};
+} swap_ops = {chain11, flip, drain, resize11};
 
 const void *const black_swap = &swap_ops;
 
@@ -339,6 +353,6 @@ static const struct {
     int (*wait)(Gpu *);
     int (*drain)(Gpu *, double *, int *);
     int (*resize)(Gpu *, uint32_t, uint32_t, uint32_t);
-} swap12_ops = {chain, submit12, publish, wait12, drain, resize};
+} swap12_ops = {chain12, submit12, publish, wait12, drain, resize12};
 
 const void *const black_swap12 = &swap12_ops;

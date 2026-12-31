@@ -9,6 +9,14 @@ mod dxil;
 #[path = "../src/dxil_spirv.rs"]
 #[allow(dead_code)]
 mod dxil_spirv;
+#[cfg(black_tessellation)]
+use dxbc::{BUFFER_BASE, Binding, SAMPLER_BASE, STAGE_SLOTS};
+#[cfg(black_tessellation)]
+type Result<T> = std::result::Result<T, String>;
+#[cfg(black_tessellation)]
+#[allow(dead_code)]
+#[path = "../src/win/d3d11/patch.rs"]
+mod patch;
 
 use dxbc::{Shader, Stage};
 use std::ffi::OsStr;
@@ -256,6 +264,32 @@ fn single_shader(validator: &OsStr, contents: &[u8], d3d11: bool) -> io::Result<
     let (bytes, version) = container(contents)
         .filter(|(blob, _)| blob.len() == contents.len() && blob.starts_with(b"DXBC"))
         .ok_or_else(|| io::Error::other("expected a single DXBC shader"))?;
+    // Use the runtime's control-point path. A control VS does not have
+    // to write a position yet. Inter-stage linkage requires a whole patch.
+    #[cfg(black_tessellation)]
+    if d3d11 {
+        let stage = version >> 16;
+        let label = match stage {
+            1 if patch::control_vertex(bytes) => Some("VS-control"),
+            3 => Some("HS"),
+            4 => Some("DS"),
+            _ => None,
+        };
+        if let Some(label) = label {
+            let reason = |error| {
+                let name = if stage == 1 { "VS" } else { label };
+                io::Error::other(format!("{name} {version:#x} {error}"))
+            };
+            let source = patch::Source::checked(bytes, stage).map_err(reason)?;
+            let module = source.module(stage).map_err(reason)?;
+            validate_target(validator, &module.words, &["vulkan1.1"])?;
+            println!(
+                "{label} {version:#x} validated words={}",
+                module.words.len()
+            );
+            return Ok(());
+        }
+    }
     #[cfg(black_tessellation)]
     if !d3d11 && dxil::selected(bytes) {
         let shader = dxil::compile(bytes, version >> 16).map_err(io::Error::other)?;

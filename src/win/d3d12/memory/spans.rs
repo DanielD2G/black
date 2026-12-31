@@ -185,6 +185,7 @@ impl System {
         // and a new buffer for every extension. Try one direct mapping before
         // the first address escapes. Keep large or sparse reservations lazy.
         if fresh
+            && kind == UPLOAD
             && offset == 0
             && desc.size < bytes
             && bytes <= limit.min(2 * EAGER)
@@ -195,7 +196,10 @@ impl System {
             let guest = self.virtual_alloc(img, 0, bytes, 0x3000, 4)?;
             if guest != 0 {
                 let mut raw = std::ptr::null_mut();
-                if self.map_upload12(img, guest, bytes, &mut raw) == 0 {
+                if self.map_host12(img, kind, guest, bytes, &mut raw) == 0 {
+                    if std::env::var_os("BLACK_HEAP_TRACE").is_some() {
+                        eprintln!("compat heap12 direct upload size={bytes} heap={heap:#x}");
+                    }
                     let block = Block::span(whole, raw, base, guest);
                     let g = &mut self.gpu12;
                     return Ok(Some((g.memory.install(g.raw, heap, block), 0)));
@@ -205,7 +209,7 @@ impl System {
         }
         // A partial placement can grow in either direction while mapped.
         // Reserve the addresses once, committing only the pages in use.
-        // A whole upload can still use a single direct mapping.
+        // A whole host-visible heap can still use a single direct mapping.
         let (guest, raw) = if direct {
             let Some(storage) = self.guest_storage12(img, desc, std::ptr::null_mut(), desc.size)?
             else {

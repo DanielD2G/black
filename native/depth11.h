@@ -31,7 +31,19 @@ uint32_t black_gpu_depth_samples11(const Gpu *g, uint32_t format, uint32_t sampl
     return caps && (samples == 2 || samples == 4 || samples == 8) && (caps->counts & samples);
 }
 
-static int allocate_depth11(Gpu *g, Resource *r) {
+static int primary_depth_view11(Gpu *g, Resource *r) {
+    VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                  .image = r->image,
+                                  .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                  .format = r->format,
+                                  .subresourceRange = depth_range11(r->format)};
+    VkImageView handle;
+    CHECK(vkCreateImageView(g->device, &view, NULL, &handle));
+    r->view = handle;
+    return VK_SUCCESS;
+}
+
+static int allocate_depth11(Gpu *g, Resource *r, size_t deferred) {
     VkImageCreateInfo image = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                                .flags = r->key.cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
                                .imageType = VK_IMAGE_TYPE_2D,
@@ -46,13 +58,16 @@ static int allocate_depth11(Gpu *g, Resource *r) {
     if (r->key.attachment == 0x48)
         image.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
     CHECK(black_create_image(g->physical, g->device, &image, &r->image));
+    if (deferred) {
+        // Charge the same amount as bind_image11, without having to
+        // reserve the widest fallback before a smaller D16/D24 binding.
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(g->device, r->image, &req);
+        r->pending_image11 = req.size < deferred ? req.size : deferred;
+        return VK_SUCCESS;
+    }
     CHECK(bind_image11(g, r));
-    VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                                  .image = r->image,
-                                  .viewType = VK_IMAGE_VIEW_TYPE_2D,
-                                  .format = image.format,
-                                  .subresourceRange = depth_range11(r->format)};
-    return vkCreateImageView(g->device, &view, NULL, &r->view);
+    return primary_depth_view11(g, r);
 }
 
 int black_gpu_depth11(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uint32_t format,
@@ -85,13 +100,15 @@ int black_gpu_depth11(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uint
     Resource *r;
     ResourceKey key = {.kind = DEPTH_STENCIL, .width = width, .height = height,
                        .format = format, .attachment = bind, .layers = layers, .cube = layers == 6, .samples = samples};
-    CHECK(resource(g, id, key, (size_t)width * height * 8 * layers * samples, &r));
+    size_t bytes = (size_t)width * height * 8 * layers * samples;
+    int defer = bytes >= (1u << 20) && bytes <= (256u << 20);
+    CHECK(resource(g, id, key, defer ? 0 : bytes, &r));
     if (r->image)
         return VK_SUCCESS;
     r->width = width;
     r->height = height;
     r->format = caps->format;
-    int rc = allocate_depth11(g, r);
+    int rc = allocate_depth11(g, r, defer ? bytes : 0);
     if (rc != VK_SUCCESS) {
         destroy_resource(g, r);
         *r = (Resource){0};
@@ -103,7 +120,7 @@ static Resource *depth_resource11(Gpu *g, uint32_t id) {
     if (!g->material || id >= g->material->count)
         return NULL;
     Resource *r = &g->material->objects[id];
-    return r->key.kind == DEPTH_STENCIL && r->view ? r : NULL;
+    return r->key.kind == DEPTH_STENCIL && (r->view || r->pending_image11) ? r : NULL;
 }
 
 int black_gpu_depth_srv11(Gpu *g, uint32_t id, uint32_t source) {
@@ -139,6 +156,8 @@ int black_gpu_set_depth11(Gpu *g, uint32_t id, uint32_t face, uint32_t read_only
     Resource *r = depth_resource11(g, id);
     if (id == UINT32_MAX ? face != 0 : (!r || face >= r->key.layers))
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (r && r->pending_image11)
+        CHECK(restore_texture11(g, id));
     if (g->depth_id11 != id || g->depth_face11 != face || g->depth_read11 != read_only || g->draw_depth12) {
         leave_draw11(g);
         g->depth_face11 = face;
@@ -245,6 +264,8 @@ int black_gpu_clear_depth11(Gpu *g, uint32_t id, uint32_t flags, float depth,
     VkImageSubresourceRange range = depth_range11(r->format);
     if (!(range.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) && !(flags &= 1))
         return VK_SUCCESS;
+    if (r->pending_image11)
+        CHECK(restore_texture11(g, id));
     VkClearDepthStencilValue value = {flags & 1 ? depth : 1.0f, flags & 2 ? stencil : 0};
     range.baseArrayLayer = face;
     if (r->depth_layout != VK_IMAGE_LAYOUT_UNDEFINED)
@@ -289,6 +310,8 @@ int black_gpu_copy_depth11(Gpu *g, uint32_t from, uint32_t to, uint32_t src_laye
         src->key.samples != dst->key.samples || src_layer >= src->key.layers || dst_layer >= dst->key.layers ||
         layers > src->key.layers - src_layer || layers > dst->key.layers - dst_layer)
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (src->pending_image11 || dst->pending_image11)
+        CHECK(restore_group11(g, (uint32_t[]){from, to}, 2));
     CHECK(begin(g));
     end_draw(g);
     flush_depth11(g);
@@ -309,18 +332,35 @@ int black_gpu_copy_depth11(Gpu *g, uint32_t from, uint32_t to, uint32_t src_laye
     return VK_SUCCESS;
 }
 
+static VkCommandBuffer before_depth_read11(Gpu *g, uint32_t id);
+
 static int prepare_depth_reads11(Gpu *g, const Descriptors *set) {
     for (uint64_t mask = set->sampled_depth11; mask; mask &= mask - 1) {
         const Resource *view = &g->material->objects[set->ids[__builtin_ctzll(mask)]];
         uint32_t id = view->source;
         Resource *texture = depth_resource11(g, id);
-        if (!texture || texture->serial > view->serial ||
+        if (!texture || !texture->view || texture->serial > view->serial ||
             (g->depth_id11 == id && !g->depth_read11))
             return VK_ERROR_INITIALIZATION_FAILED;
         flush_faces11(g, texture, UINT32_MAX);
         if (texture->depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
             continue;
         CHECK(begin(g));
+        // Depth images can only be written by their own pass or by a
+        // transfer outside a pass. All queued face clears have run above.
+        if (g->rendering && texture->depth_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            VkCommandBuffer before = before_depth_read11(g, id);
+            if (before) {
+                VkImageSubresourceRange range = depth_range11(texture->format);
+                range.layerCount = texture->key.layers;
+                transition_depth_at(g, before, texture->image, &texture->depth_layout, range,
+                                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+                texture->referenced = g->batch;
+                if (g->stats.time)
+                    ++gpu_draws_open.early_depth;
+                continue;
+            }
+        }
         end_draw(g);
         if (texture->depth_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
             CHECK(black_gpu_clear_depth11(g, id, 3, 1.0f, 0, 0));

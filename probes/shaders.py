@@ -172,8 +172,29 @@ texcoord = ("TEXCOORD", 0, 3)
 cb1 = (0x208E46, 1)
 
 
-def packed_pair(split=False):
-    fields = [("RG", 3, 0), ("BLUE", 4, int(split)), ("ALPHA", 8, 0)]
+def register_pair():
+    # The narrow field with the consumer's label lives elsewhere.
+    vs = program(1, [position, color],
+                 [("SV_Position", 1), ("FIELD", 0, 4), ("VECTOR", 0)],
+                 instruction(95, *dst(INPUT, 0)) + instruction(95, *dst(INPUT, 1))
+                 + instruction(103, *dst(OUTPUT, 0), 1)
+                 + instruction(101, *dst(OUTPUT, 1, 4))
+                 + instruction(101, *dst(OUTPUT, 2))
+                 + instruction(MOV, *dst(OUTPUT, 0), *src(INPUT, 0))
+                 + instruction(MOV, *dst(OUTPUT, 1, 4), *src(INPUT, 0))
+                 + instruction(MOV, *dst(OUTPUT, 2), *src(INPUT, 1))
+                 + instruction(RET))
+    ps = program(0, [("FIELD", 0, 15, 14, 3, 2)], [("SV_Target", 0)],
+                 instruction(98 | (2 << 11), *dst(INPUT, 2, 14))
+                 + instruction(101, *dst(OUTPUT, 0))
+                 + instruction(MOV, *dst(OUTPUT, 0), *src(INPUT, 2, 0xf9))
+                 + instruction(RET))
+    return vs, ps
+
+
+def packed_pair(split=False, wide=False):
+    fields = ([("RG", 1, 0), ("BLUE", 14, 0)] if wide else
+              [("RG", 3, 0), ("BLUE", 4, int(split)), ("ALPHA", 8, 0)])
     inputs = [(name, 0, mask, None, 3, reg) for name, mask, reg in fields]
     outputs = [(name, 0, mask, None, 3, reg + 1) for name, mask, reg in fields]
     half_pi = 1.57079632679
@@ -219,6 +240,17 @@ material_vs = program(
     + instruction(MOV, *dst(OUTPUT, 1, 3), *src(INPUT, 1, 0x04))
     + instruction(RET),
 )
+
+
+def array_load():
+    return program(
+        0, [], [("SV_Target", 0)],
+        instruction(89, *cb1, 2)
+        + instruction(88 | (8 << 11), 0x107000, 3, 0x5555)
+        + instruction(101, *dst(OUTPUT, 0))
+        + instruction(45, *dst(OUTPUT, 0), *cb1, 0, *src(7, 3))
+        + instruction(RET),
+    )
 
 
 def array_sample(explicit):
@@ -487,6 +519,29 @@ def arithmetic_fixtures():
     sat = 1 << 13
     nan = float("nan")
     return {
+        "uint_target_ps": program(
+            0, [], [("SV_Target", 0, 1, 14, 1)],
+            instruction(101, *dst(OUTPUT, 0, 1))
+            + instruction(MOV, *dst(OUTPUT, 0, 1), 0x4001, 0x12345678)
+            + instruction(RET),
+        ),
+        "indexed_branch_ps": math_pixel(
+            instruction(105, 3, 2, 4),
+            instruction(MOV, 0x2030f2, 3, 1, *literal(0, 0.5, 1, 1)),
+            instruction(MOV, *dst(TEMP, 0), *a),
+            instruction(31 | (1 << 18), 0x10103A, 0),
+            instruction(MOV, *dst(TEMP, 1, 1), 0x4001, 1),
+            instruction(MOV, 0x4203012, 3, 0x10000A, 1, 0x10000A, 0),
+            # Out-of-bounds writes cannot change the zero returned by a later load.
+            instruction(MOV, 0x62030F2, 3, 1, 0x10000A, 1, *a),
+            instruction(18),
+            instruction(MOV, 0x203012, 3, 1, *zero),
+            instruction(21),
+            instruction(MOV, *dst(TEMP, 1, 1), 0x4001, 1),
+            instruction(MOV, *dst(TEMP, 2), 0x4203E46, 3, 0x10000A, 1),
+            instruction(ADD, *dst(TEMP, 2), *src(TEMP, 2), 0x6203E46, 3, 1, 0x10000A, 1),
+            instruction(50, *out, *v, *src(TEMP, 2), *b),
+        ),
         "indexed_ps": math_pixel(
             instruction(105, 3, 2, 1),
             instruction(MOV, 0x203012, 3, 0, 0x4001, 0),
@@ -713,6 +768,105 @@ def field_kernel():
     return program(5, [], [], code, model=0x50)
 
 
+def image_atomic_kernel():
+    """Return the old counter and the maximum from a per-lane R32_UINT texel."""
+    index = 0x2400A
+    return program(
+        5, [], [],
+        instruction(156 | (3 << 11), 0x11E000, 0, 0x4444)
+        + instruction(158, 0x11E000, 1, 8)
+        + instruction(95, 0x24000)
+        + instruction(104, 3)
+        + instruction(155, 64, 1, 1)
+        + instruction(30, *dst(TEMP, 0, 1), index, 0x4001, 1)
+        + instruction(MOV, *dst(TEMP, 0, 2), 0x4001, 0)
+        + instruction(30, *dst(TEMP, 1, 1), index, 0x4001, 0x80000000)
+        + instruction(176, 0x11E000, 0, *src(TEMP, 0), 0x10000A, 1)
+        + instruction(176, 0x11E000, 0, *src(TEMP, 0), 0x4001, 1)
+        + instruction(177, 0x11E000, 0, *src(TEMP, 0), 0x4001, 0x80000021)
+        + instruction(176, 0x11E000, 0, 0x4002, 65, 0, 0, 0, 0x4001, 1000)
+        + instruction(180, *dst(TEMP, 2, 1), 0x11E000, 0, 0x4002, 0, 0, 0, 0, 0x4001, 1)
+        + instruction(180, *dst(TEMP, 2, 2), 0x11E000, 0, *src(TEMP, 0), 0x4001, 0)
+        + instruction(168, *dst(30, 1, 3), index, 0x4001, 0, *src(TEMP, 2))
+        + instruction(RET),
+        model=0x50,
+    )
+
+
+def raw_group_kernel():
+    """Use byte addresses in group memory to reverse a block of words."""
+    index = 0x2400A
+    return program(
+        5, [], [],
+        instruction(158, 0x11E000, 0, 8)
+        + instruction(95, 0x24000)
+        + instruction(104, 2)
+        + instruction(159, 0x11F000, 0, 256)
+        + instruction(155, 64, 1, 1)
+        + instruction(41, *dst(TEMP, 0, 1), index, 0x4001, 2)
+        + instruction(166, *dst(31, 0, 1), 0x10000A, 0, index)
+        + instruction(190 | (3 << 11))
+        + instruction(87, *dst(TEMP, 0, 1), 0x10000A, 0, 0x4001, 252)
+        + instruction(165, *dst(TEMP, 1, 1), 0x10000A, 0, 0x11F006, 0)
+        + instruction(165, *dst(TEMP, 1, 2), 0x4001, 256, 0x11F006, 0)
+        + instruction(168, *dst(30, 0, 3), index, 0x4001, 0, *src(TEMP, 1))
+        + instruction(RET),
+        model=0x50,
+    )
+
+
+def indexed_kernel():
+    """Store the invocation index in one of two private cells and read both cells."""
+    return program(
+        5, [], [],
+        instruction(158, 0x11E000, 0, 8)
+        + instruction(95, 0x24000)
+        + instruction(104, 2)
+        + instruction(105, 0, 2, 1)
+        + instruction(155, 64, 1, 1)
+        + instruction(MOV, 0x203012, 0, 0, 0x4001, 100)
+        + instruction(MOV, 0x203012, 0, 1, 0x4001, 101)
+        + instruction(1, *dst(TEMP, 0, 1), 0x2400A, 0x4001, 1)
+        + instruction(MOV, 0x4203012, 0, 0x10000A, 0, 0x2400A)
+        + instruction(MOV, *dst(TEMP, 1, 1), 0x20300A, 0, 0)
+        + instruction(MOV, *dst(TEMP, 1, 2), 0x20300A, 0, 1)
+        + instruction(168, *dst(30, 0, 3), 0x2400A, 0x4001, 0, *src(TEMP, 1))
+        + instruction(RET),
+        model=0x50,
+    )
+
+
+def atomic_kernel():
+    """Compete for a counter and a high-bit maximum, recording each old count."""
+    index = 0x2400A
+    code = (
+        instruction(158, 0x11E000, 0, 8)
+        + instruction(95, 0x24000)
+        + instruction(104, 2)
+        + instruction(155, 64, 1, 1)
+        + instruction(30, *dst(TEMP, 0, 1), index, 0x4001, 0x80000000)
+        + instruction(176, 0x11E000, 0, 0x4002, 0, 4, 0, 0, 0x10000A, 0)
+        + instruction(180, *dst(TEMP, 0, 1), 0x11E000, 0, 0x4002, 0, 0, 0, 0, 0x4001, 1)
+        + instruction(30, *dst(TEMP, 1, 1), index, 0x4001, 1)
+        + instruction(168, *dst(30, 0, 1), 0x10000A, 1, 0x4001, 0, 0x10000A, 0)
+        # Work in the second word of each invocation's own element. Exchange
+        # starts with zero. Only the first comparison may replace the minimum.
+        + instruction(MOV, *dst(TEMP, 1, 2), 0x4001, 4)
+        + instruction(184, *dst(TEMP, 0, 2), 0x11E000, 0, *src(TEMP, 1), 0x4001, 0xffffffff)
+        + instruction(177, 0x11E000, 0, *src(TEMP, 1), 0x4001, 7)
+        + instruction(185, *dst(TEMP, 0, 4), 0x11E000, 0, *src(TEMP, 1), 0x4001, 7, 0x4001, 13)
+        + instruction(185, *dst(TEMP, 0, 8), 0x11E000, 0, *src(TEMP, 1), 0x4001, 7, 0x4001, 99)
+        # Put the old values next to the old count, for verification.
+        + instruction(30, *dst(TEMP, 1, 1), 0x10000A, 1, 0x4001, 64)
+        + instruction(168, *dst(30, 0, 3), 0x10000A, 1, 0x4001, 0, *src(TEMP, 0, 0xfe))
+        # Out-of-range and unaligned words must leave the next element untouched.
+        + instruction(176, 0x11E000, 0, 0x4002, 0, 12, 0, 0, 0x4001, 0xffffffff)
+        + instruction(176, 0x11E000, 0, 0x4002, 1, 5, 0, 0, 0x4001, 0xffffffff)
+        + instruction(RET)
+    )
+    return program(5, [], [], code, model=0x50)
+
+
 def group_kernel():
     """Fills the 32 KiB of a group, passes values around it in a loop and walks them with jumps."""
     x, y, z, w = 0x10000a, 0x10001a, 0x10002a, 0x10003a
@@ -794,6 +948,20 @@ def group_kernel():
         + instruction(RET)
     )
     return program(5, [], [], code, model=0x50)
+
+
+def array_kernel():
+    """Load two different slices and the first slice outside the view."""
+    code = (
+        instruction(88 | (8 << 11), 0x107000, 0, 0x5555)
+        + instruction(158, 0x11E000, 0, 16)
+        + instruction(104, 1)
+        + instruction(155, 1, 1, 1)
+    )
+    for layer in range(3):
+        code += instruction(45, *dst(TEMP, 0), 0x4002, 0, 0, layer, 0, *src(7, 0))
+        code += instruction(168, *dst(30, 0), 0x4001, layer, 0x4001, 0, *src(TEMP, 0))
+    return program(5, [], [], code + instruction(RET), model=0x50)
 
 
 def image_kernel():
@@ -1044,6 +1212,30 @@ def span():
     )
 
 
+def filter_kernel(kind, slot=0):
+    sample = 72
+    ext = ()
+    if kind != 0x5555:
+        sample |= 1 << 31
+        ext = (0x800000C2, (kind << 6) | 3)
+    return program(
+        5, [], [],
+        instruction(89, 0x208E46, 0, 1)
+        + instruction(90, 0x106000, 0)
+        + instruction(88 | (3 << 11), 0x107000, 0, kind)
+        + instruction(156 | (3 << 11), 0x11E000, slot, kind)
+        + instruction(95, 0x20072)
+        + instruction(104, 1)
+        + instruction(155, 8, 8, 1)
+        + instruction(86, *dst(TEMP, 0, 3), 0x20046)
+        + instruction(50, *dst(TEMP, 0, 3), *src(TEMP, 0), 0x208E46, 0, 0, 0x208EE6, 0, 0)
+        + instruction(sample, *ext, *dst(TEMP, 0), *src(TEMP, 0), *src(7, 0), 0x106000, 0, 0x4001, 0)
+        + instruction(164, *dst(30, slot), 0x20A46, *src(TEMP, 0, 0xC6))
+        + instruction(RET),
+        model=0x50,
+    )
+
+
 programs = {
     "gather_cube_xy": cube_shadow([(1,0,0), (-1,0,0), (0,1,0), (0,-1,0)], True),
     "gather_cube_zx": cube_shadow([(0,0,1), (0,0,-1), (1,0,0), (-1,0,0)], True),
@@ -1061,25 +1253,25 @@ programs = {
     "cube_shadow_zx": cube_shadow([(0,0,1), (0,0,-1), (1,0,0), (-1,0,0)]),
     "shadow_ps": cube_shadow([(.5, .5, 0)] * 4, shape=3),
     "tile_cs": compute(False),
-    "filter_cs": program(
-        5, [], [],
-        instruction(89, 0x208E46, 0, 1)
-        + instruction(90, 0x106000, 0)
-        + instruction(88 | (3 << 11), 0x107000, 0, 0x5555)
-        + instruction(156 | (3 << 11), 0x11E000, 0, 0x5555)
-        + instruction(95, 0x20072)
-        + instruction(104, 1)
-        + instruction(155, 8, 8, 1)
-        + instruction(86, *dst(TEMP, 0, 3), 0x20046)
-        + instruction(50, *dst(TEMP, 0, 3), *src(TEMP, 0), 0x208E46, 0, 0, 0x208EE6, 0, 0)
-        + instruction(72, *dst(TEMP, 0), *src(TEMP, 0), *src(7, 0), 0x106000, 0, 0x4001, 0)
-        + instruction(164, *dst(30, 0), 0x20A46, *src(TEMP, 0, 0xC6))
-        + instruction(RET),
-        model=0x50,
-    ),
+    "filter_cs": filter_kernel(0x5555),
+    "unorm_cs": filter_kernel(0x1111),
+    "snorm_cs": filter_kernel(0x2222),
+    "high_cs": filter_kernel(0x1111, 63),
     "volume_cs": compute(True),
     "shared_cs": exchange(),
     "total_cs": total(),
+    # Increment just the first argument as a structured word.
+    "arg_word_cs": program(
+        5, [], [],
+        instruction(158, 0x11E000, 0, 4)
+        + instruction(104, 1)
+        + instruction(155, 1, 1, 1)
+        + instruction(167, *dst(TEMP, 0, 1), 0x4001, 0, 0x4001, 0, *src(30, 0, 0))
+        + instruction(30, *dst(TEMP, 0, 1), 0x10000A, 0, 0x4001, 1)
+        + instruction(168, *dst(30, 0, 1), 0x4001, 0, 0x4001, 0, 0x10000A, 0)
+        + instruction(RET),
+        model=0x50,
+    ),
     # Increment the three words of a dispatch argument.
     "add_cs": program(
         5, [], [],
@@ -1380,6 +1572,36 @@ programs = {
     "bias_ps": sample_mode(False),
     "gradient_ps": sample_mode(True),
     "cube_ps": textured(cube=True),
+    "resinfo_cs": program(
+        5, [], [],
+        instruction(88 | (3 << 11), 0x107000, 0, 0x5555)
+        + instruction(156 | (3 << 11), 0x11E000, 0, 0x5555)
+        + instruction(95, 0x20072)
+        + instruction(104, 1)
+        + instruction(155, 8, 8, 1)
+        + instruction(61 | (2 << 11), *dst(TEMP, 0), 0x4001, 0, *src(7, 0))
+        + instruction(86, *dst(TEMP, 0), *src(TEMP, 0))
+        + instruction(61, *dst(TEMP, 0, 4), 0x4001, 1, *src(7, 0, 0))
+        + instruction(MUL, *dst(TEMP, 0), *src(TEMP, 0), *literal(*([1/255] * 4)))
+        + instruction(164, *dst(30, 0), 0x20A46, *src(TEMP, 0))
+        + instruction(RET),
+        model=0x50,
+    ),
+    "depth_compare_cs": program(
+        5, [], [],
+        instruction(90 | (1 << 11), 0x106000, 2)
+        + instruction(88 | (3 << 11), 0x107000, 0, 0x5555)
+        + instruction(156 | (3 << 11), 0x11E000, 0, 0x5555)
+        + instruction(95, 0x20072)
+        + instruction(104, 1)
+        + instruction(155, 8, 8, 1)
+        + instruction(71, *dst(TEMP, 0), *literal(0.5, 0.5, 0, 0),
+                      0x107006, 0, 0x106000, 2, 0x4001, 0x3F000000)
+        + instruction(164, *dst(30, 0), 0x20A46, *src(TEMP, 0))
+        + instruction(RET),
+        model=0x50,
+    ),
+    "array_load_ps": array_load(),
     "array_ps": array_sample(False),
     "array_lod": array_sample(True),
     **registers(False),
@@ -1417,6 +1639,11 @@ programs.update(arithmetic_fixtures())
 programs.update(flow_fixtures())
 programs["field_cs"] = field_kernel()
 programs["group_cs"] = group_kernel()
+programs["atomic_cs"] = atomic_kernel()
+programs["array_cs"] = array_kernel()
+programs["indexed_cs"] = indexed_kernel()
+programs["raw_group_cs"] = raw_group_kernel()
+programs["image_atomic_cs"] = image_atomic_kernel()
 programs["image_cs"] = image_kernel()
 programs["integer_cs"] = integer_kernel()
 programs.update({f"spill{stride}_cs": spill_kernel(stride) for stride in (8, 16, 64)})
@@ -1698,6 +1925,8 @@ if len(sys.argv) > 2:
     programs["loop_ps"] = counted_pixel(True)
     programs["loop_immediate"] = counted_pixel(False)
     programs["split_vs"], programs["split_ps"] = packed_pair(True)
+    programs["direct_vs"], programs["direct_ps"] = register_pair()
+    programs["wide_vs"], programs["wide_ps"] = packed_pair(wide=True)
     programs["cube_gradient"] = sample_mode(True, 6)
     programs["volume_gradient"] = sample_mode(True, 5)
     programs["line_bias_ps"] = line_sample(74)
@@ -2058,7 +2287,55 @@ def faded_shaders():
     }
 
 
+def patch_shaders():
+    # A three-point triangle. HS b0 supplies four factors and DS b0 scales
+    # interpolated positions. Identical register numbers must stay independent.
+    point = [("CONTROL", 0)]
+    vertex = program(
+        1, [position], point,
+        instruction(95, *dst(INPUT, 0)) + instruction(101, *dst(OUTPUT, 0))
+        + instruction(MOV, *dst(OUTPUT, 0), *src(INPUT, 0)) + instruction(RET), 0x50,
+    )
+    def patch(stage, outputs, code):
+        usage = 14 if stage == 3 else 0
+        factors = [("SV_TessFactor", 13, 1, usage)] * 3 + [("SV_InsideTessFactor", 14, 1, usage)]
+        constants = bytearray(signature(factors, stage == 4))
+        for index in range(3):
+            constants[12 + 24 * index:16 + 24 * index] = words(index)
+        return container([
+            (b"ISGN", signature(point, True)),
+            (b"OSGN", signature(outputs, False)),
+            (b"PCSG", constants),
+            (b"SHEX", words(stage << 16 | 0x50, 2 + len(code) // 4) + code),
+        ])
+
+    count = instruction(147 | (3 << 11))
+    triangle = instruction(149 | (2 << 11))
+    buffer = instruction(89, 0x208e46, 0, 1)
+    hull = patch(
+        3, point,
+        instruction(113) + count + instruction(148 | (3 << 11)) + triangle
+        + instruction(150 | (1 << 11)) + instruction(151 | (3 << 11))
+        + instruction(152, 0x42800000) + buffer + instruction(115)
+        + b"".join(instruction(103, *dst(OUTPUT, i, 1), 17 + i) for i in range(4))
+        + b"".join(instruction(MOV, *dst(OUTPUT, i, 1), 0x20800a + 16 * i, 0, 0) for i in range(4))
+        + instruction(RET),
+    )
+    domain = patch(
+        4, [("SV_Position", 1)],
+        count + triangle + buffer + instruction(95, 0x1c072) + instruction(95, 0x2190f2, 3, 0)
+        + instruction(103, *dst(OUTPUT, 0), 1) + instruction(104, 1)
+        + instruction(MUL, *dst(TEMP, 0), 0x1c006, 0x219e46, 0, 0)
+        + instruction(50, *dst(TEMP, 0), 0x1c556, 0x219e46, 1, 0, *src(TEMP, 0))
+        + instruction(50, *dst(TEMP, 0), 0x1caa6, 0x219e46, 2, 0, *src(TEMP, 0))
+        + instruction(MUL, *dst(OUTPUT, 0), *src(TEMP, 0), 0x208e46, 0, 0)
+        + instruction(RET),
+    )
+    return {"patch_vs": vertex, "patch_hs": hull, "patch_ds": domain}
+
+
 if not only12:
+    programs.update(patch_shaders())
     programs.update(deferred_shaders())
     programs.update(primed_shaders())
     programs.update(crowd_shaders())

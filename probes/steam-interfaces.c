@@ -17,7 +17,12 @@
 
 #define SDK __declspec(dllimport)
 SDK int SteamAPI_Init(void);
+SDK char SteamAPI_ISteamFriends_SetRichPresence(void *, const char *, const char *);
 SDK int SteamAPI_GetHSteamUser(void);
+SDK int SteamAPI_GetHSteamPipe(void);
+SDK void *SteamInternal_CreateInterface(const char *);
+SDK void *SteamAPI_ISteamClient_GetISteamUtils(void *, int, const char *);
+SDK void *SteamAPI_ISteamClient_GetISteamUser(void *, int, int, const char *);
 SDK void *SteamInternal_FindOrCreateUserInterface(int, const char *);
 SDK void SteamAPI_RegisterCallback(void *, int);
 SDK void SteamAPI_RunCallbacks(void);
@@ -215,6 +220,7 @@ static int check(void) {
         owner = METHOD(friends, 3 + old, uint64_t *, uint64_t *, int, int)(friends, id, 0, 4);
         say("friend by index %d %u", owner == id, (uint32_t)id[0]);
         say("clan [%s]", METHOD(friends, 19 + old, const char *, uint64_t)(friends, 5));
+        if (SteamAPI_ISteamFriends_SetRichPresence(friends, "status", "x")) return 19;
         say("presence %d", METHOD(friends, 41 + 2 * old, char, const char *, const char *)(friends, "status", "x"));
     }
 
@@ -245,6 +251,21 @@ static int check(void) {
 uint64_t entry(void) {
     if (!SteamAPI_Init())
         return 1;
+#if !CAPTURE
+    // The SDK gets the client first, then asks for user and pipe interfaces.
+    void *client = SteamInternal_CreateInterface("SteamClient023");
+    if (!client || client != SteamInternal_CreateInterface("SteamClient023")) return 3;
+    int pipe = SteamAPI_GetHSteamPipe(), user = SteamAPI_GetHSteamUser();
+    void *utils = METHOD(client, 9, void *, int, const char *)(client, pipe, "SteamUtils011");
+    if (!utils || utils != open("SteamUtils011")) return 4;
+    if (METHOD(client, 9, void *, int, const char *)(client, pipe + 1, "SteamUtils011")) return 5;
+    void *player = METHOD(client, 5, void *, int, int, const char *)(client, user, pipe, "SteamUser023");
+    if (!player || player != open("SteamUser023")) return 6;
+    if (METHOD(client, 5, void *, int, int, const char *)(client, user + 1, pipe, "SteamUser023")) return 7;
+    if (SteamAPI_ISteamClient_GetISteamUser(client, user, pipe, "SteamUser023") != player) return 8;
+    if (SteamAPI_ISteamClient_GetISteamUtils(client, pipe, "SteamUtils011") != utils) return 9;
+    if (SteamAPI_ISteamClient_GetISteamUtils(client, pipe + 1, "SteamUtils011")) return 10;
+#endif
     int failed = check();
     if (failed) {
         say("stopped at line %d", failed);

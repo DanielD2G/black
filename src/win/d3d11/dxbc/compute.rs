@@ -36,12 +36,14 @@ struct Kernel {
     threads: [u32; 3],
     label: u32,
     entry: Vec<u32>,
-    storage: [Image; 8],
+    storage: [Image; CS_UAVS],
     /// Types of the images without a format: component and depth, type and pointer.
-    images: Vec<((u32, bool), u32, u32)>,
+    images: Vec<((u32, bool, bool), u32, u32)>,
+    atomics: u64,
+    texel_ptr: u32,
     formatless: bool,
     /// The unordered slots with a typed load.
-    loaded: u8,
+    loaded: u64,
     shared: [Shared; 64],
     local_index: u32,
     shared_bytes: u32,
@@ -630,6 +632,7 @@ fn dxbc_shader(parts: Parts<'_>, _bytes: &[u8]) -> Result<ComputeShader> {
         .collect::<Vec<_>>();
     let mut kernel = Kernel::new();
     let mut stream = tokens.as_slice();
+    kernel.b.compute_group = Some([0; 3]);
     kernel.scan_images(stream)?;
     kernel.declarations(&mut stream)?;
     if kernel.block(&mut stream, 0)? != 62 || !stream.is_empty() {
@@ -754,13 +757,17 @@ impl Kernel {
         };
         // Compute modules always declare the signed types.
         b.math.signed = SIGNED;
+        // Array fetch coordinates share the existing three-component thread ID type.
+        b.math.array_fetch = U3;
         Kernel {
             b,
             threads: [0; 3],
             label: LABEL,
             entry: vec![5, MAIN, 0x6e69616d, 0],
-            storage: [Image::default(); 8],
+            storage: [Image::default(); CS_UAVS],
             images: Vec::new(),
+            atomics: 0,
+            texel_ptr: 0,
             formatless: false,
             loaded: 0,
             shared: [Shared::default(); 64],
@@ -785,14 +792,14 @@ impl Kernel {
             }
             if !matches!(
                 token & 2047,
-                88..=90 | 95 | 104 | 106 | 155..=158 | 160..=162
+                88..=90 | 95 | 104..=106 | 155..=162
             ) {
                 break;
             }
             let (op, flags, _, mut args) = instruction(stream)?;
             match (op, flags) {
-                (156, 3 | 5) => self.storage_image(flags, &mut args)?,
-                (88, 3 | 5) | (89..=90, _) => self.b.declare(op, flags, &mut args)?,
+                (156, 3 | 5 | 0x23 | 0x25) => self.storage_image(flags, &mut args)?,
+                (88, 3 | 5 | 8) | (89..=90, _) => self.b.declare(op, flags, &mut args)?,
                 (95, 0) => self.thread_id(take(&mut args)?)?,
                 (104, 0) if self.b.temps.is_empty() => {
                     let count = take(&mut args)?;
@@ -800,6 +807,11 @@ impl Kernel {
                         return Err("DXBC compute temporary count".into());
                     }
                     self.b.temps.resize(count as usize, Register::default());
+                }
+                (105, 0) => {
+                    // An invocation owns its array across branches and loop iterations.
+                    self.b.general = true;
+                    self.b.declare_indexed(&mut args)?;
                 }
                 (106, f) if f & !0x11 == 0 => {}
                 (155, 0) if self.threads[0] == 0 => {
@@ -813,7 +825,7 @@ impl Kernel {
                     }
                     self.threads = [x, y, z];
                 }
-                (160, 0) => self.group_array(&mut args)?,
+                (159 | 160, 0) => self.group_array(op == 159, &mut args)?,
                 (161 | 162, 0) => {
                     let slot = resource_slot(0x107000, &mut args)?;
                     let stride = if op == 162 {
@@ -826,7 +838,7 @@ impl Kernel {
                 // Global coherence asks for no more than Vulkan already gives a dispatch.
                 (157 | 158, 0 | 0x20) => {
                     let slot = resource_slot(0x11e000, &mut args)?;
-                    if slot >= 8 || self.storage[slot as usize].id != 0 {
+                    if slot as usize >= CS_UAVS || self.storage[slot as usize].id != 0 {
                         return Err("invalid or duplicate DXBC compute buffer".into());
                     }
                     let stride = if op == 158 {
@@ -921,7 +933,7 @@ impl Kernel {
         if b.math.fetch != 0 {
             emit(&mut words, 17, &[50]);
         }
-        if self.loaded != 0 {
+        if self.loaded & !self.atomics != 0 {
             emit(&mut words, 17, &[55]); // StorageImageReadWithoutFormat
         }
         if self.formatless {
@@ -956,8 +968,14 @@ impl Kernel {
         emit(&mut words, 23, &[VECTOR, FLOAT, 4]);
         emit(&mut words, 33, &[FUNCTION, VOID]);
         b.math.masks = true;
-        b.math.declare(&mut words, true, b.volumes != 0);
-        resource_types(&mut words, false, false, b.volumes != 0, false);
+        b.math.declare(&mut words, true, b.volumes | b.arrays != 0);
+        resource_types(
+            &mut words,
+            false,
+            b.arrays != 0,
+            b.volumes != 0,
+            b.comparison_samplers != 0,
+        );
         emit(&mut words, 23, &[U2, UINT, 2]);
         emit(&mut words, 23, &[U3, UINT, 3]);
         emit(&mut words, 32, &[THREAD_PTR, 1, U3]);

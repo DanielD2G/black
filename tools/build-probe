@@ -803,6 +803,7 @@ build depth11-state -DBLACK_DEPTH_STATE -Itarget -Wall -Wextra -Werror -Wl,--ent
 build depth11-cube -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth_cube11.c -ld3d11
 build depth11-msaa -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth_msaa11.c -ld3d11
 build depth11-sample -DBLACK_DEPTH_SAMPLE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11
+build depth11-read-lab -DBLACK_DEPTH_SAMPLE -DBLACK_DEPTH_PRESENT -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11 -ldxgi -luser32
 build depth11-d16 -DBLACK_DEPTH_D16 -DBLACK_DEPTH_SAMPLE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11
 build depth11-d24 -DBLACK_DEPTH_D24 -DBLACK_DEPTH_SAMPLE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11
 build depth11-d32 -DBLACK_DEPTH_D32 -DBLACK_DEPTH_SAMPLE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11
@@ -842,6 +843,8 @@ build blank12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp prob
 build again12 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/again12.c -ld3d12 -ldxgi -luser32 -lkernel32
 build blank12-open -DLEFT_OPEN -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/blank12.c -ld3d12 -ldxgi -luser32 -lkernel32
 build colors11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/colors11.c -ld3d11
+build patch11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/patch11.c -ld3d11
+build indirect11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/indirect11.c -ld3d11
 build late11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/late11.c -ld3d11
 build reclear11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/reclear11.c -ld3d11
 build faded11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/faded11.c -ld3d11
@@ -854,7 +857,7 @@ build hdr11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timesta
 build attachment11-reuse -DBLACK_COLOR_REUSE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/attachment11.c -ld3d11
 build attachment11-swap -DBLACK_SWAP_SRGB -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/attachment11.c -ld3d11 -ldxgi -luser32
 build blend11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/blend11.c -ld3d11
-for shader in dot_ps float_ps mask_ps indexed_ps scan_weight_ps scan_model5_ps table_ps flow_ps endless_ps nested_sample_ps slots_ps; do
+for shader in dot_ps float_ps mask_ps indexed_ps indexed_branch_ps scan_weight_ps scan_model5_ps table_ps flow_ps endless_ps nested_sample_ps slots_ps; do
     build "$shader" -Itarget "-DBLACK_TEST_PIXEL=$shader" -Wl,--entry,entry,--no-insert-timestamp probes/triangle.c -ld3d11
 done
 for mode in draw state format stale; do
@@ -958,11 +961,13 @@ build mips11 -Itarget -Wl,--entry,entry,--no-insert-timestamp probes/mips11.c -l
 build samplemodes11 -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp -DBLACK_SAMPLE_MODES probes/mips11.c -ld3d11
 build volume11 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/volume11.c -ld3d11
 build volume11-srgb -DBLACK_VOLUME_SRGB -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/volume11.c -ld3d11
+build volume11-r8 -DBLACK_VOLUME_R8 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/volume11.c -ld3d11
 build volume11-short -DBLACK_BAD_SLICE -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/volume11.c -ld3d11
 build stage11 -Wl,--entry,entry,--no-insert-timestamp probes/stage11.c -ld3d11
 build formats11 -Wl,--entry,entry,--no-insert-timestamp probes/formats11.c -ld3d11
 build blankmips11-bc1 -DBLACK_BC1 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/blankmips11.c -ld3d11
 build blankmips11 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/blankmips11.c -ld3d11
+build large-mips11 -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/large-mips11.c -ld3d11 -lkernel32
 build copy11 -DBLACK_GPU_COPY -Wl,--entry,entry,--no-insert-timestamp probes/clear.c -ld3d11
 build copy11-bgra -DBLACK_GPU_COPY -DTEST_BGRA -Wl,--entry,entry,--no-insert-timestamp probes/clear.c -ld3d11
 build copy11-oob -DBLACK_GPU_COPY -DBLACK_COPY_OOB -Wl,--entry,entry,--no-insert-timestamp probes/clear.c -ld3d11

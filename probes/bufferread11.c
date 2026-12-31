@@ -33,6 +33,11 @@ uint64_t entry(void) {
             FAILED(ID3D11Device_CreateShaderResourceView(dev, RES(buffers[i]), &srv, &views[i])))
             return 3;
     }
+    D3D11_SHADER_RESOURCE_VIEW_DESC first = {.ViewDimension = D3D11_SRV_DIMENSION_BUFFER,
+        .Buffer = {.FirstElement = 0, .NumElements = 4}};
+    ID3D11ShaderResourceView *shifted;
+    if (FAILED(ID3D11Device_CreateShaderResourceView(dev, RES(buffers[0]), &first, &shifted)))
+        return 7;
     ID3D11VertexShader *vs;
     ID3D11PixelShader *ps;
     desc.BindFlags = 0;
@@ -52,6 +57,12 @@ uint64_t entry(void) {
     D3D11_VIEWPORT vp = {0, 0, SIDE, SIDE, 0, 1};
     ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
     ID3D11DeviceContext_Draw(ctx, 3, 0);
+    // Both subranges now have GPU storage. Rebinding the first must also
+    // update the descriptor when there is no intervening state change.
+    ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &shifted);
+    ID3D11DeviceContext_Draw(ctx, 3, 0);
+    ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, views);
+    ID3D11DeviceContext_Draw(ctx, 3, 0);
     ID3D11DeviceContext_CopyResource(ctx, RES(stage), RES(target));
     D3D11_MAPPED_SUBRESOURCE map;
     if (FAILED(ID3D11DeviceContext_Map(ctx, RES(stage), 0, D3D11_MAP_READ, 0, &map)))
@@ -66,6 +77,7 @@ uint64_t entry(void) {
     }
     ID3D11DeviceContext_Unmap(ctx, RES(stage), 0);
     ID3D11DeviceContext_ClearState(ctx);
+    ID3D11ShaderResourceView_Release(shifted);
     for (UINT i = 0; i < 2; ++i) {
         ID3D11ShaderResourceView_Release(views[i]);
         if (ID3D11Buffer_Release(buffers[i]))

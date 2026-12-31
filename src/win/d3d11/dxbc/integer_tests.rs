@@ -38,6 +38,32 @@ fn instructions(mut words: &[u32], op: u32) -> Vec<&[u32]> {
 }
 
 #[test]
+fn scalar_constants_share_exact_typed_bits_across_registers() {
+    let mut b = Builder {
+        bound: VOLUME_PTR + 1,
+        ..Builder::default()
+    };
+    let a = 0x7fc0_0001;
+    let z = (-0.0_f32).to_bits();
+    let v = b.literal([a, 0, z, 0]);
+    let w = b.literal([z, a, 0, a + 1]);
+    assert_ne!(v, w);
+    assert_eq!(v, b.literal([a, 0, z, 0]));
+    let integer = b.uint(a);
+    assert_eq!(integer, b.uint(a));
+    assert_eq!(b.uint(0), ZERO);
+    assert_eq!(instructions(&b.constants, 43).len(), 5);
+    let pairs = instructions(&b.constants, 44);
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(pairs[0][3], pairs[1][4]);
+    assert_eq!(pairs[0][4], pairs[0][6]);
+    assert_eq!(pairs[0][5], pairs[1][3]);
+    assert_ne!(pairs[0][3], integer);
+    assert_ne!(pairs[0][3], pairs[1][6]);
+    assert_ne!(pairs[0][4], pairs[0][5]);
+}
+
+#[test]
 fn fine_and_coarse_derivatives_require_fragment_derivative_control() {
     for (opcode, spv) in [(122, 213), (123, 210), (124, 214), (125, 211)] {
         let mut code = program(&[
@@ -911,4 +937,50 @@ fn only_the_shortest_loops_ask_to_be_unrolled() {
     assert_eq!(control(true, 8), 1);
     assert_eq!(control(true, 9), 0);
     assert_eq!(control(false, 8), 0);
+}
+
+#[test]
+fn branch_writes_indexable_temps_in_private_memory_at_the_point_of_use() {
+    let compile = |slot: u32, index: u32, mask: u32| -> Result<Builder> {
+        let mut b = Builder {
+            general: true,
+            bound: VOLUME_PTR + 1,
+            ..Builder::default()
+        };
+        let mut bytes = vec![0; 8];
+        let code = program(&[
+            &[0x02000068, 2],
+            &[0x04000069, 0, 2, 4],
+            &[0x05000036, X, 0, IMM, 1],
+            IF_NZ,
+            &[0x06000036, 0x203002 | mask, slot, index, READ_X, 0],
+            ELSE,
+            &[0x06000036, 0x2030f2, 0, 1, IMM, 5],
+            ENDIF,
+            &[0x06000036, 0x1000f2, 1, 0x203e46, 0, 1],
+            RET,
+        ]);
+        bytes.extend(code.iter().flat_map(|v| v.to_le_bytes()));
+        tokens(&mut b, Stage::Vertex, &bytes, &[], &[])?;
+        Ok(b)
+    };
+    let b = compile(0, 1, 0x20).unwrap();
+    assert_eq!(instructions(&b.variables, 59).len(), 1);
+    assert_eq!(instructions(&b.body, 62).len(), 2);
+    let accesses = instructions(&b.body, 65);
+    assert_eq!(accesses.len(), 3);
+    assert!(
+        accesses
+            .iter()
+            .all(|a| a[3] == b.indexed[0].table.unwrap().0)
+    );
+    assert!(
+        instructions(&b.body, 79)
+            .iter()
+            .any(|op| op[5..] == [0, 5, 2, 3])
+    );
+    assert_eq!(instructions(&b.body, 61).last().unwrap()[3], accesses[2][2]);
+    assert!(compile(1, 1, 0xf0).is_err());
+    assert!(compile(0, 2, 0xf0).is_err());
+    assert!(compile(0, 1, 0).is_err());
 }

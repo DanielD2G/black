@@ -596,17 +596,11 @@ impl System {
             })));
         }
         if g.submitted
-            && matches!(
-                method,
-                "Draw"
-                    | "DrawInstanced"
-                    | "DrawIndexed"
-                    | "DrawIndexedInstanced"
-                    | "ClearDepthStencilView"
-                    | "ClearRenderTargetView"
-                    | "Dispatch"
-                    | "UpdateSubresource"
-            )
+            && (Method::parse(method).is_some_and(Method::draw_or_dispatch)
+                || matches!(
+                    method,
+                    "ClearDepthStencilView" | "ClearRenderTargetView" | "UpdateSubresource"
+                ))
         {
             return Ok(Some(lane.start(false, move || {
                 let status = unsafe { black_gpu_resume11(gpu.raw(), 0) };

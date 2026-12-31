@@ -174,6 +174,25 @@ static UINT groups(void) {
     return 0;
 }
 
+static UINT array_reads(void) {
+    const UINT pixels[] = {0xff0000ff, 0xff00ff00};
+    D3D11_SUBRESOURCE_DATA data[2] = {{&pixels[0], 4, 0}, {&pixels[1], 4, 0}};
+    D3D11_TEXTURE2D_DESC desc = {.Width = 1, .Height = 1, .MipLevels = 1, .ArraySize = 2,
+        .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_SHADER_RESOURCE};
+    ID3D11Texture2D *texture;
+    ID3D11ShaderResourceView *view;
+    if (FAILED(ID3D11Device_CreateTexture2D(dev, &desc, data, &texture)) ||
+        FAILED(ID3D11Device_CreateShaderResourceView(dev, RES(texture), NULL, &view)))
+        return 1;
+    const float *out = run(array_cs, sizeof(array_cs), view, NULL, 16, 48, 1);
+    if (!out)
+        return 2;
+    for (UINT i = 0; i < 12; ++i)
+        if (out[i] != (float)(i == 0 || i == 3 || i == 5 || i == 7))
+            return 3 + i;
+    return 0;
+}
+
 static UINT images(void) {
     D3D11_TEXTURE2D_DESC desc = {.Width = SIDE, .Height = SIDE, .MipLevels = 1, .ArraySize = 1,
         .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_UNORDERED_ACCESS};
@@ -201,15 +220,79 @@ static UINT images(void) {
     return 0;
 }
 
+static UINT image_atomics(void) {
+    D3D11_TEXTURE2D_DESC desc = {.Width = LANES + 1, .Height = 1, .MipLevels = 1, .ArraySize = 1,
+        .Format = DXGI_FORMAT_R32_UINT, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_UNORDERED_ACCESS};
+    ID3D11Texture2D *texture;
+    ID3D11UnorderedAccessView *view;
+    static const UINT zero[LANES + 1] = {0};
+    D3D11_SUBRESOURCE_DATA init = {zero, sizeof(zero), 0};
+    if (FAILED(ID3D11Device_CreateTexture2D(dev, &desc, &init, &texture)) ||
+        FAILED(ID3D11Device_CreateUnorderedAccessView(dev, RES(texture), NULL, &view)))
+        return 1;
+    const UINT *out = run(image_atomic_cs, sizeof(image_atomic_cs), NULL, view, 8, LANES * 8, 1);
+    if (!out) return 2;
+    uint64_t seen = 0;
+    for (UINT i = 0; i < LANES; ++i) {
+        if (out[2 * i] >= LANES || out[2 * i + 1] != 0x80000000u + (i < 33 ? i : 33))
+            return 3;
+        seen |= UINT64_C(1) << out[2 * i];
+    }
+    return seen == UINT64_MAX ? 0 : 4;
+}
+
+static UINT atomics(void) {
+    static const UINT init[2 * LANES + 1][2] = {{0, 1}};
+    ID3D11Buffer *out = buffer(D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, 8, sizeof(init), init);
+    ID3D11UnorderedAccessView *view;
+    ID3D11ComputeShader *cs;
+    if (!out || FAILED(ID3D11Device_CreateUnorderedAccessView(dev, RES(out), NULL, &view)) ||
+        FAILED(ID3D11Device_CreateComputeShader(dev, atomic_cs, sizeof(atomic_cs), NULL, &cs)))
+        return 1;
+    dispatch(cs, NULL, view, NULL, 1, 1);
+    const UINT *data = spill(out, 8);
+    if (!data || data[0] != LANES || data[1] != 0x80000000u + LANES - 1)
+        return 2;
+    uint64_t seen = 0;
+    for (UINT i = 1; i <= LANES; ++i) {
+        if (data[2 * i] >= LANES || data[2 * i + 1] != 13 ||
+            data[2 * (i + LANES)] != 7 || data[2 * (i + LANES) + 1] != 13)
+            return 3;
+        seen |= UINT64_C(1) << data[2 * i];
+    }
+    return seen == UINT64_MAX ? 0 : 4;
+}
+
 uint64_t entry(void) {
     if (FAILED(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, &ctx)))
         return 1;
-    UINT error = fields();
+    UINT error = array_reads();
+    if (error)
+        return 0x70000 + error;
+    error = fields();
     if (error)
         return 0x10000 + error;
     error = groups();
     if (error)
         return 0x20000 + error;
+    const UINT *cells = run(indexed_cs, sizeof(indexed_cs), NULL, NULL, 8, LANES * 8, 1);
+    if (!cells)
+        return 0x50000;
+    for (UINT i = 0; i < LANES; ++i)
+        if (cells[2 * i] != (i & 1 ? 100 : i) || cells[2 * i + 1] != (i & 1 ? i : 101))
+            return 0x50001 + i;
+    cells = run(raw_group_cs, sizeof(raw_group_cs), NULL, NULL, 8, LANES * 8, 1);
+    if (!cells)
+        return 0x60000;
+    for (UINT i = 0; i < LANES; ++i)
+        if (cells[2 * i] != LANES - 1 - i || cells[2 * i + 1])
+            return 0x60001 + i;
+    error = atomics();
+    if (error)
+        return 0x40000 + error;
+    error = image_atomics();
+    if (error)
+        return 0x70000 + error;
     error = images();
     return error ? 0x30000 + error : 0xcc110300;
 }

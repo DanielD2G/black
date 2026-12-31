@@ -43,6 +43,44 @@ static int render_view(ID3D11Device *dev, ID3D11Texture2D *texture, DXGI_FORMAT 
 }
 
 #ifndef BLACK_SWAP_SRGB
+static int array_view(ID3D11Device *dev, ID3D11DeviceContext *ctx) {
+    D3D11_TEXTURE2D_DESC tex = {.Width = 128, .Height = 1, .MipLevels = 1, .ArraySize = 1,
+        .Format = DXGI_FORMAT_R16_TYPELESS, .SampleDesc = {1, 0},
+        .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS};
+    ID3D11Texture2D *texture = NULL;
+    if (ID3D11Device_CreateTexture2D(dev, &tex, NULL, &texture) != S_OK || !texture) return 0;
+    D3D11_RENDER_TARGET_VIEW_DESC desc = {.Format = DXGI_FORMAT_R16_FLOAT,
+        .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY, .Texture2DArray = {0, 0, 1}};
+    ID3D11RenderTargetView *view = NULL;
+    if (ID3D11Device_CreateRenderTargetView(dev, RES(texture), &desc, NULL) != S_FALSE) return 0;
+    if (ID3D11Device_CreateRenderTargetView(dev, RES(texture), &desc, &view) || !view) return 0;
+    D3D11_RENDER_TARGET_VIEW_DESC actual;
+    ID3D11RenderTargetView_GetDesc(view, &actual);
+    if (actual.Format != desc.Format || actual.ViewDimension != desc.ViewDimension ||
+        actual.Texture2DArray.MipSlice || actual.Texture2DArray.FirstArraySlice ||
+        actual.Texture2DArray.ArraySize != 1) return 0;
+    const float rgba[4] = {0.5f, 0, 0, 1};
+    ID3D11DeviceContext_ClearRenderTargetView(ctx, view, rgba);
+    ID3D11RenderTargetView_Release(view);
+    desc.Texture2DArray.ArraySize = 2;
+    if (ID3D11Device_CreateRenderTargetView(dev, RES(texture), &desc, &view) != E_INVALIDARG || view) return 0;
+    desc.Texture2DArray = (D3D11_TEX2D_ARRAY_RTV){0, 1, 1};
+    if (ID3D11Device_CreateRenderTargetView(dev, RES(texture), &desc, &view) != E_INVALIDARG || view) return 0;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uav = {.Format = DXGI_FORMAT_R16_FLOAT,
+        .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY, .Texture2DArray = {0, 0, UINT_MAX}};
+    ID3D11UnorderedAccessView *storage = NULL;
+    if (ID3D11Device_CreateUnorderedAccessView(dev, RES(texture), &uav, &storage) || !storage) return 0;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC found;
+    ID3D11UnorderedAccessView_GetDesc(storage, &found);
+    if (found.Format != uav.Format || found.ViewDimension != uav.ViewDimension ||
+        found.Texture2DArray.FirstArraySlice || found.Texture2DArray.ArraySize != 1) return 0;
+    ID3D11UnorderedAccessView_Release(storage);
+    uav.Texture2DArray.ArraySize = 2;
+    if (ID3D11Device_CreateUnorderedAccessView(dev, RES(texture), &uav, &storage) != E_INVALIDARG || storage) return 0;
+    ID3D11Texture2D_Release(texture);
+    return 1;
+}
+
 static int shader_view(ID3D11Device *dev, ID3D11Texture2D *texture, DXGI_FORMAT format,
                        ID3D11ShaderResourceView **out) {
     D3D11_SHADER_RESOURCE_VIEW_DESC desc = {.Format = format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
@@ -130,6 +168,7 @@ uint64_t entry(void) {
     ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &main_view, NULL);
     ID3D11DeviceContext_ClearRenderTargetView(ctx, main_view, clear[SENTINEL]);
 
+    if (!array_view(dev, ctx)) return 91;
     ID3D11Texture2D *attachment;
     ID3D11RenderTargetView *rtv[2];
     ID3D11ShaderResourceView *srv[2];

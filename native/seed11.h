@@ -272,11 +272,13 @@ static uint64_t sign_vertices11(Gpu *g, uint64_t h, const DrawOp11 *d, const Str
     const Stream *s = &streams[slot];
     const Variant *v = d->variant;
     const GeometryBuffer *b = geometry_buffer(g, s->id);
-    if (!b || !b->mirror || v->rates[slot] || low > last)
+    const uint8_t *data = b && b->mirror ? b->mirror->shadow :
+        b && b->page->chunk && b->page->chunk->guest ? b->page->storage.mapped : NULL;
+    if (!data || v->rates[slot] || low > last)
         return sign_buffer11(g, h, &d->vertices[__builtin_popcount(v->slots & ((1u << slot) - 1))], s->id);
     uint64_t start = s->offset + (uint64_t)low * s->stride;
     uint64_t end = s->offset + (uint64_t)last * s->stride + v->widths[slot];
-    return end > b->size ? 0 : sign_bytes11(sign_mix11(h, end - start), b->mirror->shadow + start, end - start);
+    return end > b->size ? 0 : sign_bytes11(sign_mix11(h, end - start), data + start, end - start);
 }
 
 // Everything that decides the pixels and the depths of a draw, or zero.

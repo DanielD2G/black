@@ -10,17 +10,8 @@ static int mixed_depth12(VkImageLayout layout) {
            layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
 }
 
-static void transition_depth(Gpu *g, VkImage image, VkImageLayout *previous,
-                             VkImageSubresourceRange range, VkImageLayout layout) {
-    if (layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
-        for (unsigned i = 0; i < g->tiles.pending; ++i) {
-            Target *target = g->tiles.clears[i].target;
-            if (target->image == image && target->slice == range.baseArrayLayer) {
-                flush_tile_target(g, target);
-                break;
-            }
-        }
-    }
+static void transition_depth_at(Gpu *g, VkCommandBuffer cmd, VkImage image, VkImageLayout *previous,
+                                VkImageSubresourceRange range, VkImageLayout layout) {
     const VkPipelineStageFlags tests = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                                        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
     const VkAccessFlags reads = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
@@ -66,9 +57,26 @@ static void transition_depth(Gpu *g, VkImage image, VkImageLayout *previous,
         // The store of a pass that only reads the depth counts as a write.
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | reads;
     }
-    vkCmdPipelineBarrier(g->cmd, src, dst, 0,
-                         0, NULL, 0, NULL, 1, &barrier);
+    if (cmd == g->cmd)
+        vkCmdPipelineBarrier(cmd, src, dst, 0, 0, NULL, 0, NULL, 1, &barrier);
+    else
+        // The preceding buffer was sealed for merging when the pass split.
+        emit_barrier(cmd, src, dst, 0, 0, NULL, 0, NULL, 1, &barrier);
     *previous = layout;
+}
+
+static void transition_depth(Gpu *g, VkImage image, VkImageLayout *previous,
+                             VkImageSubresourceRange range, VkImageLayout layout) {
+    if (layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+        for (unsigned i = 0; i < g->tiles.pending; ++i) {
+            Target *target = g->tiles.clears[i].target;
+            if (target->image == image && target->slice == range.baseArrayLayer) {
+                flush_tile_target(g, target);
+                break;
+            }
+        }
+    }
+    transition_depth_at(g, g->cmd, image, previous, range, layout);
 }
 
 // A depth window and transfers through its parent share the layout of both planes.

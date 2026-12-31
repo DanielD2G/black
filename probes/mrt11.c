@@ -46,11 +46,20 @@ uint64_t entry(void) {
     ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
     ID3D11DeviceContext_OMSetRenderTargets(ctx, 4, views, dsv);
+    ID3D11RenderTargetView *returned[5] = {0, 0, 0, 0, views[0]};
+    ID3D11DepthStencilView *bound = NULL;
+    ID3D11DeviceContext_OMGetRenderTargets(ctx, 5, returned, &bound);
+    if (bound != dsv || returned[4]) return 21;
+    for (UINT i = 0; i < 4; ++i)
+        if (returned[i] != views[i] || ID3D11RenderTargetView_Release(returned[i]) != 2) return 22;
+    if (ID3D11DepthStencilView_Release(bound) != 2) return 23;
     const float cyan[] = {0, 1, 1, 1};
     ID3D11DeviceContext_ClearRenderTargetView(ctx, views[0], cyan);
     ID3D11DeviceContext_Draw(ctx, 3, 1);
     ID3D11RenderTargetView *pair[] = {views[2], views[3]};
     ID3D11DeviceContext_OMSetRenderTargets(ctx, 2, pair, NULL);
+    ID3D11DeviceContext_OMGetRenderTargets(ctx, 0, NULL, &bound);
+    if (bound) return 24;
     vp.TopLeftX = SIDE / 2;
     ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
     ID3D11DeviceContext_Draw(ctx, 3, 1);

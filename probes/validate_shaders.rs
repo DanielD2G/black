@@ -605,6 +605,28 @@ fn check_packed_varyings() {
     write("split_vs.spv", &split_vs.words);
     write("split_ps.spv", &split_ps.words);
 
+    // A full register is not enough. Neighbouring semantics own y and w
+    // in the narrow producer, while the wide consumer needs all of yzw.
+    let wide_vs = compile(&fs::read("wide_vs.dxbc").unwrap(), Stage::Vertex).unwrap();
+    let mut wide_ps = compile(&fs::read("wide_ps.dxbc").unwrap(), Stage::Pixel).unwrap();
+    let reason = wide_ps.link(&vs).unwrap_err();
+    assert!(reason.contains("unmatched DXBC varying BLUE0:t3.e"));
+    assert!(reason.contains("BLUE0:t3.4"));
+    let mut packed = compile(&vertex, Stage::Vertex).unwrap();
+    assert!(wide_ps.link11(&mut packed).is_err());
+    wide_ps.link(&wide_vs).unwrap();
+    write("wide_vs.spv", &wide_vs.words);
+    write("wide_ps.spv", &wide_ps.words);
+
+    let mut direct = compile(&fs::read("direct_vs.dxbc").unwrap(), Stage::Vertex).unwrap();
+    let mut consumer = compile(&fs::read("direct_ps.dxbc").unwrap(), Stage::Pixel).unwrap();
+    let original = consumer.words.clone();
+    assert!(consumer.link(&direct).is_err());
+    consumer.link11(&mut direct).unwrap();
+    assert_eq!(consumer.words, original);
+    write("direct_vs.spv", &direct.words);
+    write("direct_ps.spv", &consumer.words);
+
     let second_input = pixel.windows(4).position(|w| w == b"ISGN").unwrap() + 16 + 24;
     for (field, bad) in [(20, 2), (20, 5), (12, 1)] {
         let mut invalid = pixel.clone();
@@ -632,7 +654,14 @@ fn check_arithmetic(vs: &dxbc::Shader) {
         assert_eq!(ps.bindings.len(), usize::from(name == "loop_ps"));
         write(&format!("{name}.spv"), &ps.words);
     }
-    for name in ["dot_ps", "float_ps", "mask_ps", "indexed_ps"] {
+    for name in [
+        "dot_ps",
+        "float_ps",
+        "mask_ps",
+        "indexed_ps",
+        "indexed_branch_ps",
+        "uint_target_ps",
+    ] {
         let blob = fs::read(format!("{name}.dxbc")).unwrap();
         let mut ps = compile(&blob, Stage::Pixel).unwrap();
         assert!(ps.bindings.is_empty());
@@ -1187,6 +1216,12 @@ fn check_volume_sampling() {
     assert_eq!(cs.bindings[2].layers, 1);
     assert_eq!(cs.bindings[2].number, dxbc::STAGE_SLOTS);
     write("volume_sample_cs.spv", &cs.words);
+    let cs = dxbc::compile_compute(&fs::read("depth_compare_cs.dxbc").unwrap()).unwrap();
+    assert_eq!(cs.bindings.len(), 3);
+    write("depth_compare_cs.spv", &cs.words);
+    let cs = dxbc::compile_compute(&fs::read("resinfo_cs.dxbc").unwrap()).unwrap();
+    assert_eq!(cs.bindings.len(), 2);
+    write("resinfo_cs.spv", &cs.words);
 }
 
 fn check_heap_compute() {
@@ -1384,6 +1419,17 @@ fn check_compute() {
                 .unwrap()
                 * 4
         };
+        let at = position(0x11e000) - 4;
+        let mut coherent = blob.clone();
+        coherent[at + 2] |= 1; // D3D11_SB_GLOBALLY_COHERENT_ACCESS
+        let global = compile_compute(&coherent).unwrap();
+        assert_eq!(global.bindings[0].layers, layers);
+        let decorated = |words: &[u32]| words.windows(3).any(|w| w[0] == 0x30047 && w[2] == 23);
+        assert!(!decorated(&shader.words));
+        assert!(decorated(&global.words));
+        write(&format!("{name}_coherent.spv"), &global.words);
+        coherent[at + 2] |= 2;
+        assert!(compile_compute(&coherent).is_err());
         let mut divergent = blob.clone();
         let at = position(0x0304001f);
         for (i, token) in [0x0204001fu32, 0x2400a, 0x0100003a].iter().enumerate() {
@@ -1404,7 +1450,7 @@ fn check_compute() {
             (0x0400009b, 2, 1024),
             (0x11f000, 2, 6),
             (0x11f000, 3, 8193),
-            (0x11e000, 1, 8),
+            (0x11e000, 1, 64),
             (0x11e0f2, 1, 1),
             (0x11f006, 1, 1),
             (0x010018be, 0, 0x010008be),
@@ -1430,7 +1476,16 @@ fn check_compute() {
         write(&format!("{name}.spv"), &shader.words);
         shader
     };
-    for name in ["field_cs", "group_cs", "image_cs"] {
+    for name in [
+        "field_cs",
+        "group_cs",
+        "image_cs",
+        "array_cs",
+        "atomic_cs",
+        "indexed_cs",
+        "raw_group_cs",
+        "arg_word_cs",
+    ] {
         kernel(name);
     }
     // Integer views keep their type, and only the one that is loaded from can be read.
@@ -1454,6 +1509,21 @@ fn check_compute() {
         }
         formats
     };
+    for name in ["unorm_cs", "snorm_cs"] {
+        let normalized = kernel(name);
+        assert_eq!(images(&normalized.words), [0]);
+        assert!(
+            normalized
+                .bindings
+                .iter()
+                .all(|b| b.number < base || b.vectors == 0)
+        );
+    }
+    let high = kernel("high_cs");
+    assert!(high.bindings.iter().any(|b| b.number == base + 63));
+    let atomic = kernel("image_atomic_cs");
+    assert_eq!(images(&atomic.words), [33]);
+    assert_eq!(atomic.bindings[0].vectors, dxbc::Binding::ATOMIC_R32_UINT);
     assert_eq!(images(&integers.words), [0, 0]);
     assert_eq!(images(&kernel("tile_cs").words), [4, 4]);
     assert!(compile_compute(&fs::read("vs12.dxbc").unwrap()).is_err());
@@ -1629,6 +1699,21 @@ fn main() {
         .unwrap();
     write("extended_ps.spv", &extended.words);
     let sampled = fs::read("material_ps.dxbc").unwrap();
+    // The pixel signature reserves xyzw but the sampler only consumes xy.
+    let mut wide = sampled.clone();
+    let isgn = u32::from_le_bytes(wide[32..36].try_into().unwrap()) as usize;
+    let mask = isgn + 8 + 8 + 20;
+    assert_eq!(&wide[mask..mask + 2], &[3, 3]);
+    wide[mask] = 15;
+    let material = compile(&textured, Stage::Vertex).unwrap();
+    let mut partial = compile(&wide, Stage::Pixel).unwrap();
+    partial.link(&material).unwrap();
+    let mut narrow = compile(&sampled, Stage::Pixel).unwrap();
+    narrow.link(&material).unwrap();
+    assert_eq!(partial.words, narrow.words);
+    wide[mask + 1] = 7;
+    let mut missing = compile(&wide, Stage::Pixel).unwrap();
+    assert!(missing.link(&material).is_err());
     let blob = fs::read("uniform_loop_ps.dxbc").unwrap();
     let mut loop_ps = compile(&blob, Stage::Pixel).unwrap();
     loop_ps
@@ -1698,6 +1783,9 @@ fn main() {
     let cube_lod = fs::read("cube_lod.dxbc").unwrap();
     let array = fs::read("array_ps.dxbc").unwrap();
     let array_lod = fs::read("array_lod.dxbc").unwrap();
+    let fetch = compile(&fs::read("array_load_ps.dxbc").unwrap(), Stage::Pixel).unwrap();
+    assert_eq!(fetch.bindings.len(), 2);
+    write("array_load_ps.spv", &fetch.words);
     let material = compile(&textured, Stage::Vertex).unwrap();
     assert_eq!(material.bindings.len(), 1);
     assert_eq!(material.bindings[0].number, dxbc::BUFFER_BASE + 1);

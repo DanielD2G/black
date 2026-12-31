@@ -12,8 +12,8 @@ impl Graphics {
     }
 }
 
-/// The vertex shader, optional pixel shader and optional input layout.
-type Key = [u64; 3];
+/// Vertex, pixel, input layout, hull and domain. Zero denotes an unused slot.
+type Key = [u64; 5];
 
 #[derive(Default)]
 pub(super) struct Programs {
@@ -67,14 +67,19 @@ impl Programs {
 #[test]
 fn retirement_unlinks_shared_parts_once_and_allows_address_reuse() -> Result<()> {
     let mut programs = Programs::default();
-    let first = [1, 2, 3];
+    let first = [1, 2, 3, 0, 0];
     assert!(
         programs
             .get_or_create(first, || Err("failed".into()))
             .is_err()
     );
     programs.retire(1, |_| panic!());
-    for (key, id) in [(first, 1), ([1, 4, 3], 2), ([5, 2, 6], 3), ([1, 0, 0], 4)] {
+    for (key, id) in [
+        (first, 1),
+        ([1, 4, 3, 0, 0], 2),
+        ([5, 2, 6, 0, 0], 3),
+        ([1, 0, 0, 0, 0], 4),
+    ] {
         assert_eq!(programs.get_or_create(key, || Ok(id))?, (id, true));
         assert_eq!(programs.get_or_create(key, || panic!())?, (id, false));
     }
@@ -108,4 +113,30 @@ fn private_data_removal_includes_both_guid_extremes() {
     assert_eq!(gpu.metadata.len(), 3);
     gpu.forget_metadata(0);
     assert!(gpu.metadata.is_empty());
+}
+
+#[test]
+fn patch_stages_are_independent_program_owners() -> Result<()> {
+    let mut programs = Programs::default();
+    let keys = [
+        [1, 2, 3, 0, 0],
+        [1, 2, 3, 4, 5],
+        [1, 2, 3, 6, 5],
+        [1, 2, 3, 4, 7],
+    ];
+    for (id, key) in keys.into_iter().enumerate() {
+        assert_eq!(
+            programs.get_or_create(key, || Ok(id as u32))?,
+            (id as u32, true)
+        );
+    }
+    let mut gone = Vec::new();
+    programs.retire(4, |id| gone.push(id));
+    gone.sort_unstable();
+    assert_eq!(gone, [1, 3]);
+    programs.retire(5, |id| gone.push(id));
+    assert_eq!(gone, [1, 3, 2]);
+    assert_eq!(programs.get_or_create(keys[0], || panic!())?, (0, false));
+    assert_eq!(programs.get_or_create(keys[1], || Ok(4))?, (4, true));
+    Ok(())
 }

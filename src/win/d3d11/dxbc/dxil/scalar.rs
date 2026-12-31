@@ -38,9 +38,7 @@ impl Function<'_> {
     }
 
     fn constant(&mut self, ty: u32, bits: u32) -> u32 {
-        let id = self.b.id();
-        emit(&mut self.b.constants, 43, &[ty, id, bits]);
-        id
+        self.b.scalar_word(ty, bits)
     }
 
     pub(super) fn integer(&mut self, relative: u64, signed: bool) -> Result<u32> {

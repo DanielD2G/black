@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "target/fake-steam"
 GAME = TARGET / "root/steamapps/common/Game"
 EXPORTS = """SteamAPI_Init SteamAPI_IsSteamRunning SteamAPI_GetHSteamUser SteamAPI_GetHSteamPipe
+SteamInternal_CreateInterface SteamAPI_ISteamFriends_SetRichPresence SteamAPI_ISteamClient_GetISteamUser SteamAPI_ISteamClient_GetISteamUtils
 SteamInternal_FindOrCreateUserInterface SteamAPI_RegisterCallback SteamAPI_RegisterCallResult
 SteamAPI_RunCallbacks SteamAPI_ManualDispatch_Init SteamAPI_ManualDispatch_RunFrame
 SteamAPI_ManualDispatch_GetNextCallback SteamAPI_ManualDispatch_FreeLastCallback
@@ -29,7 +30,7 @@ SteamAPI_ManualDispatch_GetAPICallResult SteamAPI_Shutdown SteamAPI_ISteamUserSt
 SteamAPI_ISteamUserStats_GetStat0 SteamAPI_ISteamUserStats_GetAchievementName
 SteamAPI_ISteamUserStats_FindLeaderboard SteamAPI_RestartAppIfNecessary SteamAPI_SteamUserStats_v012""".split()
 # Only a 32-bit program has these.
-NARROW_EXPORTS = """SteamInternal_CreateInterface SteamAPI_ISteamClient_GetISteamUtils SteamAPI_SteamUser_v020
+NARROW_EXPORTS = """SteamAPI_SteamUser_v020
 SteamAPI_ISteamUser_BLoggedOn SteamAPI_ISteamUser_GetSteamID SteamAPI_SteamFriends_v017
 SteamAPI_ISteamFriends_GetFriendByIndex SteamAPI_ISteamFriends_GetFriendPersonaName SteamAPI_SteamUserStats_v011
 SteamAPI_ISteamUserStats_SetStatFloat SteamAPI_ISteamUserStats_RequestUserStats SteamAPI_SteamInput_v006

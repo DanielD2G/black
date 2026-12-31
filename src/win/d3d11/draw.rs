@@ -99,6 +99,7 @@ unsafe extern "C" {
         blend: *const u32,
         raster: *const u32,
         stencil_ops: u32,
+        patch: *const patch::Patch,
     ) -> i32;
     pub(super) fn black_gpu_draw(
         gpu: *mut c_void,
@@ -129,8 +130,11 @@ struct Input {
 }
 
 enum Part {
-    Vertex(Shader),
-    Pixel(Shader),
+    Vertex(Shader, patch::Source),
+    Pixel(Shader, patch::Source),
+    Control(patch::Source),
+    Hull(patch::Source),
+    Domain(patch::Source),
     Layout(Input),
     Compute(u32, dxbc::ComputeShader),
 }
@@ -138,8 +142,10 @@ enum Part {
 impl Part {
     fn kind(&self) -> usize {
         match self {
-            Self::Vertex(_) => VS,
-            Self::Pixel(_) => PS,
+            Self::Vertex(..) | Self::Control(_) => VS,
+            Self::Hull(_) => HS,
+            Self::Domain(_) => DS,
+            Self::Pixel(..) => PS,
             Self::Layout(_) => LAYOUT,
             Self::Compute(..) => CS,
         }
@@ -171,7 +177,7 @@ pub(super) struct Drawing {
     analyses: prepared::Analyses,
     serial: u32,
     bindings: Vec<dxbc::Binding>,
-    bound: [u64; 3],
+    bound: [u64; 5],
     compute: u64,
     viewport: Option<[f32; 6]>,
     topology: Topology,
@@ -207,8 +213,9 @@ impl Topology {
             3 => Some(3),
             4 => Some(0),
             5 => Some(2),
-            // Points, adjacency and patches.
-            0 | 1 | 10..=13 | 33..=64 => None,
+            33..=64 => Some(0),
+            // Points and adjacency.
+            0 | 1 | 10..=13 => None,
             _ => return None,
         };
         Some(Self { set, class })
@@ -218,7 +225,9 @@ impl Topology {
 const VS: usize = 0;
 const PS: usize = 1;
 const LAYOUT: usize = 2;
-const CS: usize = 3;
+const HS: usize = 3;
+const DS: usize = 4;
+const CS: usize = 5;
 
 struct ShaderBatch {
     file: std::fs::File,
@@ -800,11 +809,11 @@ impl Drawing {
 
     fn parts(
         objects: &mut Numbers<u64, Child>,
-        bound: [u64; 3],
+        bound: [u64; 5],
     ) -> Result<(&mut Shader, Option<&mut Shader>, &Input)> {
         let [
             Some(Child {
-                part: Part::Vertex(vs),
+                part: Part::Vertex(vs, _),
                 ..
             }),
             pixel,
@@ -815,7 +824,7 @@ impl Drawing {
         };
         let ps = match pixel {
             Some(Child {
-                part: Part::Pixel(ps),
+                part: Part::Pixel(ps, _),
                 ..
             }) => Some(ps),
             None if bound[PS] == 0 => None,
@@ -884,6 +893,84 @@ impl Drawing {
         imports::skip("D3D11 draw", cause)
     }
 
+    fn patch_pipeline(
+        &mut self,
+        raw: *mut c_void,
+        geometry: &Geometry,
+        material: &mut material::Material,
+        targets: blend::Targets,
+        raster: state::Raster,
+        stencil: u32,
+    ) -> Result<()> {
+        let part = |kind: usize| self.objects.get(&self.bound[kind]).map(|c| &c.part);
+        let (
+            Some(Part::Control(vertex) | Part::Vertex(_, vertex)),
+            Some(Part::Hull(hull)),
+            Some(Part::Domain(domain)),
+        ) = (part(VS), part(HS), part(DS))
+        else {
+            return Err("missing D3D11 patch shader".into());
+        };
+        let (pixel, masks) = match part(PS) {
+            Some(Part::Pixel(shader, source)) => (Some(source), shader.color_masks12()),
+            None if self.bound[PS] == 0 => (None, [0; 8]),
+            _ => return Err("missing D3D11 patch pixel shader".into()),
+        };
+        let patch = patch::pipeline(vertex, hull, domain, pixel, self.topology.set - 32)?;
+        let (inputs, vertex_id) = vertex.inputs()?;
+        let attrs = match part(LAYOUT) {
+            _ if inputs.is_empty() => &[][..],
+            Some(Part::Layout(input)) if input.parameters == inputs => input.attributes.as_slice(),
+            _ => return Err("D3D11 patch input layout mismatch".into()),
+        };
+        let vs = vertex.module(1)?;
+        let ps = pixel.map(|p| p.module(0)).transpose()?;
+        let words = ps.map_or(&[][..], |p| p.words.as_slice());
+        if !self.compiled {
+            self.vertex_id_streams = vertex_id.then(|| {
+                attrs
+                    .iter()
+                    .filter(|a| a.rate == 0)
+                    .fold(0u16, |mask, a| mask | 1 << a.slot)
+            });
+            self.bindings.clear();
+            material.invalidate_bindings();
+            for module in [vs, hull.module(3)?, domain.module(4)?]
+                .into_iter()
+                .chain(ps)
+            {
+                self.bindings.extend_from_slice(&module.bindings);
+            }
+        }
+        let (program, _) = self.programs.get_or_create(self.bound, || {
+            self.serial = self.serial.checked_add(1).ok_or("D3D11 program overflow")?;
+            Ok(self.serial)
+        })?;
+        let targets = blend::Blend::masked(targets, &masks);
+        check(
+            unsafe {
+                black_gpu_pipeline(
+                    raw,
+                    vs.words.as_ptr(),
+                    vs.words.len() * 4,
+                    words.as_ptr(),
+                    words.len() * 4,
+                    attrs.as_ptr(),
+                    attrs.len() as u32,
+                    geometry.streams.as_ptr(),
+                    self.bindings.as_ptr(),
+                    self.bindings.len() as u32,
+                    program,
+                    targets.as_flattened().as_ptr(),
+                    raster.as_ptr(),
+                    stencil,
+                    &patch,
+                )
+            },
+            "patch pipeline",
+        )
+    }
+
     fn draw(
         &mut self,
         (raw, img, batch): (*mut c_void, &dyn d3d12::Guest, bool),
@@ -909,7 +996,7 @@ impl Drawing {
             return Err("D3D11 draw exceeds execution limits".into());
         }
         geometry.ready(base.is_some())?;
-        let Some(viewport) = self.viewport else {
+        let Some(mut viewport) = self.viewport else {
             return Ok(());
         };
         if viewport[2] == 0. || viewport[3] == 0. {
@@ -924,6 +1011,15 @@ impl Drawing {
             || self.bound[PS] == 0 && self.output.1 == 0
         {
             return self.skipped(material);
+        }
+        let patches = self.topology.set >= 33;
+        if (self.bound[HS] != 0) != patches || (self.bound[DS] != 0) != patches {
+            return Err("D3D11 topology and patch stages disagree".into());
+        }
+        if patches {
+            // The final domain shader preserves Direct3D clip coordinates.
+            viewport[1] += viewport[3];
+            viewport[3] = -viewport[3];
         }
         let mut raster = state.render()?;
         raster[7] = lines;
@@ -994,112 +1090,121 @@ impl Drawing {
             || self.blend_targets != targets
             || self.output != self.pipeline_output
         {
-            let (vs, mut ps, input) = Self::parts(&mut self.objects, self.bound)?;
-            #[cfg(feature = "lab")]
-            if ps.is_none() && self.remote.is_some() {
-                return Err("D3D11 draw without a pixel shader on the display lab".into());
-            }
-            if input.parameters != vs.inputs {
-                return Err("unsupported D3D11 input layout of another vertex shader".into());
-            }
-            if !self.compiled {
-                self.vertex_id_streams = vs.vertex_id.then(|| {
-                    input
-                        .attributes
-                        .iter()
-                        .filter(|a| a.rate == 0)
-                        .fold(0u16, |mask, a| mask | 1 << a.slot)
-                });
-                if let Some(ps) = &mut ps {
-                    ps.link_graphics(vs)?;
-                }
-                self.bindings.clear();
-                material.invalidate_bindings();
-                self.bindings.extend_from_slice(&vs.bindings);
-                if let Some(ps) = &ps {
-                    self.bindings.extend_from_slice(&ps.bindings);
-                }
-            }
-            let (program, fresh) = self.programs.get_or_create(self.bound, || {
-                self.serial = self.serial.checked_add(1).ok_or("D3D11 program overflow")?;
+            if patches {
+                self.patch_pipeline(raw, geometry, material, targets, raster, stencil[0])?;
+            } else {
+                let (vs, mut ps, input) = Self::parts(&mut self.objects, self.bound)?;
                 #[cfg(feature = "lab")]
-                if let Some(client) = self.remote.as_mut() {
-                    client.program(self.serial, self.bound, &input.attributes)?;
+                if ps.is_none() && self.remote.is_some() {
+                    return Err("D3D11 draw without a pixel shader on the display lab".into());
                 }
-                Ok(self.serial)
-            })?;
-            #[cfg(feature = "lab")]
-            if let Some(client) = self.remote.as_mut() {
-                client.select(program);
-            }
-            #[cfg(feature = "lab")]
-            let local = self.remote.is_none();
-            #[cfg(not(feature = "lab"))]
-            let local = true;
-            if local {
-                if fresh
-                    && let Some(ps) = &mut ps
-                    && unsafe { black_gpu_prime_wanted11(raw) } != 0
-                {
-                    let prepared = self.analyses.prepare(vs, ps);
-                    let study = &prepared.study;
-                    check(
-                        unsafe {
-                            black_gpu_program11(
-                                raw,
-                                program,
-                                study.flags,
-                                study.cost,
-                                study.first_cost,
-                                study.split.as_ptr(),
-                                study.split.len() * 4,
-                                study.alone.as_ptr(),
-                                study.alone.len() * 4,
-                            )
-                        },
-                        "shader study",
-                    )?;
-                    for (hash, operands) in &prepared.recipes {
-                        let count = operands.len() as u32;
-                        let of = operands.as_ptr();
-                        check(
-                            unsafe { black_gpu_recipe11(raw, program, *hash, of, count) },
-                            "shader recipe",
+                if input.parameters != vs.inputs {
+                    return Err("unsupported D3D11 input layout of another vertex shader".into());
+                }
+                if !self.compiled {
+                    self.vertex_id_streams = vs.vertex_id.then(|| {
+                        input
+                            .attributes
+                            .iter()
+                            .filter(|a| a.rate == 0)
+                            .fold(0u16, |mask, a| mask | 1 << a.slot)
+                    });
+                    if let Some(ps) = &mut ps {
+                        ps.link11(vs)?;
+                    }
+                    self.bindings.clear();
+                    material.invalidate_bindings();
+                    self.bindings.extend_from_slice(&vs.bindings);
+                    if let Some(ps) = &ps {
+                        self.bindings.extend_from_slice(&ps.bindings);
+                    }
+                }
+                let (program, fresh) = self.programs.get_or_create(self.bound, || {
+                    self.serial = self.serial.checked_add(1).ok_or("D3D11 program overflow")?;
+                    #[cfg(feature = "lab")]
+                    if let Some(client) = self.remote.as_mut() {
+                        client.program(
+                            self.serial,
+                            [self.bound[VS], self.bound[PS], self.bound[LAYOUT]],
+                            &input.attributes,
                         )?;
                     }
-                    let faded = &prepared.faded;
-                    let count = faded.len() as u32;
+                    Ok(self.serial)
+                })?;
+                #[cfg(feature = "lab")]
+                if let Some(client) = self.remote.as_mut() {
+                    client.select(program);
+                }
+                #[cfg(feature = "lab")]
+                let local = self.remote.is_none();
+                #[cfg(not(feature = "lab"))]
+                let local = true;
+                if local {
+                    if fresh
+                        && let Some(ps) = &mut ps
+                        && unsafe { black_gpu_prime_wanted11(raw) } != 0
+                    {
+                        let prepared = self.analyses.prepare(vs, ps);
+                        let study = &prepared.study;
+                        check(
+                            unsafe {
+                                black_gpu_program11(
+                                    raw,
+                                    program,
+                                    study.flags,
+                                    study.cost,
+                                    study.first_cost,
+                                    study.split.as_ptr(),
+                                    study.split.len() * 4,
+                                    study.alone.as_ptr(),
+                                    study.alone.len() * 4,
+                                )
+                            },
+                            "shader study",
+                        )?;
+                        for (hash, operands) in &prepared.recipes {
+                            let count = operands.len() as u32;
+                            let of = operands.as_ptr();
+                            check(
+                                unsafe { black_gpu_recipe11(raw, program, *hash, of, count) },
+                                "shader recipe",
+                            )?;
+                        }
+                        let faded = &prepared.faded;
+                        let count = faded.len() as u32;
+                        check(
+                            unsafe { black_gpu_faded11(raw, program, faded.as_ptr(), count) },
+                            "faded draws",
+                        )?;
+                    }
+                    let (words, masks) = match &ps {
+                        Some(ps) => (ps.words.as_slice(), ps.color_masks12()),
+                        None => (&[][..], [0; 8]),
+                    };
+                    let targets = blend::Blend::masked(targets, &masks);
                     check(
-                        unsafe { black_gpu_faded11(raw, program, faded.as_ptr(), count) },
-                        "faded draws",
+                        unsafe {
+                            black_gpu_pipeline(
+                                raw,
+                                vs.words.as_ptr(),
+                                vs.words.len() * 4,
+                                words.as_ptr(),
+                                words.len() * 4,
+                                input.attributes.as_ptr(),
+                                input.attributes.len() as u32,
+                                geometry.streams.as_ptr(),
+                                self.bindings.as_ptr(),
+                                self.bindings.len() as u32,
+                                program,
+                                targets.as_flattened().as_ptr(),
+                                raster.as_ptr(),
+                                stencil[0],
+                                std::ptr::null(),
+                            )
+                        },
+                        "graphics pipeline",
                     )?;
                 }
-                let (words, masks) = match &ps {
-                    Some(ps) => (ps.words.as_slice(), ps.color_masks12()),
-                    None => (&[][..], [0; 8]),
-                };
-                let targets = blend::Blend::masked(targets, &masks);
-                check(
-                    unsafe {
-                        black_gpu_pipeline(
-                            raw,
-                            vs.words.as_ptr(),
-                            vs.words.len() * 4,
-                            words.as_ptr(),
-                            words.len() * 4,
-                            input.attributes.as_ptr(),
-                            input.attributes.len() as u32,
-                            geometry.streams.as_ptr(),
-                            self.bindings.as_ptr(),
-                            self.bindings.len() as u32,
-                            program,
-                            targets.as_flattened().as_ptr(),
-                            raster.as_ptr(),
-                            stencil[0],
-                        )
-                    },
-                    "graphics pipeline",
-                )?;
             }
             self.pipeline_output = self.output;
             self.raster = raster;
@@ -1234,52 +1339,18 @@ impl Graphics {
         }
         let sp = cpu.gpr[4];
         let g = &mut *self;
-        if g.submitted
-            && matches!(
-                method,
-                Method::Draw
-                    | Method::DrawIndexed
-                    | Method::DrawInstanced
-                    | Method::DrawIndexedInstanced
-                    | Method::Dispatch
-            )
-        {
+        if g.submitted && method.draw_or_dispatch() {
             g.resume(false)?;
         }
         let draw = &mut g.draw;
         match method {
             Method::CSSetShader if d as u32 == 0 => self.bind_draw11(CS, b)?,
             Method::Dispatch => {
-                let groups = [b as u32, c as u32, d as u32];
-                if groups.contains(&0) {
-                    return Ok(0);
-                }
-                let Some(Child {
-                    part: Part::Compute(program, shader),
-                    ..
-                }) = draw.objects.get(&draw.compute)
-                else {
-                    // Direct3D accepts it and runs nothing.
-                    return Ok(0);
-                };
-                g.material.prepare_target_reads(
-                    &shader.bindings,
-                    g.raw,
-                    g.width,
-                    g.height,
-                    #[cfg(feature = "lab")]
-                    draw.remote.as_deref_mut(),
-                )?;
-                shader.dispatch(
-                    g.raw,
-                    img,
-                    *program,
-                    &mut g.material,
-                    groups,
-                    #[cfg(feature = "lab")]
-                    draw.remote.as_deref_mut(),
-                )?;
+                self.dispatch_groups11(img, [b as u32, c as u32, d as u32])?;
             }
+            Method::DrawIndexedInstancedIndirect
+            | Method::DrawInstancedIndirect
+            | Method::DispatchIndirect => self.indirect11(method, img, b, c as u32)?,
             Method::VSSetShader | Method::PSSetShader if c == 0 && d as u32 == 0 => {
                 self.bind_draw11(
                     if method == Method::VSSetShader {
@@ -1290,8 +1361,22 @@ impl Graphics {
                     b,
                 )?;
             }
+            Method::HSSetShader | Method::DSSetShader if d as u32 == 0 => {
+                self.bind_draw11(
+                    if method == Method::HSSetShader {
+                        HS
+                    } else {
+                        DS
+                    },
+                    b,
+                )?;
+            }
             Method::IASetInputLayout => self.bind_draw11(LAYOUT, b)?,
             Method::IASetPrimitiveTopology => {
+                // Patches share the triangle raster class, but not the assembly state.
+                if draw.topology.set != b as u32 && (draw.topology.set >= 33 || b as u32 >= 33) {
+                    draw.compiled = false;
+                }
                 draw.topology = Topology::new(b as u32)
                     .ok_or_else(|| format!("D3D11 topology {}", b as u32))?;
             }
@@ -1348,6 +1433,12 @@ impl Graphics {
             | Method::CSSetUnorderedAccessViews
             | Method::CSSetSamplers
             | Method::CSSetConstantBuffers
+            | Method::HSSetConstantBuffers
+            | Method::HSSetShaderResources
+            | Method::HSSetSamplers
+            | Method::DSSetConstantBuffers
+            | Method::DSSetShaderResources
+            | Method::DSSetSamplers
             | Method::VSSetConstantBuffers
             | Method::PSSetConstantBuffers
             | Method::VSSetShaderResources
@@ -1361,6 +1452,90 @@ impl Graphics {
             }
         }
         Ok(0)
+    }
+
+    fn dispatch_groups11(&mut self, img: &dyn d3d12::Guest, groups: [u32; 3]) -> Result<()> {
+        let g = self;
+        if groups.contains(&0) {
+            return Ok(());
+        }
+        let Some(Child {
+            part: Part::Compute(program, shader),
+            ..
+        }) = g.draw.objects.get(&g.draw.compute)
+        else {
+            // Direct3D accepts it and runs nothing.
+            return Ok(());
+        };
+        if !g.material.compute_outputs(&shader.bindings) {
+            compute::validate_dispatch(shader.threads, groups)?;
+            return Ok(());
+        }
+        g.material.prepare_target_reads(
+            &shader.bindings,
+            g.raw,
+            g.width,
+            g.height,
+            #[cfg(feature = "lab")]
+            g.draw.remote.as_deref_mut(),
+        )?;
+        shader.dispatch(
+            g.raw,
+            img,
+            *program,
+            &mut g.material,
+            groups,
+            #[cfg(feature = "lab")]
+            g.draw.remote.as_deref_mut(),
+        )?;
+
+        Ok(())
+    }
+
+    fn indirect11(
+        &mut self,
+        method: Method,
+        img: &dyn d3d12::Guest,
+        ptr: u64,
+        offset: u32,
+    ) -> Result<()> {
+        let range = match method {
+            Method::DispatchIndirect => {
+                let groups = self.material.arguments(self.raw, img, ptr, offset)?;
+                return self.dispatch_groups11(img, groups);
+            }
+            Method::DrawInstancedIndirect => {
+                let [count, instances, first, instance_start] =
+                    self.material.arguments(self.raw, img, ptr, offset)?;
+                DrawRange {
+                    count,
+                    instances,
+                    first,
+                    instance_start,
+                    base: None,
+                }
+            }
+            Method::DrawIndexedInstancedIndirect => {
+                let [count, instances, first, base, instance_start] =
+                    self.material.arguments(self.raw, img, ptr, offset)?;
+                DrawRange {
+                    count,
+                    instances,
+                    first,
+                    instance_start,
+                    base: Some(base as i32),
+                }
+            }
+            _ => return Err("unknown D3D11 indirect command".into()),
+        };
+        self.draw.draw(
+            (self.raw, img, false),
+            range,
+            &mut self.material,
+            &mut self.geometry,
+            &self.blend,
+            &self.state,
+        )
     }
 
     pub(super) fn draw_range(
@@ -1526,7 +1701,7 @@ impl Graphics {
     }
 
     pub(super) fn clear_draw11(&mut self) -> Result<()> {
-        for kind in [VS, PS, LAYOUT, CS] {
+        for kind in [VS, PS, LAYOUT, HS, DS, CS] {
             self.bind_draw11(kind, 0)?;
         }
         self.draw.topology = Topology::default();
@@ -1595,6 +1770,8 @@ impl System {
                     0xf3728b92f82297884289d6783b301d64,
                     0x8cae25917cdbd4934f3351dcea82e40d,
                     0xb7073e2ae85d26bd40254cf0e4819ddc,
+                    0xddd5b35ce4bb64824c8e628a8e5c6061,
+                    0xfa8c26ceee317799490c0f36f582c508,
                     0x69498ed3de1f01bd495ec2bd4f5b196e,
                 ][child.part.kind()];
                 if !matches!(iid, dxgi::IUNKNOWN | DEVICE_CHILD) && iid != own {
@@ -1605,6 +1782,32 @@ impl System {
                 child.retain()?;
             }
             "Release" => return self.gpu.release_draw11(this),
+            "CreateHullShader" | "CreateDomainShader" if device && d == 0 => {
+                let out = img.read64(sp + 40)?;
+                if out != 0 {
+                    img.put64(out, 0)?;
+                }
+                #[cfg(feature = "lab")]
+                if draw.remote.is_some() {
+                    return Err("D3D11 patches on the display lab".into());
+                }
+                let hull = method == "CreateHullShader";
+                let stage = if hull { 3 } else { 4 };
+                let code = bytes(img, b, c)?;
+                let source = match patch::Source::checked(code, stage) {
+                    Ok(source) => source,
+                    Err(reason) => {
+                        draw.rejected11(code, stage, reason)?;
+                        return Ok(0x80004001);
+                    }
+                };
+                let part = if hull {
+                    Part::Hull(source)
+                } else {
+                    Part::Domain(source)
+                };
+                return self.make_draw_object(img, part, out);
+            }
             "CreateVertexShader" | "CreatePixelShader" if device && d == 0 => {
                 let (stage, kind) = if method == "CreateVertexShader" {
                     (Stage::Vertex, VS)
@@ -1612,6 +1815,24 @@ impl System {
                     (Stage::Pixel, PS)
                 };
                 let code = bytes(img, b, c)?;
+                if kind == VS && patch::control_vertex(code) {
+                    let out = img.read64(sp + 40)?;
+                    #[cfg(feature = "lab")]
+                    if draw.remote.is_some() {
+                        return Err("D3D11 control vertex on the display lab".into());
+                    }
+                    let source = match patch::Source::checked(code, 1) {
+                        Ok(source) => source,
+                        Err(reason) => {
+                            if out != 0 {
+                                img.put64(out, 0)?;
+                            }
+                            draw.rejected11(bytes(img, b, c)?, 1, reason)?;
+                            return Ok(0x80004001);
+                        }
+                    };
+                    return self.make_draw_object(img, Part::Control(source), out);
+                }
                 let shader = match dxbc::compile(code, stage) {
                     Ok(shader) => shader,
                     Err(reason) => {
@@ -1627,9 +1848,9 @@ impl System {
                     return Err("D3D11 vertex layer output not available".into());
                 }
                 let part = if kind == VS {
-                    Part::Vertex(shader)
+                    Part::Vertex(shader, patch::Source::new(code))
                 } else {
-                    Part::Pixel(shader)
+                    Part::Pixel(shader, patch::Source::new(code))
                 };
                 let out = img.read64(sp + 40)?;
                 #[cfg(feature = "lab")]
@@ -1693,6 +1914,7 @@ impl System {
                     img.read64(sp + 48)?,
                 );
             }
+            "OMGetRenderTargets" if ctx => g.get_outputs11(img, b as u32, c, d)?,
             "IAGetPrimitiveTopology" if ctx => {
                 let p = img.writable(b, 4)?;
                 img.mem[p..p + 4].copy_from_slice(&draw.topology.set.to_le_bytes());

@@ -229,10 +229,13 @@ static int reserve_range12(Pool12 *p, Heap12 *h, VkMemoryRequirements req) {
     }
 }
 
-// With no room for another allocation, use a compatible gap of any size.
+// A transfer can also fit in a smaller mapped pool. Keep the restriction
+// in the other direction so a small upload cannot pin a larger block.
+// At the allocation limit (size == 0), try every compatible gap.
 static int reuse_pool12(Gpu *g, Heap12 *h, VkMemoryRequirements req, int mapped, VkDeviceSize size) {
     for (Pool12 *p = g->pool12; p; p = p->next)
-        if ((!size || p->size == size) && !!p->mapped == mapped && !p->placed &&
+        if ((!size || p->size == size || (mapped && p->size < size)) &&
+            !!p->mapped == mapped && !p->placed &&
             (req.memoryTypeBits & (1u << p->type)) && reserve_range12(p, h, req))
             return 1;
     return 0;
@@ -263,10 +266,15 @@ static int bind_pool12(Gpu *g, Heap12 *h, int mapped) {
     if (only || !reuse_pool12(g, h, req, mapped, size)) {
         Pool12 *p;
         int rc = new_pool12(g, h, req, mapped, only, size, &p);
-        if (!rc)
+        if (rc == VK_SUCCESS) {
             reserve_range12(p, h, req);
-        else if (only || rc == VK_ERROR_DEVICE_LOST || !reuse_pool12(g, h, req, mapped, 0))
-            return rc;
+        } else if (only || rc == VK_ERROR_DEVICE_LOST || !reuse_pool12(g, h, req, mapped, 0)) {
+            // All allowed types, smaller allocations and gaps were tried.
+            if (!recover_memory(g, rc, req.size, 0))
+                return rc;
+            CHECK(new_pool12(g, h, req, mapped, only, req.size, &p));
+            reserve_range12(p, h, req);
+        }
     }
     Pool12 *p = h->pool;
     h->priority = NORMAL_PRIORITY12;

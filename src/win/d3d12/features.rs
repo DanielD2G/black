@@ -855,6 +855,11 @@ impl System {
                 return Ok(UNSUPPORTED);
             }
         }
+        let remote = cfg!(feature = "lab") && std::env::var_os("BLACK_LAB_DIR").is_some();
+        #[cfg(target_os = "android")]
+        if !remote {
+            dxgi::guest_memory(raw, img);
+        }
         g.raw = raw;
         g.hire_driver();
         g.capabilities = caps;
@@ -871,7 +876,6 @@ impl System {
                 out
             })
             .collect();
-        let remote = cfg!(feature = "lab") && std::env::var_os("BLACK_LAB_DIR").is_some();
         crate::dxil_spirv::set_bounded(if remote {
             0
         } else {

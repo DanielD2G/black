@@ -64,6 +64,10 @@ int black_gpu_buffer_written11(Gpu *g, uint32_t id, const uint8_t *guest, int di
     GeometryBuffer *b = geometry_buffer(g, id);
     if (!b || !guest || b->bind & 0x88 || g->pending)
         return VK_ERROR_INITIALIZATION_FAILED;
+    // Map already selected and versioned an idle slice. The caller must
+    // have written that exact range; never install a mirror onto itself.
+    if (b->page->chunk && b->page->chunk->guest && b->page->storage.mapped == guest)
+        return !b->mirror && !in_flight(g, b->page->used) ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
     // A dynamic buffer can already be in flight with its creation data,
     // before the first NO_OVERWRITE. No shadow accounts for those reads.
     int first = !b->mirror || b->mirror->guest != guest;

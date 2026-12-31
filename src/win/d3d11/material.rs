@@ -1,4 +1,4 @@
-use super::dxbc::{BUFFER_BASE, Binding, SAMPLER_BASE, STAGE_SLOTS};
+use super::dxbc::{BUFFER_BASE, Binding, CS_UAVS, SAMPLER_BASE, STAGE_SLOTS};
 use super::*;
 use crate::hash::Numbers;
 use std::fmt::Write as _;
@@ -12,9 +12,24 @@ pub(super) mod objects;
 mod staging;
 pub(super) mod storage;
 
-const CS_OFFSET: usize = 2 * STAGE_SLOTS as usize;
+// Sampled and staging textures share a mip chain. The 64 MiB upload
+// limit applies per level, so an 8192-square BC3 image fits exactly.
+const TEXTURE_SIDE: u32 = 8192;
+const TEXTURE_LEVELS: usize = TEXTURE_SIDE.ilog2() as usize + 1;
+
+// Graphics binding numbers use banks 0 (VS), 1 (PS), 3 (HS) and 4 (DS).
+// Bank 2 is reserved for pixel UAVs. Compute uses its own descriptor set.
+const PIXEL_UAV: usize = 2 * STAGE_SLOTS as usize;
+const COMPUTE: usize = 5;
+const CS_OFFSET: usize = COMPUTE * STAGE_SLOTS as usize;
+
+fn graphics_slot(index: usize) -> bool {
+    index < PIXEL_UAV || (3 * STAGE_SLOTS as usize..CS_OFFSET).contains(&index)
+}
 const UAV_OFFSET: usize = CS_OFFSET + STAGE_SLOTS as usize;
-const OM_OFFSET: usize = UAV_OFFSET + 8;
+// The D3D11.1 context tracks all compute slots even when the current
+// shader only addresses a subset. An inactive slot can still alias an SRV.
+const OM_OFFSET: usize = UAV_OFFSET + CS_UAVS;
 const SLOT_COUNT: usize = OM_OFFSET + 8;
 
 /// Array and volume views as `Binding::layers` stores them.
@@ -22,7 +37,7 @@ const ARRAY_VIEW: u32 = u32::MAX;
 const VOLUME_VIEW: u32 = u32::MAX - 1;
 
 fn graphics_uniform(b: &Binding) -> bool {
-    b.number < 2 * STAGE_SLOTS
+    graphics_slot(b.number as usize)
         && (BUFFER_BASE..BUFFER_BASE + 14).contains(&(b.number % STAGE_SLOTS))
         && b.layers == 0
         && (1..=4096).contains(&b.vectors)
@@ -57,7 +72,6 @@ unsafe extern "C" {
         cube: u32,
         storage: u32,
     ) -> i32;
-    pub(super) fn black_gpu_storage11(gpu: *mut c_void) -> u32;
     fn black_gpu_cube_array11(gpu: *mut c_void) -> u32;
     fn black_gpu_volume11(
         gpu: *mut c_void,
@@ -91,6 +105,7 @@ unsafe extern "C" {
         anisotropy: u32,
         compare: u32,
     ) -> i32;
+    fn black_gpu_argument_buffer11(gpu: *mut c_void, id: u32, size: u32, bind: u32) -> i32;
     fn black_gpu_structured11(gpu: *mut c_void, id: u32, size: u32, stride: u32, bind: u32) -> i32;
     fn black_gpu_uniform(gpu: *mut c_void, id: u32, size: u32) -> i32;
     fn black_gpu_constants(gpu: *mut c_void, id: u32, data: *const u8, size: usize) -> i32;
@@ -261,7 +276,7 @@ impl Object {
                 let mip = if layers == 1 { base } else { base % levels };
                 for face in 0..faces {
                     let mut rect = [0; 4];
-                    let mut sources = [Pixels::default(); 13];
+                    let mut sources = [Pixels::default(); TEXTURE_LEVELS];
                     for i in 0..count {
                         let (data, pitch, slice) = upload.source(img, face * levels + i)?;
                         let mut w = (width >> (mip + i)).max(1);
@@ -369,7 +384,7 @@ pub(super) struct Material {
     free_ids: Vec<u32>,
     bound: [u64; SLOT_COUNT],
     slots: [u32; SLOT_COUNT],
-    sampled: [u128; 3],
+    sampled: [u128; COMPUTE + 1],
     dirty: bool,
     mapped: u32,
 }
@@ -391,7 +406,7 @@ impl Default for Material {
             free_ids: Vec::new(),
             bound: [0; SLOT_COUNT],
             slots: [u32::MAX; SLOT_COUNT],
-            sampled: [0; 3],
+            sampled: [0; COMPUTE + 1],
             dirty: true,
             mapped: 0,
         }
@@ -427,9 +442,10 @@ impl Kind {
                 height,
                 format,
                 levels,
+                depth: 0,
                 bind: bind @ (0x28 | 0xa8),
                 ..
-            } if !storage::integer(format) => unsafe {
+            } if format == 42 || !storage::integer(format) => unsafe {
                 attachment::black_gpu_attachment11(
                     raw,
                     id,
@@ -500,6 +516,9 @@ impl Kind {
                 )
             },
             Uniform(size) => unsafe { black_gpu_uniform(raw, id, size) },
+            ShaderBuffer([size, _, bind @ (8 | 0x80 | 0x88), 0, buffer::INDIRECT, 4]) => unsafe {
+                black_gpu_argument_buffer11(raw, id, size, bind)
+            },
             ShaderBuffer(
                 [
                     size,
@@ -587,6 +606,17 @@ impl Material {
         self.dirty = true;
     }
 
+    /// Stores to an unbound UAV are discarded. No workgroup can affect
+    /// another resource if none of the shader's outputs are bound.
+    pub(super) fn compute_outputs(&self, bindings: &[Binding]) -> bool {
+        bindings.iter().any(|b| {
+            b.number >= STAGE_SLOTS
+                && self.bound[UAV_OFFSET..OM_OFFSET]
+                    .get((b.number - STAGE_SLOTS) as usize)
+                    .is_none_or(|&view| view != 0)
+        })
+    }
+
     pub(super) fn compute_ids(
         &mut self,
         raw: *mut c_void,
@@ -672,7 +702,7 @@ impl Material {
     ) -> Result<u32> {
         let missing = || format!("unbound D3D11 descriptor {} type={:#x}", b.number, b.layers);
         let slot = b.number % STAGE_SLOTS;
-        let sampled = slot < SAMPLER_BASE && b.number < 2 * STAGE_SLOTS;
+        let sampled = slot < SAMPLER_BASE && graphics_slot(b.number as usize);
         let texture = |depth, layers, misc| Texture {
             samples: 1,
             width: 1,
@@ -839,13 +869,13 @@ impl Material {
         }
         for (dest, b) in ids.iter_mut().zip(bindings) {
             let index = b.number as usize;
-            let slot = if index < CS_OFFSET {
+            let slot = if graphics_slot(index) {
                 index
-            } else if (CS_OFFSET + self.color_count()..CS_OFFSET + 8).contains(&index)
+            } else if (PIXEL_UAV + self.color_count()..PIXEL_UAV + 8).contains(&index)
                 && ((b.vectors == 0 && b.layers == 1)
                     || (b.layers == Binding::RAW && (1..=512).contains(&b.vectors)))
             {
-                OM_OFFSET + index - CS_OFFSET
+                OM_OFFSET + index - PIXEL_UAV
             } else {
                 return Err("invalid D3D11 graphics descriptor".into());
             };
@@ -922,7 +952,7 @@ impl Material {
         for (id, b) in ids.iter_mut().zip(bindings) {
             let index = b.number as usize;
             let slot = b.number % STAGE_SLOTS;
-            if index >= CS_OFFSET || slot >= BUFFER_BASE {
+            if !graphics_slot(index) || slot >= BUFFER_BASE {
                 continue;
             }
             if slot < SAMPLER_BASE {
@@ -1174,17 +1204,18 @@ impl Graphics {
 
     fn set_unordered11(&mut self, offset: usize, start: usize, list: &[[u8; 8]]) -> Result<()> {
         let m = &mut self.material;
-        let old = &m.bound[offset..offset + 8];
-        let mut next = [0; 8];
-        next.copy_from_slice(old);
-        let end = start + list.len();
-        for (dst, bytes) in next[start..end].iter_mut().zip(list) {
+        let first = offset + start;
+        let end = first + list.len();
+        let old = &m.bound[first..end];
+        let mut next = [0; CS_UAVS];
+        let next = &mut next[..list.len()];
+        for (dst, bytes) in next.iter_mut().zip(list) {
             *dst = u64::from_le_bytes(*bytes);
         }
         if old == next {
             return Ok(());
         }
-        let mut outputs: [Option<&Kind>; 8] = [None; 8];
+        let mut outputs: [Option<&Kind>; CS_UAVS] = [None; CS_UAVS];
         for (i, ptr) in next.iter().enumerate() {
             if *ptr == 0 {
                 continue;
@@ -1226,14 +1257,14 @@ impl Graphics {
             outputs[i] = Some(kind);
         }
         // Retain every replacement before releasing a view moved to another slot.
-        for i in start..end {
+        for i in 0..next.len() {
             if next[i] != 0 && next[i] != old[i] {
                 m.objects.get_mut(&next[i]).unwrap().retain()?;
             }
         }
-        for (i, &ptr) in next.iter().enumerate().take(end).skip(start) {
+        for (i, &ptr) in next.iter().enumerate() {
             let m = &mut self.material;
-            let slot = offset + i;
+            let slot = first + i;
             let old = std::mem::replace(&mut m.bound[slot], ptr);
             if old == ptr {
                 continue;
@@ -1243,18 +1274,16 @@ impl Graphics {
                 let obj = &m.objects[&ptr];
                 m.slots[slot] = obj.id;
                 let kind = obj.kind;
-                let other = if offset == OM_OFFSET {
-                    UAV_OFFSET
-                } else {
-                    OM_OFFSET
-                };
-                for j in other..other + 8 {
+                // Newly bound outputs displace older aliases both in the
+                // same stage and in the other one. Simultaneous writes in
+                // this call were checked together before touching the table.
+                for j in (UAV_OFFSET..first).chain(end..SLOT_COUNT) {
                     let m = &mut self.material;
                     let alias = m.bound[j];
                     if alias != 0 && kind.overlaps(&m.objects[&alias].kind) {
                         m.bound[j] = 0;
                         m.slots[j] = u32::MAX;
-                        m.dirty |= other == OM_OFFSET;
+                        m.dirty |= j >= OM_OFFSET;
                         self.release_material11(alias)?;
                     }
                 }
@@ -1280,18 +1309,27 @@ impl Graphics {
         let (stage, base, limit) = match method {
             Method::VSSetShaderResources => (0, 0, 128),
             Method::PSSetShaderResources => (1, 0, 128),
-            Method::CSSetShaderResources => (2, 0, 128),
+            Method::HSSetShaderResources => (3, 0, 128),
+            Method::DSSetShaderResources => (4, 0, 128),
+            Method::CSSetShaderResources => (COMPUTE, 0, 128),
             Method::VSSetSamplers => (0, SAMPLER_BASE, 16),
             Method::PSSetSamplers => (1, SAMPLER_BASE, 16),
-            Method::CSSetSamplers => (2, SAMPLER_BASE, 16),
+            Method::HSSetSamplers => (3, SAMPLER_BASE, 16),
+            Method::DSSetSamplers => (4, SAMPLER_BASE, 16),
+            Method::CSSetSamplers => (COMPUTE, SAMPLER_BASE, 16),
             Method::VSSetConstantBuffers => (0, BUFFER_BASE, 14),
             Method::PSSetConstantBuffers => (1, BUFFER_BASE, 14),
-            Method::CSSetConstantBuffers => (2, BUFFER_BASE, 14),
-            Method::CSSetUnorderedAccessViews => (2, STAGE_SLOTS, 8),
+            Method::HSSetConstantBuffers => (3, BUFFER_BASE, 14),
+            Method::DSSetConstantBuffers => (4, BUFFER_BASE, 14),
+            Method::CSSetConstantBuffers => (COMPUTE, BUFFER_BASE, 14),
+            Method::CSSetUnorderedAccessViews => (COMPUTE, STAGE_SLOTS, CS_UAVS as u32),
             _ => return Err("D3D11 binding method".into()),
         };
         if start > limit || count > limit - start || (count != 0 && ptr == 0) {
-            return Err("D3D11 binding range".into());
+            return Err(format!(
+                "D3D11 binding range {method:?} start={start} count={count} null={}",
+                ptr == 0
+            ));
         }
         if count == 0 {
             return Ok(());
@@ -1360,7 +1398,9 @@ impl Graphics {
                 }
             }
             m.bound[slot] = object;
-            m.dirty |= slot < CS_OFFSET && m.slots[slot] != id;
+            // Distinct buffer views share a placeholder until prepare_buffers
+            // resolves the backing range. A cached range can still change here.
+            m.dirty |= slot < CS_OFFSET && (m.slots[slot] != id || id == buffer::ID);
             m.slots[slot] = id;
             if old != 0 {
                 self.release_material11(old)?;
@@ -1462,8 +1502,8 @@ impl System {
                     || (misc == attachment::GENERATE_MIPS && !target)
                     || !(1..=2048).contains(&layers)
                     || (misc == 4 && (!layers.is_multiple_of(6) || w != h))
-                    || !(1..=4096).contains(&w)
-                    || !(1..=4096).contains(&h)
+                    || !(1..=TEXTURE_SIDE).contains(&w)
+                    || !(1..=TEXTURE_SIDE).contains(&h)
                     || (usage == 1 && c == 0)
                 {
                     return Ok(dxgi::INVALID_ARG);
@@ -1531,9 +1571,9 @@ impl System {
                     height,
                     depth,
                     levels,
-                    format @ (28 | 29),
+                    format @ (9 | 10 | 27..=29 | 61),
                     usage @ (0 | 1),
-                    bind @ (8 | 0x80 | 0x88),
+                    bind @ (8 | 0x80 | 0x88 | 0xa8),
                     0,
                     0,
                 ] = words(img, b)?
@@ -1548,10 +1588,11 @@ impl System {
                     }
                     return Ok(dxgi::INVALID_ARG);
                 };
-                let storage = u32::from(bind & 0x80 != 0);
+                let writable = bind & 0x80 != 0;
                 if !valid_volume(width, height, depth, levels)
-                    || (storage != 0 && format != 28)
-                    || (usage == 1 && (storage != 0 || c == 0))
+                    || (writable && matches!(format, 29 | 61))
+                    || (!writable && matches!(format, 9 | 27))
+                    || (usage == 1 && (writable || c == 0))
                 {
                     return Ok(dxgi::INVALID_ARG);
                 }
@@ -1560,9 +1601,13 @@ impl System {
                 } else {
                     levels
                 };
-                let block = unsafe { black_gpu_sample_layout(raw, format) };
-                if block.bytes == 0 || (storage != 0 && unsafe { black_gpu_storage11(raw) } == 0) {
+                let block =
+                    unsafe { storage::black_gpu_load_layout11(raw, image_format(bind, format)) };
+                if block.bytes == 0 || (writable && !storage::writable(raw, format)) {
                     return Ok(0x887a0004);
+                }
+                if u64::from(width * height * depth) * u64::from(block.bytes) > 64 << 20 {
+                    return Ok(0x8007000e);
                 }
                 if d == 0 {
                     return Ok(1);
@@ -1660,26 +1705,38 @@ impl System {
                 let Some(view) = view else {
                     return Ok(dxgi::INVALID_ARG);
                 };
+                // The remote volume protocol uses the format of the backing image.
+                #[cfg(feature = "lab")]
+                if depth != 0
+                    && self.gpu.draw.remote.is_some()
+                    && view != image_format(bind, format)
+                {
+                    return Ok(0x887a0004);
+                }
                 if unordered && !storage::writable(raw, view)
                     || unsafe { storage::black_gpu_load_layout11(raw, view) }.bytes == 0
                 {
                     return Ok(0x887a0004);
                 }
                 let (dimension, base, count, first_layer, layer_count) = if unordered {
-                    let mip = if c == 0 {
-                        0
+                    let (dim, mip) = if c == 0 {
+                        (default_dimension, 0)
                     } else {
                         let [_, dim, mip, first, n] = words(img, c)?;
-                        if dim != default_dimension
+                        let single_array = dim == 5
+                            && default_dimension == 4
+                            && first == 0
+                            && matches!(n, 1 | u32::MAX);
+                        if (dim != default_dimension && !single_array)
                             || mip >= levels
                             || (depth != 0
                                 && (first != 0 || (n != (depth >> mip).max(1) && n != u32::MAX)))
                         {
                             return Ok(dxgi::INVALID_ARG);
                         }
-                        mip
+                        (dim, mip)
                     };
-                    (default_dimension, mip, 1, 0, 1)
+                    (dim, mip, 1, 0, 1)
                 } else if c != 0 {
                     let [_, dim, first, n, slice, slices] = words(img, c)?;
                     if first >= levels || n == 0 || (n != u32::MAX && n > levels - first) {
@@ -2014,6 +2071,8 @@ mod tests {
             layers: 1,
         });
         let mut ids = [0; 64];
+        assert!(sys.gpu.material.compute_outputs(&bindings));
+        assert!(!sys.gpu.material.compute_outputs(&bindings[..1]));
         sys.gpu.material.compute_ids(
             std::ptr::null_mut(),
             &img,
@@ -2033,6 +2092,8 @@ mod tests {
         sys.gpu.set_pixel_uavs11(&img, 1, 1, 1, addr)?;
         assert!(sys.gpu.material.dirty);
         assert_eq!(&sys.gpu.material.bound[UAV_OFFSET..UAV_OFFSET + 2], &[0, 3]);
+        assert!(sys.gpu.material.compute_outputs(&bindings));
+        assert!(!sys.gpu.material.compute_outputs(&bindings[..2]));
         sys.gpu.material.display_bindings(&pixel, &mut ids)?;
         assert_eq!(ids[0], 4);
         sys.gpu.set_pixel_uavs11(&img, 1, 0, u32::MAX, 0)?;
@@ -2050,11 +2111,43 @@ mod tests {
         );
         assert!(
             sys.gpu
-                .set_material11(&img, Method::CSSetUnorderedAccessViews, 7, 2, addr)
+                .set_material11(&img, Method::CSSetUnorderedAccessViews, 63, 2, addr)
                 .is_err()
         );
+        let empty = img.stack - 1024;
+        let p = img.writable(empty, 64 * 8)?;
+        img.mem[p..p + 64 * 8].fill(0);
+        img.put64(empty + 63 * 8, 2)?; // SRV in a UAV list must leave all slots intact.
+        assert!(
+            sys.gpu
+                .set_material11(&img, Method::CSSetUnorderedAccessViews, 0, 64, empty)
+                .is_err()
+        );
+        assert!(sys.gpu.material.compute_outputs(&bindings));
+        img.put64(empty + 63 * 8, 0)?;
+        img.put64(addr, 3)?;
+        sys.gpu
+            .set_material11(&img, Method::CSSetUnorderedAccessViews, 8, 1, addr)?;
+        assert_eq!(sys.gpu.material.bound[UAV_OFFSET + 1], 0);
+        assert_eq!(sys.gpu.material.bound[UAV_OFFSET + 8], 3);
+        assert_eq!(sys.gpu.material.objects[&3].refs, 2);
+        sys.gpu
+            .set_material11(&img, Method::CSSetUnorderedAccessViews, 63, 1, addr)?;
+        assert_eq!(sys.gpu.material.bound[UAV_OFFSET + 8], 0);
+        assert_eq!(sys.gpu.material.bound[UAV_OFFSET + 63], 3);
+        sys.gpu
+            .set_material11(&img, Method::CSSetUnorderedAccessViews, 1, 1, addr)?;
+        assert_eq!(sys.gpu.material.bound[UAV_OFFSET + 63], 0);
+        assert_eq!(sys.gpu.material.objects[&3].refs, 2);
+        sys.gpu
+            .set_material11(&img, Method::CSSetUnorderedAccessViews, 8, 56, empty)?;
+        assert!(sys.gpu.material.compute_outputs(&bindings));
+        sys.gpu
+            .set_material11(&img, Method::CSSetUnorderedAccessViews, 0, 64, empty)?;
+        assert!(!sys.gpu.material.compute_outputs(&bindings));
         sys.gpu.clear_material11()?;
-        // An empty output is still an error.
+        assert!(!sys.gpu.material.compute_outputs(&bindings));
+        // Descriptor resolution itself must never supply a fake output.
         assert!(
             sys.gpu
                 .material

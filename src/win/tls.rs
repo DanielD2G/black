@@ -12,6 +12,9 @@ const EXPANSION: u64 = 0x1780;
 pub(crate) struct CrtHandlers {
     pub(crate) invalid: u64,
     pub(crate) terminate: u64,
+    sigill: u64,
+    sigfpe: u64,
+    sigsegv: u64,
 }
 
 #[derive(Default)]
@@ -174,6 +177,33 @@ fn address(teb: u64, block: u64, id: u32) -> Option<u64> {
 }
 
 impl System {
+    pub(super) fn register_signal(
+        &mut self,
+        image: &mut Image,
+        signal: u32,
+        handler: u64,
+    ) -> Result<u64> {
+        // Exception handlers belong to the calling guest thread. Console
+        // signals and abort have process-wide dispositions.
+        let slot = match signal {
+            2 => Some(&mut self.sigint),
+            4 => Some(&mut self.crt_handlers(image.teb)?.sigill),
+            6 | 22 => Some(&mut self.sigabrt),
+            8 => Some(&mut self.crt_handlers(image.teb)?.sigfpe),
+            11 => Some(&mut self.crt_handlers(image.teb)?.sigsegv),
+            15 => Some(&mut self.sigterm),
+            21 => Some(&mut self.sigbreak),
+            _ => None,
+        };
+        if let Some(slot) = slot
+            && handler != u64::MAX
+        {
+            return Ok(std::mem::replace(slot, handler));
+        }
+        convert::errno(image, 22)?;
+        Ok(u64::MAX)
+    }
+
     pub(crate) fn crt_handlers(&mut self, teb: u64) -> Result<&mut CrtHandlers> {
         Ok(&mut self
             .tls

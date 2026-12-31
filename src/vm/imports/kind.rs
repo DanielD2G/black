@@ -16,6 +16,7 @@ pub(in crate::vm) enum Own {
     PeekMessage,
     Unwind,
     UnwindEx,
+    SpecificHandler,
     LookupFunction,
     DeleteFiber,
     SwitchToFiber,
@@ -104,6 +105,10 @@ impl Own {
             ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlLookupFunctionEntry") => {
                 Self::LookupFunction
             }
+            (
+                "api-ms-win-crt-private-l1-1-0.dll" | "vcruntime140.dll" | "ntdll.dll",
+                "__C_specific_handler",
+            ) => Self::SpecificHandler,
             ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlUnwind") => Self::Unwind,
             ("kernel32.dll" | "kernelbase.dll" | "ntdll.dll", "RtlUnwindEx") => Self::UnwindEx,
             ("kernel32.dll" | "kernelbase.dll", op) => match op {
@@ -154,7 +159,8 @@ impl Own {
                 "UnhandledExceptionFilter" => Self::ExceptionFilter,
                 _ => Self::None,
             },
-            (
+            ("api-ms-win-crt-private-l1-1-0.dll", "__intrinsic_setjmpex" | "longjmp")
+            | (
                 "vcruntime140.dll" | "ucrtbase.dll" | "msvcrt.dll",
                 "__intrinsic_setjmp" | "_setjmp" | "longjmp",
             ) => Self::Jump,
@@ -276,7 +282,19 @@ mod tests {
         );
         assert_eq!(own("user32.dll!CreateThread"), Own::None);
         assert_eq!(own("ntdll.dll!RtlUnwindEx"), Own::UnwindEx);
+        assert_eq!(
+            own("api-ms-win-crt-private-l1-1-0.dll!__C_specific_handler"),
+            Own::SpecificHandler
+        );
+        assert_eq!(own("user32.dll!__C_specific_handler"), Own::None);
         assert_eq!(own("ntdll.dll!SwitchToFiber"), Own::None);
+        assert_eq!(
+            own("api-ms-win-crt-private-l1-1-0.dll!__intrinsic_setjmpex"),
+            Own::Jump
+        );
+        assert_eq!(own("api-ms-win-crt-private-l1-1-0.dll!longjmp"), Own::Jump);
+        assert_eq!(own("user32.dll!longjmp"), Own::None);
+        assert_eq!(own("user32.dll!__intrinsic_setjmpex"), Own::None);
         assert_eq!(own("msvcrt.dll!strchr"), Own::Query);
         assert_eq!(own("api-ms-win-crt-private-l1-1-0.dll!strchr"), Own::Query);
         assert_eq!(own("vcruntime140.dll!strcmp"), Own::Compare);

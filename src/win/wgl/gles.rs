@@ -17,6 +17,8 @@ pub(super) const OUT_OF_MEMORY: u32 = 0x505;
 pub(super) type Gl<T = ()> = Result<T, u32>;
 
 unsafe extern "C" {
+    fn glHint(target: u32, mode: u32);
+    fn glColorMask(r: u8, g: u8, b: u8, a: u8);
     fn glBindTexture(target: u32, texture: u32);
     fn glTexParameteri(target: u32, key: u32, value: i32);
     fn glTexParameterf(target: u32, key: u32, value: f32);
@@ -70,6 +72,8 @@ pub(super) fn exports(op: &str) -> bool {
     matches!(
         op,
         "glBindTexture"
+            | "glHint"
+            | "glColorMask"
             | "glTexParameterf"
             | "glTexParameteri"
             | "glViewport"
@@ -153,9 +157,12 @@ pub(super) struct Context {
     matrices: [Vec<Matrix>; 2],
     matrix: usize,
     program: u32,
+    guest: super::program::Program,
 }
 impl Context {
-    pub fn new(native: cgl::Context) -> Self {
+    pub fn new(native: cgl::Context, pool: super::program::Pool) -> Self {
+        let mut guest = super::program::Program::default();
+        guest.unpack.pool = pool;
         Self {
             native,
             drawing: false,
@@ -169,6 +176,7 @@ impl Context {
             matrices: [vec![IDENTITY], vec![IDENTITY]],
             matrix: 0,
             program: 0,
+            guest,
         }
     }
     pub fn record(&mut self, error: u32) {
@@ -254,8 +262,17 @@ impl Context {
         let [x, y, z, w] = ints;
         let floats = std::array::from_fn::<_, 4, _>(|i| f32::from_bits(cpu.ymm[i][0] as u32));
         let [r, g, blue, alpha] = floats;
+        if !self.drawing
+            && (super::program::extension(op) || matches!(op, "glDrawArrays" | "glDrawElements"))
+        {
+            if matches!(op, "glDrawArrays" | "glDrawElements") && self.guest.current == 0 {
+                return Err(INVALID_OPERATION);
+            }
+            let _current = self.native.bind(frame).ok_or(INVALID_OPERATION)?;
+            return self.guest.call(op, cpu, img, 0);
+        }
         let vertex = op.starts_with("glVertex");
-        let color = op.starts_with("glColor");
+        let color = op.starts_with("glColor") && op != "glColorMask";
         if !color && self.drawing != (vertex || op == "glEnd") {
             return Err(INVALID_OPERATION);
         }
@@ -309,10 +326,14 @@ impl Context {
                     std::mem::take(&mut self.error)
                 } as u64);
             }
+            "glHint" => unsafe { glHint(k, b as u32) },
+            "glColorMask" => unsafe { glColorMask(k as u8, b as u8, c as u8, d as u8) },
             "glBindTexture" => unsafe { glBindTexture(k, b as u32) },
             "glTexParameteri" => unsafe { glTexParameteri(k, b as u32, z) },
             "glTexParameterf" => unsafe { glTexParameterf(k, b as u32, blue) },
-            _ if texture::exports(op) => texture::call(op, cpu, img, self.unpack, &current)?,
+            _ if texture::exports(op) => {
+                texture::call(op, cpu, img, self.unpack, &self.guest.unpack, &current)?
+            }
             "glViewport" => unsafe { glViewport(x, y, z, w) },
             "glScissor" => unsafe { glScissor(x, y, z, w) },
             "glClearColor" => unsafe { glClearColor(r, g, blue, alpha) },
@@ -412,7 +433,9 @@ impl Context {
             "glEnd" => {
                 self.drawing = false;
                 Self::draw(&mut self.program, self.mode, &self.vertices)?;
+                unsafe { glUseProgram(self.guest.current) };
             }
+            "glPixelStorei" if k == 0xcf2 => self.guest.unpack.set_row(b as i32)?,
             "glPixelStorei" => {
                 if !matches!(k, 0xd05 | 0xcf5) {
                     return Err(INVALID_ENUM);
@@ -430,14 +453,33 @@ impl Context {
             "glGetFloatv" | "glGetIntegerv" => {
                 let n = match k {
                     0xba2 | 0x8005 | 0xc10 | 0xc22 => 4,
-                    0xd05 | UNPACK_ALIGNMENT | 0x8069 | 0xb71 | 0xb74 | 0xbe2 => 1,
+                    0x0d3a => 2,
+                    0x0d33
+                    | 0x0d50..=0x0d57
+                    | 0x84e0
+                    | 0x84e8
+                    | 0x8869
+                    | 0x8872
+                    | 0x8b4c
+                    | 0x8b4d
+                    | 0x8b8d
+                    | 0x8ca6
+                    | 0x8ca7
+                    | 0x8dfb..=0x8dfd
+                    | 0x0c11 => 1,
+                    0xcf2 | 0x88ef | 0xd05 | UNPACK_ALIGNMENT | 0x8069 | 0xb71 | 0xb74 | 0xbe2 => 1,
                     _ => return Err(INVALID_ENUM),
                 };
                 let p = img.writable(b, n * 4).map_err(|_| INVALID_OPERATION)?;
                 let mut values = [0i32; 4];
                 let float = op == "glGetFloatv";
-                if matches!(k, 0xd05 | UNPACK_ALIGNMENT) {
-                    let alignment = if k == 0xd05 { self.pack } else { self.unpack };
+                if matches!(k, 0xd05 | UNPACK_ALIGNMENT | 0xcf2 | 0x88ef) {
+                    let alignment = match k {
+                        0xd05 => self.pack,
+                        0xcf2 => self.guest.unpack.row,
+                        0x88ef => self.guest.unpack.id() as usize,
+                        _ => self.unpack,
+                    };
                     values[0] = if float {
                         (alignment as f32).to_bits() as i32
                     } else {

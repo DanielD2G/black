@@ -1,7 +1,8 @@
 mod aliases;
 
 // Several CRT operations are implemented on their contract but not on ucrtbase.
-pub(super) const CRT: [&str; 12] = [
+pub(super) const CRT: [&str; 14] = [
+    "api-ms-win-crt-conio-l1-1-0.dll",
     "api-ms-win-crt-convert-l1-1-0.dll",
     "api-ms-win-crt-environment-l1-1-0.dll",
     "api-ms-win-crt-filesystem-l1-1-0.dll",
@@ -9,6 +10,7 @@ pub(super) const CRT: [&str; 12] = [
     "api-ms-win-crt-locale-l1-1-0.dll",
     "api-ms-win-crt-math-l1-1-0.dll",
     "api-ms-win-crt-private-l1-1-0.dll",
+    "api-ms-win-crt-process-l1-1-0.dll",
     "api-ms-win-crt-runtime-l1-1-0.dll",
     "api-ms-win-crt-stdio-l1-1-0.dll",
     "api-ms-win-crt-string-l1-1-0.dll",

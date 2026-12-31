@@ -195,6 +195,13 @@ struct Producer {
                 assert(write(peer, &m, sizeof(m)) == sizeof(m));
             }
             for (uint8_t i = 0; i < 2; ++i) {
+                // A local EGL window discovers its second buffer only on the
+                // next swap. The remote producer still registers both up front.
+                if (local && i == 1) {
+                    if (type == REGISTER) continue;
+                    Message late = {REGISTER, i, -1, 0, {}};
+                    assert(write(peer, &late, sizeof(late)) == sizeof(late));
+                }
                 Message m = {type, i, -1, 0, {}};
                 if (local && type == PRESENT)
                     m = black_present_message(i, i ? 0 : 2, i ? 0x200 : 0);
@@ -209,7 +216,7 @@ struct Producer {
         }));
         assert(starts == 1);
         assert(pop(CONNECTED, 0).connected == 0);
-        if (local) assert(pop(INPUT_READY, TAKES_VIBRATE | TAKES_NOTICE | TAKES_SCALER).connected == 1);
+        if (local) assert(pop(INPUT_READY, TAKES_VIBRATE | TAKES_NOTICE | TAKES_SCALER | TAKES_LATE_REGISTER).connected == 1);
         pop(REGISTERED, 0);
         pop(REGISTERED, 1);
         assert(layer.pixels == std::vector<unsigned>({marker, marker + 1}));

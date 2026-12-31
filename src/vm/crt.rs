@@ -246,6 +246,33 @@ mod tests {
     }
 
     #[test]
+    fn signal_returns_previous_disposition_in_the_right_scope() {
+        let mut v = vm(&[0xc3]);
+        let main = v.image.teb;
+        let other = main + 0x10000;
+        v.sys.enter_tls(other);
+        let mut register = |teb, number, handler| {
+            v.image.teb = teb;
+            v.cpu.gpr[1] = number;
+            v.cpu.gpr[2] = handler;
+            import(&mut v, "api-ms-win-crt-runtime-l1-1-0.dll!signal")
+        };
+        for n in [2, 15, 21, 22] {
+            assert_eq!(register(main, n, 1), 0);
+            assert_eq!(register(other, n, 0), 1);
+        }
+        for n in [4, 8, 11] {
+            assert_eq!(register(main, n, 1), 0);
+            assert_eq!(register(other, n, 0), 0);
+            assert_eq!(register(main, n, 0), 1);
+        }
+        assert_eq!(register(main, 6, 1), 0);
+        assert_eq!(register(main, 22, 0), 1);
+        assert_eq!(register(main, 9, 1), u64::MAX);
+        assert_eq!(v.image.read32(main + 0x6050), Ok(22));
+    }
+
+    #[test]
     fn global_count_is_writable_while_local_handlers_expire_with_the_thread() {
         let mut v = vm(&[0xc3]);
         let slot = import(&mut v, "ucrtbase.dll!__sys_nerr");

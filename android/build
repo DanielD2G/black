@@ -50,9 +50,9 @@ flags="-O3 -Wall -Wextra -Werror -Wl,-z,max-page-size=16384 -Wl,--no-undefined -
 "$bin/aarch64-linux-android31-clang++" $flags -std=c++20 -fno-exceptions -fno-rtti -nostdlib++ \
     -fPIC -shared android/screen.cpp -landroid -lnativewindow -llog -o "$out/lib/arm64-v8a/libscreen.so"
 "$bin/aarch64-linux-android28-clang" $flags -std=c11 native/presenter.c android/pattern.c \
-    -landroid -lEGL -lGLESv2 -o "$out/black-pattern"
+    -lmediandk -landroid -lEGL -lGLESv2 -o "$out/black-pattern"
 "$bin/aarch64-linux-android31-clang" $flags -std=c11 -DBLACK_SELF_TEST -fPIC -shared \
-    native/presenter.c android/pattern.c -landroid -lEGL -lGLESv2 -llog -o "$out/lib/arm64-v8a/libpattern.so"
+    native/presenter.c android/pattern.c -lmediandk -landroid -lEGL -lGLESv2 -llog -o "$out/lib/arm64-v8a/libpattern.so"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android28-clang"
 export CC_aarch64_linux_android="$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
 export AR_aarch64_linux_android="${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER%/*}/llvm-ar"
@@ -64,7 +64,7 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=$builtins"
 cargo rustc --locked --release --target aarch64-linux-android --features "$features" --lib --crate-type staticlib
 "$bin/aarch64-linux-android31-clang" $flags -std=c11 -DBLACK_DISPLAY -DBLACK_RUST_PROFILER $vulkan_flags -fvisibility=hidden -fPIC -shared \
     native/presenter.c native/vulkan.c android/engine.c $extra_c "${CARGO_TARGET_DIR:-target}/aarch64-linux-android/release/libblack.a" \
-    -Wl,--exclude-libs,ALL -Wl,--gc-sections -L"$out/lib/arm64-v8a" $extra_libs -lc++_static -lc++abi -laaudio -landroid -llog -lEGL -lGLESv2 -lvulkan -ldl -lm -o "$out/lib/arm64-v8a/libblack.so"
+    -Wl,--exclude-libs,ALL -Wl,--gc-sections -L"$out/lib/arm64-v8a" $extra_libs -lc++_static -lc++abi -laaudio -lmediandk -landroid -llog -lEGL -lGLESv2 -lvulkan -ldl -lm -o "$out/lib/arm64-v8a/libblack.so"
 x86_64-w64-mingw32-gcc -O2 -fno-tree-vectorize -nostdlib -Wl,--entry,entry,--no-insert-timestamp \
     -o "$out/assets/clear12.exe" probes/clear12.c -ld3d12
 x86_64-w64-mingw32-gcc -O2 -fno-tree-vectorize -nostdlib -Wl,--entry,entry,--no-insert-timestamp \

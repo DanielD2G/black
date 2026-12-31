@@ -11,6 +11,8 @@ mod bridge;
 ))]
 #[cfg_attr(target_os = "android", path = "wgl/egl.rs")]
 mod cgl;
+#[cfg(target_os = "android")]
+pub(in crate::win) use cgl::Front;
 #[cfg(all(
     any(target_os = "macos", target_os = "android"),
     target_arch = "aarch64"
@@ -24,6 +26,11 @@ mod levels;
     target_arch = "aarch64"
 ))]
 mod pixels;
+#[cfg(all(
+    any(target_os = "macos", target_os = "android"),
+    target_arch = "aarch64"
+))]
+mod program;
 #[cfg(all(
     any(target_os = "macos", target_os = "android"),
     target_arch = "aarch64"

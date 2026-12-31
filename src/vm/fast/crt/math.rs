@@ -104,6 +104,7 @@ pub(super) fn resolve<const OWN: bool>(op: &str) -> Option<Handler> {
         "lroundf" => round::<true, false>,
         "llround" | "llroundl" => round::<false, true>,
         "llroundf" => round::<true, true>,
+        "_hypot" => scalar!(f64, |x, y| x.hypot(y)),
         "erf" => scalar!(f64, |x| unsafe { math::erf(x) }),
         "erff" => scalar!(f32, |x| unsafe { math::erff(x) }),
         "nextafter" => scalar!(f64, |x, y| unsafe { math::nextafter(x, y) }),
@@ -117,7 +118,7 @@ pub(super) fn resolve<const OWN: bool>(op: &str) -> Option<Handler> {
         _ => {
             return dispatch! {
                 "sin" => sin, "cos" => cos, "tan" => tan, "atan2" => atan2(y),
-                "atan" => atan, "asin" => asin, "acos" => acos,
+                "atan" => atan, "asin" => asin, "acos" => acos, "hypot" => hypot(y),
                 "exp" => exp, "log" => ln, "pow" => powf(y), "sqrt" => sqrt,
                 "ceil" => ceil, "floor" => floor, "round" => round, "trunc" => trunc,
                 "log2" => log2, "log10" => log10, "exp2" => exp2, "fabs" => abs,

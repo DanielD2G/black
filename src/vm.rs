@@ -1114,6 +1114,10 @@ impl Vm<'_> {
                 }
                 self.calls += 1;
                 let ret = self.image.read64(self.cpu.gpr[4])?;
+                if own == Own::SpecificHandler {
+                    self.specific_handler(ret)?;
+                    continue;
+                }
                 if own == Own::LookupFunction
                     && self.sys.function_callback(self.cpu.gpr[1]).is_some()
                 {

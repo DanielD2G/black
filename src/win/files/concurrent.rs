@@ -380,6 +380,7 @@ impl Table {
         for (id, h) in std::mem::take(&mut local.handles) {
             if h.stream.is_some()
                 || h.overlapped
+                || h.handle_flags != 0
                 || h.delete_on_close
                 || h.data.directory()
                 || !matches!(h.data, Data::Installed(_) | Data::Temp(_))

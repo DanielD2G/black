@@ -222,7 +222,8 @@ impl System {
             img.put64(out, 0)?;
         }
         let (width, height, depth, n, format, access) = if volume {
-            let [w, h, depth, n, format @ (28 | 29), 3, 0, access, 0] = words(img, desc)? else {
+            let [w, h, depth, n, format @ (9 | 10 | 27..=29), 3, 0, access, 0] = words(img, desc)?
+            else {
                 return Ok(dxgi::INVALID_ARG);
             };
             if !valid_volume(w, h, depth, n) {
@@ -235,8 +236,8 @@ impl System {
             };
             (w, h, 0, n, format, access)
         };
-        if !(1..=4096).contains(&width)
-            || !(1..=4096).contains(&height)
+        if !(1..=TEXTURE_SIDE).contains(&width)
+            || !(1..=TEXTURE_SIDE).contains(&height)
             || access & !(WRITE | READ) != 0
         {
             return Ok(dxgi::INVALID_ARG);
@@ -252,8 +253,9 @@ impl System {
         if block.bytes == 0 {
             return Ok(0x887a0004);
         }
-        if block.dim == 1
-            && u64::from(width * height * depth.max(1)) * u64::from(block.bytes) > 64 << 20
+        let rows = height.div_ceil(block.dim) * depth.max(1);
+        if u64::from(width.div_ceil(block.dim) * rows) * u64::from(block.bytes)
+            > u64::from(TRANSFER_BYTES)
         {
             return Ok(0x8007000e);
         }
@@ -783,7 +785,7 @@ impl System {
         if self.gpu.submitted && (a.mapping == 0 || b.mapping == 0) {
             self.gpu.resume(false)?;
         }
-        let mut pixels = [Pixels::default(); 13];
+        let mut pixels = [Pixels::default(); TEXTURE_LEVELS];
         let mut rect = [0; 4];
         for i in 0..count {
             let Some(step) = copy.step(img, i)? else {

@@ -13,9 +13,14 @@ pub(super) fn stage(
         existing
     } else {
         let id = m.free_ids.last().copied().unwrap_or(m.next);
+        let format = if mip.depth == 0 {
+            mip.format
+        } else {
+            storage::image_format(mip.format)
+        };
         client.record(
             display::STAGE_BUFFER,
-            &[id, mip.width, mip.height, mip.depth, mip.format],
+            &[id, mip.width, mip.height, mip.depth, format],
             &[],
         )?;
         m.commit_id();
@@ -74,13 +79,12 @@ pub(in crate::win::d3d11::material) mod receiver {
         format: u32,
         block: TexelBlock,
     ) -> Result<Layout> {
-        if !(1..=4096).contains(&width)
-            || !(1..=4096).contains(&height)
+        if !(1..=TEXTURE_SIDE).contains(&width)
+            || !(1..=TEXTURE_SIDE).contains(&height)
             || !matches!(block.bytes, 1 | 2 | 4 | 8 | 16)
             || !matches!(block.dim, 1 | 4)
             || (depth != 0
-                && (!matches!(format, 28 | 29)
-                    || block.bytes != 4
+                && (!matches!((format, block.bytes), (10, 8) | (28 | 29, 4))
                     || block.dim != 1
                     || !valid_volume(width, height, depth, 1)))
         {
@@ -221,7 +225,7 @@ pub(in crate::win::d3d11::material) mod receiver {
                 ..
             } if depth == 0
                 || (layers == 1
-                    && matches!(format, 28 | 29)
+                    && matches!(format, 10 | 28 | 29)
                     && valid_volume(width, height, depth, levels)) =>
             {
                 Ok((

@@ -132,13 +132,13 @@ impl Format {
         self.previous = None;
     }
 
-    pub(super) fn poll(&mut self, pad: BlackPad, axes: &[Axis; AXES]) -> &[u8] {
+    pub(super) fn poll(&mut self, pad: BlackPad, axes: &[Axis; AXES], virtual_pad: bool) -> &[u8] {
         if self.previous != Some(pad) {
             let report = hid::report(pad);
             let pair = |i| u16::from_le_bytes([report[i], report[i + 1]]);
             let buttons = pair(1);
             // HID lists Rx/Ry before Z, with 8-bit triggers on Z and Rz.
-            let samples = [
+            let mut samples = [
                 pair(3),
                 pair(5),
                 u16::from(report[11]) * 257,
@@ -146,6 +146,12 @@ impl Format {
                 pair(9),
                 u16::from(report[12]) * 257,
             ];
+            if virtual_pad {
+                // The legacy XUSB axes are centred with both triggers released.
+                let delta = i32::from(pad.lt) - i32::from(pad.rt);
+                samples[2] = ((delta + 255) * 257 + 1).div_euclid(2) as u16;
+                samples[5] = 32768;
+            }
             for (i, axis) in axes.iter().enumerate() {
                 if let Some(p) = self.offsets[i] {
                     self.state[p..p + 4].copy_from_slice(&axis.scale(samples[i]).to_le_bytes());
@@ -160,4 +166,34 @@ impl Format {
         }
         &self.state
     }
+}
+
+#[test]
+fn virtual_xusb_triggers_center_and_cancel_while_hid_keeps_both() {
+    let axes = [Axis::default(); AXES];
+    let triggers = |virtual_pad, lt, rt| {
+        let mut offsets = [None; OBJECTS];
+        offsets[2] = Some(0);
+        offsets[5] = Some(4);
+        let mut fmt = Format {
+            offsets,
+            state: vec![0; 8],
+            previous: None,
+        };
+        let state = fmt.poll(
+            BlackPad {
+                lt,
+                rt,
+                ..BlackPad::default()
+            },
+            &axes,
+            virtual_pad,
+        );
+        [word(state, 0), word(state, 4)]
+    };
+    assert_eq!(triggers(true, 0, 0), [32768, 32768]);
+    assert_eq!(triggers(true, 255, 255), [32768, 32768]);
+    assert_eq!(triggers(true, 255, 0), [65535, 32768]);
+    assert_eq!(triggers(true, 0, 255), [0, 32768]);
+    assert_eq!(triggers(false, 32, 255), [32 * 257, 65535]);
 }

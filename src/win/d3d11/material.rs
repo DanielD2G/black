@@ -12,6 +12,12 @@ pub(super) mod objects;
 mod staging;
 pub(super) mod storage;
 
+// Compressed atlases can reach the D3D11 dimension limit. Uploads and
+// readback buffers have their own, smaller byte budget.
+const TEXTURE_SIDE: u32 = 16384;
+const TRANSFER_BYTES: u32 = 64 << 20;
+const TEXTURE_LEVELS: usize = TEXTURE_SIDE.ilog2() as usize + 1;
+
 const CS_OFFSET: usize = 2 * STAGE_SLOTS as usize;
 const UAV_OFFSET: usize = CS_OFFSET + STAGE_SLOTS as usize;
 const OM_OFFSET: usize = UAV_OFFSET + 8;
@@ -57,7 +63,6 @@ unsafe extern "C" {
         cube: u32,
         storage: u32,
     ) -> i32;
-    pub(super) fn black_gpu_storage11(gpu: *mut c_void) -> u32;
     fn black_gpu_cube_array11(gpu: *mut c_void) -> u32;
     fn black_gpu_volume11(
         gpu: *mut c_void,
@@ -261,7 +266,7 @@ impl Object {
                 let mip = if layers == 1 { base } else { base % levels };
                 for face in 0..faces {
                     let mut rect = [0; 4];
-                    let mut sources = [Pixels::default(); 13];
+                    let mut sources = [Pixels::default(); TEXTURE_LEVELS];
                     for i in 0..count {
                         let (data, pitch, slice) = upload.source(img, face * levels + i)?;
                         let mut w = (width >> (mip + i)).max(1);
@@ -304,15 +309,35 @@ impl Object {
                         let source = img.bytes(data, size)?;
                         #[cfg(feature = "lab")]
                         if let Some(client) = remote.as_deref_mut() {
-                            display::send_pixels(
-                                client,
-                                self.id,
-                                base + face * levels + i,
-                                rect,
-                                row,
-                                [pitch, gap],
-                                source,
-                            )?;
+                            let sub = base + face * levels + i;
+                            if dim == 4 && row * rows > TRANSFER_BYTES {
+                                let step = TRANSFER_BYTES / row;
+                                for first in (0..rows).step_by(step as usize) {
+                                    let lines = step.min(rows - first);
+                                    let top = first * dim;
+                                    let offset = first as usize * pitch as usize;
+                                    let len = (lines - 1) as usize * pitch as usize + row as usize;
+                                    display::send_pixels(
+                                        client,
+                                        self.id,
+                                        sub,
+                                        [rect[0], rect[1] + top, w, (h - top).min(lines * dim)],
+                                        row,
+                                        [pitch, 0],
+                                        &source[offset..offset + len],
+                                    )?;
+                                }
+                            } else {
+                                display::send_pixels(
+                                    client,
+                                    self.id,
+                                    sub,
+                                    rect,
+                                    row,
+                                    [pitch, gap],
+                                    source,
+                                )?;
+                            }
                             continue;
                         }
                         sources[i as usize] = Pixels {
@@ -427,6 +452,7 @@ impl Kind {
                 height,
                 format,
                 levels,
+                depth: 0,
                 bind: bind @ (0x28 | 0xa8),
                 ..
             } if !storage::integer(format) => unsafe {
@@ -585,6 +611,17 @@ impl Material {
 
     pub(super) fn invalidate_bindings(&mut self) {
         self.dirty = true;
+    }
+
+    /// Stores to an unbound UAV are discarded. No workgroup can affect
+    /// another resource if none of the shader's outputs are bound.
+    pub(super) fn compute_outputs(&self, bindings: &[Binding]) -> bool {
+        bindings.iter().any(|b| {
+            b.number >= STAGE_SLOTS
+                && self.bound[UAV_OFFSET..OM_OFFSET]
+                    .get((b.number - STAGE_SLOTS) as usize)
+                    .is_none_or(|&view| view != 0)
+        })
     }
 
     pub(super) fn compute_ids(
@@ -1462,8 +1499,8 @@ impl System {
                     || (misc == attachment::GENERATE_MIPS && !target)
                     || !(1..=2048).contains(&layers)
                     || (misc == 4 && (!layers.is_multiple_of(6) || w != h))
-                    || !(1..=4096).contains(&w)
-                    || !(1..=4096).contains(&h)
+                    || !(1..=TEXTURE_SIDE).contains(&w)
+                    || !(1..=TEXTURE_SIDE).contains(&h)
                     || (usage == 1 && c == 0)
                 {
                     return Ok(dxgi::INVALID_ARG);
@@ -1486,7 +1523,9 @@ impl System {
                 {
                     return Ok(0x887a0004);
                 }
-                if block.dim == 1 && w * h * block.bytes > 64 << 20 {
+                if block.dim == 1
+                    && u64::from(w * h) * u64::from(block.bytes) > u64::from(TRANSFER_BYTES)
+                {
                     return Ok(0x8007000e);
                 }
                 if layers > 1 {
@@ -1531,9 +1570,9 @@ impl System {
                     height,
                     depth,
                     levels,
-                    format @ (28 | 29),
+                    format @ (9 | 10 | 27..=29),
                     usage @ (0 | 1),
-                    bind @ (8 | 0x80 | 0x88),
+                    bind @ (8 | 0x80 | 0x88 | 0xa8),
                     0,
                     0,
                 ] = words(img, b)?
@@ -1548,10 +1587,11 @@ impl System {
                     }
                     return Ok(dxgi::INVALID_ARG);
                 };
-                let storage = u32::from(bind & 0x80 != 0);
+                let writable = bind & 0x80 != 0;
                 if !valid_volume(width, height, depth, levels)
-                    || (storage != 0 && format != 28)
-                    || (usage == 1 && (storage != 0 || c == 0))
+                    || (writable && format == 29)
+                    || (!writable && matches!(format, 9 | 27))
+                    || (usage == 1 && (writable || c == 0))
                 {
                     return Ok(dxgi::INVALID_ARG);
                 }
@@ -1560,9 +1600,13 @@ impl System {
                 } else {
                     levels
                 };
-                let block = unsafe { black_gpu_sample_layout(raw, format) };
-                if block.bytes == 0 || (storage != 0 && unsafe { black_gpu_storage11(raw) } == 0) {
+                let block =
+                    unsafe { storage::black_gpu_load_layout11(raw, image_format(bind, format)) };
+                if block.bytes == 0 || (writable && !storage::writable(raw, format)) {
                     return Ok(0x887a0004);
+                }
+                if u64::from(width * height * depth) * u64::from(block.bytes) > 64 << 20 {
+                    return Ok(0x8007000e);
                 }
                 if d == 0 {
                     return Ok(1);
@@ -1660,6 +1704,14 @@ impl System {
                 let Some(view) = view else {
                     return Ok(dxgi::INVALID_ARG);
                 };
+                // The remote volume protocol uses the format of the backing image.
+                #[cfg(feature = "lab")]
+                if depth != 0
+                    && self.gpu.draw.remote.is_some()
+                    && view != image_format(bind, format)
+                {
+                    return Ok(0x887a0004);
+                }
                 if unordered && !storage::writable(raw, view)
                     || unsafe { storage::black_gpu_load_layout11(raw, view) }.bytes == 0
                 {
@@ -2014,6 +2066,8 @@ mod tests {
             layers: 1,
         });
         let mut ids = [0; 64];
+        assert!(sys.gpu.material.compute_outputs(&bindings));
+        assert!(!sys.gpu.material.compute_outputs(&bindings[..1]));
         sys.gpu.material.compute_ids(
             std::ptr::null_mut(),
             &img,
@@ -2033,6 +2087,8 @@ mod tests {
         sys.gpu.set_pixel_uavs11(&img, 1, 1, 1, addr)?;
         assert!(sys.gpu.material.dirty);
         assert_eq!(&sys.gpu.material.bound[UAV_OFFSET..UAV_OFFSET + 2], &[0, 3]);
+        assert!(sys.gpu.material.compute_outputs(&bindings));
+        assert!(!sys.gpu.material.compute_outputs(&bindings[..2]));
         sys.gpu.material.display_bindings(&pixel, &mut ids)?;
         assert_eq!(ids[0], 4);
         sys.gpu.set_pixel_uavs11(&img, 1, 0, u32::MAX, 0)?;
@@ -2054,7 +2110,8 @@ mod tests {
                 .is_err()
         );
         sys.gpu.clear_material11()?;
-        // An empty output is still an error.
+        assert!(!sys.gpu.material.compute_outputs(&bindings));
+        // Descriptor resolution itself must never supply a fake output.
         assert!(
             sys.gpu
                 .material

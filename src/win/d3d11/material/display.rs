@@ -17,7 +17,7 @@ pub(super) const COPY: u32 = 109;
 const ATTACHMENT_VIEW: u32 = 110;
 
 const MAX_OBJECTS: usize = 4096;
-const MAX_UPLOAD: usize = 64 << 20;
+const MAX_UPLOAD: usize = TRANSFER_BYTES as usize;
 
 fn sampler([filter, u, v, w, bias, option, min, max]: [u32; 8]) -> Option<Kind> {
     let [lod, lower, upper] = [bias, min, max].map(f32::from_bits);
@@ -74,6 +74,13 @@ pub(super) fn create(client: &mut lab::Client, id: u32, source: u32, kind: Kind)
             samples,
             ..
         } => {
+            // A 3D UAV remains a volume even if the caller also requested
+            // render-target access. Only 2D attachments use that flag here.
+            let (format, bind) = if depth != 0 {
+                (image_format(bind, format), bind & !0x20)
+            } else {
+                (format, bind)
+            };
             let args = [
                 id, width, height, format, levels, layers, misc, depth, bind, samples,
             ];
@@ -307,16 +314,16 @@ mod receiver {
                 bind,
             });
         }
-        if !(1..=4096).contains(&width)
-            || !(1..=4096).contains(&height)
+        if !(1..=TEXTURE_SIDE).contains(&width)
+            || !(1..=TEXTURE_SIDE).contains(&height)
             || !(1..=2048).contains(&layers)
             || !matches!(misc, 0 | 4)
             || (misc == 4 && (width != height || !layers.is_multiple_of(6)))
             || !(1..=width.max(height).max(depth).ilog2() + 1).contains(&levels)
             || !matches!(bind, 8 | 0x80 | 0x88)
             || ((depth != 0 || bind & 0x80 != 0) && (layers != 1 || misc != 0))
-            || (depth != 0 && !matches!(format, 28 | 29))
-            || (bind & 0x80 != 0 && format != 28)
+            || (depth != 0 && !matches!(format, 10 | 28 | 29))
+            || (bind & 0x80 != 0 && format != 28 && !(depth != 0 && format == 10))
             || (depth != 0 && !valid_volume(width, height, depth, levels))
         {
             return Err("invalid D3D11 display texture extent".into());
@@ -325,7 +332,7 @@ mod receiver {
         if block.bytes == 0
             || !matches!(block.dim, 1 | 4)
             || (misc == 4 && layers > 6 && unsafe { black_gpu_cube_array11(raw) } == 0)
-            || (bind & 0x80 != 0 && unsafe { black_gpu_storage11(raw) } == 0)
+            || (bind & 0x80 != 0 && !storage::writable(raw, format))
         {
             return Err("unsupported D3D11 display texture format".into());
         }
@@ -335,8 +342,8 @@ mod receiver {
                 * (depth >> i).max(1) as usize
                 * block.bytes as usize
         };
-        if size(0) > MAX_UPLOAD
-            || (0..levels).map(size).sum::<usize>() * layers as usize > 256 << 20
+        if block.dim == 1 && size(0) > MAX_UPLOAD
+            || layers > 1 && (0..levels).map(size).sum::<usize>() * layers as usize > 256 << 20
         {
             return Err("oversized D3D11 display texture".into());
         }

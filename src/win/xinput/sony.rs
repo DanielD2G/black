@@ -190,9 +190,7 @@ impl Slot {
     }
 
     pub(super) fn xinput_id(&self) -> (u16, u16, u16) {
-        self.source
-            .as_ref()
-            .map_or((0, 1, 1), |src| (0x045e, 0x028e, src.device.version))
+        xinput_profile(self.source.as_ref().map_or(1, |src| src.device.version))
     }
 }
 
@@ -203,21 +201,32 @@ pub(in crate::win) struct Identity {
     device: Option<HidPad>,
 }
 
+// The virtual display pad uses the same Xbox 360 profile as the XInput
+// bridge. A zero vendor makes mixed HID/XInput clients treat the companion
+// as a separate unknown controller. Keep physical HID identities intact.
+fn xinput_profile(version: u16) -> (u16, u16, u16) {
+    (0x045e, 0x028e, version)
+}
+
 impl Identity {
+    pub(in crate::win) fn is_virtual(self) -> bool {
+        self.device.is_none()
+    }
+
     pub(in crate::win) fn wireless(self) -> bool {
         self.device.is_some_and(|d| d.bus == HidBus::Bluetooth)
     }
 
     pub(in crate::win) fn attributes(self) -> (u16, u16, u16) {
         self.device
-            .map_or((0, 1, 1), |d| (d.vendor, d.product, d.version))
+            .map_or(xinput_profile(1), |d| (d.vendor, d.product, d.version))
     }
 
     pub(in crate::win) fn product(self) -> &'static str {
         if self.device.is_some() {
             "Wireless Controller"
         } else {
-            "Black XInput Gamepad"
+            "Controller (XBOX 360 For Windows)"
         }
     }
 
@@ -248,9 +257,6 @@ impl Identity {
     }
 
     pub(in crate::win) fn path(self) -> String {
-        if self.device.is_none() {
-            return super::hid::name(self.index);
-        }
         format!(
             r"\\?\HID#{}#{}#{{4d1e55b2-f16f-11cf-88cb-001111000030}}",
             self.hardware(),

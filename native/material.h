@@ -112,7 +112,7 @@ struct Material {
     size_t bytes, limit;
     size_t request11;
     VkDeviceSize required11;
-    int budget_denied11;
+    int budget_denied11, oversize11;
     int oom_heap11;
     size_t reclaimed11;
     DescriptorLayout *layouts, *active;
@@ -270,9 +270,9 @@ static int grow_material(Gpu *g, size_t bytes) {
     return 1;
 }
 
-static int reserve_bytes(Gpu *g, size_t bytes) {
+static int reserve_bytes(Gpu *g, size_t bytes, int atlas) {
     struct Material *m = g->material;
-    if (bytes > (256u << 20))
+    if ((!atlas && bytes > (256u << 20)) || (bytes > m->limit && !grow_material(g, bytes)))
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     const size_t limit = m->limit - bytes;
     // Give the caller a chance to reuse a submitted D3D11 resource before
@@ -320,7 +320,7 @@ int black_gpu_material_pressure11(const Gpu *g, char *out, size_t capacity) {
     for (unsigned i = 0; i < SAMPLER_STATE; ++i)
         for (uint32_t j = 0; j < m->cache[i].count; ++j)
             cached += m->cache[i].objects[j].bytes;
-    int oversize = m->request11 > (256u << 20);
+    int oversize = m->oversize11;
     const char *reason = !m->budget_denied11 ? "driver" : oversize ? "object-limit" : "budget";
     snprintf(out, capacity,
              "cause=%s used=%zu request=%zu limit=%zu required=%" PRIu64
@@ -387,6 +387,8 @@ static int material(Gpu *g) {
     return VK_SUCCESS;
 }
 
+static int single_atlas11(ResourceKey key);
+
 static int resource(Gpu *g, uint32_t id, ResourceKey key, size_t bytes, Resource **out) {
     CHECK(material(g));
     struct Material *m = g->material;
@@ -437,8 +439,10 @@ retry:
     m->required11 = 0;
     m->oom_heap11 = -1;
     m->reclaimed11 = 0;
-    int rc = reserve_bytes(g, bytes);
-    if (bytes <= (256u << 20) && retry_material11(g, rc)) {
+    int atlas = bytes > (256u << 20) && single_atlas11(key);
+    m->oversize11 = bytes > (256u << 20) && !atlas;
+    int rc = reserve_bytes(g, bytes, atlas);
+    if (!m->oversize11 && retry_material11(g, rc)) {
         CHECK(black_gpu_prior12(g, 1));
         goto retry;
     }
@@ -856,20 +860,31 @@ static int bind_image11(Gpu *g, Resource *r) {
     return vkBindImageMemory(g->device, r->image, memory, 0);
 }
 
+// Match the sampled and staging texture bounds in d3d11/material.rs.
+enum { TEXTURE_LEVELS11 = 15, TEXTURE_SIDE11 = 1 << (TEXTURE_LEVELS11 - 1) };
+
+// The base of a single 16K BC3 image fits in 256 MiB. Its smaller mips
+// still count against the material budget, as do all upload buffers.
+static int single_atlas11(ResourceKey key) {
+    return key.kind == SAMPLED_TEXTURE && key.layers == 1 && !key.depth &&
+           sample_formats[key.format].block.dim == 4;
+}
+
 // The format is a typed one. `storage` and `attachment` are zero or the format of the resource, which
 // may be typeless.
 static int create_texture11(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uint32_t depth,
                             uint32_t format, uint32_t levels, uint32_t layers, uint32_t cube,
                             uint32_t storage, uint32_t attachment) {
     if (!layers || layers > 2048 || (cube && (layers % 6 || width != height || depth)) ||
-        !width || !height || width > 4096 || height > 4096 || !levels || levels > 13 ||
+        !width || !height || width > TEXTURE_SIDE11 || height > TEXTURE_SIDE11 ||
+        !levels || levels > TEXTURE_LEVELS11 ||
         !((width | height | depth) >> (levels - 1)))
         return VK_ERROR_INITIALIZATION_FAILED;
     const VkPhysicalDeviceLimits *limits = &g->adapter->limits;
     uint32_t dim_limit = depth ? limits->maxImageDimension3D : limits->maxImageDimension2D;
     if (layers > limits->maxImageArrayLayers || width > dim_limit || height > dim_limit ||
         (cube && (width > limits->maxImageDimensionCube || (layers > 6 && !black_gpu_cube_array11(g)))) ||
-        depth > dim_limit || (depth && format != 28 && format != 29) ||
+        depth > dim_limit || (depth && format != 10 && format != 28 && format != 29) ||
         (storage && (layers != 1 || !black_gpu_storage_format11(g, format))))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     TexelBlock layout = black_gpu_load_layout11(g, format);
@@ -952,7 +967,10 @@ int black_gpu_volume11(Gpu *g, uint32_t id, uint32_t width, uint32_t height, uin
                        uint32_t format, uint32_t levels, uint32_t storage) {
     if (!depth)
         return VK_ERROR_INITIALIZATION_FAILED;
-    return create_texture11(g, id, width, height, depth, format, levels, 1, 0, storage ? format : 0, 0);
+    uint32_t members[5] = {format};
+    if (storage)
+        storage_members11(format, members);
+    return create_texture11(g, id, width, height, depth, members[0], levels, 1, 0, storage ? format : 0, 0);
 }
 
 static int make_sampler(Gpu *g, Resource *r, VkBorderColor border) {
@@ -1050,7 +1068,7 @@ static int resize_uniform11(Gpu *g, Resource *r, size_t range, size_t capacity, 
     struct Material *m = g->material;
     if (g->pending || range > 65536 || range < r->key.width || capacity < range)
         return VK_ERROR_INITIALIZATION_FAILED;
-    CHECK(reserve_bytes(g, capacity));
+    CHECK(reserve_bytes(g, capacity, 0));
     HostBuffer next = {0};
     int busy = in_flight(g, r->referenced);
     int rc = uniform_buffer11(g, &next, capacity);
@@ -1194,7 +1212,7 @@ static int try_upload_space(Gpu *g, size_t size, size_t align, Upload **out) {
         }
     }
     size_t capacity = size < (256u << 10) ? (256u << 10) : size;
-    CHECK(reserve_bytes(g, capacity));
+    CHECK(reserve_bytes(g, capacity, 0));
     Upload *u = calloc(1, sizeof(*u));
     int rc = u ? host_buffer(g, &u->staging, capacity,
                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)
@@ -1288,7 +1306,7 @@ int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
     uint32_t block = r->block_bytes, dim = sample_formats[r->key.format].block.dim;
     size_t align = block < 4 ? 4 : block;
     uint32_t x = box ? box[0] : 0, y = box ? box[1] : 0;
-    VkBufferImageCopy copies[13];
+    VkBufferImageCopy copies[TEXTURE_LEVELS11];
     size_t bytes = 0;
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t width = mip_size(r->width, first + i), height = mip_size(r->height, first + i);
@@ -1317,8 +1335,21 @@ int black_gpu_pixels(Gpu *g, uint32_t id, uint32_t base, uint32_t count,
         CHECK(black_gpu_pixels(g, id, base, 1, NULL, src));
         return black_gpu_pixels(g, id, base + 1, count - 1, NULL, src + 1);
     }
-    if (bytes > (64u << 20))
-        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (bytes > (64u << 20)) {
+        // A compressed base level can itself exceed the upload heap. Keep
+        // each strip on whole block rows and retain the source row pitch.
+        if (dim != 4 || r->key.depth)
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        uint32_t w = copies[0].imageExtent.width, h = copies[0].imageExtent.height;
+        uint32_t step = ((64u << 20) / (blocks(w, dim) * block)) * dim;
+        for (uint32_t top = 0; top < h; top += step) {
+            uint32_t rect[4] = {x, y + top, w, h - top < step ? h - top : step};
+            size_t offset = (size_t)(top / dim) * src->pitch;
+            Pixels part = {src->data + offset, src->size - offset, src->pitch, 0};
+            CHECK(black_gpu_pixels(g, id, base, 1, rect, &part));
+        }
+        return VK_SUCCESS;
+    }
     CHECK(begin(g));
     end_draw(g);
     Upload *u;
@@ -1587,7 +1618,7 @@ int black_gpu_mips11(Gpu *g, uint32_t id) {
 
 int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
     struct Material *m = g->material;
-    if (!m || !c || !c->width || !c->height || !c->layers || !c->levels || c->levels > 13 ||
+    if (!m || !c || !c->width || !c->height || !c->layers || !c->levels || c->levels > TEXTURE_LEVELS11 ||
         (c->src != UINT32_MAX && c->src >= m->count) ||
         (c->dst != UINT32_MAX && c->dst >= m->count))
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -1640,7 +1671,7 @@ int black_gpu_copy_texture11(Gpu *g, const TextureCopy *c) {
     }
     if (missing)
         CHECK(prepare_copy_source11(g, src, c, missing));
-    VkImageCopy copies[13];
+    VkImageCopy copies[TEXTURE_LEVELS11];
     for (uint32_t i = 0; i < c->levels; ++i) {
         copies[i] = (VkImageCopy){
             .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, c->src_mip + i, c->src_layer, c->layers},

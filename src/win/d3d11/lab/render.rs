@@ -165,7 +165,10 @@ impl Device {
         if id <= self.latest || self.kernels.len() >= 4096 || data.len() > 4 + (1 << 20) {
             return Err("invalid D3D11 display compute program".into());
         }
-        let shader = dxbc::compile_compute(&data[4..])?;
+        let mut shader = dxbc::compile_compute(&data[4..])?;
+        if material::storage::formatless(self.gpu.raw) {
+            crate::win::d3d12::any_format(&mut shader.words)?;
+        }
         if shader.words.len() > 1 << 18
             || self.shader_words + shader.words.len() > 1 << 24
             || !(1..=64).contains(&shader.bindings.len())

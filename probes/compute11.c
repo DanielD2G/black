@@ -3,12 +3,19 @@
 #include <stdint.h>
 #include "shaders.h"
 
+enum { HALF_VOLUME = 2 };
+
 static ID3D11Resource *texture(ID3D11Device *dev, int volume, int stage, UINT levels) {
     UINT usage = stage ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
     UINT access = stage ? D3D11_CPU_ACCESS_READ : 0;
     UINT bind = stage ? 0 : D3D11_BIND_UNORDERED_ACCESS;
     if (volume) {
         D3D11_TEXTURE3D_DESC desc = {32, 32, 16, levels, DXGI_FORMAT_R8G8B8A8_UNORM, usage, bind, access, 0};
+        if (volume == HALF_VOLUME) {
+            desc.Format = stage ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R16G16B16A16_TYPELESS;
+            if (!stage)
+                desc.BindFlags |= D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        }
         ID3D11Texture3D *t;
         if (FAILED(ID3D11Device_CreateTexture3D(dev, &desc, NULL, &t)))
             return NULL;
@@ -28,10 +35,37 @@ static UINT run(ID3D11Device *dev, ID3D11DeviceContext *ctx, int volume) {
     if (!out || !stage || FAILED(ID3D11Device_CreateComputeShader(
             dev, volume ? volume_cs : tile_cs, volume ? sizeof(volume_cs) : sizeof(tile_cs), NULL, &cs)))
         return 1;
+    if (volume == HALF_VOLUME) {
+        D3D11_RENDER_TARGET_VIEW_DESC d = {.Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                           .ViewDimension = D3D11_RTV_DIMENSION_TEXTURE3D};
+        ID3D11RenderTargetView *rtv;
+        d.Texture3D.WSize = 17;
+        if (ID3D11Device_CreateRenderTargetView(dev, out, &d, &rtv) != E_INVALIDARG || rtv)
+            return 6;
+        d.Texture3D.WSize = ~0u;
+        if (FAILED(ID3D11Device_CreateRenderTargetView(dev, out, &d, &rtv)))
+            return 7;
+        ID3D11RenderTargetView_GetDesc(rtv, &d);
+        if (d.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE3D || d.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+            d.Texture3D.MipSlice || d.Texture3D.FirstWSlice || d.Texture3D.WSize != 16)
+            return 8;
+        ID3D11RenderTargetView_Release(rtv);
+        d.Texture3D.FirstWSlice = 15;
+        d.Texture3D.WSize = 1;
+        if (FAILED(ID3D11Device_CreateRenderTargetView(dev, out, &d, &rtv)))
+            return 9;
+        d.Texture3D.FirstWSlice = 0;
+        ID3D11RenderTargetView_GetDesc(rtv, &d);
+        if (d.Texture3D.FirstWSlice != 15 || d.Texture3D.WSize != 1)
+            return 10;
+        ID3D11RenderTargetView_Release(rtv);
+    }
     ID3D11DeviceContext_CSSetShader(ctx, cs, NULL, 0);
     ID3D11ComputeShader_Release(cs);
     for (UINT i = 0; i < 2; ++i) {
         D3D11_UNORDERED_ACCESS_VIEW_DESC desc = {.Format = DXGI_FORMAT_R8G8B8A8_UNORM};
+        if (volume == HALF_VOLUME)
+            desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         desc.ViewDimension = volume ? D3D11_UAV_DIMENSION_TEXTURE3D : D3D11_UAV_DIMENSION_TEXTURE2D;
         if (volume) {
             desc.Texture3D.MipSlice = i;
@@ -50,6 +84,8 @@ static UINT run(ID3D11Device *dev, ID3D11DeviceContext *ctx, int volume) {
     }
     ID3D11UnorderedAccessView *empty = NULL;
     ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 1, &empty, NULL);
+    // With the output detached, stores must leave the previous volume intact.
+    ID3D11DeviceContext_Dispatch(ctx, 1, 1, 1);
     ID3D11DeviceContext_CSSetShader(ctx, NULL, NULL, 0);
     ID3D11DeviceContext_CopyResource(ctx, stage, out);
     ID3D11Resource_Release(out);
@@ -64,7 +100,13 @@ static UINT run(ID3D11Device *dev, ID3D11DeviceContext *ctx, int volume) {
                 for (UINT x = 0; x < n; ++x) {
                     UINT color = 0xff000000 | ((x & 1) ? 0 : 255) | ((x & 2) ? 0xff00 : 0)
                                  | (((volume ? z : y) & 1) ? 0xff0000 : 0);
-                    if (((const UINT *)row)[x] != (x < 16 ? color : 0))
+                    if (volume == HALF_VOLUME) {
+                        const uint16_t *texel = (const uint16_t *)row + 4 * x;
+                        for (UINT lane = 0; lane < 4; ++lane) {
+                            UINT one = x < 16 && ((color >> (8 * lane)) & 255);
+                            if (texel[lane] != (one ? 0x3c00 : 0)) return 6 + i;
+                        }
+                    } else if (((const UINT *)row)[x] != (x < 16 ? color : 0))
                         return 4 + i;
                 }
             }
@@ -139,6 +181,12 @@ uint64_t entry(void) {
         UINT error = run(dev, ctx, volume);
         if (error)
             return error + volume * 16;
+    }
+    UINT support = 0;
+    if (SUCCEEDED(ID3D11Device_CheckFormatSupport(dev, DXGI_FORMAT_R16G16B16A16_FLOAT, &support)) &&
+        (support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW)) {
+        UINT half = run(dev, ctx, HALF_VOLUME);
+        if (half) return 48 + half;
     }
     UINT error = unwritten(dev, ctx);
     if (error)

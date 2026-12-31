@@ -456,7 +456,7 @@ impl System {
             load.world.present_batch(11, frames.len());
         }
         for frame in frames {
-            self.update_pad(0, frame.pad);
+            self.present_pad(frame.pad);
             if let (Some(load), Some((start, end, sample))) = (&mut self.load, frame.timing) {
                 if let Some(sample) = sample {
                     sample.report(&mut load.frame11);
@@ -588,6 +588,34 @@ mod tests {
         }
         assert_eq!(side.finish(&mut sys), Ok(()));
         close(sys);
+    }
+
+    #[test]
+    fn a_late_present_cannot_undo_a_newer_controller_poll() {
+        let image = crate::tests::vm(&[0xc3]).image;
+        let mut sys = system(&image);
+        let mut side = Immediate::default();
+        let held = Some(BlackPad {
+            buttons: 0x1000,
+            ..Default::default()
+        });
+        let released = Some(BlackPad::default());
+        sys.update_pad(0, held);
+        side.prepare(&mut sys, SUBMITTER);
+        assert_eq!(call(&side, &image), Some(()));
+        // The render thread sampled A down, then the game read the release
+        // before the dispatcher collected the frame.
+        sys.loan11.slot.lock().unwrap().frames.push(Frame {
+            count: 1,
+            pad: held,
+            timing: None,
+        });
+        sys.input.display_sample = Some(released);
+        sys.update_pad(0, released);
+        side.finish(&mut sys).unwrap();
+        let changed = sys.update_pad(0, released);
+        close(sys);
+        assert!(!changed, "the old frame pressed A again");
     }
 
     #[test]

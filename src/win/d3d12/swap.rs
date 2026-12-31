@@ -1082,7 +1082,7 @@ impl System {
         if self.guest_debug && swap.frames.is_power_of_two() {
             eprintln!("compat present d3d12 count={}", swap.frames);
         }
-        self.update_pad(0, pad);
+        self.present_pad(pad);
     }
 
     #[cfg(feature = "lab")]

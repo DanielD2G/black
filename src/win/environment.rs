@@ -6,6 +6,17 @@ pub(super) struct Block {
     start: u64,
     used: usize,
     capacity: usize,
+    crt: [CrtTable; 2],
+}
+
+#[derive(Default)]
+struct CrtTable {
+    initial: u64,
+    current: u64,
+}
+
+fn crt_slot(image: &Image, wide: bool) -> u64 {
+    image.gs + 0x6030 + u64::from(wide) * 8
 }
 
 pub(super) struct Value {
@@ -79,6 +90,9 @@ pub(super) fn initial() -> BTreeMap<String, Value> {
         entry("PROCESSOR_ARCHITECTURE", "AMD64".to_owned()),
         // SDL2 disables its entire Windows joystick driver when DirectInput COM creation fails.
         entry("SDL_DIRECTINPUT_ENABLED", "0".to_owned()),
+        // SDL2 otherwise prefers WM_INPUT to XInput. Only the mouse currently
+        // supplies raw messages, so let SDL poll the controller directly.
+        entry("SDL_JOYSTICK_RAWINPUT", "0".to_owned()),
     ])
 }
 
@@ -120,16 +134,17 @@ fn guest_can_override_or_remove_sdl_input_default() {
     let mut sys = System::new(&img);
     sys.init_process_params(&mut img).unwrap();
     let (key, data) = (img.stack - 128, img.stack - 256);
-    let name = "SDL_DIRECTINPUT_ENABLED";
-    paths::write(&mut img, key, name, true, name.len()).unwrap();
-    let first = sys.crt_variable(&mut img, key, true).unwrap();
-    assert_eq!(string(&img, first, true).unwrap(), "0");
-    paths::write(&mut img, data, "1", true, 1).unwrap();
-    assert_eq!(sys.set_variable(&mut img, key, data, true), Ok(1));
-    let changed = sys.crt_variable(&mut img, key, true).unwrap();
-    assert_eq!(string(&img, changed, true).unwrap(), "1");
-    assert_eq!(sys.set_variable(&mut img, key, 0, true), Ok(1));
-    assert_eq!(sys.crt_variable(&mut img, key, true), Ok(0));
+    for name in ["SDL_DIRECTINPUT_ENABLED", "SDL_JOYSTICK_RAWINPUT"] {
+        paths::write(&mut img, key, name, true, name.len()).unwrap();
+        let first = sys.crt_variable(&mut img, key, true).unwrap();
+        assert_eq!(string(&img, first, true).unwrap(), "0");
+        paths::write(&mut img, data, "1", true, 1).unwrap();
+        assert_eq!(sys.set_variable(&mut img, key, data, true), Ok(1));
+        let changed = sys.crt_variable(&mut img, key, true).unwrap();
+        assert_eq!(string(&img, changed, true).unwrap(), "1");
+        assert_eq!(sys.set_variable(&mut img, key, 0, true), Ok(1));
+        assert_eq!(sys.crt_variable(&mut img, key, true), Ok(0));
+    }
 }
 
 impl System {
@@ -208,6 +223,40 @@ impl System {
         Ok(start)
     }
 
+    fn refresh_crt_table(&mut self, image: &mut Image, wide: bool) -> Result<()> {
+        let entries: Vec<_> = self
+            .environment
+            .values()
+            .filter(|v| !v.name.starts_with('='))
+            .map(|v| format!("{}={}", v.name, v.data))
+            .collect();
+        let list = self.string_list(image, &entries, wide)?;
+        image.put_word(crt_slot(image, wide), list)?;
+        let table = &mut self.launch.env.crt[wide as usize];
+        let previous = std::mem::replace(&mut table.current, list);
+        // The initial vector may still be main's envp after a call to _putenv_s.
+        if table.initial == 0 {
+            table.initial = list;
+        } else if previous != table.initial {
+            self.free(previous);
+        }
+        Ok(())
+    }
+
+    pub(super) fn crt_environment(&mut self, image: &mut Image, op: &str) -> Result<u64> {
+        let wide = op.contains("_wide_") || op == "__p__wenviron";
+        if self.launch.env.crt[wide as usize].initial == 0 {
+            self.refresh_crt_table(image, wide)?;
+        }
+        Ok(if op.starts_with("_initialize_") {
+            0
+        } else if op.starts_with("_get_initial_") {
+            self.launch.env.crt[wide as usize].initial
+        } else {
+            crt_slot(image, wide)
+        })
+    }
+
     pub(super) fn set_variable(
         &mut self,
         image: &mut Image,
@@ -224,24 +273,58 @@ impl System {
             set_error(image, 87)?;
             return Ok(0);
         }
-        let k = name.to_uppercase();
-        let mut replacement = if value == 0 {
-            if !self.environment.contains_key(&k) {
-                return Ok(1);
-            }
+        let data = if value == 0 {
             None
         } else {
-            let data = string(image, value, wide)?;
+            Some(string(image, value, wide)?)
+        };
+        self.replace_variable(image, name, data)
+    }
+
+    pub(super) fn put_environment(
+        &mut self,
+        image: &mut Image,
+        ptr: u64,
+        wide: bool,
+    ) -> Result<u64> {
+        let line = if ptr == 0 {
+            String::new()
+        } else {
+            string(image, ptr, wide)?
+        };
+        let Some((name, value)) = line.split_once('=').filter(|(name, _)| !name.is_empty()) else {
+            convert::errno(image, 22)?;
+            return Ok(u32::MAX.into());
+        };
+        let data = (!value.is_empty()).then(|| value.to_owned());
+        match self.replace_variable(image, name.to_owned(), data) {
+            Ok(1) => return Ok(0),
+            Ok(_) => (),
+            Err(e) if matches!(e.as_str(), "guest heap exhausted" | "heap extension failed") => (),
+            Err(e) => return Err(e),
+        }
+        convert::errno(image, 12)?;
+        Ok(u32::MAX.into())
+    }
+
+    fn replace_variable(
+        &mut self,
+        image: &mut Image,
+        name: String,
+        data: Option<String>,
+    ) -> Result<u64> {
+        let k = name.to_uppercase();
+        let mut replacement = if let Some(data) = data {
             if self.environment.len() >= 4096 && !self.environment.contains_key(&k) {
                 set_error(image, 8)?;
                 return Ok(0);
             }
-            Some(Value {
-                name,
-                data,
-                cached: [0; 2],
-                offset: 0,
-            })
+            Some(Value::fresh(name, data))
+        } else {
+            if !self.environment.contains_key(&k) {
+                return Ok(1);
+            }
+            None
         };
         if self.launch.env.start != 0 {
             let offset = self.edit_environment(image, &k, replacement.as_ref())?;
@@ -258,6 +341,11 @@ impl System {
                 if ptr != 0 {
                     self.free(ptr);
                 }
+            }
+        }
+        for wide in [false, true] {
+            if self.launch.env.crt[wide as usize].current != 0 {
+                self.refresh_crt_table(image, wide)?;
             }
         }
         Ok(1)
@@ -589,4 +677,93 @@ fn windows_secure_environment_copies_wide_values_and_checks_parameters() {
         assert_eq!(img.read32(img.teb + 0x6050), Ok(22));
     }
     assert!(sys.free(saved).is_some());
+}
+
+#[test]
+fn crt_vectors_keep_initial_entries_and_update_both_pointer_slots() {
+    let mut img = crate::tests::vm(&[0xc3]).image;
+    let mut sys = System::new(&img);
+    sys.environment.clear();
+    sys.environment
+        .insert("=C:".into(), Value::fresh("=C:".into(), "C:\\Temp".into()));
+    sys.init_process_params(&mut img).unwrap();
+    let mut cpu = Cpu::default();
+    let mut call = |img: &mut Image, name: &str, a: u64, b: u64| {
+        cpu.gpr[4] = img.stack - 64;
+        cpu.gpr[1] = a;
+        cpu.gpr[2] = b;
+        sys.call(name, &mut cpu, img, false, &[]).unwrap();
+        cpu.gpr[0]
+    };
+    let init = "api-ms-win-crt-runtime-l1-1-0.dll!_initialize_wide_environment";
+    let current = "api-ms-win-crt-environment-l1-1-0.dll!__p__wenviron";
+    let initial = "ucrtbase.dll!_get_initial_wide_environment";
+    assert_eq!(call(&mut img, init, 0, 0), 0);
+    let wide = call(&mut img, current, 0, 0);
+    let narrow = call(&mut img, "msvcrt.dll!__p__environ", 0, 0);
+    let original = call(&mut img, initial, 0, 0);
+    assert_eq!(img.read_word(wide), Ok(original));
+    assert_eq!(img.read_word(original), Ok(0));
+    let key = img.stack - 256;
+    let value = img.stack - 512;
+    paths::write(&mut img, key, "Test", true, 4).unwrap();
+    for data in ["first", "a=b", ""] {
+        paths::write(&mut img, value, data, true, data.len()).unwrap();
+        assert_eq!(call(&mut img, "ucrtbase.dll!_wputenv_s", key, value), 0);
+        assert_eq!(call(&mut img, init, 0, 0), 0);
+        assert_eq!(call(&mut img, current, 0, 0), wide);
+        assert_eq!(call(&mut img, initial, 0, 0), original);
+        assert_eq!(img.read_word(original), Ok(0));
+        for (slot, unicode) in [(narrow, false), (wide, true)] {
+            let table = img.read_word(slot).unwrap();
+            let first = img.read_word(table).unwrap();
+            if data.is_empty() {
+                assert_eq!(first, 0);
+            } else {
+                assert_eq!(
+                    string(&img, first, unicode).unwrap(),
+                    format!("Test={data}")
+                );
+                assert_eq!(img.read_word(table + 8), Ok(0));
+            }
+        }
+    }
+}
+
+#[test]
+fn putenv_splits_only_the_first_separator_and_removes_empty_values() {
+    let mut img = crate::tests::vm(&[0xc3]).image;
+    let mut sys = System::new(&img);
+    sys.init_process_params(&mut img).unwrap();
+    let p = img.stack - 512;
+    let mut cpu = Cpu::default();
+    cpu.gpr[4] = img.stack - 128;
+    cpu.gpr[1] = p;
+    for (wide, line, expected) in [
+        (false, "probe=x=y", Some("x=y")),
+        (true, "Probe=λ", Some("λ")),
+        (false, "PROBE=", None),
+    ] {
+        let op = if wide { "_wputenv" } else { "_putenv" };
+        paths::write(&mut img, p, line, wide, paths::units(line, wide)).unwrap();
+        sys.call(
+            &format!("api-ms-win-crt-environment-l1-1-0.dll!{op}"),
+            &mut cpu,
+            &mut img,
+            false,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(cpu.gpr[0], 0);
+        assert_eq!(string(&img, p, wide).unwrap(), line);
+        assert_eq!(
+            sys.environment.get("PROBE").map(|v| v.data.as_str()),
+            expected
+        );
+    }
+    for line in ["", "key", "=value"] {
+        paths::write(&mut img, p, line, false, line.len()).unwrap();
+        assert_eq!(sys.put_environment(&mut img, p, false).unwrap() as i32, -1);
+        assert_eq!(img.read32(img.teb + 0x6050), Ok(22));
+    }
 }

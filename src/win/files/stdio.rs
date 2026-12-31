@@ -130,6 +130,7 @@ struct Mode {
     append: bool,
     exclusive: bool,
     temporary: bool,
+    inherit: bool,
     deny: u8,
 }
 
@@ -154,6 +155,7 @@ impl Mode {
             truncate: flags & 0x200 != 0,
             append: flags & 8 != 0,
             temporary: flags & 0x40 != 0,
+            inherit: flags & 0x80 == 0,
             exclusive: flags & 0x500 == 0x500,
             deny: 0,
         })
@@ -174,7 +176,8 @@ impl Mode {
                 b't' if flags & 0xc000 == 0 => flags |= 0x4000,
                 b'x' if flags & 0x200 != 0 => flags |= 0x400,
                 b'D' => flags |= 0x40,
-                b'R' | b'S' | b'N' | b'c' | b'n' | b'T' | b' ' => (),
+                b'N' => flags |= 0x80,
+                b'R' | b'S' | b'c' | b'n' | b'T' | b' ' => (),
                 _ => return None,
             }
         }
@@ -204,6 +207,7 @@ impl Handle {
             completion: None,
             skip_completion: false,
             enumeration: None,
+            handle_flags: 0,
         }
     }
 }
@@ -515,6 +519,26 @@ impl Local {
 }
 
 impl System {
+    pub(in crate::win) fn error_table(&mut self, image: &mut Image, op: &str) -> Result<u64> {
+        const COUNT: u32 = 43;
+        if op == "__sys_nerr" {
+            let slot = image.gs + 0x6008;
+            if !self.nerr_initialized {
+                image.put32(slot, COUNT)?;
+                self.nerr_initialized = true;
+            }
+            return Ok(slot);
+        }
+        if self.error_list == 0 {
+            // The CRT keeps the fallback message just beyond the numbered entries.
+            let entries = (0..=COUNT)
+                .map(|code| error_text(code).to_owned())
+                .collect::<Vec<_>>();
+            self.error_list = self.string_list(image, &entries, false)?;
+        }
+        Ok(self.error_list)
+    }
+
     fn vacant_fd(&self) -> Option<u32> {
         (3..FD_LIMIT)
             .find(|&fd| self.files.fds.get(fd).copied().unwrap_or(0) == 0)
@@ -560,7 +584,13 @@ impl System {
                     delete_on_close: false,
                 });
                 self.files.handles.insert(handle, Handle::sync(file));
-                self.attach(fd, id, handle, self.fmode == 0x8000, false);
+                self.attach(
+                    fd,
+                    id,
+                    handle,
+                    image.read32(image.crt_fmode())? == 0x8000,
+                    false,
+                );
                 Ok(Some(id))
             }
             0 | u64::MAX => Ok(None),
@@ -665,6 +695,7 @@ impl System {
             return error(image, 22);
         }
         let mut attributes = 0;
+        let default = image.read32(image.crt_fmode())?;
         let mode = if low {
             let flags = flags as u32;
             if shared && flags & 0x100 != 0 {
@@ -682,13 +713,13 @@ impl System {
                     attributes |= FILE_ATTRIBUTE_READONLY;
                 }
             }
-            Mode::flags(flags, self.fmode)
+            Mode::flags(flags, default)
                 .and_then(|m| m.sharing(if shared { share as u32 } else { 0x40 }))
         } else {
             string(image, flags, wide).ok().and_then(|text| {
                 Mode::parse(
                     &text,
-                    self.fmode,
+                    default,
                     if op.ends_with("fsopen") {
                         c as u32
                     } else {
@@ -827,6 +858,7 @@ impl System {
                 }
             }
         };
+        self.files.handles.get_mut(&handle).unwrap().handle_flags = u32::from(mode.inherit);
         self.attach(fd, id, handle, mode.binary, mode.append);
         Ok((fd, id))
     }
@@ -953,6 +985,19 @@ impl System {
             _ => op,
         };
         match op {
+            "__p__commode" => Ok(image.gs + 0x6000),
+            "__p__fmode" => Ok(image.crt_fmode()),
+            "_set_fmode" => {
+                image.put32(image.crt_fmode(), a as u32)?;
+                Ok(0)
+            }
+            "_get_fmode" => {
+                if a == 0 {
+                    return fail(image, 22, 22);
+                }
+                image.put32(a, image.read32(image.crt_fmode())?)?;
+                Ok(0)
+            }
             "strerror" | "_wcserror" | "strerror_s" | "_wcserror_s" => {
                 error_string(image, op, a, b, c)
             }
@@ -1007,9 +1052,10 @@ impl System {
                 if b == 0 {
                     return fail(image, 22, 0);
                 }
+                let default = image.read32(image.crt_fmode())?;
                 let Some(mode) = string(image, b, op == "_wfdopen")
                     .ok()
-                    .and_then(|text| Mode::parse(&text, self.fmode, 0x40))
+                    .and_then(|text| Mode::parse(&text, default, 0x40))
                 else {
                     return fail(image, 22, 0);
                 };
@@ -1309,6 +1355,51 @@ mod tests {
     }
 
     #[test]
+    fn fmode_is_shared_across_threads_and_crt_imports() {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let slot = call(
+            &mut sys,
+            &mut img,
+            "api-ms-win-crt-stdio-l1-1-0.dll!__p__fmode",
+            [0; 4],
+        );
+        assert_eq!(img.read32(slot), Ok(0x4000));
+        img.put32(slot, 0x8000).unwrap();
+        img.teb = img.stack - 0x8000;
+        assert_eq!(
+            call(&mut sys, &mut img, "ucrtbase.dll!__p__fmode", [0; 4]),
+            slot
+        );
+        let out = img.stack - 128;
+        assert_eq!(
+            call(
+                &mut sys,
+                &mut img,
+                "ucrtbase.dll!_get_fmode",
+                [out, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(img.read32(out), Ok(0x8000));
+        assert_eq!(
+            call(&mut sys, &mut img, "ucrtbase.dll!_get_fmode", [0; 4]),
+            22
+        );
+        assert_eq!(img.read32(img.teb + 0x6050), Ok(22));
+        assert_eq!(
+            call(
+                &mut sys,
+                &mut img,
+                "api-ms-win-crt-stdio-l1-1-0.dll!_set_fmode",
+                [0x4000, 0, 0, 0]
+            ),
+            0
+        );
+        assert_eq!(img.read32(slot), Ok(0x4000));
+    }
+
+    #[test]
     fn fputs_requires_a_terminator_within_the_first_mib() {
         let mut img = crate::tests::vm(&[0xc3]).image;
         let mut sys = System::new(&img);
@@ -1347,6 +1438,32 @@ mod tests {
         assert!(!sys.allocations.contains_key(&out));
         assert!(!sys.allocations.contains_key(&dup));
         assert!(sys.files.handles.is_empty());
+    }
+
+    #[test]
+    fn error_list_is_shared_and_independent_of_strerror_scratch_space() {
+        let mut img = crate::tests::vm(&[0xc3]).image;
+        let mut sys = System::new(&img);
+        let api = "api-ms-win-crt-runtime-l1-1-0.dll!__sys_errlist";
+        let list = call(&mut sys, &mut img, api, [0; 4]);
+        assert_ne!(list, 0);
+        let count = call(&mut sys, &mut img, "ucrtbase.dll!__sys_nerr", [0; 4]);
+        let n = img.read32(count).unwrap();
+        for i in 0..=n {
+            let ptr = img.read_word(list + u64::from(i) * 8).unwrap();
+            let tmp = call(
+                &mut sys,
+                &mut img,
+                "ucrtbase.dll!strerror",
+                [u64::from(i), 0, 0, 0],
+            );
+            assert_ne!(ptr, tmp);
+            assert_eq!(string(&img, ptr, false), string(&img, tmp, false));
+        }
+        assert_eq!(
+            call(&mut sys, &mut img, "ucrtbase.dll!__sys_errlist", [0; 4]),
+            list
+        );
     }
 
     #[test]

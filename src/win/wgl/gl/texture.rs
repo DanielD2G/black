@@ -7,6 +7,8 @@ unsafe extern "C" {
     fn glDrawBuffer(mode: u32);
     #[cfg(target_os = "macos")]
     fn glReadBuffer(mode: u32);
+    fn glTexParameterfv(target: u32, key: u32, data: *const f32);
+    fn glGetTexParameterfv(target: u32, key: u32, data: *mut f32);
     fn glTexParameteriv(target: u32, key: u32, data: *const i32);
     fn glGetTexParameteriv(target: u32, key: u32, data: *mut i32);
     #[cfg(target_os = "macos")]
@@ -65,6 +67,8 @@ pub(super) fn exports(op: &str) -> bool {
             | "glDeleteTextures"
             | "glReadBuffer"
             | "glDrawBuffer"
+            | "glTexParameterfv"
+            | "glGetTexParameterfv"
             | "glTexParameteriv"
             | "glGetTexParameteriv"
             | "glGetTexLevelParameteriv"
@@ -93,6 +97,7 @@ pub(super) fn call(
     cpu: &Cpu,
     img: &mut Image,
     unpack: usize,
+    source: &super::super::program::Unpack,
     #[cfg(target_os = "android")] current: &cgl::Current<'_>,
 ) -> Gl {
     let [a, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
@@ -170,7 +175,7 @@ pub(super) fn call(
                 }
             }
         }
-        "glTexParameteriv" | "glGetTexParameteriv" => {
+        "glTexParameteriv" | "glGetTexParameteriv" | "glTexParameterfv" | "glGetTexParameterfv" => {
             let key = b as u32;
             let n = if matches!(key, 0x1004 | 0x8e46) {
                 16
@@ -178,15 +183,26 @@ pub(super) fn call(
                 4
             };
             let mut values = [0i32; 4];
-            if op == "glTexParameteriv" {
+            if matches!(op, "glTexParameteriv" | "glTexParameterfv") {
                 let p = img.offset(c, n).map_err(|_| INVALID_OPERATION)?;
                 for (v, src) in values.iter_mut().zip(img.mem[p..p + n].as_chunks::<4>().0) {
                     *v = i32::from_le_bytes(*src);
                 }
-                unsafe { glTexParameteriv(target, key, values.as_ptr()) }
+                if op == "glTexParameterfv" {
+                    let floats = values.map(|v| f32::from_bits(v as u32));
+                    unsafe { glTexParameterfv(target, key, floats.as_ptr()) }
+                } else {
+                    unsafe { glTexParameteriv(target, key, values.as_ptr()) }
+                }
             } else {
                 let p = img.writable(c, n).map_err(|_| INVALID_OPERATION)?;
-                unsafe { glGetTexParameteriv(target, key, values.as_mut_ptr()) }
+                if op == "glGetTexParameterfv" {
+                    let mut floats = [0f32; 4];
+                    unsafe { glGetTexParameterfv(target, key, floats.as_mut_ptr()) }
+                    values = floats.map(|v| v.to_bits() as i32);
+                } else {
+                    unsafe { glGetTexParameteriv(target, key, values.as_mut_ptr()) }
+                }
                 for (dst, v) in img.mem[p..p + n]
                     .as_chunks_mut::<4>()
                     .0
@@ -238,22 +254,43 @@ pub(super) fn call(
             };
             dimensions(w, h)?;
             let (format, ty, ptr) = (arg(7)? as u32, arg(8)? as u32, stack(cpu, img, 9)?);
-            let row = w as usize * cgl::pixel_bytes(format, ty).ok_or(INVALID_ENUM)?;
-            let len = row.next_multiple_of(unpack) * (h as usize).saturating_sub(1) + row;
-            let pixels = if w == 0 || h == 0 || ptr == 0 && !sub {
-                std::ptr::null()
+            let pixel = cgl::pixel_bytes(format, ty).ok_or(INVALID_ENUM)?;
+            let row = w as usize * pixel;
+            let pitch = if source.row == 0 {
+                row
             } else {
-                let p = img.offset(ptr, len).map_err(|_| INVALID_OPERATION)?;
-                img.mem[p..p + len].as_ptr()
+                source.row * pixel
             };
-            // Only alignment is configurable, row length and skip state are zero.
-            unsafe {
-                glPixelStorei(UNPACK_ALIGNMENT, unpack as i32);
+            let stride = pitch.next_multiple_of(unpack);
+            let border = if sub { 0 } else { arg(6)? };
+            let send = |data: *const u8| unsafe {
+                glPixelStorei(UNPACK_ALIGNMENT, 1);
                 if sub {
-                    glTexSubImage2D(target, level, c as i32, d as i32, w, h, format, ty, pixels)
+                    glTexSubImage2D(target, level, c as i32, d as i32, w, h, format, ty, data);
                 } else {
-                    glTexImage2D(target, level, c as i32, w, h, arg(6)?, format, ty, pixels)
+                    glTexImage2D(target, level, c as i32, w, h, border, format, ty, data);
                 }
+            };
+            if w == 0 || h == 0 || ptr == 0 && !sub && source.id() == 0 {
+                send(std::ptr::null());
+            } else {
+                let len = stride * (h as usize - 1) + row;
+                if len > MAX_READ {
+                    return Err(OUT_OF_MEMORY);
+                }
+                source.pixels(img, ptr, len, |bytes| {
+                    if stride == row || h == 1 {
+                        send(bytes.as_ptr());
+                    } else {
+                        // ES 2 need not have UNPACK_ROW_LENGTH. Never leave
+                        // that state set when the next upload uses guest RAM.
+                        let mut packed = Vec::with_capacity(row * h as usize);
+                        for i in 0..h as usize {
+                            packed.extend_from_slice(&bytes[i * stride..i * stride + row]);
+                        }
+                        send(packed.as_ptr());
+                    }
+                })?;
             }
             #[cfg(target_os = "android")]
             if !sub {

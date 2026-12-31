@@ -175,6 +175,7 @@ pub(super) fn scalar(cpu: &mut Cpu, function: &str) {
                 "cos" => x.cos(),
                 "tan" => x.tan(),
                 "atan2" => x.atan2(y),
+                "hypot" => x.hypot(y),
                 "atan" => x.atan(),
                 "acos" => x.acos(),
                 "asin" => x.asin(),
@@ -241,6 +242,10 @@ fn crt_math_keeps_double_precision_and_x64_float_registers() {
         ("erf", f64::NEG_INFINITY, 0., -1.),
         ("ceil", 1.25, 0., 2.),
         ("pow", 5., 3., 125.),
+        ("hypot", -3., 4., 5.),
+        ("hypot", 0., -2., 2.),
+        ("hypot", 3e30, 4e30, 5e30),
+        ("hypot", 3e-30, 4e-30, 5e-30),
         ("exp2", 12., 0., 4096.),
         ("fmod", -7., 3., -1.),
     ] {

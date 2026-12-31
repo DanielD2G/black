@@ -132,6 +132,44 @@ impl System {
         }
     }
 
+    pub(super) fn wide_to_multibyte(
+        &self,
+        img: &mut Image,
+        dst: u64,
+        unit: u16,
+        state: u64,
+    ) -> Result<u64> {
+        // None of the supported code pages uses shift sequences.
+        if state != 0 {
+            img.put32(state, 0)?;
+        }
+        if dst == 0 {
+            return Ok(1);
+        }
+        let mut bytes = [0; 4];
+        let len = match self.locales[CTYPE].page {
+            65001 => char::from_u32(unit.into()).map(|c| c.encode_utf8(&mut bytes).len()),
+            page => {
+                let byte = match page {
+                    0 => u8::try_from(unit).ok(),
+                    437 => (0..=255).find(|&b| console::decode(b) == unit),
+                    _ => cp1252_encode(unit),
+                };
+                byte.map(|b| {
+                    bytes[0] = b;
+                    1
+                })
+            }
+        };
+        let Some(len) = len else {
+            convert::errno(img, 42)?;
+            return Ok(u64::MAX);
+        };
+        let p = img.writable(dst, len)?;
+        img.mem[p..p + len].copy_from_slice(&bytes[..len]);
+        Ok(len as u64)
+    }
+
     pub(super) fn locale_field(&mut self, img: &mut Image, op: &str) -> Result<u64> {
         match op {
             "___lc_codepage_func" => return Ok(self.locales[CTYPE].page.into()),
@@ -258,4 +296,40 @@ fn locale_names_select_code_pages_and_round_trip() {
     let mexico = nls::languages::with_user("es-MX", || Locale::parse("es-mx"));
     assert_eq!(mexico.unwrap().name(), "English_United States.1252");
     assert!(Locale::parse("es-MX").is_none());
+}
+
+#[test]
+fn wcrtomb_uses_the_character_locale_and_preserves_the_next_byte() {
+    let mut img = crate::tests::vm(&[0xc3]).image;
+    let mut sys = System::new(&img);
+    let dst = img.stack - 512;
+    let state = dst + 16;
+    let op = "api-ms-win-crt-convert-l1-1-0.dll!wcrtomb";
+    let mut cpu = Cpu::default();
+    cpu.gpr[4] = img.stack - 128;
+    for (page, unit, expected) in [
+        (0, 0xe9, &[0xe9][..]),
+        (0, 0, &[0]),
+        (437, 0xe9, &[0x82]),
+        (1252, 0x20ac, &[0x80]),
+        (65001, 0x20ac, "€".as_bytes()),
+        (65001, 0xd800, &[]),
+        (0, 0x20ac, &[]),
+    ] {
+        sys.locales[CTYPE].page = page;
+        img.put32(dst, u32::MAX).unwrap();
+        img.put32(state, 0).unwrap();
+        [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8]] = [dst, unit, state];
+        sys.call(op, &mut cpu, &mut img, false, &[]).unwrap();
+        if expected.is_empty() {
+            assert_eq!(cpu.gpr[0], u64::MAX);
+            assert_eq!(img.read32(img.teb + 0x6050), Ok(42));
+        } else {
+            assert_eq!(cpu.gpr[0], expected.len() as u64);
+        }
+        let bytes = img.read32(dst).unwrap().to_le_bytes();
+        assert_eq!(&bytes[..expected.len()], expected);
+        assert_eq!(bytes[expected.len()], 0xff);
+    }
+    assert_eq!(sys.wide_to_multibyte(&mut img, 0, 0x20ac, 0), Ok(1));
 }

@@ -68,6 +68,7 @@ fn main() {
                 Err(_) => println!("cargo:rustc-link-lib=vulkan"),
             }
             println!("cargo:rustc-link-lib=android");
+            println!("cargo:rustc-link-lib=mediandk");
             println!("cargo:rustc-link-lib=log");
             let linker = env::var_os("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER")
                 .expect("build with tools/android-build");

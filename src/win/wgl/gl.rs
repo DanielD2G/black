@@ -150,17 +150,21 @@ pub(super) struct Context {
     pub native: cgl::Context,
     pub drawing: bool,
     pub bound: u32,
+    guest: super::program::Program,
     error: u32,
     pack: usize,
     unpack: usize,
 }
 
 impl Context {
-    pub fn new(native: cgl::Context) -> Self {
+    pub fn new(native: cgl::Context, pool: super::program::Pool) -> Self {
+        let mut guest = super::program::Program::default();
+        guest.unpack.pool = pool;
         Self {
             native,
             drawing: false,
             bound: 0,
+            guest,
             error: 0,
             pack: 4,
             unpack: 4,
@@ -207,6 +211,8 @@ impl Context {
             | 0x80c8..=0x80cb
             | 0x8069
             | PACK_ALIGNMENT
+            | 0xcf2
+            | 0x88ef
             | UNPACK_ALIGNMENT => 1,
             _ => return Err(INVALID_ENUM),
         };
@@ -215,6 +221,8 @@ impl Context {
             .map_err(|_| INVALID_OPERATION)?;
         let mut data = [0i32; 16];
         let value = match key {
+            0xcf2 => Some(self.guest.unpack.row as i32),
+            0x88ef => Some(self.guest.unpack.id() as i32),
             PACK_ALIGNMENT => Some(self.pack as i32),
             UNPACK_ALIGNMENT => Some(self.unpack as i32),
             0x0c32 => Some(1),
@@ -260,6 +268,14 @@ impl Context {
         }
         let [a, b, c, d] = [cpu.gpr[1], cpu.gpr[2], cpu.gpr[8], cpu.gpr[9]];
         let key = a as u32;
+        if !self.drawing
+            && (super::program::extension(op) || matches!(op, "glDrawArrays" | "glDrawElements"))
+        {
+            if matches!(op, "glDrawArrays" | "glDrawElements") && self.guest.current == 0 {
+                return Err(INVALID_OPERATION);
+            }
+            return self.guest.call(op, cpu, img, frame.id);
+        }
         let vertex = op.starts_with("glVertex");
         let color = op.starts_with("glColor") && op != "glColorMask";
         if !color && self.drawing != (vertex || op == "glEnd") {
@@ -286,6 +302,7 @@ impl Context {
                 self.drawing = false;
             }
             "glGetIntegerv" | "glGetFloatv" => self.query(img, key, b, op == "glGetFloatv")?,
+            "glPixelStorei" if key == 0xcf2 => self.guest.unpack.set_row(b as i32)?,
             "glPixelStorei" => {
                 let slot = match key {
                     PACK_ALIGNMENT => &mut self.pack,
@@ -364,7 +381,9 @@ impl Context {
             "glBlendFuncSeparateEXT" => unsafe {
                 glBlendFuncSeparate(key, b as u32, c as u32, d as u32)
             },
-            _ if texture::exports(op) => texture::call(op, cpu, img, self.unpack)?,
+            _ if texture::exports(op) => {
+                texture::call(op, cpu, img, self.unpack, &self.guest.unpack)?
+            }
             _ => scalar(op, cpu)?,
         }
         Ok(0)

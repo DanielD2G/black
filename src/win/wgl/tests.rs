@@ -79,6 +79,9 @@ fn formats_are_window_scoped_and_descriptors_are_bounded() {
     let second = g.win("GetDC", [g.hwnd, 0, 0, 0]);
     let memory = g.win("CreateCompatibleDC", [dc, 0, 0, 0]);
     assert_ne!(memory, 0);
+    assert_eq!(g.win("WindowFromDC", [memory, 0, 0, 0]), 0);
+    assert_eq!(g.win("WindowFromDC", [dc, 0, 0, 0]), g.hwnd);
+    assert_eq!(g.win("WindowFromDC", [second, 0, 0, 0]), g.hwnd);
     assert_eq!(g.call("SetPixelFormat", [memory, 1, 0, 0]), 0);
     assert_eq!(g.call("wglCreateContext", [dc, 0, 0, 0]), 0);
     assert_eq!(g.call("DescribePixelFormat", [dc, 0, 0, 0]), 1);
@@ -97,6 +100,8 @@ fn formats_are_window_scoped_and_descriptors_are_bounded() {
     assert_eq!(g.call("wglSetPixelFormat", [dc, 1, 0, 0]), 1);
     assert_eq!(g.call("GetPixelFormat", [second, 0, 0, 0]), 1);
     assert_eq!(g.win("ReleaseDC", [g.hwnd, dc, 0, 0]), 1);
+    assert_eq!(g.win("WindowFromDC", [dc, 0, 0, 0]), 0);
+    assert_eq!(g.win("WindowFromDC", [second, 0, 0, 0]), g.hwnd);
     assert_eq!(g.call("GetPixelFormat", [dc, 0, 0, 0]), 0);
     assert_eq!(g.call("GetPixelFormat", [second, 0, 0, 0]), 1);
 }
@@ -274,4 +279,211 @@ fn depth_stencil_and_clipped_readback_use_the_bound_frame() {
     assert_eq!(g.call("wglMakeCurrent", [0; 4]), 1);
     assert_eq!(g.call("SwapBuffers", [g.dc, 0, 0, 0]), 1);
     assert_eq!(g.call("wglDeleteContext", [rc, 0, 0, 0]), 1);
+}
+
+#[test]
+fn programmable_triangle_checks_client_arrays_and_draws_into_a_texture() {
+    let mut g = Guest::new();
+    g.bind();
+    let p = g.ptr + 256;
+    let bytes = |g: &mut Guest, data: &[u8]| {
+        let off = g.img.writable(p, data.len()).unwrap();
+        g.img.mem[off..off + data.len()].copy_from_slice(data);
+    };
+    bytes(&mut g, b"glCreateShader\0");
+    assert_ne!(g.call("wglGetProcAddress", [p, 0, 0, 0]), 0);
+    let program = g.call("glCreateProgram", [0; 4]);
+    assert_ne!(program, 0);
+    for (kind, source) in [
+        (
+            0x8b31,
+            "#version 120\nattribute vec2 pos; void main() {gl_Position=vec4(pos,0.,1.);}\0",
+        ),
+        (
+            0x8b30,
+            "#version 120\nuniform vec4 color; void main(){gl_FragColor=color;}\0",
+        ),
+    ] {
+        bytes(&mut g, source.as_bytes());
+        g.img.put64(p - 16, p).unwrap();
+        let shader = g.call("glCreateShader", [kind, 0, 0, 0]);
+        assert_ne!(shader, 0);
+        g.call("glShaderSource", [shader, 1, p - 16, 0]);
+        g.call("glCompileShader", [shader, 0, 0, 0]);
+        g.call("glGetShaderiv", [shader, 0x8b81, p - 8, 0]);
+        assert_eq!(g.img.read32(p - 8), Ok(1));
+        g.call("glAttachShader", [program, shader, 0, 0]);
+        g.call("glDeleteShader", [shader, 0, 0, 0]);
+    }
+    g.call("glLinkProgram", [program, 0, 0, 0]);
+    g.call("glGetProgramiv", [program, 0x8b82, p - 8, 0]);
+    assert_eq!(g.img.read32(p - 8), Ok(1));
+    g.call("glUseProgram", [program, 0, 0, 0]);
+    g.stack(5, p - 16);
+    g.stack(6, p - 12);
+    g.stack(7, p);
+    for (op, expected, kind) in [
+        ("glGetActiveAttrib", "pos", 0x8b50),
+        ("glGetActiveUniform", "color", 0x8b52),
+    ] {
+        g.call(op, [program, 0, 24, p - 8]);
+        assert_eq!(g.img.read32(p - 8), Ok(expected.len() as u32));
+        assert_eq!(g.img.read32(p - 16), Ok(1));
+        assert_eq!(g.img.read32(p - 12), Ok(kind));
+        assert_eq!(
+            crate::win::byte_string(&g.img, p, 24, None).unwrap(),
+            expected.as_bytes()
+        );
+    }
+    bytes(&mut g, b"pos\0");
+    let attr = g.call("glGetAttribLocation", [program, p, 0, 0]);
+    bytes(&mut g, b"color\0");
+    let color = g.call("glGetUniformLocation", [program, p, 0, 0]);
+    assert!(attr < 32 && color < 0x80000000);
+    for (i, v) in [0.25f32, 0.5, 1.0].into_iter().enumerate() {
+        g.cpu.ymm[i + 1][0] = v.to_bits() as u64;
+    }
+    g.stack(5, 1f32.to_bits() as u64);
+    g.call("glUniform4f", [color, 0, 0, 0]);
+    g.call("glGenTextures", [1, p, 0, 0]);
+    let tex = g.img.read32(p).unwrap() as u64;
+    g.call("glBindTexture", [0xde1, tex, 0, 0]);
+    for (i, v) in [16, 0, 0x1908, 0x1401, 0].into_iter().enumerate() {
+        g.stack(5 + i as u64, v);
+    }
+    g.call("glTexImage2D", [0xde1, 0, 0x1908, 16]);
+    g.call("glGenFramebuffers", [1, p, 0, 0]);
+    let fb = g.img.read32(p).unwrap() as u64;
+    assert_ne!(fb, 0);
+    g.call("glBindFramebuffer", [0x8d40, fb, 0, 0]);
+    g.stack(5, 0);
+    g.call("glFramebufferTexture2D", [0x8d40, 0x8ce0, 0xde1, tex]);
+    assert_eq!(
+        g.call("glCheckFramebufferStatus", [0x8d40, 0, 0, 0]),
+        0x8cd5
+    );
+    assert_eq!(g.call("glGetError", [0; 4]), 0);
+    g.call("glEnableVertexAttribArray", [attr, 0, 0, 0]);
+    g.stack(6, u64::MAX);
+    g.call("glVertexAttribPointer", [attr, 2, 0x1406, 0]);
+    g.call("glDrawArrays", [4, 0, 3, 0]);
+    assert_eq!(g.call("glGetError", [0; 4]), 0x502);
+    for (i, v) in [-1f32, -1., 3., -1., -1., 3.].into_iter().enumerate() {
+        g.img.put32(p + 4 * i as u64, v.to_bits()).unwrap();
+    }
+    g.stack(6, p);
+    g.call("glVertexAttribPointer", [attr, 2, 0x1406, 0]);
+    g.img.put32(p + 48, 0x20100).unwrap();
+    for indexed in [false, true] {
+        g.call("glClear", [0x4000, 0, 0, 0]);
+        if indexed {
+            g.call("glUniform4fv", [color, 1, u64::MAX, 0]);
+            assert_eq!(g.call("glGetError", [0; 4]), 0x502);
+            for (i, v) in [1f32, 0.5, 0.25, 1.0].into_iter().enumerate() {
+                g.img.put32(p + 81 + 4 * i as u64, v.to_bits()).unwrap();
+            }
+            g.call("glUniform4fv", [color, 1, p + 81, 0]);
+            g.call("glDrawElements", [4, 3, 0x1401, p + 48]);
+        } else {
+            g.call("glDrawArrays", [4, 0, 3, 0]);
+        }
+        g.read([7, 7, 1, 1], 0x1908, p + 64);
+        assert_eq!(g.call("glGetError", [0; 4]), 0);
+        let pixel = g.img.read32(p + 64).unwrap().to_le_bytes();
+        let want = if indexed {
+            [255, 128, 64, 255]
+        } else {
+            [64, 128, 255, 255]
+        };
+        for (c, expected) in pixel.into_iter().zip(want) {
+            assert!(c.abs_diff(expected) <= 1, "{pixel:?}");
+        }
+    }
+    g.call("glBindFramebuffer", [0x8d40, 0, 0, 0]);
+    assert_eq!(
+        g.call("glCheckFramebufferStatus", [0x8d40, 0, 0, 0]),
+        0x8cd5
+    );
+}
+
+#[test]
+fn float_texture_parameters_use_one_word_or_four_for_the_border() {
+    let mut g = Guest::new();
+    g.bind();
+    let p = g.ptr + 257;
+    let target = 0xde1;
+    g.call("glGenTextures", [1, p, 0, 0]);
+    let texture = u64::from(g.img.read32(p).unwrap());
+    g.call("glBindTexture", [target, texture, 0, 0]);
+    for (key, values) in [
+        (0x2800, &[9728f32][..]),
+        (0x1004, &[0.25f32, 0.5, 0.75, 1.][..]),
+    ] {
+        for (i, v) in values.iter().enumerate() {
+            g.img.put32(p + 4 * i as u64, v.to_bits()).unwrap();
+        }
+        g.call("glTexParameterfv", [target, key, p, 0]);
+        for i in 0..5 {
+            g.img.put32(p + 4 * i, u32::MAX).unwrap();
+        }
+        g.call("glGetTexParameterfv", [target, key, p, 0]);
+        assert_eq!(g.call("glGetError", [0; 4]), 0);
+        for (i, v) in values.iter().enumerate() {
+            assert_eq!(g.img.read32(p + 4 * i as u64), Ok(v.to_bits()));
+        }
+        assert_eq!(g.img.read32(p + 4 * values.len() as u64), Ok(u32::MAX));
+    }
+    g.call("glTexParameterfv", [target, 0x1004, u64::MAX, 0]);
+    assert_eq!(g.call("glGetError", [0; 4]), 0x502);
+}
+
+#[test]
+fn unpack_offsets_and_row_lengths_apply_to_the_snapshot_not_guest_addresses() {
+    let mut g = Guest::new();
+    g.bind();
+    let p = g.ptr + 256;
+    let target = 0x88ec;
+    g.call("glGenBuffers", [1, p, 0, 0]);
+    let id = u64::from(g.img.read32(p).unwrap());
+    assert_ne!(id, 0);
+    assert_eq!(g.call("glIsBuffer", [id, 0, 0, 0]), 0);
+    g.call("glBindBuffer", [target, id, 0, 0]);
+    assert_eq!(g.call("glIsBuffer", [id, 0, 0, 0]), 1);
+    g.call("glGetIntegerv", [0x88ef, p + 8, 0, 0]);
+    assert_eq!(g.img.read32(p + 8), Ok(id as u32));
+    for (i, v) in [0xff0000ff, 0xff00ff00, 0xabad1dea, 0xffff0000, 0xffffffff]
+        .into_iter()
+        .enumerate()
+    {
+        g.img.put32(p + 16 + 4 * i as u64, v).unwrap();
+    }
+    g.call("glBufferData", [target, 20, p + 16, 0x88e4]);
+    g.img.put64(p + 16, 0).unwrap();
+    g.call("glGenTextures", [1, p + 4, 0, 0]);
+    let tex = u64::from(g.img.read32(p + 4).unwrap());
+    g.call("glBindTexture", [0xde1, tex, 0, 0]);
+    g.call("glPixelStorei", [0xcf2, 3, 0, 0]);
+    for (i, v) in [2, 0, 0x1908, 0x1401, 1].into_iter().enumerate() {
+        g.stack(i as u64 + 5, v);
+    }
+    g.call("glTexImage2D", [0xde1, 0, 0x1908, 2]);
+    assert_eq!(g.call("glGetError", [0; 4]), 0x502);
+    g.stack(9, 0);
+    g.call("glTexImage2D", [0xde1, 0, 0x1908, 2]);
+    assert_eq!(g.call("glGetError", [0; 4]), 0);
+    assert_eq!(g.call("glUnmapBuffer", [target, 0, 0, 0]), 0);
+    assert_eq!(g.call("glGetError", [0; 4]), 0x502);
+    g.call("glDeleteBuffers", [1, p, 0, 0]);
+    g.call("glGetIntegerv", [0x88ef, p + 8, 0, 0]);
+    assert_eq!(g.img.read32(p + 8), Ok(0));
+    assert_eq!(g.call("glIsBuffer", [id, 0, 0, 0]), 0);
+    g.call("glGenFramebuffers", [1, p, 0, 0]);
+    let fb = u64::from(g.img.read32(p).unwrap());
+    g.call("glBindFramebuffer", [0x8d40, fb, 0, 0]);
+    g.stack(5, 0);
+    g.call("glFramebufferTexture2D", [0x8d40, 0x8ce0, 0xde1, tex]);
+    g.read([0, 0, 2, 2], 0x1908, p + 64);
+    assert_eq!(g.call("glGetError", [0; 4]), 0);
+    assert_eq!(g.img.read64(p + 64), Ok(0xff00ff00_ff0000ff));
+    assert_eq!(g.img.read64(p + 72), Ok(0xffffffff_ffff0000));
 }

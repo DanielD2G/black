@@ -1,4 +1,5 @@
-// Each guest drawable is an EGL pbuffer. Bind only for the duration of a
+// Guest drawables use an EGL window when the presenter supports it and a
+// pbuffer otherwise. Bind only for the duration of a
 // Windows GL call: another guest pthread may own the context on its next use.
 use super::levels::TextureLevels;
 use std::{cell::RefCell, ffi::c_void, ptr::null_mut, rc::Rc};
@@ -49,6 +50,7 @@ pub(super) struct Current<'a> {
 pub(super) struct Frame {
     pub size: [i32; 2],
     surface: Handle,
+    window: Handle,
     owner: Rc<Context>,
 }
 impl Context {
@@ -67,14 +69,20 @@ impl Context {
                     config: null_mut(),
                 };
                 let mut n = 0;
-                // PBUFFER_BIT, ES2_BIT, RGBA8 with depth24 and stencil8.
+                // Prefer a config that can also render into an Android window.
                 let attrs = [
-                    0x3033, 1, 0x3040, 4, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, 24,
+                    0x3033, 5, 0x3040, 4, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, 24,
                     0x3026, 8, 0x3031, 0, NONE,
                 ];
                 if eglChooseConfig(d, attrs.as_ptr(), &mut display.config, 1, &mut n) == 0 || n != 1
                 {
-                    return None;
+                    let mut fallback = attrs;
+                    fallback[1] = 1;
+                    if eglChooseConfig(d, fallback.as_ptr(), &mut display.config, 1, &mut n) == 0
+                        || n != 1
+                    {
+                        return None;
+                    }
                 }
                 Rc::new(display)
             }
@@ -192,14 +200,27 @@ impl Current<'_> {
 impl Frame {
     pub fn new(owner: &Rc<Context>, size: [i32; 2]) -> Option<Self> {
         let attrs = [0x3057, size[0], 0x3056, size[1], NONE];
-        let surface = unsafe {
-            eglCreatePbufferSurface(owner.display.d, owner.display.config, attrs.as_ptr())
+        let mut surface = null_mut();
+        let window = unsafe {
+            black_window_new(
+                owner.display.d,
+                owner.display.config,
+                size[0],
+                size[1],
+                &mut surface,
+            )
         };
+        if window.is_null() {
+            surface = unsafe {
+                eglCreatePbufferSurface(owner.display.d, owner.display.config, attrs.as_ptr())
+            };
+        }
         if surface.is_null() {
             return None;
         }
         Some(Self {
             surface,
+            window,
             size,
             owner: owner.clone(),
         })
@@ -234,6 +255,105 @@ impl Drop for Frame {
     fn drop(&mut self) {
         unsafe {
             eglDestroySurface(self.owner.display.d, self.surface);
+            black_window_drop(self.window);
         }
+    }
+}
+
+// The display belongs to the process, not a guest thread or GL context.
+#[derive(Default)]
+pub(super) struct Screen(Handle);
+
+unsafe extern "C" {
+    fn black_window_new(
+        display: Handle,
+        config: Handle,
+        width: i32,
+        height: i32,
+        surface: *mut Handle,
+    ) -> Handle;
+    fn black_window_drop(window: Handle);
+    fn black_window_present(
+        window: Handle,
+        screen: *mut Handle,
+        surface: Handle,
+        front: *mut Handle,
+        fence: *mut i32,
+    ) -> i32;
+    fn black_bitmap_present(screen: *mut Handle, rgba: *const u32, w: u32, h: u32) -> i32;
+    fn black_bitmap_close(screen: Handle);
+    fn black_bitmap_front(screen: Handle) -> Handle;
+    fn black_bitmap_read(image: Handle, dest: *mut u32, w: u32, h: u32, fence: i32) -> i32;
+    fn AHardwareBuffer_release(image: Handle);
+}
+
+pub(in crate::win) struct Front(Handle, i32);
+
+impl Front {
+    pub(in crate::win) fn read(&self, pixels: &mut [u32], w: usize, h: usize) -> bool {
+        w.checked_mul(h) == Some(pixels.len())
+            && unsafe {
+                black_bitmap_read(self.0, pixels.as_mut_ptr(), w as u32, h as u32, self.1) == 0
+            }
+    }
+}
+
+impl Drop for Front {
+    fn drop(&mut self) {
+        unsafe {
+            if self.1 >= 0 {
+                libc::close(self.1);
+            }
+            AHardwareBuffer_release(self.0)
+        }
+    }
+}
+
+impl Screen {
+    pub fn blit(&mut self, frame: &Frame, ctx: &Context) -> Result<(u32, Option<Front>), i32> {
+        let current = ctx.bind(frame).ok_or(-22)?;
+        let pending = current.error();
+        let [w, h] = frame.size;
+        if !frame.window.is_null() {
+            let mut image = null_mut();
+            let mut fence = -1;
+            match unsafe {
+                black_window_present(
+                    frame.window,
+                    &mut self.0,
+                    frame.surface,
+                    &mut image,
+                    &mut fence,
+                )
+            } {
+                0 => return Ok((pending, Some(Front(image, fence)))),
+                1 => (),
+                rc => return Err(rc),
+            }
+        }
+        match unsafe { black_bitmap_present(&mut self.0, std::ptr::null(), w as u32, h as u32) } {
+            0 => Ok((
+                pending,
+                Some(Front(unsafe { black_bitmap_front(self.0) }, -1)),
+            )),
+            1 => Ok((pending, None)),
+            rc => Err(rc),
+        }
+    }
+
+    pub fn present(&mut self, [w, h]: [i32; 2], pixels: &[u32]) -> Result<(), i32> {
+        if w <= 0 || h <= 0 || pixels.len() != w as usize * h as usize {
+            return Err(-22);
+        }
+        // Copies exactly w*h pixels before returning. The native state owns
+        // the display connection and all outstanding buffers and fences.
+        let rc = unsafe { black_bitmap_present(&mut self.0, pixels.as_ptr(), w as u32, h as u32) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        unsafe { black_bitmap_close(self.0) }
     }
 }

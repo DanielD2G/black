@@ -218,6 +218,9 @@ extern "C" fn position<const SEEK: bool, const EX: bool>(cpu: &mut Cpu) -> u32 {
 
 extern "C" fn open<const WIDE: bool>(cpu: &mut Cpu) -> u32 {
     result(cpu, |s, cpu| {
+        if cpu.gpr[9] != 0 {
+            return None;
+        }
         let disposition = arg(cpu, 40)? as u32;
         let flags = arg(cpu, 48)? as u32;
         let error = if matches!(disposition, 2 | 4) {

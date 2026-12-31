@@ -1,5 +1,5 @@
 #define COBJMACROS
-#ifdef BLACK_DEPTH_ONLY
+#if defined(BLACK_DEPTH_ONLY) || defined(BLACK_DEPTH_PRESENT)
 #define INITGUID
 #endif
 #include <d3d11.h>
@@ -154,7 +154,7 @@ uint64_t entry(void) {
     ID3D11DepthStencilView *dsv;
     D3D11_TEXTURE2D_DESC desc = {.Width = SIDE, .Height = SIDE, .MipLevels = 1, .ArraySize = 1,
         .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_RENDER_TARGET};
-#ifdef BLACK_DEPTH_ONLY
+#if defined(BLACK_DEPTH_ONLY) || defined(BLACK_DEPTH_PRESENT)
     IDXGIFactory1 *factory;
     IDXGISwapChain *chain;
     DXGI_SWAP_CHAIN_DESC swap = {
@@ -349,6 +349,12 @@ uint64_t entry(void) {
         }
         if (pass != 3) {
             ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, NULL);
+            // First use the same color target without sampling depth.
+            // Exercise both a short pass and one already being recorded
+            // on the worker when the depth dependency becomes known.
+            if (pass == 2 || pass == 4)
+                for (UINT i = 0; i < (pass == 2 ? 1u : 160u); ++i)
+                    draw(ctx, GREEN, 0, SIDE);
             ID3D11DeviceContext_IASetInputLayout(ctx, blit);
             ID3D11DeviceContext_VSSetShader(ctx, vs, NULL, 0);
             ID3D11DeviceContext_PSSetShader(ctx, ps, NULL, 0);
@@ -474,6 +480,10 @@ uint64_t entry(void) {
 #endif
 #endif
 #endif
+#ifdef BLACK_DEPTH_PRESENT
+    if (FAILED(IDXGISwapChain_Present(chain, 0, 0)))
+        return 57;
+#endif
     ID3D11DeviceContext_ClearState(ctx);
     ID3D11Buffer_Release(vb);
     ID3D11InputLayout_Release(layout);
@@ -484,7 +494,7 @@ uint64_t entry(void) {
     ID3D11RenderTargetView_Release(rtv);
     ID3D11Texture2D_Release(stage);
     ID3D11Texture2D_Release(color);
-#ifdef BLACK_DEPTH_ONLY
+#if defined(BLACK_DEPTH_ONLY) || defined(BLACK_DEPTH_PRESENT)
     IDXGISwapChain_Release(chain);
     IDXGIFactory1_Release(factory);
 #endif

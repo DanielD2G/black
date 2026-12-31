@@ -101,6 +101,7 @@ typedef struct {
     GpuPrime prime;
     uint32_t exam; // See gpu_exam.
     uint32_t repeats, repeats_first; // See count_repeats11.
+    uint32_t early_depth; // Independent depth transitions moved before this pass.
     uint32_t faded; // Draws left out before this pass, or inside of it, see faded11.h.
 } GpuDraws;
 
@@ -537,6 +538,8 @@ static void gpu_time_report(GpuTime *t) {
         }
         if (p->ended_by)
             gpu_say(" ended_by=%s", p->ended_by);
+        if (p->draws.early_depth)
+            gpu_say(" early_depth=%u", p->draws.early_depth);
         gpu_say("\n");
         if (p->draws.prime.draws)
             gpu_prime_report(frame, i + 1, &p->draws.prime);

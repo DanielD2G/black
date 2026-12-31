@@ -309,6 +309,8 @@ int black_gpu_copy_depth11(Gpu *g, uint32_t from, uint32_t to, uint32_t src_laye
     return VK_SUCCESS;
 }
 
+static VkCommandBuffer before_depth_read11(Gpu *g, uint32_t id);
+
 static int prepare_depth_reads11(Gpu *g, const Descriptors *set) {
     for (uint64_t mask = set->sampled_depth11; mask; mask &= mask - 1) {
         const Resource *view = &g->material->objects[set->ids[__builtin_ctzll(mask)]];
@@ -321,6 +323,21 @@ static int prepare_depth_reads11(Gpu *g, const Descriptors *set) {
         if (texture->depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
             continue;
         CHECK(begin(g));
+        // Depth images can only be written by their own pass or by a
+        // transfer outside a pass. All queued face clears have run above.
+        if (g->rendering && texture->depth_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            VkCommandBuffer before = before_depth_read11(g, id);
+            if (before) {
+                VkImageSubresourceRange range = depth_range11(texture->format);
+                range.layerCount = texture->key.layers;
+                transition_depth_at(g, before, texture->image, &texture->depth_layout, range,
+                                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+                texture->referenced = g->batch;
+                if (g->stats.time)
+                    ++gpu_draws_open.early_depth;
+                continue;
+            }
+        }
         end_draw(g);
         if (texture->depth_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
             CHECK(black_gpu_clear_depth11(g, id, 3, 1.0f, 0, 0));

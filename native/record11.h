@@ -617,15 +617,28 @@ static int split11(Gpu *g) {
                                      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if ((!*next && batch_buffer12(g, VK_COMMAND_BUFFER_LEVEL_PRIMARY, next)) || vkBeginCommandBuffer(*next, &info))
         return 0;
-    VkResult rc = vkEndCommandBuffer(g->cmd);
-    if (rc)
-        g->tiles.error = rc;
+    // Keep the buffer on the game thread until the pass is complete.
+    // Finish its pending barriers now. A later draw can still need a
+    // transition of an unrelated depth image before the entire pass.
+    forget_pending(&pending_barrier, g->cmd);
     s->before[s->used] = g->cmd;
     g->cmd = *next;
     q->open->splits = s;
     q->open->slot = s->used++;
     ++q->passes;
     return 1;
+}
+
+static VkCommandBuffer before_depth_read11(Gpu *g, uint32_t id) {
+    const struct Record11 *q = g->record11;
+    if (!g->draw || !g->draw->pass_open11 || g->tiles.pending ||
+        g->depth_id11 == id || g->draw->opening.depth_id == id || q->pass.seeded)
+        return VK_NULL_HANDLE;
+    // A short inline pass has no insertion point once play11 has begun.
+    if (!q->threaded)
+        return q->open ? g->cmd : VK_NULL_HANDLE;
+    const Splits11 *s = &g->splits11;
+    return s->used > s->submitted ? s->before[s->used - 1] : VK_NULL_HANDLE;
 }
 
 static int enough11(const struct Record11 *q) {
@@ -663,6 +676,12 @@ static void advance11(Gpu *g) {
         q->open = NULL;
     }
     if (closing) {
+        if (q->threaded) {
+            Splits11 *s = &g->splits11;
+            VkResult rc = vkEndCommandBuffer(s->before[s->used - 1]);
+            if (rc)
+                g->tiles.error = rc;
+        }
         q->open = NULL;
         q->threaded = 0;
     }

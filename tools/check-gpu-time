@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check Vulkan timestamp reports and rendered x64 frames on Mac.
 
-Build probes first with tools/build-probe vertexid11-lab displayline12 passes12-lab flight12-lab thread12-lab passes11 compute11.
+Build probes first with tools/build-probe vertexid11-lab displayline12 passes12-lab flight12-lab thread12-lab passes11 compute11 depth11-read-lab.
 Select an ICD and validation externally with VK_ICD_FILENAMES and VK_INSTANCE_LAYERS.
 """
 
@@ -164,10 +164,10 @@ def thread_windows(black, direct):
         return [Path(directory, f"frame-{i}.rgb").read_bytes() for i in (1, 2, 4, 8, 16, 32, 64)]
 
 
-def sample11(black, directory, name, period, returned):
+def sample11(black, directory, name, period, returned, **extra):
     env = {k: v for k, v in os.environ.items() if not k.startswith("BLACK_") or k.startswith("BLACK_VULKAN_")}
     env.update(BLACK_OFFSCREEN="1", BLACK_GPU_STATS="1", BLACK_GPU_PASSES=str(period),
-               BLACK_GPU_OPS="passes", BLACK_DUMP11=directory)
+               BLACK_GPU_OPS="passes", BLACK_DUMP11=directory, **extra)
     proc = subprocess.run([black, TARGET / f"{name}.exe"], cwd=ROOT, env=env,
                           capture_output=True, text=True, timeout=60)
     log = proc.stderr + proc.stdout
@@ -207,11 +207,31 @@ def sampled_programs11(black):
             raise SystemExit("Missing D3D11 compute program")
 
 
+def depth_transitions11(black):
+    # The probe checks the readbacks in all three modes. Mode zero begins
+    # the inline pass immediately and must still close it before the read.
+    with tempfile.TemporaryDirectory() as directory:
+        for mode in ("0", "1", "2"):
+            log = sample11(black, directory, "depth11-read-lab", 1, "0xd1106000", BLACK_RECORD_THREAD11=mode)
+            frames = list(rows(log, "gpu_time"))
+            passes = list(rows(log, "gpu_pass"))
+            merged = [p["draws"] for p in passes if p.get("early_depth") == 1]
+            if (len(frames) != 1 or not frames[0]["valid"]
+                    or merged != ([] if mode == "0" else [2, 161])):
+                raise SystemExit(log + f"Wrong depth read boundaries in recording mode {mode}")
+            counts = [frames[0][key] for key in ("passes", "loads", "stores")]
+            if mode == "0":
+                expected = [v - 2 for v in counts]
+            elif counts != expected:
+                raise SystemExit(f"Expected two fewer passes, loads and stores, got {counts} instead of {expected}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--black", type=Path, default=TARGET / "mac/release/black")
     args = parser.parse_args()
     sampled_programs11(args.black)
+    depth_transitions11(args.black)
     for api, (name, returned, _, _) in local["CASES"].items():
         for timing, load in ((False, False), (False, True), (True, False), (True, True)):
             with tempfile.TemporaryDirectory() as directory:

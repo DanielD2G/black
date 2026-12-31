@@ -803,6 +803,7 @@ build depth11-state -DBLACK_DEPTH_STATE -Itarget -Wall -Wextra -Werror -Wl,--ent
 build depth11-cube -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth_cube11.c -ld3d11
 build depth11-msaa -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth_msaa11.c -ld3d11
 build depth11-sample -DBLACK_DEPTH_SAMPLE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11
+build depth11-read-lab -DBLACK_DEPTH_SAMPLE -DBLACK_DEPTH_PRESENT -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11 -ldxgi -luser32
 build depth11-d16 -DBLACK_DEPTH_D16 -DBLACK_DEPTH_SAMPLE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11
 build depth11-d24 -DBLACK_DEPTH_D24 -DBLACK_DEPTH_SAMPLE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11
 build depth11-d32 -DBLACK_DEPTH_D32 -DBLACK_DEPTH_SAMPLE -Itarget -Wall -Wextra -Werror -Wl,--entry,entry,--no-insert-timestamp probes/depth11.c -ld3d11

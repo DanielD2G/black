@@ -977,6 +977,7 @@ struct Builder {
     heaps: Vec<HeapBinding>,
     constants: Vec<u32>,
     body: Vec<u32>,
+    scalars: HashMap<(u32, u32), u32>,
     literals: HashMap<[u32; 4], u32>,
     inputs: [u32; REGISTERS],
     input_masks: [u8; REGISTERS],
@@ -1079,6 +1080,18 @@ impl Builder {
         self.body.extend_from_slice(args);
         id
     }
+    // Scalar constants are module-wide. Keep the SPIR-V type and all the
+    // bits in the key, including signed zeros and distinct NaN payloads.
+    fn scalar_word(&mut self, ty: u32, bits: u32) -> u32 {
+        if let Some(&id) = self.scalars.get(&(ty, bits)) {
+            return id;
+        }
+        let id = self.id();
+        emit(&mut self.constants, 43, &[ty, id, bits]);
+        self.scalars.insert((ty, bits), id);
+        id
+    }
+
     fn literal(&mut self, value: [u32; 4]) -> u32 {
         if let Some(&id) = self.literals.get(&value) {
             return id;
@@ -1088,8 +1101,7 @@ impl Builder {
             if i > 0 && bits == value[0] {
                 ids[i] = ids[0];
             } else {
-                ids[i] = self.id();
-                emit(&mut self.constants, 43, &[FLOAT, ids[i], bits]);
+                ids[i] = self.scalar_word(FLOAT, bits);
             }
         }
         let id = self.id();

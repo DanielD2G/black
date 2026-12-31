@@ -106,9 +106,7 @@ impl Builder {
             self.math.uint_zero = true;
             return ZERO;
         }
-        let id = self.id();
-        emit(&mut self.constants, 43, &[UINT, id, value]);
-        id
+        self.scalar_word(UINT, value)
     }
 
     /// Direct3D 11 holds a pair of stages to the 64 bindings of one descriptor set when it
@@ -420,8 +418,7 @@ impl Builder {
                     let value = self.op(97, VECTOR, &[pair, uv, reference]);
                     return Ok(self.swizzle(texture, Register::all(value))?.value);
                 }
-                let level = self.id();
-                emit(&mut self.constants, 43, &[FLOAT, level, 0]);
+                let level = self.scalar_word(FLOAT, 0);
                 let pass = self.op(90, FLOAT, &[pair, uv, reference, 2, level]);
                 return Ok(self.op(80, VECTOR, &[pass; 4]));
             }

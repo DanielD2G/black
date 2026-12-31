@@ -2520,6 +2520,49 @@ static void host_cube11(int fail, int packed) {
     assert(!bytes);
 }
 
+// The first scene can reserve many full-sized targets before it decides
+// which ones to bind. Sparse MRT sets must charge just the named images,
+// even when the second allocation fails and the game retries the set.
+static void first_scene11(void) {
+    Gpu *g = open_gpu();
+    struct Material *m = g->material;
+    enum { width = 3040, height = 1904, size = width * height * 4, count = 20 };
+    assert(!m->bytes);
+    size_t initial = ceiling = bytes;
+    unsigned before = attempts;
+    m->limit = size;
+    g->tiles.late_clears11 = 1;
+    for (uint32_t i = 0; i < 2 * count; i += 2) {
+        OK(black_gpu_attachment11(g, i, width, height, 28, 1, (i / 2) & 1));
+        OK(black_gpu_attachment_srv11(g, i + 1, i, 28, 0, 1));
+        OK(black_gpu_clear_target11(g, i, 28, 0, (float[]){i == 0, i != 0, 0, 1}));
+        assert(m->objects[i].image && !m->objects[i].memory && !m->objects[i + 1].view);
+    }
+    assert(!m->bytes && bytes == initial && before == attempts && m->deferred_clears11 == count);
+    ceiling = UINT64_MAX;
+    uint32_t pairs[] = {0, 28, UINT32_MAX, 0, 2, 28}, mips[] = {0, 0, 0};
+    assert(black_gpu_set_colors11(g, pairs, mips, 3) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(!m->pin_count11 && !g->colors11.count && m->bytes == size);
+    VkDeviceMemory first = m->objects[0].memory;
+    assert(first && !m->objects[2].memory && m->replayed_clears11 == 1);
+    m->limit = 2 * size;
+    OK(black_gpu_set_colors11(g, pairs, mips, 3));
+    assert(g->colors11.count == 3 && m->objects[0].memory == first && m->bytes == 2 * size);
+    assert(m->objects[2].memory && m->objects[2].memory != first && m->replayed_clears11 == 2);
+    OK(black_gpu_set_target11(g, UINT32_MAX, 0, 0));
+    OK(restore_texture11(g, 1));
+    OK(restore_texture11(g, 3));
+    assert(m->objects[1].view && m->objects[3].view && m->objects[1].view != m->objects[3].view);
+    for (uint32_t i = 4; i < 2 * count; i += 2) {
+        OK(black_gpu_material_release(g, i + 1));
+        OK(black_gpu_material_release(g, i));
+    }
+    assert(m->bytes == 2 * size && !m->pin_count11);
+    printf("first scene: declared=%u before_use=0 bound=%zu sparse MRT retry OK\n", count * size, m->bytes);
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 // A target with views but no contents needs neither a copy nor a fence.
 // Cover attachment-only, storage-only and mixed images with several mips.
 static void unused_targets11(int target, int storage) {
@@ -2534,6 +2577,8 @@ static void unused_targets11(int target, int storage) {
         OK(black_gpu_texture(g, 0, side, side, 28, levels, 1, 0, storage));
     OK(black_gpu_mip_view(g, 1, 0, 1, 1, 0, 1, VIEW_2D, 28));
     Resource *r = m->objects, *v = r + 1;
+    assert(!r->memory && !v->view && m->bytes == prior && r->pending_image11 == size);
+    OK(restore_texture11(g, 1));
     assert(r->memory && v->view && m->bytes == m->limit && !unused_image11(g, 0));
     uint64_t serial = v->serial;
     ++g->frames;
@@ -2602,6 +2647,9 @@ static void idle_targets11(void) {
         OK(black_gpu_mip_view(g, i + 1, i, 0, 1, 0, 1, VIEW_2D, 28));
     }
     Resource *r = m->objects;
+    assert(!r[0].memory && !r[2].memory && m->bytes == prior);
+    OK(restore_texture11(g, 1));
+    OK(restore_texture11(g, 3));
     VkDeviceMemory first = r[0].memory;
     assert(first && r[2].memory && first != r[2].memory && r[1].view && r[3].view);
     uint64_t batch = g->batch;
@@ -2622,6 +2670,8 @@ static void idle_targets11(void) {
     OK(black_gpu_set_target11(g, UINT32_MAX, 0, 0));
     attempts = 0;
     OK(black_gpu_attachment11(g, 4, w, h, 28, 1, 0));
+    assert(!r[4].memory && r[0].memory == first && m->bytes == prior + size);
+    OK(restore_texture11(g, 4));
     assert(r[4].memory == first && !r[0].memory && !r[1].view && !attempts && m->bytes == prior + size);
     assert(m->reused_images11 == 1 && m->parked_unused11 == 2 && batch == g->batch);
     OK(restore_texture11(g, 1));
@@ -2642,6 +2692,7 @@ static void idle_pools11(void) {
     struct Material *m = g->material;
     enum { large = 8 << 20, side = 1024, texture = side * side * 4 };
     OK(black_gpu_attachment11(g, 0, side, side, 28, 1, 0));
+    OK(restore_texture11(g, 0));
     OK(black_gpu_material_release(g, 0));
     uint32_t id;
     OK(black_gpu_buffer_create(g, 3, large, NULL, &id));
@@ -2708,6 +2759,7 @@ static void clear_alias11(int dedicated) {
     m->limit = prior + (64u << 20);
     only_image = dedicated;
     OK(black_gpu_attachment11(g, 0, side, side, 28, 1, 0));
+    OK(restore_texture11(g, 0));
     only_image = 0;
     OK(black_gpu_attachment_srv11(g, 1, 0, 28, 0, 1));
     OK(black_gpu_clear_target11(g, 0, 28, 0, (float[]){1, 0, 0, 1}));
@@ -2718,6 +2770,7 @@ static void clear_alias11(int dedicated) {
     age_images(g);
     assert(idle_clear11(g, 0));
     OK(black_gpu_attachment11(g, 2, side, side, 28, 1, 0));
+    OK(restore_texture11(g, 2));
     assert(m->reused_images11 == !dedicated && m->parked_clears11 == !dedicated);
     if (dedicated) {
         assert(r->memory == memory && r[2].memory != memory && v->serial == serial);
@@ -2771,6 +2824,7 @@ static void pressure_bands11(int pinned, int fresh) {
     size_t prior = m->bytes = 768u << 20;
     m->limit = prior + (96u << 20);
     OK(black_gpu_attachment11(g, 0, 3072, 2048, 28, 1, 0));
+    OK(restore_texture11(g, 0));
     const float red[] = {1, 0, 0, 1};
     OK(black_gpu_clear_target11(g, 0, 28, 0, red));
     OK(black_gpu_set_target11(g, UINT32_MAX, 0, 0));
@@ -2824,6 +2878,7 @@ static void pressure_bands11(int pinned, int fresh) {
 }
 
 int main(void) {
+    first_scene11();
     host_cube11(0, 0);
     host_cube11(1, 0);
     host_cube11(0, 1);

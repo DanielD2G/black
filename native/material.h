@@ -1352,12 +1352,12 @@ static int create_texture11(Gpu *g, uint32_t id, uint32_t width, uint32_t height
     ResourceKey key = {.kind = SAMPLED_TEXTURE, .width = width, .height = height,
                        .levels = levels, .format = format, .layers = layers, .cube = cube,
                        .storage = storage, .depth = depth, .attachment = attachment};
-    // Large targets and UAVs can live for many frames with views but no
-    // commands. Validate and create the VkImage now, deferring its backing
-    // and hardware views until the first read, write or target selection.
+    // A scene can create its entire set of targets before issuing a single
+    // command. Validate the VkImage at creation, even for the first scene.
+    // Backing and hardware views are needed only on the first read, write
+    // or target selection. A matching cache hit already has both.
     int defer = (storage || attachment) && !depth && layers == 1 &&
-                bytes >= (1u << 20) && bytes <= (256u << 20) &&
-                g->material && g->material->bytes >= (1u << 30);
+                bytes >= (1u << 20) && bytes <= (256u << 20);
     // An initial upload may stay packed, one layer at a time. Avoid
     // allocating an entire array only to discard it on the first face.
     size_t total = bytes * layers;

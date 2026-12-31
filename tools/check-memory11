@@ -28,7 +28,7 @@ if [ "${1:-}" = --validation ]; then
             exit 1
         fi
         printf '%s synchronization validation OK\n' "$icd"
-        grep -E '^BC cube |^pressure bands |^idle pools:' "$tmp/check.log"
+        grep -E '^BC cube |^host snapshot:|^shared snapshots:|^pressure bands |^idle pools:' "$tmp/check.log"
     done
     exit 0
 fi

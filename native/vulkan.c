@@ -328,6 +328,7 @@ typedef struct Gpu {
 #ifdef VK_EXT_host_image_copy
     unsigned host_extensions11;
     PFN_vkCopyMemoryToImageEXT host_copy11;
+    PFN_vkCopyImageToMemoryEXT host_read11;
     PFN_vkTransitionImageLayoutEXT host_layout11;
 #endif
     struct Draw *draw;
@@ -744,6 +745,20 @@ static int open_device11(Gpu *g, VkDeviceCreateInfo *device, const char **extens
     if (!rc) {
         g->host_copy11 = (PFN_vkCopyMemoryToImageEXT)vkGetDeviceProcAddr(g->device, "vkCopyMemoryToImageEXT");
         g->host_layout11 = (PFN_vkTransitionImageLayoutEXT)vkGetDeviceProcAddr(g->device, "vkTransitionImageLayoutEXT");
+        // Only read completed images in their existing shader layout. Leave
+        // other drivers on the queue transfer path, including truncated lists.
+        VkImageLayout layouts[32];
+        VkPhysicalDeviceHostImageCopyPropertiesEXT info = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES_EXT,
+            .copySrcLayoutCount = 32, .pCopySrcLayouts = layouts};
+        VkPhysicalDeviceProperties2 properties = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &info};
+        vkGetPhysicalDeviceProperties2(g->physical, &properties);
+        for (uint32_t i = 0; i < info.copySrcLayoutCount && i < 32; ++i)
+            if (layouts[i] == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                g->host_read11 = (PFN_vkCopyImageToMemoryEXT)vkGetDeviceProcAddr(g->device, "vkCopyImageToMemoryEXT");
+                break;
+            }
     }
     return rc;
 }

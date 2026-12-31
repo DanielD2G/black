@@ -76,7 +76,9 @@ typedef struct {
     int shadowed; // The current uniform slice is readable by seed11.h and faded11.h.
     int several; // The image may have views of several formats.
     VkImageLayout depth_layout;
-    uint16_t uploaded[6], *arrays;
+    uint16_t uploaded[6];
+    uint8_t host_transfer11; // The image was created with HOST_TRANSFER usage.
+    uint16_t *arrays;
     struct Page *stage_page11; // Borrowed from the coherent pool, never a standalone buffer.
     PackedLayer11 *packed11;
     union {
@@ -1245,6 +1247,7 @@ static int host_format11(Gpu *g, const Resource *r, const VkImageCreateInfo *ima
 // Build the image description in one place for both creation and
 // returning an unused or reproducible target to the unbound state.
 static int texture_image11(Gpu *g, Resource *r) {
+    r->host_transfer11 = 0;
     uint32_t depth = r->key.depth, cube = r->key.cube, layers = r->key.layers;
     uint32_t width = r->width, height = r->height, levels = r->levels, format = r->key.format;
     uint32_t storage = r->key.storage, attachment = r->key.attachment;
@@ -1287,6 +1290,7 @@ static int texture_image11(Gpu *g, Resource *r) {
         int rc = black_create_image(g->physical, g->device, &image, &candidate);
         if (!rc) {
             r->image = candidate;
+            r->host_transfer11 = 1;
             r->host_next11 = 1;
             ++g->material->host_images11;
             return VK_SUCCESS;

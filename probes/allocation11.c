@@ -2086,7 +2086,7 @@ static void residency_batch11(int cube) {
     age_images(g);
     Spill11 s = {0};
     Resource cold;
-    OK(open_spill11(g, &s));
+    OK(open_spill11(g, &s, r));
     ceiling = bytes;
     OK(grow_spill11(g, &s));
     ceiling = UINT64_MAX;
@@ -2315,6 +2315,59 @@ static void transfer_levels(uint32_t format) {
 }
 
 #ifdef VK_EXT_host_image_copy
+static PFN_vkCopyImageToMemoryEXT actual_read11;
+static unsigned host_calls11;
+static VkResult host_fault11;
+
+static VkResult VKAPI_CALL read_fault11(VkDevice device, const VkCopyImageToMemoryInfoEXT *info) {
+    assert(info->srcImage && info->regionCount && info->pRegions[0].pHostPointer);
+    assert(info->srcImageLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!host_calls11++)
+        return actual_read11(device, info);
+    memset(info->pRegions[0].pHostPointer, 0xba, 8);
+    return host_fault11;
+}
+
+static void host_save11(Gpu *g, size_t size, int fail) {
+    Resource *r = &g->material->objects[0];
+    if (!r->host_transfer11 || !g->host_read11) {
+        puts("host snapshot: shader-read layout unavailable, testing transfer fallback");
+        return;
+    }
+    age_images(g);
+    Resource cold;
+    Spill11 s = {0};
+    actual_read11 = g->host_read11;
+    g->host_read11 = read_fault11;
+    host_calls11 = 0;
+    host_fault11 = VK_ERROR_DEVICE_LOST;
+    OK(open_spill11(g, &s, r));
+    assert(save_image11(g, &s, r, &cold) == VK_ERROR_DEVICE_LOST);
+    assert(!s.buffer.buffer && s.host_reads == 1 && s.reads == 1 && host_calls11 == 2);
+    free_packed11(g->material, cold.packed11);
+    close_spill11(g, &s);
+    assert(r->image && !r->packed11);
+    s = (Spill11){0};
+    host_calls11 = 0;
+    host_fault11 = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (!fail)
+        g->host_read11 = actual_read11;
+    OK(open_spill11(g, &s, r));
+    OK(save_image11(g, &s, r, &cold));
+    assert(s.bytes == size && s.host_ready && s.host_failed == fail);
+    if (fail)
+        assert(s.reads > 1 && s.buffer.buffer && host_calls11 == 2 && s.host_reads == 1);
+    else
+        assert(s.reads == 1 && !s.buffer.buffer && s.host_reads > 6 && s.host_bytes == size);
+    g->host_read11 = actual_read11;
+    close_spill11(g, &s);
+    evict_image11(g, r, cold);
+    g->material->limit += 32u << 20;
+    OK(restore_texture11(g, 0));
+    printf("host snapshot: fail=%d waits=%" PRIu64 " host=%" PRIu64 " bytes=%zu\n",
+           fail, s.reads, s.host_bytes, size);
+}
+
 static PFN_vkCopyMemoryToImageEXT copy_first11;
 static unsigned copied_first11;
 static VkResult VKAPI_CALL host_denied11(VkDevice device, const VkCopyMemoryToImageInfoEXT *copy) {
@@ -2429,6 +2482,11 @@ static void host_cube11(int fail, int packed) {
         assert(m->uploads && extra && !m->host_bytes11);
     }
     size_t upload = m->bytes - face * count;
+    uint64_t uploaded = m->host_bytes11;
+#ifdef VK_EXT_host_image_copy
+    if (packed)
+        host_save11(g, face * count, fail);
+#endif
     m->limit += face;
     OK(black_gpu_stage_buffer(g, 1, face));
     for (uint32_t layer = 0; layer < count; ++layer) {
@@ -2455,7 +2513,7 @@ static void host_cube11(int fail, int packed) {
         assert(j == length && k == face);
     }
     printf("BC cube supported=%d fail=%d packed=%d host=%" PRIu64 " transfer=%zu extra_batches=%" PRIu64
-           " bytes=%u verified\n", supported, fail, packed, m->host_bytes11, upload, extra, face * count);
+           " bytes=%u verified\n", supported, fail, packed, uploaded, upload, extra, face * count);
     free(input);
     free(out);
     black_gpu_destroy(g);

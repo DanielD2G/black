@@ -347,7 +347,7 @@ static void trace_placed11(const Gpu *g);
 static void trace_images11(const Gpu *g) {
     const struct Material *m = g->material;
     size_t sampled = 0, targets = 0, storage = 0, depth = 0, packed = 0, pending = 0, staging = 0;
-    size_t unused = 0, recent = 0, idle = 0, candidates = 0;
+    size_t unused = 0, recent = 0, idle = 0, candidates = 0, pending_depth = 0;
     uint32_t packed_count = 0, pending_count = 0, aliases = 0;
     for (uint32_t i = 0; i < m->count; ++i) {
         const Resource *r = &m->objects[i];
@@ -355,9 +355,11 @@ static void trace_images11(const Gpu *g) {
             continue;
         if (r->key.kind == MIP_ALIAS)
             aliases += r->pending_image11 != 0;
-        else if (r->key.kind == DEPTH_STENCIL)
+        else if (r->key.kind == DEPTH_STENCIL) {
             depth += r->bytes;
-        else if (r->key.kind == STAGING_BUFFER)
+            if (!r->memory)
+                pending_depth += r->pending_image11;
+        } else if (r->key.kind == STAGING_BUFFER)
             staging += r->bytes;
         else if (r->key.kind == SAMPLED_TEXTURE) {
             if (r->packed11) {
@@ -394,9 +396,9 @@ static void trace_images11(const Gpu *g) {
     fprintf(stderr, "compat targets11 frame=%" PRIu64 " batch=%" PRIu64 " bytes=%zu limit=%zu"
                     " unused=%zu recent=%zu older=%zu candidates=%zu"
                     " deferred_clears=%" PRIu64 " replayed_clears=%" PRIu64 " parked_clears=%" PRIu64
-                    " parked_unused=%" PRIu64 "\n",
+                    " parked_unused=%" PRIu64 " unbound_depth=%zu\n",
             (uint64_t)g->frames, (uint64_t)g->batch, m->bytes, m->limit, unused, recent, idle, candidates,
-            m->deferred_clears11, m->replayed_clears11, m->parked_clears11, m->parked_unused11);
+            m->deferred_clears11, m->replayed_clears11, m->parked_clears11, m->parked_unused11, pending_depth);
     size_t uploads = 0, free_uploads = 0, cached = 0;
     for (const Upload *u = m->uploads; u; u = u->next) {
         uploads += u->staging.size;
@@ -2098,6 +2100,7 @@ retry_upload:
 
 static int attachment_views11(Gpu *g, Resource *r);
 static int initial_clear11(Gpu *g, Resource *r);
+static int primary_depth_view11(Gpu *g, Resource *r);
 
 // Pending primary views and aliases retain their full dimension and range.
 // Serials stay stable across retries. There can be no cached set or
@@ -2136,8 +2139,12 @@ static int bind_pending11(Gpu *g, uint32_t id) {
                 return rc;
             }
         }
-        if (!r->view)
-            CHECK(primary_view11(g, r, id));
+        if (!r->view) {
+            if (r->key.kind == DEPTH_STENCIL)
+                CHECK(primary_depth_view11(g, r));
+            else
+                CHECK(primary_view11(g, r, id));
+        }
         if (r->attachment) {
             CHECK(attachment_views11(g, r));
             if (r->attachment->plain11)

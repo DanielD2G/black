@@ -1306,6 +1306,82 @@ static void pending_storage(void) {
     puts("deferred compute image: binding, view retry and stale aliases OK");
 }
 
+// The first use of a depth image may be a descriptor, a face clear or a
+// copy, with no preceding call to OMSetRenderTargets.
+static void pending_depth11(uint32_t layers, uint32_t samples) {
+    Gpu *g = open_gpu();
+    const uint32_t side = 512, format = 39, face = layers - 1;
+    if (!black_gpu_sampled_depth_supported11(g, format, side, side) ||
+        (samples > 1 && !black_gpu_depth_samples11(g, format, samples))) {
+        black_gpu_destroy(g);
+        return;
+    }
+    struct Material *m = g->material;
+    size_t initial = bytes;
+    unsigned before = attempts;
+    ceiling = bytes;
+    OK(black_gpu_depth11(g, 0, side, side, format, 0x48, layers, samples));
+    OK(black_gpu_depth_srv11(g, 1, 0));
+    OK(black_gpu_depth11(g, 2, side, side, format, 0x48, layers, samples));
+    OK(black_gpu_depth11(g, 3, side, side, format, 0x48, layers, samples));
+    OK(black_gpu_depth_srv11(g, 4, 3));
+    Resource *r = m->objects;
+    size_t charge = r->pending_image11;
+    uint64_t serial = r->serial;
+    assert(charge && charge == r[1].pending_image11 && !r[1].view && !r->memory);
+    assert(black_gpu_set_depth11(g, 0, layers, 0) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(black_gpu_copy_depth11(g, 0, 2, layers, 0, 1) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(!m->bytes && bytes == initial && attempts == before);
+    ceiling = UINT64_MAX;
+    m->limit = 3 * charge;
+    uint32_t id = 1;
+    uint32_t expected = samples > 1 ? MSAA_BASE11 + samples : layers == 6 ? CUBE_COMPARISON11 : COMPARISON11;
+    Binding binding = {.number = 160, .layers = expected};
+    DescriptorLayout *set;
+    Descriptors *entry;
+    OK(material_layout(g, &binding, 1, DRAW11, &set));
+    deny_bind = 1;
+    assert(descriptor_set(g, set, &id, 1, &entry) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    deny_bind = 0;
+    assert(!m->bytes && !r->memory && r->serial == serial && !m->pin_count11);
+    deny_view = 1;
+    assert(descriptor_set(g, set, &id, 1, &entry) == VK_ERROR_OUT_OF_HOST_MEMORY);
+    deny_view = 0;
+    VkDeviceMemory memory = r->memory;
+    assert(memory && m->bytes == charge && !r->view && !m->pin_count11);
+    OK(descriptor_set(g, set, &id, 1, &entry));
+    assert(r->memory == memory && m->bytes == charge && entry->sampled_depth11);
+    assert(texture_view_ready(m, &r[1], expected) && !r->pending_image11 && !r[1].pending_image11);
+    assert(!r[2].memory && !r[3].memory);
+    OK(black_gpu_clear_depth11(g, 2, 1, 0.25f, 0, face));
+    assert(r[2].memory && !r[3].memory && m->bytes == 2 * charge);
+    OK(black_gpu_copy_depth11(g, 2, 3, face, face, 1));
+    assert(r[3].memory && m->bytes == 3 * charge && !m->pin_count11);
+    OK(restore_texture11(g, 4));
+    assert(texture_view_ready(m, &r[4], expected));
+    if (samples == 1) {
+        assert(r[3].format == VK_FORMAT_D32_SFLOAT);
+        transition_depth11(g, &r[3], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, face, 1},
+                                  .imageExtent = {8, 8, 1}};
+        vkCmdCopyImageToBuffer(g->cmd, r[3].image, r[3].depth_layout, g->readback.buffer, 1, &copy);
+        VkMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                   .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &barrier, 0, NULL, 0, NULL);
+    }
+    OK(black_gpu_submit(g));
+    OK(black_gpu_complete(g, 1));
+    if (samples == 1)
+        for (unsigned i = 0; i < 64; ++i)
+            assert(((const float *)g->readback.mapped)[i] == 0.25f);
+    printf("pending depth: layers=%u samples=%u charge=%zu descriptor retry, clear and copy OK\n",
+           layers, samples, charge);
+    black_gpu_destroy(g);
+    assert(!bytes);
+}
+
 static void depth_charge(void) {
     Gpu *g = open_gpu();
     struct Material *m = g->material;
@@ -1323,6 +1399,9 @@ static void depth_charge(void) {
         size_t charge = 512 * 512 * 8;
         if (req.size < charge)
             charge = req.size;
+        assert(r->pending_image11 == charge && !r->memory && !r->view);
+        OK(black_gpu_set_depth11(g, id, 0, 0));
+        assert(!r->pending_image11 && r->view && r->memory);
         size_t before = baseline;
         for (unsigned i = 0; i < m->cache[DEPTH_STENCIL].count; ++i)
             before += m->cache[DEPTH_STENCIL].objects[i].bytes;
@@ -2878,6 +2957,9 @@ static void pressure_bands11(int pinned, int fresh) {
 }
 
 int main(void) {
+    pending_depth11(1, 1);
+    pending_depth11(6, 1);
+    pending_depth11(1, 4);
     first_scene11();
     host_cube11(0, 0);
     host_cube11(1, 0);
